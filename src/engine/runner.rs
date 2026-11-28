@@ -79,6 +79,9 @@ impl CoreEngine {
         if call.function.name == tools::LOAD_TOOLS_NAME {
             return true;
         }
+        if call.function.name == tools::ASK_USER_NAME {
+            return false;
+        }
         let global_or_session = tools::is_auto_approved(
             call,
             self.config
@@ -431,6 +434,27 @@ impl CoreEngine {
         };
 
         let sig = tools::call_signature(&call);
+        let trimmed_fb = feedback.trim().to_string();
+
+        if call.function.name == tools::ASK_USER_NAME {
+            info!(
+                "Resolving ask_user prompt. Answered/Approved: {}",
+                approved
+            );
+            let answer =
+                tools::ask_user::resolve_user_answer(&call.function.arguments, approved, &trimmed_fb);
+            self.session.messages.push(ChatMessage::new_tool(
+                call.function.name,
+                answer,
+                false,
+                false,
+            ));
+            self.save_and_emit_chat(Vec::new()).await;
+            self.emit_estimated_token_usage();
+            self.process_pending_tools().await;
+            return;
+        }
+
         if approved && always_approve {
             info!("Adding '{}' to session auto-approve rules", sig);
             self.session.auto_approve.insert(sig.clone());
@@ -441,7 +465,6 @@ impl CoreEngine {
             sig, approved, always_approve, self.active_max_tool_output_size
         );
 
-        let trimmed_fb = feedback.trim().to_string();
         if approved {
             // Flush any pending background session save to release the WAL
             // write lock before the next tool opens its own connection.

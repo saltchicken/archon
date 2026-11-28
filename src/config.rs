@@ -348,6 +348,7 @@ impl Default for AppSettings {
                 .map(|&s| String::from(s))
                 .collect(),
             core_tools: [
+                "ask_user",
                 "read_file",
                 "edit_file",
                 "create_file",

@@ -527,17 +527,45 @@ impl CliApp {
                 } => {
                     close_thoughts(&mut stderr, &mut printed_thoughts);
 
+                    let is_ask_user = formatted_preview.starts_with("Tool: ask_user");
                     if self.args.auto_approve_all {
-                        let _ = writeln!(
-                            stderr,
-                            "\x1b[32m✓ Auto-approved tool ({index}/{total})\x1b[0m"
-                        );
+                        if is_ask_user {
+                            let _ = writeln!(
+                                stderr,
+                                "\x1b[33m⚠ Non-interactive auto-approve mode: skipping ask_user prompt ({index}/{total})\x1b[0m"
+                            );
+                        } else {
+                            let _ = writeln!(
+                                stderr,
+                                "\x1b[32m✓ Auto-approved tool ({index}/{total})\x1b[0m"
+                            );
+                        }
                         self.cmd_tx.send(EngineCommand::ResolveTool {
                             approved: true,
-                            always_approve: true,
+                            always_approve: !is_ask_user,
                             feedback: String::new(),
                             turn: turn.clone(),
                         })?;
+                    } else if is_ask_user {
+                        match prompt_ask_user_tty(formatted_preview, index, total).await {
+                            TtyApprovalDecision::CancelAll => {
+                                let _ = writeln!(stderr, "\x1b[31m✗ Cancelled.\x1b[0m");
+                                self.cmd_tx.send(EngineCommand::CancelStream)?;
+                                break;
+                            }
+                            TtyApprovalDecision::Resolve {
+                                approved,
+                                always_approve,
+                                feedback,
+                            } => {
+                                self.cmd_tx.send(EngineCommand::ResolveTool {
+                                    approved,
+                                    always_approve,
+                                    feedback,
+                                    turn: turn.clone(),
+                                })?;
+                            }
+                        }
                     } else {
                         match prompt_tool_approval_tty(formatted_preview, index, total).await {
                             TtyApprovalDecision::CancelAll => {
@@ -610,6 +638,65 @@ enum TtyApprovalDecision {
         feedback: String,
     },
     CancelAll,
+}
+
+async fn prompt_ask_user_tty(
+    formatted_preview: String,
+    index: usize,
+    total: usize,
+) -> TtyApprovalDecision {
+    tokio::task::spawn_blocking(move || {
+        let mut stderr = io::stderr();
+        let _ = writeln!(
+            stderr,
+            "\n\x1b[36;1m? Input Requested ({index}/{total}):\x1b[0m\n{formatted_preview}\n"
+        );
+
+        let Ok(tty) = File::open("/dev/tty") else {
+            let _ = writeln!(
+                stderr,
+                "\x1b[33mNo controlling terminal (/dev/tty) available; proceeding without user input.\x1b[0m"
+            );
+            return TtyApprovalDecision::Resolve {
+                approved: true,
+                always_approve: false,
+                feedback: String::new(),
+            };
+        };
+
+        let _ = write!(
+            stderr,
+            "\x1b[36mYour answer (Enter for default, or `/cancel` to abort): \x1b[0m"
+        );
+        let _ = stderr.flush();
+
+        let mut reader = BufReader::new(tty);
+        let mut line = String::new();
+        if reader.read_line(&mut line).is_err() {
+            return TtyApprovalDecision::Resolve {
+                approved: false,
+                always_approve: false,
+                feedback: String::new(),
+            };
+        }
+
+        let trimmed = line.trim();
+        if trimmed.eq_ignore_ascii_case("/cancel") {
+            return TtyApprovalDecision::CancelAll;
+        }
+
+        TtyApprovalDecision::Resolve {
+            approved: true,
+            always_approve: false,
+            feedback: trimmed.to_string(),
+        }
+    })
+    .await
+    .unwrap_or(TtyApprovalDecision::Resolve {
+        approved: false,
+        always_approve: false,
+        feedback: String::new(),
+    })
 }
 
 async fn prompt_tool_approval_tty(

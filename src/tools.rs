@@ -1,3 +1,4 @@
+pub(crate) mod ask_user;
 pub(crate) mod browser;
 mod cargo;
 mod create_file;
@@ -35,6 +36,7 @@ use executor::load_tools;
 pub use manual::parse_manual_tool_call;
 
 pub const LOAD_TOOLS_NAME: &str = executor::load_tools::Tool::NAME;
+pub const ASK_USER_NAME: &str = ask_user::Tool::NAME;
 
 use crate::config::{Config, expand_tilde};
 use anyhow::{Context, Result, bail};
@@ -1365,6 +1367,7 @@ macro_rules! register_tools {
 }
 
 register_tools! {
+    blocking: ask_user,
     async: browser,
     async: cargo,
     blocking: create_file,
