@@ -242,10 +242,6 @@ pub struct AppSettings {
     /// Default is `false`.
     #[serde(alias = "task_autoloop")]
     pub plan_autoloop: bool,
-    /// When `true`, `plan_autoloop` ignores `blocked` tasks and keeps running
-    /// through the plan instead of pausing for user input. Default is `false`.
-    #[serde(alias = "task_autoloop_ignore_blocked")]
-    pub plan_autoloop_ignore_blocked: bool,
     /// Maximum number of consecutive auto-plan-loop turns before the loop stops.
     /// Default is `25`.
     #[serde(alias = "task_autoloop_max_turns")]
@@ -413,7 +409,6 @@ impl Default for AppSettings {
             read_roots: Vec::new(),
             http_allowed_cidrs: Vec::new(),
             plan_autoloop: false,
-            plan_autoloop_ignore_blocked: false,
             plan_autoloop_max_turns: 25,
         }
     }

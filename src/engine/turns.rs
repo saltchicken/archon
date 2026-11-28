@@ -590,11 +590,7 @@ impl CoreEngine {
                     if reported_tokens > 0 {
                         self.emit_exact_token_usage(reported_tokens);
                     }
-                    let prompt = if self.config.app.plan_autoloop_ignore_blocked {
-                        "Continue working through `<plan>`. Move on to the next task, mark it `in_progress` while you work on it, and remove it with `plan` (`action: \"remove\"`) once finished."
-                    } else {
-                        "Continue working through `<plan>`. Move on to the next task, mark it `in_progress` while you work on it, and remove it with `plan` (`action: \"remove\"`) once finished. If you need user input before proceeding, mark the task `blocked` (`status: \"blocked\"`) and ask your question."
-                    };
+                    let prompt = "Continue working through `<plan>`. Move on to the next task, mark it `in_progress` while you work on it, and remove it with `plan` (`action: \"remove\"`) once finished. If you need user input before proceeding, call `ask_user`.";
                     self.session.messages.push(ChatMessage::new("user", prompt));
                     self.save_and_emit_chat(Vec::new()).await;
                     let turn = self.turn.clone();

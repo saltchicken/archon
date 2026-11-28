@@ -13,13 +13,33 @@ use serde::Deserialize;
 
 pub struct Tool;
 
+/// Lifecycle status for session plan tasks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanStatus {
+    /// Queued / not started.
+    #[default]
+    Pending,
+    /// Actively being worked on.
+    InProgress,
+}
+
+impl From<PlanStatus> for TaskStatus {
+    fn from(status: PlanStatus) -> Self {
+        match status {
+            PlanStatus::Pending => Self::Pending,
+            PlanStatus::InProgress => Self::InProgress,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct NewPlanTask {
     /// Short, actionable step description.
     pub title: String,
-    /// Optional initial status (`pending`, `in_progress`, `blocked`). Defaults to `pending`.
+    /// Optional initial status (`pending`, `in_progress`). Defaults to `pending`.
     #[serde(default)]
-    pub status: TaskStatus,
+    pub status: PlanStatus,
     /// Optional details, file paths, or acceptance notes.
     #[serde(default)]
     pub notes: String,
@@ -39,9 +59,9 @@ pub struct PlanArgs {
     /// Batch of tasks to add in a single call (for `add`).
     #[serde(default)]
     pub tasks: Vec<NewPlanTask>,
-    /// Task status (`pending`, `in_progress`, `blocked`) for `add`, `update`, or filtering `list`.
+    /// Task status (`pending`, `in_progress`) for `add`, `update`, or filtering `list`.
     #[serde(default)]
-    pub status: Option<TaskStatus>,
+    pub status: Option<PlanStatus>,
     /// Optional notes for `add` or `update`.
     #[serde(default)]
     pub notes: Option<String>,
@@ -75,11 +95,7 @@ pub fn format_active_plan_for_prompt(config: &Config, session_id: &str) -> Optio
         ));
     }
 
-    let instruction = if config.app.plan_autoloop && !config.app.plan_autoloop_ignore_blocked {
-        "Active session plan (update with the `plan` tool as you make progress; valid statuses are only `pending`, `in_progress`, `blocked` — there is NO completed/done status, so when a task finishes remove it with `action: \"remove\"` and its `id`; if you need user input before continuing, set the task's status to `blocked` with a note and ask your question):"
-    } else {
-        "Active session plan (update with the `plan` tool as you make progress; valid statuses are only `pending`, `in_progress`, `blocked` — there is NO completed/done status, so when a task finishes remove it with `action: \"remove\"` and its `id`):"
-    };
+    let instruction = "Active session plan (update with the `plan` tool as you make progress; valid statuses are only `pending` and `in_progress` — there is NO completed/done status, so when a task finishes remove it with `action: \"remove\"` and its `id`; if you need user input before continuing, call `ask_user`):";
 
     Some(format!(
         "<plan>\n{instruction}\n{}\n</plan>",
@@ -98,13 +114,7 @@ pub fn should_autoloop(config: &Config, session_id: &str) -> bool {
     let Ok(rows) = tasks::fetch_tasks(&conn, TaskKind::Plan, session_id, None) else {
         return false;
     };
-    if rows.is_empty() {
-        return false;
-    }
-    if config.app.plan_autoloop_ignore_blocked {
-        return true;
-    }
-    !rows.iter().any(|r| r.status == TaskStatus::Blocked)
+    !rows.is_empty()
 }
 
 /// Clones all active plan tasks from one session into a forked session.
@@ -136,7 +146,7 @@ pub fn delete_session_plan(config: &Config, session_id: &str) -> Result<()> {
 
 impl BlockingTool for Tool {
     const NAME: &'static str = "plan";
-    const DESCRIPTION: &'static str = "Manage a session-scoped execution plan (`list`, `add`, `update`, `remove`, `clear`) to track active multi-step work across turns and compactions. Valid statuses are only `pending`, `in_progress`, `blocked`. There is NO completed/done status: when a task finishes, remove it with `action: \"remove\"` and its `id`.";
+    const DESCRIPTION: &'static str = "Manage a session-scoped execution plan (`list`, `add`, `update`, `remove`, `clear`) to track active multi-step work across turns and compactions. Valid statuses are only `pending` and `in_progress`. There is NO completed/done status: when a task finishes, remove it with `action: \"remove\"` and its `id`.";
     const SUBACTIONS: &'static [&'static str] = &["list", "add", "update", "remove", "clear"];
     const DEFAULT_ACTION: Option<&'static str> = Some("list");
     const PARAM_HINT: &'static str =
@@ -157,7 +167,7 @@ impl BlockingTool for Tool {
             .into_iter()
             .map(|t| NewTask {
                 title: t.title,
-                status: t.status,
+                status: t.status.into(),
                 priority: TaskPriority::default(),
                 notes: t.notes,
             })
@@ -172,7 +182,7 @@ impl BlockingTool for Tool {
                 id: args.id,
                 title: args.title,
                 tasks,
-                status: args.status,
+                status: args.status.map(Into::into),
                 priority: None,
                 notes: args.notes,
                 show_priority: false,
@@ -216,12 +226,12 @@ mod tests {
                 tasks: vec![
                     NewPlanTask {
                         title: "Implement plan tool".into(),
-                        status: TaskStatus::InProgress,
+                        status: PlanStatus::InProgress,
                         notes: "src/tools/plan.rs".into(),
                     },
                     NewPlanTask {
                         title: "Register in tools.rs".into(),
-                        status: TaskStatus::Pending,
+                        status: PlanStatus::Pending,
                         notes: String::new(),
                     },
                 ],
@@ -287,27 +297,40 @@ mod tests {
     }
 
     #[test]
-    fn blocked_status_pauses_autoloop_unless_ignored() {
+    fn should_autoloop_tracks_active_plan_tasks() {
         let tmp = tempfile::tempdir().unwrap();
-        let mut ctx = test_ctx(&tmp, "sess-block");
+        let ctx = test_ctx(&tmp, "sess-loop");
+
+        assert!(!should_autoloop(&ctx.config, "sess-loop"));
 
         Tool::execute(
             PlanArgs {
                 action: Action::Add,
                 id: None,
-                title: Some("Clarify API contract".into()),
+                title: Some("Finish refactor".into()),
                 tasks: vec![],
-                status: Some(TaskStatus::Blocked),
-                notes: Some("Waiting on user".into()),
+                status: Some(PlanStatus::InProgress),
+                notes: None,
             },
             &ctx,
         )
         .unwrap();
 
-        ctx.config.app.plan_autoloop_ignore_blocked = false;
-        assert!(!should_autoloop(&ctx.config, "sess-block"));
+        assert!(should_autoloop(&ctx.config, "sess-loop"));
 
-        ctx.config.app.plan_autoloop_ignore_blocked = true;
-        assert!(should_autoloop(&ctx.config, "sess-block"));
+        Tool::execute(
+            PlanArgs {
+                action: Action::Clear,
+                id: None,
+                title: None,
+                tasks: vec![],
+                status: None,
+                notes: None,
+            },
+            &ctx,
+        )
+        .unwrap();
+
+        assert!(!should_autoloop(&ctx.config, "sess-loop"));
     }
 }

@@ -658,9 +658,13 @@ mod tests {
                     json!("string"),
                     "{provider} {tool_name} status type"
                 );
+                let expected_statuses = if tool_name == "plan" {
+                    json!(["pending", "in_progress"])
+                } else {
+                    json!(["pending", "in_progress", "blocked"])
+                };
                 assert_eq!(
-                    props["status"]["enum"],
-                    json!(["pending", "in_progress", "blocked"]),
+                    props["status"]["enum"], expected_statuses,
                     "{provider} {tool_name} status enum"
                 );
                 if provider == "gemini" {
