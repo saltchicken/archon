@@ -20,6 +20,16 @@ pub struct ThoughtPart {
     pub thought_signature: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinnedPage {
+    pub id: String,
+    pub url: String,
+    pub title: String,
+    pub captured_kind: String,
+    pub content: String,
+    pub pinned_at: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub role: String,
@@ -234,7 +244,22 @@ impl SessionManager {
                  data BLOB NOT NULL,
                  PRIMARY KEY (session_id, name),
                  FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
-             );",
+             );
+
+             CREATE TABLE IF NOT EXISTS session_pinned_pages (
+                 session_id TEXT NOT NULL,
+                 id TEXT NOT NULL,
+                 url TEXT NOT NULL,
+                 title TEXT NOT NULL,
+                 captured_kind TEXT NOT NULL,
+                 content TEXT NOT NULL,
+                 pinned_at TEXT NOT NULL,
+                 position INTEGER NOT NULL DEFAULT 0,
+                 PRIMARY KEY (session_id, id)
+             );
+
+             CREATE INDEX IF NOT EXISTS idx_session_pinned_pages_session_pos
+                 ON session_pinned_pages(session_id, position ASC);",
         )
         .context("Failed to initialize database schema")?;
 
@@ -729,8 +754,72 @@ impl SessionManager {
             .collect()
     }
 
+    pub fn load_pinned_pages(&self, session_id: &str) -> Vec<PinnedPage> {
+        let conn = self.lock_conn();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT id, url, title, captured_kind, content, pinned_at
+             FROM session_pinned_pages
+             WHERE session_id = ?1
+             ORDER BY position ASC, id ASC",
+        ) else {
+            return Vec::new();
+        };
+
+        stmt.query_map(params![session_id], |row| {
+            Ok(PinnedPage {
+                id: row.get(0)?,
+                url: row.get(1)?,
+                title: row.get(2)?,
+                captured_kind: row.get(3)?,
+                content: row.get(4)?,
+                pinned_at: row.get(5)?,
+            })
+        })
+        .into_iter()
+        .flatten()
+        .flatten()
+        .collect()
+    }
+
+    pub fn save_pinned_pages(&self, session_id: &str, pages: &[PinnedPage]) -> Result<()> {
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM session_pinned_pages WHERE session_id = ?1",
+            params![session_id],
+        )?;
+        for (pos, page) in pages.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO session_pinned_pages
+                 (session_id, id, url, title, captured_kind, content, pinned_at, position)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    session_id,
+                    page.id,
+                    page.url,
+                    page.title,
+                    page.captured_kind,
+                    page.content,
+                    page.pinned_at,
+                    pos as i64
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn clone_pinned_pages(&self, from_id: &str, to_id: &str) -> Result<()> {
+        let pages = self.load_pinned_pages(from_id);
+        self.save_pinned_pages(to_id, &pages)
+    }
+
     pub fn delete(&self, id: &str) -> Result<()> {
         let conn = self.lock_conn();
+        conn.execute(
+            "DELETE FROM session_pinned_pages WHERE session_id = ?1",
+            params![id],
+        )?;
         conn.execute("DELETE FROM sessions WHERE id = ?1", params![id])?;
         Ok(())
     }

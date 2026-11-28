@@ -12,7 +12,7 @@ use crate::{
     attachments::ImageAttachment,
     config::{Config, Memory, MemoryScope, Preset},
     engine::{EngineCommand, EngineEvent, TurnConfig},
-    session::{ChatMessage, SessionSummary},
+    session::{ChatMessage, PinnedPage, SessionSummary},
     tools::SessionToolState,
 };
 use anyhow::Result;
@@ -184,6 +184,7 @@ pub struct TuiApp {
     pub(super) cmd_tx: UnboundedSender<EngineCommand>,
 
     pub(super) attachments: Vec<ImageAttachment>,
+    pub(super) pinned_pages: Vec<PinnedPage>,
     pub(super) messages: Vec<ChatMessage>,
     pub(super) queued_messages: Vec<ChatMessage>,
     pub(super) styled_messages: Vec<Vec<Line<'static>>>,
@@ -339,6 +340,7 @@ impl TuiApp {
             config,
             cmd_tx,
             attachments: Vec::new(),
+            pinned_pages: Vec::new(),
             messages: Vec::new(),
             queued_messages: Vec::new(),
             styled_messages: Vec::new(),

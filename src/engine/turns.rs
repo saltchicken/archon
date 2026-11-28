@@ -364,6 +364,7 @@ impl CoreEngine {
         let turn_cfg = turn.clone();
         let session_id_for_turn = self.session.id.clone();
         let session_tools = self.session.tools.clone();
+        let pinned_pages = self.session.pinned_pages.clone();
 
         self.spawn_with_tx(move |internal_tx| async move {
             provider
@@ -375,6 +376,7 @@ impl CoreEngine {
                     turn_cfg,
                     Some(session_id_for_turn),
                     session_tools,
+                    pinned_pages,
                     internal_tx,
                 )
                 .await;

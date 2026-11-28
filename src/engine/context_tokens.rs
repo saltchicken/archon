@@ -9,7 +9,7 @@
 use crate::{
     config::Config,
     engine::protocol::TurnConfig,
-    session::ChatMessage,
+    session::{ChatMessage, PinnedPage},
     skills,
     tools::{self, SessionToolState},
 };
@@ -237,6 +237,7 @@ pub fn estimate_turn_tokens(
     turn: &TurnConfig,
     session_id: Option<&str>,
     session_tools: &SessionToolState,
+    pinned_pages: &[PinnedPage],
 ) -> ContextTokenBreakdown {
     let active_skill = turn.active_skill.as_deref();
     let effective_system_prompt = skills::compose_system_prompt_for_turn(
@@ -249,6 +250,7 @@ pub fn estimate_turn_tokens(
         config,
         turn.enable_tools,
         session_tools,
+        pinned_pages,
     );
 
     let system_tokens = if effective_system_prompt.trim().is_empty() {
@@ -392,17 +394,17 @@ mod tests {
         let cfg = Config::default();
         let mut session_tools = SessionToolState::default();
         let no_tools_turn = sample_turn(false, "");
-        let empty = estimate_turn_tokens(&cfg, &[], &no_tools_turn, None, &session_tools);
+        let empty = estimate_turn_tokens(&cfg, &[], &no_tools_turn, None, &session_tools, &[]);
         assert_eq!(empty.tool_schema_tokens, 0);
         assert_eq!(empty.message_tokens, 0);
         assert_eq!(empty.image_tokens, 0);
 
         let with_sys = sample_turn(false, &"System prompt text. ".repeat(20));
-        let sys_est = estimate_turn_tokens(&cfg, &[], &with_sys, None, &session_tools);
+        let sys_est = estimate_turn_tokens(&cfg, &[], &with_sys, None, &session_tools, &[]);
         assert!(sys_est.system_tokens > empty.system_tokens);
 
         let with_tools = sample_turn(true, "");
-        let tools_est = estimate_turn_tokens(&cfg, &[], &with_tools, None, &session_tools);
+        let tools_est = estimate_turn_tokens(&cfg, &[], &with_tools, None, &session_tools, &[]);
         assert!(
             tools_est.tool_schema_tokens > 0,
             "expected positive tool schema tokens when enable_tools is true"
@@ -410,7 +412,8 @@ mod tests {
 
         // Dynamically loading additional deferred tools increases tool schema tokens.
         session_tools.apply_loaded(&["git".into(), "cargo".into()], 6, 16);
-        let more_tools_est = estimate_turn_tokens(&cfg, &[], &with_tools, None, &session_tools);
+        let more_tools_est =
+            estimate_turn_tokens(&cfg, &[], &with_tools, None, &session_tools, &[]);
         assert!(
             more_tools_est.tool_schema_tokens > tools_est.tool_schema_tokens,
             "expected loaded tools to increase tool_schema_tokens ({} > {})",

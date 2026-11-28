@@ -29,7 +29,7 @@ pub use types::{
     SkillDefinition, SkillHook,
 };
 
-use crate::{config::Config, tools::SessionToolState};
+use crate::{config::Config, session::PinnedPage, tools::SessionToolState};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -70,9 +70,32 @@ pub fn format_deferred_tools_catalog(
     ))
 }
 
+/// Formats session-scoped pinned web pages as a `<pinned_pages>` system-prompt block.
+pub fn format_pinned_pages_for_prompt(pages: &[PinnedPage]) -> Option<String> {
+    if pages.is_empty() {
+        return None;
+    }
+    let mut out = String::from(
+        "<pinned_pages>\nUser-pinned web pages for reference in this session (always available):\n",
+    );
+    for page in pages {
+        let title = page.title.replace('"', "'");
+        let url = page.url.replace('"', "'");
+        let kind = page.captured_kind.replace('"', "'");
+        let _ = writeln!(
+            out,
+            "<page id=\"{}\" title=\"{title}\" url=\"{url}\" captured=\"{kind}\">\n{}\n</page>",
+            page.id,
+            page.content.trim()
+        );
+    }
+    out.push_str("</pinned_pages>");
+    Some(out)
+}
+
 /// Composes the full system prompt for a turn, incorporating the base prompt,
-/// memory blocks, active tasks, active skill prompt, and (when applicable) the
-/// compact `<deferred_tools>` catalog.
+/// memory blocks, pinned pages, active tasks, active skill prompt, and (when
+/// applicable) the compact `<deferred_tools>` catalog.
 #[allow(clippy::too_many_arguments)]
 pub fn compose_system_prompt_for_turn(
     base_system_prompt: &str,
@@ -84,6 +107,7 @@ pub fn compose_system_prompt_for_turn(
     config: &Config,
     enable_tools: bool,
     session_tools: &SessionToolState,
+    pinned_pages: &[PinnedPage],
 ) -> String {
     let mut sections = Vec::new();
     if !base_system_prompt.trim().is_empty() {
@@ -92,6 +116,10 @@ pub fn compose_system_prompt_for_turn(
 
     if let Some(mem_block) = config.effective_memory().format_for_prompt() {
         sections.push(mem_block);
+    }
+
+    if let Some(pinned_block) = format_pinned_pages_for_prompt(pinned_pages) {
+        sections.push(pinned_block);
     }
 
     if let Some(sid) = session_id {
@@ -187,5 +215,6 @@ pub fn compose_system_prompt(
         config,
         true,
         &SessionToolState::default(),
+        &[],
     )
 }

@@ -4,6 +4,7 @@ use crate::{
     engine::{EngineCommand, SessionToolsAction},
     session::ChatMessage,
     skills,
+    tools::browser::CaptureMode,
 };
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -13,10 +14,12 @@ pub(super) enum SlashCommand {
     Fork,
     Memory,
     Pin,
+    Pins,
     Rename,
     Reset,
     Run,
     Tools,
+    Unpin,
 }
 
 impl SlashCommand {
@@ -26,10 +29,12 @@ impl SlashCommand {
         ("fork", Self::Fork),
         ("memory", Self::Memory),
         ("pin", Self::Pin),
+        ("pins", Self::Pins),
         ("rename", Self::Rename),
         ("reset", Self::Reset),
         ("run", Self::Run),
         ("tools", Self::Tools),
+        ("unpin", Self::Unpin),
     ];
 
     pub fn from_name(name: &str) -> Option<Self> {
@@ -260,6 +265,61 @@ impl TuiApp {
         let _ = self.cmd_tx.send(EngineCommand::ManageSessionTools(action));
     }
 
+    fn handle_pin_slash_command(&mut self, raw_prompt: &str, args: &str) {
+        self.record_prompt_and_clear(raw_prompt);
+        self.scroll_to_bottom();
+
+        let trimmed = args.trim();
+        if trimmed.eq_ignore_ascii_case("session") {
+            let _ = self.cmd_tx.send(EngineCommand::TogglePinSession(None));
+            return;
+        }
+
+        let mut tab_id: Option<String> = None;
+        let mut mode: Option<CaptureMode> = None;
+        let mut selector: Option<String> = None;
+
+        for tok in trimmed.split_whitespace() {
+            if let Some(sel) = tok.strip_prefix("selector=") {
+                if !sel.is_empty() {
+                    selector = Some(sel.to_string());
+                }
+            } else if let Some(tid) = tok.strip_prefix("tab=") {
+                if !tid.is_empty() {
+                    tab_id = Some(tid.to_string());
+                }
+            } else {
+                match tok.to_ascii_lowercase().as_str() {
+                    "auto" => mode = Some(CaptureMode::Auto),
+                    "selection" => mode = Some(CaptureMode::Selection),
+                    "article" => mode = Some(CaptureMode::Article),
+                    "full" => mode = Some(CaptureMode::Full),
+                    _ => {
+                        if tab_id.is_none() {
+                            tab_id = Some(tok.to_string());
+                        } else if selector.is_none() {
+                            selector = Some(tok.to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        let _ = self.cmd_tx.send(EngineCommand::PinPage {
+            tab_id,
+            mode,
+            selector,
+        });
+    }
+
+    fn handle_unpin_slash_command(&mut self, raw_prompt: &str, args: &str) {
+        self.record_prompt_and_clear(raw_prompt);
+        self.scroll_to_bottom();
+        let trimmed = args.trim();
+        let target = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        let _ = self.cmd_tx.send(EngineCommand::UnpinPage(target));
+    }
+
     fn handle_slash_command(&mut self, raw_prompt: &str, rest: &str) -> bool {
         let (cmd_token, args) = match rest.find(char::is_whitespace) {
             Some(idx) => (&rest[..idx], rest[idx..].trim()),
@@ -315,6 +375,14 @@ impl TuiApp {
                 }
                 false
             }
+            Some(SlashCommand::Pin) => {
+                self.handle_pin_slash_command(raw_prompt, args);
+                false
+            }
+            Some(SlashCommand::Unpin) => {
+                self.handle_unpin_slash_command(raw_prompt, args);
+                false
+            }
             Some(_) if !args.is_empty() => false,
             Some(SlashCommand::Exit) => true,
             Some(SlashCommand::Fork) => {
@@ -328,9 +396,10 @@ impl TuiApp {
                 }
                 false
             }
-            Some(SlashCommand::Pin) => {
+            Some(SlashCommand::Pins) => {
                 self.record_prompt_and_clear(raw_prompt);
-                let _ = self.cmd_tx.send(EngineCommand::TogglePinSession(None));
+                self.scroll_to_bottom();
+                let _ = self.cmd_tx.send(EngineCommand::ListPinnedPages);
                 false
             }
             Some(SlashCommand::Reset) => {

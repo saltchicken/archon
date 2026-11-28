@@ -1,9 +1,9 @@
 use crate::{
     attachments::ImageAttachment,
     config::{Memory, MemoryScope},
-    session::{ChatMessage, SessionSummary, ThoughtPart},
+    session::{ChatMessage, PinnedPage, SessionSummary, ThoughtPart},
     skills::SkillDefinition,
-    tools::{SessionToolState, ToolCall, ToolExecutionOutput},
+    tools::{SessionToolState, ToolCall, ToolExecutionOutput, browser::CaptureMode},
 };
 use std::{collections::BTreeMap, path::PathBuf};
 
@@ -121,6 +121,13 @@ pub enum EngineCommand {
         include_in_context: bool,
     },
     ManageSessionTools(SessionToolsAction),
+    PinPage {
+        tab_id: Option<String>,
+        mode: Option<CaptureMode>,
+        selector: Option<String>,
+    },
+    UnpinPage(Option<String>),
+    ListPinnedPages,
 }
 
 #[derive(Debug, Clone)]
@@ -201,4 +208,5 @@ pub enum EngineEvent {
         max_tool_output_size: usize,
     },
     SessionToolsUpdated(SessionToolState),
+    PinnedPagesUpdated(Vec<PinnedPage>),
 }

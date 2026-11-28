@@ -606,9 +606,20 @@ impl TuiApp {
 
         if let Some(cmd_prefix) = first_trimmed.strip_prefix('/') {
             if let Some((cmd, _)) = cmd_prefix.split_once(char::is_whitespace) {
-                return cmd.eq_ignore_ascii_case("tools").then(|| {
-                    " Prompt — /tools [list | +<name|@group> | -<name|@group> | reset] ".into()
-                });
+                if cmd.eq_ignore_ascii_case("tools") {
+                    return Some(
+                        " Prompt — /tools [list | +<name|@group> | -<name|@group> | reset] ".into(),
+                    );
+                }
+                if cmd.eq_ignore_ascii_case("pin") {
+                    return Some(
+                        " Prompt — /pin [tab_id] [auto|selection|article|full] [selector=<css>] | /pin session ".into(),
+                    );
+                }
+                if cmd.eq_ignore_ascii_case("unpin") {
+                    return Some(" Prompt — /unpin [id | url | all] ".into());
+                }
+                return None;
             }
             let matches = SlashCommand::matching_triggers(cmd_prefix);
             (!matches.is_empty()).then(|| format!(" Prompt — Commands: {} ", matches.join(" │ ")))
@@ -1285,6 +1296,11 @@ impl TuiApp {
         let (tools_title, tool_lines) = self.build_sidebar_tool_lines();
 
         let config_h = (settings_text.len() as u16 + 2).min(area.height.saturating_sub(6).max(5));
+        let pins_h = if self.pinned_pages.is_empty() {
+            0
+        } else {
+            (self.pinned_pages.len().clamp(1, 4) as u16) + 2
+        };
         let images_h = (self.attachments.len().clamp(1, 4) as u16) + 2;
 
         let chunks = Layout::default()
@@ -1292,6 +1308,7 @@ impl TuiApp {
             .constraints([
                 Constraint::Length(config_h),
                 Constraint::Fill(1),
+                Constraint::Length(pins_h),
                 Constraint::Length(images_h),
             ])
             .split(area);
@@ -1322,6 +1339,29 @@ impl TuiApp {
             f.render_stateful_widget(scrollbar, chunks[1], &mut sb_state);
         }
 
+        if pins_h > 0 {
+            let pin_items: Vec<ListItem> = self
+                .pinned_pages
+                .iter()
+                .map(|p| {
+                    let tok = p.content.len().div_ceil(4);
+                    ListItem::new(format!(
+                        "[{}] {} (~{}t)",
+                        p.id,
+                        truncate_str(&p.title, 20),
+                        tok
+                    ))
+                })
+                .collect();
+            f.render_widget(
+                List::new(pin_items).block(titled_block(format!(
+                    " Pinned Pages ({}) ",
+                    self.pinned_pages.len()
+                ))),
+                chunks[2],
+            );
+        }
+
         let items: Vec<ListItem> = if self.attachments.is_empty() {
             vec![
                 ListItem::new("No images attached")
@@ -1343,7 +1383,7 @@ impl TuiApp {
                 " Images ({}) ",
                 self.attachments.len()
             ))),
-            chunks[2],
+            chunks[3],
         );
     }
 
@@ -1459,6 +1499,9 @@ impl TuiApp {
         }
         if self.session_is_fork {
             badges.push_str(" 󰘬");
+        }
+        if !self.pinned_pages.is_empty() {
+            badges.push_str(&format!(" [{} pinned]", self.pinned_pages.len()));
         }
         let chat_title = format!(" Conversation [{}]{badges} ", self.model);
         f.render_widget(

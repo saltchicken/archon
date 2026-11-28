@@ -5,7 +5,7 @@ use crate::{
     config::{Config, EndpointSettings},
     engine::{EngineEvent, TurnConfig},
     schema_utils,
-    session::ChatMessage,
+    session::{ChatMessage, PinnedPage},
     tools,
 };
 use anyhow::Result;
@@ -272,6 +272,7 @@ impl Provider {
         turn: &TurnConfig,
         session_id: Option<&str>,
         session_tools: &tools::SessionToolState,
+        pinned_pages: &[PinnedPage],
     ) -> Value {
         let active_skill = turn.active_skill.as_deref();
         let skill_args = turn.skill_args.as_deref();
@@ -292,6 +293,7 @@ impl Provider {
             config,
             turn.enable_tools,
             session_tools,
+            pinned_pages,
         );
 
         let sanitized_messages = sanitize_messages_for_turn(messages);
@@ -481,6 +483,7 @@ impl Provider {
         turn: TurnConfig,
         session_id: Option<String>,
         session_tools: tools::SessionToolState,
+        pinned_pages: Vec<PinnedPage>,
         tx: UnboundedSender<EngineEvent>,
     ) {
         let payload = self.build_turn_payload(
@@ -490,6 +493,7 @@ impl Provider {
             &turn,
             session_id.as_deref(),
             &session_tools,
+            &pinned_pages,
         );
         self.stream_payload(client, model, config, payload, tx)
             .await;

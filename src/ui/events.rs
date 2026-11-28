@@ -164,6 +164,9 @@ impl TuiApp {
             EngineEvent::SessionToolsUpdated(session_tools) => {
                 self.session_tools = session_tools;
             }
+            EngineEvent::PinnedPagesUpdated(pages) => {
+                self.pinned_pages = pages;
+            }
         }
     }
 

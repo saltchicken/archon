@@ -12,7 +12,7 @@ use crate::attachments::ImageStaging;
 use crate::config::Config;
 use crate::processes::ProcessRegistry;
 use crate::provider::Provider;
-use crate::session::{ChatMessage, SessionManager};
+use crate::session::{ChatMessage, PinnedPage, SessionManager};
 use crate::skills;
 use crate::tools::{SessionToolState, ToolCall};
 use context_tokens::TokenCalibration;
@@ -36,6 +36,7 @@ struct ActiveSessionState {
     is_pinned: bool,
     custom_title: Option<String>,
     messages: Vec<ChatMessage>,
+    pinned_pages: Vec<PinnedPage>,
     sent_images: HashSet<PathBuf>,
     auto_approve: HashSet<String>,
     executed_skill_hooks: HashSet<String>,
@@ -52,6 +53,7 @@ impl ActiveSessionState {
             is_pinned: false,
             custom_title: None,
             messages: Vec::new(),
+            pinned_pages: Vec::new(),
             sent_images: HashSet::new(),
             auto_approve: HashSet::new(),
             executed_skill_hooks: HashSet::new(),
@@ -261,6 +263,7 @@ impl CoreEngine {
             turn,
             Some(self.session.id.as_str()),
             &self.session.tools,
+            &self.session.pinned_pages,
         );
         let raw = breakdown.total();
         let calibrated = self.token_calibration.apply(raw);
@@ -416,6 +419,19 @@ impl CoreEngine {
             }
             EngineCommand::ManageSessionTools(action) => {
                 self.handle_manage_session_tools(action).await;
+            }
+            EngineCommand::PinPage {
+                tab_id,
+                mode,
+                selector,
+            } => {
+                self.handle_pin_page(tab_id, mode, selector).await;
+            }
+            EngineCommand::UnpinPage(target) => {
+                self.handle_unpin_page(target).await;
+            }
+            EngineCommand::ListPinnedPages => {
+                self.handle_list_pinned_pages().await;
             }
         }
     }

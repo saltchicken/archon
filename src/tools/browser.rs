@@ -1668,6 +1668,68 @@ fn extract_clean_article(html: &str) -> String {
     normalize_captured_text(&buf)
 }
 
+pub(crate) async fn capture_page_for_pin(
+    config: &crate::config::Config,
+    tab_id: Option<&str>,
+    mode: Option<CaptureMode>,
+    selector: Option<&str>,
+) -> Result<(String, String, String, String)> {
+    let reg = BrowserRegistry::global();
+    let session = reg
+        .get_or_init(
+            config.browser.cdp_port,
+            &config.browser.cdp_user_data_dir,
+            tab_id,
+        )
+        .await?;
+    let url = session.current_url().await.unwrap_or_default();
+    let title = session.title().await.unwrap_or_default();
+    let mode = mode.unwrap_or(CaptureMode::Auto);
+    let sel = selector.map(str::trim).filter(|s| !s.is_empty());
+
+    let (captured_kind, body) = if let Some(css) = sel {
+        let text = session
+            .read_selector_text(css, Duration::from_secs(DEFAULT_WAIT_SECS))
+            .await?;
+        (format!("selector ({css})"), normalize_captured_text(&text))
+    } else {
+        match mode {
+            CaptureMode::Selection => {
+                let selected = session.read_selection().await?;
+                if selected.is_empty() {
+                    bail!("No text is currently highlighted in the active browser tab.");
+                }
+                ("selection".to_string(), selected)
+            }
+            CaptureMode::Article => {
+                let html = session.get_outer_html().await?;
+                ("article".to_string(), extract_clean_article(&html))
+            }
+            CaptureMode::Full => {
+                let text = session.read_page_text().await?;
+                ("full".to_string(), text.trim().to_string())
+            }
+            CaptureMode::Auto => {
+                let selected = session.read_selection().await.unwrap_or_default();
+                if !selected.is_empty() {
+                    ("selection".to_string(), selected)
+                } else {
+                    let html = session.get_outer_html().await?;
+                    ("article".to_string(), extract_clean_article(&html))
+                }
+            }
+        }
+    };
+
+    let display_title = if title.trim().is_empty() {
+        url.clone()
+    } else {
+        title.trim().to_string()
+    };
+
+    Ok((url, display_title, captured_kind, body))
+}
+
 impl AsyncTool for Tool {
     const NAME: &'static str = "browser";
     const DESCRIPTION: &'static str = "Controls a visible Chrome browser via CDP to render JS pages, track and list open tabs, capture highlighted selections or clean main article content, interact with DOM elements, evaluate JavaScript, extract structured data, list interactive elements, paste large text (explicit text, the clipboard, or a generated workspace snapshot) into input, textarea, and contenteditable fields, capture accessibility tree snapshots, and take screenshots. Attaches to a running Chrome on browser.cdp_port (following the active tab unless tab_id is specified), or spawns a visible Chrome instance if none is listening.";

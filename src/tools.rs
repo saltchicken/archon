@@ -1870,6 +1870,7 @@ mod tests {
             &cfg,
             true,
             &st,
+            &[],
         );
         assert!(!sys_explicit.contains("<deferred_tools>"));
 
@@ -1894,7 +1895,7 @@ mod tests {
 
         // Initially both `cargo` and `git` appear in `<deferred_tools>`, while core `read_file` does not.
         let sys1 = crate::skills::compose_system_prompt_for_turn(
-            "Base.", None, None, None, &empty, None, &cfg, true, &st,
+            "Base.", None, None, None, &empty, None, &cfg, true, &st, &[],
         );
         assert!(sys1.contains("<deferred_tools>"));
         assert!(sys1.contains("`@backend`"));
@@ -1905,7 +1906,7 @@ mod tests {
 
         // When `enable_tools = false`, no `<deferred_tools>` block is injected.
         let sys_no_tools = crate::skills::compose_system_prompt_for_turn(
-            "Base.", None, None, None, &empty, None, &cfg, false, &st,
+            "Base.", None, None, None, &empty, None, &cfg, false, &st, &[],
         );
         assert!(!sys_no_tools.contains("<deferred_tools>"));
 
@@ -1917,7 +1918,7 @@ mod tests {
             vec!["cargo"]
         );
         let sys2 = crate::skills::compose_system_prompt_for_turn(
-            "Base.", None, None, None, &empty, None, &cfg, true, &st,
+            "Base.", None, None, None, &empty, None, &cfg, true, &st, &[],
         );
         assert_eq!(sys2, sys1);
 
@@ -1925,7 +1926,7 @@ mod tests {
         st.apply_loaded(&["cargo".into()], 1, cfg.app.max_loaded_tools);
         assert!(super::deferred_tool_names_for_turn(&cfg, &st, None).is_empty());
         let sys3 = crate::skills::compose_system_prompt_for_turn(
-            "Base.", None, None, None, &empty, None, &cfg, true, &st,
+            "Base.", None, None, None, &empty, None, &cfg, true, &st, &[],
         );
         assert_eq!(sys3, sys1);
     }
