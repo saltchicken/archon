@@ -69,7 +69,11 @@ pub struct PlanArgs {
 
 /// Formats active session plan tasks for injection into the system prompt so
 /// multi-step execution plans survive `/compact`.
-pub fn format_active_plan_for_prompt(config: &Config, session_id: &str) -> Option<String> {
+pub fn format_active_plan_for_prompt(
+    config: &Config,
+    session_id: &str,
+    ask_user_enabled: bool,
+) -> Option<String> {
     if session_id.trim().is_empty() {
         return None;
     }
@@ -95,7 +99,11 @@ pub fn format_active_plan_for_prompt(config: &Config, session_id: &str) -> Optio
         ));
     }
 
-    let instruction = "Active session plan (update with the `plan` tool as you make progress; valid statuses are only `pending` and `in_progress` — there is NO completed/done status, so when a task finishes remove it with `action: \"remove\"` and its `id`; if you need user input before continuing, call `ask_user`):";
+    let instruction = if ask_user_enabled {
+        "Active session plan (update with the `plan` tool as you make progress; valid statuses are only `pending` and `in_progress` — there is NO completed/done status, so when a task finishes remove it with `action: \"remove\"` and its `id`; if you need user input before continuing, call `ask_user`):"
+    } else {
+        "Active session plan (update with the `plan` tool as you make progress; valid statuses are only `pending` and `in_progress` — there is NO completed/done status, so when a task finishes remove it with `action: \"remove\"` and its `id`):"
+    };
 
     Some(format!(
         "<plan>\n{instruction}\n{}\n</plan>",
@@ -244,13 +252,16 @@ mod tests {
         assert!(added.contains("#1 [in_progress] Implement plan tool"));
         assert!(added.contains("#2 [pending] Register in tools.rs"));
 
-        let prompt_a = format_active_plan_for_prompt(&ctx_a.config, "sess-a").unwrap();
+        let prompt_a = format_active_plan_for_prompt(&ctx_a.config, "sess-a", true).unwrap();
         assert!(prompt_a.contains("<plan>"));
         assert!(prompt_a.contains("Implement plan tool"));
-        assert!(format_active_plan_for_prompt(&ctx_b.config, "sess-b").is_none());
+        assert!(prompt_a.contains("call `ask_user`"));
+        let prompt_no_ask = format_active_plan_for_prompt(&ctx_a.config, "sess-a", false).unwrap();
+        assert!(!prompt_no_ask.contains("ask_user"));
+        assert!(format_active_plan_for_prompt(&ctx_b.config, "sess-b", true).is_none());
 
         clone_session_plan(&ctx_a.config, "sess-a", "sess-b").unwrap();
-        assert!(format_active_plan_for_prompt(&ctx_b.config, "sess-b").is_some());
+        assert!(format_active_plan_for_prompt(&ctx_b.config, "sess-b", true).is_some());
 
         let removed = Tool::execute(
             PlanArgs {
@@ -332,5 +343,24 @@ mod tests {
         .unwrap();
 
         assert!(!should_autoloop(&ctx.config, "sess-loop"));
+    }
+
+    #[test]
+    fn plan_args_reject_blocked_status() {
+        let top_level = serde_json::from_value::<PlanArgs>(serde_json::json!({
+            "action": "add",
+            "title": "Waiting on user",
+            "status": "blocked"
+        }));
+        assert!(top_level.is_err());
+
+        let nested = serde_json::from_value::<PlanArgs>(serde_json::json!({
+            "action": "add",
+            "tasks": [{
+                "title": "Waiting on user",
+                "status": "blocked"
+            }]
+        }));
+        assert!(nested.is_err());
     }
 }

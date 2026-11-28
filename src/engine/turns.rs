@@ -261,6 +261,7 @@ impl CoreEngine {
     }
 
     pub(super) async fn start_user_turn(&mut self, turn: &TurnConfig) {
+        self.inflight.user_declined_tool_in_turn = false;
         let hooks = skills::collect_due_hooks(
             &self.config,
             turn.active_skill.as_deref(),
@@ -445,6 +446,7 @@ impl CoreEngine {
 
         info!("User interrupted active turn");
         self.session.auto_plan_turns = 0;
+        self.inflight.user_declined_tool_in_turn = false;
         self.inflight.pending_stream_done = None;
         self.inflight.last_preflight_raw_tokens = None;
         if had_task || had_pending_auto_compact {
@@ -563,6 +565,7 @@ impl CoreEngine {
         } else if has_response {
             let max_turns = self.config.app.plan_autoloop_max_turns;
             if self.config.app.plan_autoloop
+                && !self.inflight.user_declined_tool_in_turn
                 && self.turn.enable_tools
                 && tools::is_tool_enabled_for_turn(
                     "plan",
@@ -590,7 +593,13 @@ impl CoreEngine {
                     if reported_tokens > 0 {
                         self.emit_exact_token_usage(reported_tokens);
                     }
-                    let prompt = "Continue working through `<plan>`. Move on to the next task, mark it `in_progress` while you work on it, and remove it with `plan` (`action: \"remove\"`) once finished. If you need user input before proceeding, call `ask_user`.";
+                    let ask_user_enabled = tools::is_tool_enabled_for_turn(
+                        tools::ASK_USER_NAME,
+                        &self.config,
+                        &self.session.tools,
+                        self.active_turn_skill(),
+                    );
+                    let prompt = plan_autoloop_prompt(ask_user_enabled);
                     self.session.messages.push(ChatMessage::new("user", prompt));
                     self.save_and_emit_chat(Vec::new()).await;
                     let turn = self.turn.clone();
@@ -599,6 +608,7 @@ impl CoreEngine {
                 }
             }
             self.session.auto_plan_turns = 0;
+            self.inflight.user_declined_tool_in_turn = false;
 
             let last_response = self
                 .session
@@ -932,6 +942,14 @@ impl CoreEngine {
                 }
             }
         }
+    }
+}
+
+fn plan_autoloop_prompt(ask_user_enabled: bool) -> &'static str {
+    if ask_user_enabled {
+        "Continue working through `<plan>`. Move on to the next task, mark it `in_progress` while you work on it, and remove it with `plan` (`action: \"remove\"`) once finished. If you need user input before proceeding, call `ask_user`."
+    } else {
+        "Continue working through `<plan>`. Move on to the next task, mark it `in_progress` while you work on it, and remove it with `plan` (`action: \"remove\"`) once finished."
     }
 }
 
@@ -1322,6 +1340,86 @@ mod tests {
             "expected resumed model turn to emit StreamStarted after compaction success"
         );
 
+        engine.finish_active_task();
+    }
+
+    #[test]
+    fn plan_autoloop_prompt_gates_ask_user_mention() {
+        assert!(plan_autoloop_prompt(true).contains("call `ask_user`"));
+        assert!(!plan_autoloop_prompt(false).contains("ask_user"));
+    }
+
+    #[tokio::test]
+    async fn plan_autoloop_pauses_after_user_declines_ask_user() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.app.history_dir = tmp.path().to_string_lossy().into_owned();
+        cfg.app.plan_autoloop = true;
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut engine = CoreEngine::new("qwen3.8:27b".into(), cfg.clone(), tx).unwrap();
+        engine.set_save_session(false);
+        engine.turn = test_turn(32_768);
+
+        // Seed an active plan task for this session.
+        let ctx = tools::ToolContext {
+            root: tmp.path().to_path_buf(),
+            max_output_size: 4096,
+            active_skill: None,
+            session_id: Some(engine.session.id.clone()),
+            session_tools: tools::SessionToolState::default(),
+            config: cfg,
+        };
+        <tools::plan::Tool as tools::BlockingTool>::execute(
+            tools::plan::PlanArgs {
+                action: tools::tasks::Action::Add,
+                id: None,
+                title: Some("Finish refactor".into()),
+                tasks: vec![],
+                status: Some(tools::plan::PlanStatus::InProgress),
+                notes: None,
+            },
+            &ctx,
+        )
+        .unwrap();
+
+        // Simulate the user declining `ask_user` (which sets `user_declined_tool_in_turn`).
+        engine.inflight.pending_tools.push_back(ToolCall {
+            function: ToolFunction {
+                name: tools::ASK_USER_NAME.into(),
+                arguments: json!({ "question": "Proceed with Option A?" }),
+            },
+            thought_signature: None,
+        });
+        engine
+            .handle_resolve_tool(false, false, String::new(), test_turn(32_768))
+            .await;
+        assert!(engine.inflight.user_declined_tool_in_turn);
+        engine.finish_active_task();
+        while rx.try_recv().is_ok() {}
+
+        // Model responds with text and no tool calls: autoloop must pause rather than re-prompting.
+        engine.inflight.stream_buffer = "Okay, pausing until you are ready.".into();
+        let ev = EngineEvent::StreamDone {
+            prompt_tokens: 100,
+            eval_tokens: 20,
+            tool_calls: vec![],
+            thoughts: vec![],
+        };
+        engine.on_stream_done(ev, 100, 20, vec![], vec![]).await;
+
+        assert_eq!(engine.session.auto_plan_turns, 0);
+        assert!(!engine.inflight.user_declined_tool_in_turn);
+        assert!(
+            engine.session.messages.last().is_some_and(
+                |m| m.role == "assistant" && m.content == "Okay, pausing until you are ready."
+            ),
+            "expected no autoloop continuation prompt after user decline"
+        );
+        assert!(
+            tools::plan::should_autoloop(&engine.config, &engine.session.id),
+            "plan tasks should remain intact when autoloop pauses"
+        );
         engine.finish_active_task();
     }
 }

@@ -94,10 +94,19 @@ pub fn compose_system_prompt_for_turn(
         sections.push(mem_block);
     }
 
-    if let Some(sid) = session_id
-        && let Some(plan_block) = crate::tools::plan::format_active_plan_for_prompt(config, sid)
-    {
-        sections.push(plan_block);
+    if let Some(sid) = session_id {
+        let ask_user_enabled = enable_tools
+            && crate::tools::is_tool_enabled_for_turn(
+                crate::tools::ASK_USER_NAME,
+                config,
+                session_tools,
+                active_skill,
+            );
+        if let Some(plan_block) =
+            crate::tools::plan::format_active_plan_for_prompt(config, sid, ask_user_enabled)
+        {
+            sections.push(plan_block);
+        }
     }
 
     if let Some(skill_name) = active_skill

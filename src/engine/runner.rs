@@ -437,12 +437,13 @@ impl CoreEngine {
         let trimmed_fb = feedback.trim().to_string();
 
         if call.function.name == tools::ASK_USER_NAME {
-            info!(
-                "Resolving ask_user prompt. Answered/Approved: {}",
-                approved
+            info!("Resolving ask_user prompt. Answered/Approved: {}", approved);
+            self.inflight.user_declined_tool_in_turn = !approved;
+            let answer = tools::ask_user::resolve_user_answer(
+                &call.function.arguments,
+                approved,
+                &trimmed_fb,
             );
-            let answer =
-                tools::ask_user::resolve_user_answer(&call.function.arguments, approved, &trimmed_fb);
             self.session.messages.push(ChatMessage::new_tool(
                 call.function.name,
                 answer,
@@ -476,6 +477,7 @@ impl CoreEngine {
                 (!trimmed_fb.is_empty()).then_some(trimmed_fb),
             );
         } else {
+            self.inflight.user_declined_tool_in_turn = true;
             let mut internal_out = String::from("The user declined to run this command.");
             if !trimmed_fb.is_empty() {
                 internal_out.push_str(&format!(" User provided this reason/message: {trimmed_fb}"));

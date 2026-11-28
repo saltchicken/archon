@@ -74,6 +74,7 @@ struct InFlightState {
     stream_buffer: String,
     thought_stream_buffer: String,
     last_preflight_raw_tokens: Option<u64>,
+    user_declined_tool_in_turn: bool,
 }
 
 impl InFlightState {
@@ -96,6 +97,7 @@ impl InFlightState {
         self.stream_buffer.clear();
         self.thought_stream_buffer.clear();
         self.last_preflight_raw_tokens = None;
+        self.user_declined_tool_in_turn = false;
     }
 }
 

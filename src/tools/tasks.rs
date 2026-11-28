@@ -1,10 +1,13 @@
 //! Shared engine behind the `plan` and `todo` tools.
 //!
 //! Both tools are CRUD managers for tasks stored in a single unified `tasks`
-//! table; they differ only in:
+//! table; they differ in:
 //!   * **scope key** — `plan` keys by session id, `todo` keys by workspace path
-//!     (or the empty string for the global backlog), and
-//!   * **priority** — surfaced by `todo`, ignored by `plan`.
+//!     (or the empty string for the global backlog),
+//!   * **priority** — surfaced by `todo`, ignored by `plan`, and
+//!   * **status set** — `todo` uses [`TaskStatus`] (`pending`, `in_progress`,
+//!     `blocked`), whereas `plan` restricts statuses to `pending` and
+//!     `in_progress` via [`crate::tools::plan::PlanStatus`].
 //!
 //! The `plan` tool additionally drives autoloop and system-prompt injection via
 //! the helpers in [`crate::tools::plan`].
@@ -52,7 +55,8 @@ pub enum Action {
     Clear,
 }
 
-/// Lifecycle status shared by both tools.
+/// Lifecycle status stored in the `tasks` table (used directly by `todo`;
+/// `plan` exposes only `pending` and `in_progress` via `PlanStatus`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskStatus {

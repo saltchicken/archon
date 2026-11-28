@@ -667,6 +667,10 @@ mod tests {
                     props["status"]["enum"], expected_statuses,
                     "{provider} {tool_name} status enum"
                 );
+                assert_eq!(
+                    props["tasks"]["items"]["properties"]["status"]["enum"], expected_statuses,
+                    "{provider} {tool_name} tasks[].status enum"
+                );
                 if provider == "gemini" {
                     assert_eq!(props["status"]["nullable"], json!(true));
                 }
