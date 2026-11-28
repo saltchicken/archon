@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail};
 use futures_util::{SinkExt, StreamExt};
 use reqwest::Url;
 use schemars::JsonSchema;
-use scraper::{ElementRef, Html, Selector};
+use scraper::{ElementRef, Html, Node, Selector};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -100,6 +100,10 @@ pub enum BrowserAction {
     Goto,
     /// Extract visible text from the page or a specific CSS selector.
     Read,
+    /// Capture highlighted text selection (or clean main article content if nothing is selected) from the active tab for conversation context.
+    Capture,
+    /// List open browser tabs (page targets) with their index, ID, title, and URL.
+    Tabs,
     /// Click an element matching a CSS selector.
     Click,
     /// Type text into an input/textarea matching a CSS selector.
@@ -122,6 +126,19 @@ pub enum BrowserAction {
     Close,
 }
 
+#[derive(Deserialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureMode {
+    /// Capture highlighted text selection if present; otherwise extract clean main article content.
+    Auto,
+    /// Capture only the currently highlighted text selection.
+    Selection,
+    /// Extract clean main article content (stripping navigation, headers, footers, and sidebars).
+    Article,
+    /// Capture the full visible page text.
+    Full,
+}
+
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PasteSource {
@@ -140,7 +157,7 @@ pub struct BrowserArgs {
     /// Target URL (required for `goto`).
     #[serde(default)]
     pub url: Option<String>,
-    /// CSS selector to target (used by `read`, `click`, `type`, `paste`, `extract`, `screenshot`, or as wait condition in `goto`).
+    /// CSS selector to target (used by `read`, `capture`, `click`, `type`, `paste`, `extract`, `screenshot`, or as wait condition in `goto`).
     #[serde(default)]
     pub selector: Option<String>,
     /// Text to type (required for `type`; optional for `paste`, which falls back to `source` when omitted).
@@ -149,6 +166,12 @@ pub struct BrowserArgs {
     /// Source to read from for `paste` when `text` is omitted (`clipboard`, `workspace_snapshot`, or `workspace_snapshot_tree`; default: `clipboard`).
     #[serde(default)]
     pub source: Option<PasteSource>,
+    /// Capture mode for `capture` (`auto`, `selection`, `article`, or `full`; default: `auto`).
+    #[serde(default)]
+    pub mode: Option<CaptureMode>,
+    /// Optional tab index (0-based from `tabs`) or CDP target ID to target instead of the currently active tab.
+    #[serde(default)]
+    pub tab_id: Option<String>,
     /// Clear existing input before typing or pasting (default: true).
     #[serde(default = "default_true")]
     pub clear: bool,
@@ -216,6 +239,88 @@ fn js_str(s: &str) -> String {
     serde_json::to_string(s).expect("&str always serializes to JSON")
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PageTarget {
+    id: String,
+    title: String,
+    url: String,
+    ws_url: String,
+}
+
+async fn list_page_targets(port: u16) -> Result<Vec<PageTarget>> {
+    let targets_url = format!("http://127.0.0.1:{port}/json");
+    let targets: Vec<serde_json::Value> = reqwest::get(&targets_url)
+        .await
+        .with_context(|| {
+            format!(
+                "Failed to query CDP targets at {targets_url}. \n\
+                 Ensure Chrome is running with --remote-debugging-port={port}"
+            )
+        })?
+        .json()
+        .await
+        .context("Failed to parse CDP target list")?;
+
+    let pages = targets
+        .into_iter()
+        .filter(|t| t.get("type").and_then(|v| v.as_str()) == Some("page"))
+        .filter_map(|t| {
+            let ws_url = t.get("webSocketDebuggerUrl")?.as_str()?.to_string();
+            let id = t
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let title = t
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let url = t
+                .get("url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            Some(PageTarget {
+                id,
+                title,
+                url,
+                ws_url,
+            })
+        })
+        .collect();
+
+    Ok(pages)
+}
+
+fn resolve_page_target<'a>(
+    pages: &'a [PageTarget],
+    tab_selector: Option<&str>,
+) -> Result<&'a PageTarget> {
+    if pages.is_empty() {
+        bail!("No 'page' target found in CDP target list. Is a tab open?");
+    }
+    let Some(raw) = tab_selector.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(&pages[0]);
+    };
+    if let Ok(idx) = raw.parse::<usize>() {
+        return pages.get(idx).ok_or_else(|| {
+            anyhow::anyhow!(
+                "Tab index {idx} is out of range (found {} open tab(s)). Use browser:tabs to list them.",
+                pages.len()
+            )
+        });
+    }
+    pages
+        .iter()
+        .find(|p| p.id == raw || p.id.starts_with(raw))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "No open tab matching id '{raw}'. Use browser:tabs to list available tabs."
+            )
+        })
+}
+
 /// Drives Chrome over the Chrome DevTools Protocol (CDP).
 ///
 /// Either attaches to an already-running Chrome (started with
@@ -230,46 +335,25 @@ struct CdpSession {
         >,
     >,
     next_id: AtomicU64,
+    target_id: String,
     /// Id of the background job for the Chrome instance Archon spawned
     /// itself (`None` when attached to a user-launched browser).
-    managed_job: Option<String>,
+    managed_job: std::sync::Mutex<Option<String>>,
 }
 
 impl CdpSession {
-    /// Discover a page target on `localhost:{port}` and connect via WebSocket.
-    async fn connect(port: u16) -> Result<Self> {
-        let targets_url = format!("http://127.0.0.1:{port}/json");
-        let targets: Vec<serde_json::Value> = reqwest::get(&targets_url)
+    /// Connect to a specific CDP page target via WebSocket.
+    async fn connect_target(target: &PageTarget) -> Result<Self> {
+        info!("Connecting to CDP WebSocket: {}", target.ws_url);
+        let (ws, _response) = connect_async(target.ws_url.clone())
             .await
-            .with_context(|| {
-                format!(
-                    "Failed to query CDP targets at {targets_url}. \n\
-                     Ensure Chrome is running with --remote-debugging-port={port}"
-                )
-            })?
-            .json()
-            .await
-            .context("Failed to parse CDP target list")?;
-
-        let target = targets
-            .iter()
-            .find(|t| t.get("type").and_then(|v| v.as_str()) == Some("page"))
-            .context("No 'page' target found in CDP target list. Is a tab open?")?;
-
-        let ws_url = target
-            .get("webSocketDebuggerUrl")
-            .and_then(|v| v.as_str())
-            .context("CDP target has no webSocketDebuggerUrl")?;
-
-        info!("Connecting to CDP WebSocket: {ws_url}");
-        let (ws, _response) = connect_async(ws_url.to_string())
-            .await
-            .with_context(|| format!("WebSocket connection to CDP failed at {ws_url}"))?;
+            .with_context(|| format!("WebSocket connection to CDP failed at {}", target.ws_url))?;
 
         let session = Self {
             ws: Mutex::new(ws),
             next_id: AtomicU64::new(1),
-            managed_job: None,
+            target_id: target.id.clone(),
+            managed_job: std::sync::Mutex::new(None),
         };
 
         // Enable the CDP domains we need.
@@ -283,8 +367,28 @@ impl CdpSession {
             .send_cmd("DOM.enable", serde_json::json!({}))
             .await?;
 
-        info!("CDP session connected and domains enabled");
+        info!(
+            "CDP session connected to target '{}' and domains enabled",
+            target.id
+        );
         Ok(session)
+    }
+
+    /// Discover the active page target on `localhost:{port}` and connect via WebSocket.
+    async fn connect(port: u16) -> Result<Self> {
+        let pages = list_page_targets(port).await?;
+        let target = resolve_page_target(&pages, None)?;
+        Self::connect_target(target).await
+    }
+
+    fn set_managed_job(&self, job_id: Option<String>) {
+        if let Ok(mut guard) = self.managed_job.lock() {
+            *guard = job_id;
+        }
+    }
+
+    fn take_managed_job(&self) -> Option<String> {
+        self.managed_job.lock().ok().and_then(|mut g| g.take())
     }
 
     /// Send a CDP command and wait for the matching response by `id`.
@@ -355,7 +459,7 @@ impl CdpSession {
     }
 
     fn label(&self) -> String {
-        match &self.managed_job {
+        match self.managed_job.lock().ok().and_then(|g| g.clone()) {
             Some(job_id) => format!("CDP (managed, job {job_id})"),
             None => "CDP (attached)".into(),
         }
@@ -509,6 +613,13 @@ impl CdpSession {
     async fn read_page_text(&self) -> Result<String> {
         let val = self.evaluate_raw("document.body?.innerText ?? ''").await?;
         Ok(val.as_str().unwrap_or("").to_string())
+    }
+
+    async fn read_selection(&self) -> Result<String> {
+        let val = self
+            .evaluate_raw("window.getSelection()?.toString() ?? ''")
+            .await?;
+        Ok(val.as_str().unwrap_or("").trim().to_string())
     }
 
     async fn get_outer_html(&self) -> Result<String> {
@@ -820,9 +931,9 @@ impl CdpSession {
     }
 
     async fn close(&self) -> Result<()> {
-        if let Some(job_id) = &self.managed_job {
+        if let Some(job_id) = self.take_managed_job() {
             // Archon owns this Chrome instance — stop it with the session.
-            match ProcessRegistry::global().kill(job_id).await {
+            match ProcessRegistry::global().kill(&job_id).await {
                 Ok(msg) => debug!("Stopped managed CDP Chrome: {msg}"),
                 Err(e) => debug!("Failed to stop managed CDP Chrome job {job_id}: {e}"),
             }
@@ -955,8 +1066,8 @@ impl BrowserRegistry {
         .await;
 
         match connected {
-            Ok(mut session) => {
-                session.managed_job = Some(job.id);
+            Ok(session) => {
+                session.set_managed_job(Some(job.id));
                 Ok(Arc::new(session))
             }
             Err(e) => {
@@ -967,12 +1078,37 @@ impl BrowserRegistry {
         }
     }
 
-    async fn get_or_init(&self, port: u16, cdp_profile_dir: &str) -> Result<Arc<CdpSession>> {
+    async fn get_or_init(
+        &self,
+        port: u16,
+        cdp_profile_dir: &str,
+        tab_selector: Option<&str>,
+    ) -> Result<Arc<CdpSession>> {
         let mut guard = self.session.lock().await;
 
         if let Some(ref existing) = *guard {
-            if existing.is_alive().await {
-                return Ok(Arc::clone(existing));
+            let alive = existing.is_alive().await;
+            if alive {
+                if let Ok(pages) = list_page_targets(port).await
+                    && !pages.is_empty()
+                {
+                    let desired = resolve_page_target(&pages, tab_selector)?;
+                    if desired.id == existing.target_id {
+                        return Ok(Arc::clone(existing));
+                    }
+                    info!(
+                        "Switching CDP session from tab '{}' to '{}'",
+                        existing.target_id, desired.id
+                    );
+                    let next = CdpSession::connect_target(desired).await?;
+                    next.set_managed_job(existing.take_managed_job());
+                    let next = Arc::new(next);
+                    *guard = Some(Arc::clone(&next));
+                    return Ok(next);
+                }
+                if tab_selector.is_none() {
+                    return Ok(Arc::clone(existing));
+                }
             }
             warn!("Existing browser session is stale; reconnecting...");
             if let Some(stale) = guard.take() {
@@ -981,6 +1117,18 @@ impl BrowserRegistry {
         }
 
         let session = Self::connect_cdp(port, cdp_profile_dir).await?;
+        if let Some(sel) = tab_selector.map(str::trim).filter(|s| !s.is_empty()) {
+            let pages = list_page_targets(port).await?;
+            let desired = resolve_page_target(&pages, Some(sel))?;
+            if desired.id != session.target_id {
+                let next = CdpSession::connect_target(desired).await?;
+                next.set_managed_job(session.take_managed_job());
+                let next = Arc::new(next);
+                *guard = Some(Arc::clone(&next));
+                return Ok(next);
+            }
+        }
+
         let cloned = Arc::clone(&session);
         *guard = Some(session);
         Ok(cloned)
@@ -1375,12 +1523,149 @@ fn extract_from_html(source: &str, selector: &str) -> Result<serde_json::Value> 
     }))
 }
 
+fn is_noise_element(el: &scraper::node::Element) -> bool {
+    if matches!(
+        el.name(),
+        "script"
+            | "style"
+            | "noscript"
+            | "nav"
+            | "header"
+            | "footer"
+            | "aside"
+            | "svg"
+            | "iframe"
+            | "template"
+    ) {
+        return true;
+    }
+    el.attr("aria-hidden")
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+}
+
+fn is_block_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "p" | "div"
+            | "section"
+            | "article"
+            | "main"
+            | "li"
+            | "ul"
+            | "ol"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "blockquote"
+            | "pre"
+            | "tr"
+            | "dt"
+            | "dd"
+            | "figure"
+            | "figcaption"
+    )
+}
+
+fn collect_clean_text(element: ElementRef<'_>, out: &mut String) {
+    for child in element.children() {
+        match child.value() {
+            Node::Element(el) => {
+                if is_noise_element(el) {
+                    continue;
+                }
+                if el.name() == "br" {
+                    out.push('\n');
+                    continue;
+                }
+                let block = is_block_tag(el.name());
+                if block && !out.ends_with('\n') && !out.is_empty() {
+                    out.push('\n');
+                }
+                if let Some(child_el) = ElementRef::wrap(child) {
+                    collect_clean_text(child_el, out);
+                }
+                if block && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
+            Node::Text(text) => {
+                out.push_str(&text.text);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn normalize_captured_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut consecutive_blank = 0usize;
+    for line in raw.lines() {
+        let trimmed = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if trimmed.is_empty() {
+            if !out.is_empty() && consecutive_blank == 0 {
+                out.push('\n');
+                consecutive_blank += 1;
+            }
+        } else {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&trimmed);
+            consecutive_blank = 0;
+        }
+    }
+    out
+}
+
+/// Extracts clean, readable main-content text from an HTML document.
+///
+/// Prefers `<article>`, `<main>`, or `[role="main"]` when present and
+/// non-trivial, falling back to `<body>`. Strips boilerplate elements
+/// (`nav`, `header`, `footer`, `aside`, `script`, `style`, etc.) and collapses
+/// excessive whitespace.
+fn extract_clean_article(html: &str) -> String {
+    let document = Html::parse_document(html);
+    for candidate_sel in ["article", "main", "[role=\"main\"]"] {
+        if let Ok(sel) = Selector::parse(candidate_sel) {
+            let mut best = String::new();
+            for el in document.select(&sel) {
+                let mut buf = String::new();
+                collect_clean_text(el, &mut buf);
+                let cleaned = normalize_captured_text(&buf);
+                if cleaned.len() > best.len() {
+                    best = cleaned;
+                }
+            }
+            if best.len() >= 40 {
+                return best;
+            }
+        }
+    }
+
+    if let Ok(body_sel) = Selector::parse("body")
+        && let Some(body) = document.select(&body_sel).next()
+    {
+        let mut buf = String::new();
+        collect_clean_text(body, &mut buf);
+        return normalize_captured_text(&buf);
+    }
+
+    let mut buf = String::new();
+    collect_clean_text(document.root_element(), &mut buf);
+    normalize_captured_text(&buf)
+}
+
 impl AsyncTool for Tool {
     const NAME: &'static str = "browser";
-    const DESCRIPTION: &'static str = "Controls a visible Chrome browser via CDP to render JS pages, interact with DOM elements, evaluate JavaScript, extract structured data, list interactive elements, paste large text (explicit text, the clipboard, or a generated workspace snapshot) into input, textarea, and contenteditable fields, capture accessibility tree snapshots, and take screenshots. Attaches to a running Chrome on browser.cdp_port, or spawns a visible Chrome instance if none is listening.";
+    const DESCRIPTION: &'static str = "Controls a visible Chrome browser via CDP to render JS pages, track and list open tabs, capture highlighted selections or clean main article content, interact with DOM elements, evaluate JavaScript, extract structured data, list interactive elements, paste large text (explicit text, the clipboard, or a generated workspace snapshot) into input, textarea, and contenteditable fields, capture accessibility tree snapshots, and take screenshots. Attaches to a running Chrome on browser.cdp_port (following the active tab unless tab_id is specified), or spawns a visible Chrome instance if none is listening.";
     const SUBACTIONS: &'static [&'static str] = &[
         "goto",
         "read",
+        "capture",
+        "tabs",
         "click",
         "type",
         "paste",
@@ -1392,8 +1677,8 @@ impl AsyncTool for Tool {
         "status",
         "close",
     ];
-    const PARAM_HINT: &'static str = "<action> [url|selector] [text|source] [key=val]";
-    const SHORT_SUMMARY: &'static str = "Control a visible Chrome browser via CDP (navigate, read, click, type, paste, eval, extract, screenshot, snapshot).";
+    const PARAM_HINT: &'static str = "<action> [url|selector|mode] [text|source] [key=val]";
+    const SHORT_SUMMARY: &'static str = "Control a visible Chrome browser via CDP (navigate, capture, tabs, read, click, type, paste, eval, extract, screenshot, snapshot).";
     type Args = BrowserArgs;
 
     fn positional_keys(
@@ -1410,6 +1695,7 @@ impl AsyncTool for Tool {
             {
                 "goto" => &["url", "selector"],
                 "read" | "click" => &["selector"],
+                "capture" => &["mode", "selector"],
                 "type" => &["selector", "text"],
                 "paste" => &["selector", "text", "source"],
                 "eval" => &["script"],
@@ -1424,11 +1710,95 @@ impl AsyncTool for Tool {
         let wait_secs = args.wait_secs.unwrap_or(DEFAULT_WAIT_SECS).clamp(1, 60);
         let cdp_port = ctx.config.browser.cdp_port;
         let profile_dir = &ctx.config.browser.cdp_user_data_dir;
+        let tab_sel = args.tab_id.as_deref();
 
         match args.action {
             BrowserAction::Close => reg.close().await,
 
             BrowserAction::Status => Ok(reg.status().await),
+
+            BrowserAction::Tabs => {
+                let pages = list_page_targets(cdp_port).await?;
+                if pages.is_empty() {
+                    return Ok("No open browser tabs found.".into());
+                }
+                let attached_id = reg
+                    .session
+                    .lock()
+                    .await
+                    .as_ref()
+                    .map(|s| s.target_id.clone());
+                let mut out = format!("Open browser tabs ({}):\n", pages.len());
+                for (idx, p) in pages.iter().enumerate() {
+                    let marker = if attached_id.as_deref() == Some(p.id.as_str()) {
+                        "*"
+                    } else {
+                        " "
+                    };
+                    let title = if p.title.trim().is_empty() {
+                        "(untitled)"
+                    } else {
+                        p.title.trim()
+                    };
+                    let _ = writeln!(out, "{marker} [{idx}] {title}\n      URL: {}\n      ID:  {}", p.url, p.id);
+                }
+                Ok(out.trim_end().to_string())
+            }
+
+            BrowserAction::Capture => {
+                let session = reg.get_or_init(cdp_port, profile_dir, tab_sel).await?;
+                let url = session.current_url().await.unwrap_or_default();
+                let title = session.title().await.unwrap_or_default();
+                let mode = args.mode.unwrap_or(CaptureMode::Auto);
+                let sel = args
+                    .selector
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+
+                let (captured_kind, body) = if let Some(css) = sel {
+                    let text = session
+                        .read_selector_text(css, Duration::from_secs(wait_secs))
+                        .await?;
+                    (format!("selector ({css})"), normalize_captured_text(&text))
+                } else {
+                    match mode {
+                        CaptureMode::Selection => {
+                            let selected = session.read_selection().await?;
+                            if selected.is_empty() {
+                                bail!("No text is currently highlighted in the active browser tab.");
+                            }
+                            ("selection".to_string(), selected)
+                        }
+                        CaptureMode::Article => {
+                            let html = session.get_outer_html().await?;
+                            ("article".to_string(), extract_clean_article(&html))
+                        }
+                        CaptureMode::Full => {
+                            let text = session.read_page_text().await?;
+                            ("full".to_string(), text.trim().to_string())
+                        }
+                        CaptureMode::Auto => {
+                            let selected = session.read_selection().await.unwrap_or_default();
+                            if !selected.is_empty() {
+                                ("selection".to_string(), selected)
+                            } else {
+                                let html = session.get_outer_html().await?;
+                                ("article".to_string(), extract_clean_article(&html))
+                            }
+                        }
+                    }
+                };
+
+                let display_title = if title.trim().is_empty() {
+                    url.as_str()
+                } else {
+                    title.trim()
+                };
+                Ok(format!(
+                    "[Web Clip: {display_title}]\nURL: {url}\nCaptured: {captured_kind}\n\n{body}"
+                ))
+            }
 
             BrowserAction::Goto => {
                 let raw_url = args
@@ -1447,7 +1817,7 @@ impl AsyncTool for Tool {
                 );
                 validate_public_url(&parsed, &policy).await?;
 
-                let session = reg.get_or_init(cdp_port, profile_dir).await?;
+                let session = reg.get_or_init(cdp_port, profile_dir, tab_sel).await?;
                 session.goto(parsed.as_str()).await?;
 
                 if let Some(sel) = args
@@ -1468,7 +1838,7 @@ impl AsyncTool for Tool {
 
             BrowserAction::Read => {
                 sleep(human_delay(200, 600)).await;
-                let session = reg.get_or_init(cdp_port, profile_dir).await?;
+                let session = reg.get_or_init(cdp_port, profile_dir, tab_sel).await?;
                 let sel = args
                     .selector
                     .as_deref()
@@ -1494,7 +1864,7 @@ impl AsyncTool for Tool {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .context("'selector' is required for browser:click")?;
-                let session = reg.get_or_init(cdp_port, profile_dir).await?;
+                let session = reg.get_or_init(cdp_port, profile_dir, tab_sel).await?;
                 session.click(sel, Duration::from_secs(wait_secs)).await?;
                 let url = session.current_url().await.unwrap_or_default();
                 Ok(format!("Clicked '{sel}'. Current URL: {url}"))
@@ -1512,7 +1882,7 @@ impl AsyncTool for Tool {
                     .text
                     .as_deref()
                     .context("'text' is required for browser:type")?;
-                let session = reg.get_or_init(cdp_port, profile_dir).await?;
+                let session = reg.get_or_init(cdp_port, profile_dir, tab_sel).await?;
                 session
                     .type_text(sel, text, args.clear, Duration::from_secs(wait_secs))
                     .await?;
@@ -1574,7 +1944,7 @@ impl AsyncTool for Tool {
                         (clip, " from clipboard")
                     }
                 };
-                let session = reg.get_or_init(cdp_port, profile_dir).await?;
+                let session = reg.get_or_init(cdp_port, profile_dir, tab_sel).await?;
                 let contenteditable = session
                     .paste_text(sel, &text, args.clear, Duration::from_secs(wait_secs))
                     .await?;
@@ -1598,7 +1968,7 @@ impl AsyncTool for Tool {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .context("'script' is required for browser:eval")?;
-                let session = reg.get_or_init(cdp_port, profile_dir).await?;
+                let session = reg.get_or_init(cdp_port, profile_dir, tab_sel).await?;
                 let result = session.evaluate(script).await?;
                 Ok(serde_json::to_string_pretty(&result)?)
             }
@@ -1611,7 +1981,7 @@ impl AsyncTool for Tool {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .context("'selector' is required for browser:extract")?;
-                let session = reg.get_or_init(cdp_port, profile_dir).await?;
+                let session = reg.get_or_init(cdp_port, profile_dir, tab_sel).await?;
                 let source = session.get_outer_html().await?;
                 let result = extract_from_html(&source, selector)?;
                 Ok(serde_json::to_string_pretty(&result)?)
@@ -1619,7 +1989,7 @@ impl AsyncTool for Tool {
 
             BrowserAction::Find => {
                 sleep(human_delay(200, 600)).await;
-                let session = reg.get_or_init(cdp_port, profile_dir).await?;
+                let session = reg.get_or_init(cdp_port, profile_dir, tab_sel).await?;
                 let elements = session.list_interactive_elements(30).await?;
                 let url = session.current_url().await.unwrap_or_default();
                 let title = session.title().await.unwrap_or_default();
@@ -1634,7 +2004,7 @@ impl AsyncTool for Tool {
 
             BrowserAction::Screenshot => {
                 sleep(human_delay(200, 600)).await;
-                let session = reg.get_or_init(cdp_port, profile_dir).await?;
+                let session = reg.get_or_init(cdp_port, profile_dir, tab_sel).await?;
                 let sel = args
                     .selector
                     .as_deref()
@@ -1670,7 +2040,7 @@ impl AsyncTool for Tool {
 
             BrowserAction::Snapshot => {
                 sleep(human_delay(200, 600)).await;
-                let session = reg.get_or_init(cdp_port, profile_dir).await?;
+                let session = reg.get_or_init(cdp_port, profile_dir, tab_sel).await?;
                 let url = session.current_url().await.unwrap_or_default();
                 let title = session.title().await.unwrap_or_default();
                 let tree = session.snapshot_ax_tree().await?;
@@ -1797,6 +2167,93 @@ mod tests {
     fn browser_args_find_action() {
         let args: BrowserArgs = serde_json::from_str(r#"{"action":"find"}"#).unwrap();
         assert!(matches!(args.action, BrowserAction::Find));
+    }
+
+    #[test]
+    fn browser_args_tabs_and_capture_actions() {
+        let tabs: BrowserArgs = serde_json::from_str(r#"{"action":"tabs"}"#).unwrap();
+        assert!(matches!(tabs.action, BrowserAction::Tabs));
+
+        let cap_default: BrowserArgs = serde_json::from_str(r#"{"action":"capture"}"#).unwrap();
+        assert!(matches!(cap_default.action, BrowserAction::Capture));
+        assert!(cap_default.mode.is_none());
+        assert!(cap_default.tab_id.is_none());
+
+        let cap_opts: BrowserArgs = serde_json::from_str(
+            r#"{"action":"capture","mode":"selection","tab_id":"1"}"#,
+        )
+        .unwrap();
+        assert!(matches!(cap_opts.action, BrowserAction::Capture));
+        assert_eq!(cap_opts.mode, Some(CaptureMode::Selection));
+        assert_eq!(cap_opts.tab_id.as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn resolve_page_target_handles_default_index_and_id() {
+        let pages = vec![
+            PageTarget {
+                id: "AAAA1111".into(),
+                title: "First".into(),
+                url: "https://a.example".into(),
+                ws_url: "ws://127.0.0.1:9222/devtools/page/AAAA1111".into(),
+            },
+            PageTarget {
+                id: "BBBB2222".into(),
+                title: "Second".into(),
+                url: "https://b.example".into(),
+                ws_url: "ws://127.0.0.1:9222/devtools/page/BBBB2222".into(),
+            },
+        ];
+
+        assert_eq!(resolve_page_target(&pages, None).unwrap().id, "AAAA1111");
+        assert_eq!(
+            resolve_page_target(&pages, Some("1")).unwrap().id,
+            "BBBB2222"
+        );
+        assert_eq!(
+            resolve_page_target(&pages, Some("BBBB")).unwrap().id,
+            "BBBB2222"
+        );
+        assert!(resolve_page_target(&pages, Some("5")).is_err());
+        assert!(resolve_page_target(&pages, Some("NOPE")).is_err());
+        assert!(resolve_page_target(&[], None).is_err());
+    }
+
+    #[test]
+    fn extract_clean_article_prefers_article_and_strips_boilerplate() {
+        let html = r#"
+            <html>
+              <body>
+                <header><nav><a href="/">Home</a><a href="/about">About</a></nav></header>
+                <aside>Subscribe to our newsletter!</aside>
+                <main>
+                  <article>
+                    <h1>Rust Async Internals</h1>
+                    <p>Futures in Rust are lazy state machines polled by an executor.</p>
+                    <script>console.log("ignore me");</script>
+                    <p aria-hidden="true">Hidden screen-reader noise</p>
+                    <p>Pinning guarantees self-referential futures do not move in memory.</p>
+                  </article>
+                </main>
+                <footer>Copyright 2026</footer>
+              </body>
+            </html>
+        "#;
+
+        let cleaned = extract_clean_article(html);
+        assert!(cleaned.contains("Rust Async Internals"), "{cleaned}");
+        assert!(
+            cleaned.contains("Futures in Rust are lazy state machines"),
+            "{cleaned}"
+        );
+        assert!(
+            cleaned.contains("Pinning guarantees self-referential futures"),
+            "{cleaned}"
+        );
+        assert!(!cleaned.contains("Subscribe to our newsletter"), "{cleaned}");
+        assert!(!cleaned.contains("Copyright 2026"), "{cleaned}");
+        assert!(!cleaned.contains("ignore me"), "{cleaned}");
+        assert!(!cleaned.contains("Hidden screen-reader noise"), "{cleaned}");
     }
 
     #[test]
