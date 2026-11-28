@@ -172,6 +172,33 @@ impl CoreEngine {
         }
     }
 
+    async fn maybe_attach_browser_screenshot(
+        &self,
+        tool_name: &str,
+        arguments: &serde_json::Value,
+        output: &str,
+        is_error: bool,
+    ) {
+        if is_error || tool_name != "browser" {
+            return;
+        }
+        let is_screenshot = arguments
+            .get("action")
+            .and_then(serde_json::Value::as_str)
+            == Some("screenshot");
+        let attach = arguments
+            .get("attach")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        if is_screenshot
+            && attach
+            && let Some(path) = tools::browser::extract_screenshot_path(output)
+        {
+            info!("Staging browser screenshot attachment: {}", path.display());
+            self.update_attachments(move |s| s.import_file(&path)).await;
+        }
+    }
+
     async fn complete_tool_exec(
         &mut self,
         source: ToolExecSource,
@@ -195,6 +222,8 @@ impl CoreEngine {
                 if tool_name == tools::LOAD_TOOLS_NAME && !is_error {
                     self.apply_load_tools_side_effect(&arguments);
                 }
+                self.maybe_attach_browser_screenshot(&tool_name, &arguments, &output, is_error)
+                    .await;
                 self.sync_tool_side_effects(&tool_name);
                 self.session.messages.push(ChatMessage::new_tool(
                     tool_name, output, truncated, is_error,
@@ -220,6 +249,8 @@ impl CoreEngine {
                 if tool_name == tools::LOAD_TOOLS_NAME && !is_error {
                     self.apply_load_tools_side_effect(&arguments);
                 }
+                self.maybe_attach_browser_screenshot(&tool_name, &arguments, &output, is_error)
+                    .await;
                 self.sync_tool_side_effects(&tool_name);
                 self.session.messages.push(ChatMessage {
                     truncated,

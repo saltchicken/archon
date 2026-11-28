@@ -181,9 +181,19 @@ pub struct BrowserArgs {
     /// Relative workspace path to save screenshot PNG (optional for `screenshot`; defaults to a temp file).
     #[serde(default)]
     pub path: Option<String>,
+    /// When true (for `screenshot`), stage the captured PNG as an image attachment for the next prompt.
+    #[serde(default)]
+    pub attach: bool,
     /// Max seconds to wait for `selector` to appear (default: 10).
     #[serde(default)]
     pub wait_secs: Option<u64>,
+}
+
+pub(crate) fn extract_screenshot_path(output: &str) -> Option<PathBuf> {
+    let first_line = output.lines().next()?.trim();
+    let (_, path_str) = first_line.split_once(" bytes) to ")?;
+    let trimmed = path_str.trim();
+    (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
 }
 
 fn default_true() -> bool {
@@ -2031,11 +2041,15 @@ impl AsyncTool for Tool {
                     format!("Failed to write screenshot to {}", out_path.display())
                 })?;
 
-                Ok(format!(
+                let mut msg = format!(
                     "Saved screenshot ({} bytes) to {}",
                     png.len(),
                     out_path.display()
-                ))
+                );
+                if args.attach {
+                    msg.push_str("\nStaged as image attachment for the next prompt.");
+                }
+                Ok(msg)
             }
 
             BrowserAction::Snapshot => {
@@ -2167,6 +2181,25 @@ mod tests {
     fn browser_args_find_action() {
         let args: BrowserArgs = serde_json::from_str(r#"{"action":"find"}"#).unwrap();
         assert!(matches!(args.action, BrowserAction::Find));
+    }
+
+    #[test]
+    fn browser_args_screenshot_attach_and_path_extraction() {
+        let args: BrowserArgs =
+            serde_json::from_str(r#"{"action":"screenshot","attach":true}"#).unwrap();
+        assert!(matches!(args.action, BrowserAction::Screenshot));
+        assert!(args.attach);
+
+        let default_args: BrowserArgs =
+            serde_json::from_str(r#"{"action":"screenshot"}"#).unwrap();
+        assert!(!default_args.attach);
+
+        let out = "Saved screenshot (4096 bytes) to /tmp/archon-screenshot-1.png\nStaged as image attachment for the next prompt.";
+        assert_eq!(
+            extract_screenshot_path(out),
+            Some(PathBuf::from("/tmp/archon-screenshot-1.png"))
+        );
+        assert_eq!(extract_screenshot_path("unrelated output"), None);
     }
 
     #[test]
