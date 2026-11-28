@@ -122,6 +122,7 @@ pub enum EngineCommand {
     },
     ManageSessionTools(SessionToolsAction),
     PinPage {
+        url: Option<String>,
         tab_id: Option<String>,
         mode: Option<CaptureMode>,
         selector: Option<String>,

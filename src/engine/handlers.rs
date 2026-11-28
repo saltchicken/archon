@@ -619,19 +619,26 @@ impl CoreEngine {
 
     pub(super) async fn handle_pin_page(
         &mut self,
+        url: Option<String>,
         tab_id: Option<String>,
         mode: Option<tools::browser::CaptureMode>,
         selector: Option<String>,
     ) {
         const MAX_PIN_BYTES: usize = 65_536;
 
-        let capture = tools::browser::capture_page_for_pin(
-            &self.config,
-            tab_id.as_deref(),
-            mode,
-            selector.as_deref(),
-        )
-        .await;
+        let capture = if let Some(raw_url) = url.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        {
+            tools::browser::capture_url_for_pin(&self.config, raw_url, mode, selector.as_deref())
+                .await
+        } else {
+            tools::browser::capture_page_for_pin(
+                &self.config,
+                tab_id.as_deref(),
+                mode,
+                selector.as_deref(),
+            )
+            .await
+        };
 
         let (url, title, captured_kind, mut body) = match capture {
             Ok(res) => res,

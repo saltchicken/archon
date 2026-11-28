@@ -613,7 +613,7 @@ impl TuiApp {
                 }
                 if cmd.eq_ignore_ascii_case("pin") {
                     return Some(
-                        " Prompt — /pin [tab_id] [auto|selection|article|full] [selector=<css>] | /pin session ".into(),
+                        " Prompt — /pin [url|tab_id] [auto|selection|article|full] [selector=<css>] | /pin session ".into(),
                     );
                 }
                 if cmd.eq_ignore_ascii_case("unpin") {

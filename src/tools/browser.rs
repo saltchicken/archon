@@ -1,6 +1,6 @@
 use super::{
     AsyncTool, ToolContext,
-    executor::utils::http::{SsrfPolicy, validate_public_url},
+    executor::utils::http::{SsrfPolicy, build_pinned_client, validate_public_url},
 };
 use anyhow::{Context, Result, bail};
 use futures_util::{SinkExt, StreamExt};
@@ -1728,6 +1728,159 @@ pub(crate) async fn capture_page_for_pin(
     };
 
     Ok((url, display_title, captured_kind, body))
+}
+
+const MAX_URL_PIN_FETCH_BYTES: usize = 2 * 1024 * 1024;
+const MAX_URL_PIN_REDIRECTS: usize = 5;
+
+fn extract_html_title(html: &str) -> Option<String> {
+    let doc = Html::parse_document(html);
+    let sel = Selector::parse("title").ok()?;
+    let title = doc
+        .select(&sel)
+        .next()?
+        .text()
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!title.is_empty()).then_some(title)
+}
+
+fn extract_selector_text_from_html(html: &str, css: &str) -> Result<String> {
+    let doc = Html::parse_document(html);
+    let sel = Selector::parse(css)
+        .map_err(|e| anyhow::anyhow!("Invalid CSS selector '{css}': {e}"))?;
+    let mut out = String::new();
+    for el in doc.select(&sel) {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        collect_clean_text(el, &mut out);
+    }
+    let cleaned = normalize_captured_text(&out);
+    if cleaned.is_empty() {
+        bail!("Selector '{css}' matched no text on the fetched page.");
+    }
+    Ok(cleaned)
+}
+
+fn extract_full_body_text(html: &str) -> String {
+    let doc = Html::parse_document(html);
+    let mut buf = String::new();
+    if let Ok(body_sel) = Selector::parse("body")
+        && let Some(body) = doc.select(&body_sel).next()
+    {
+        collect_clean_text(body, &mut buf);
+    } else {
+        collect_clean_text(doc.root_element(), &mut buf);
+    }
+    normalize_captured_text(&buf)
+}
+
+pub(crate) async fn capture_url_for_pin(
+    config: &crate::config::Config,
+    raw_url: &str,
+    mode: Option<CaptureMode>,
+    selector: Option<&str>,
+) -> Result<(String, String, String, String)> {
+    let mode = mode.unwrap_or(CaptureMode::Auto);
+    if mode == CaptureMode::Selection && selector.is_none() {
+        bail!("Selection mode requires an open browser tab; omit 'selection' or use 'article'/'full' when pinning a URL directly.");
+    }
+
+    let policy = SsrfPolicy::from_config(
+        config.app.http_allow_private,
+        &config.app.http_allowed_cidrs,
+    );
+    let mut target_url =
+        Url::parse(raw_url.trim()).with_context(|| format!("Invalid URL: '{raw_url}'"))?;
+
+    let mut resp = None;
+    for _ in 0..=MAX_URL_PIN_REDIRECTS {
+        let addrs = validate_public_url(&target_url, &policy).await?;
+        let client = build_pinned_client(&target_url, &addrs)?;
+        let r = client
+            .get(target_url.as_str())
+            .send()
+            .await
+            .with_context(|| format!("Failed to fetch '{target_url}'"))?;
+
+        if r.status().is_redirection() {
+            let loc = r
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .context("Redirect response missing Location header")?;
+            target_url = target_url
+                .join(loc)
+                .with_context(|| format!("Invalid redirect target '{loc}'"))?;
+            continue;
+        }
+
+        if !r.status().is_success() {
+            bail!("HTTP {} while fetching '{target_url}'", r.status());
+        }
+        resp = Some(r);
+        break;
+    }
+
+    let resp = resp.ok_or_else(|| {
+        anyhow::anyhow!("Too many redirects (>{MAX_URL_PIN_REDIRECTS}) while fetching '{raw_url}'")
+    })?;
+
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let mut bytes = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.with_context(|| format!("Error reading response from '{target_url}'"))?;
+        let remaining = MAX_URL_PIN_FETCH_BYTES.saturating_sub(bytes.len());
+        if remaining == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+    }
+
+    let raw_text = String::from_utf8_lossy(&bytes).into_owned();
+    let final_url = target_url.to_string();
+    let sel = selector.map(str::trim).filter(|s| !s.is_empty());
+
+    let is_plain = content_type.starts_with("text/plain")
+        || content_type.starts_with("text/markdown")
+        || content_type.starts_with("application/json");
+
+    if is_plain {
+        return Ok((
+            final_url.clone(),
+            final_url,
+            "url (plain)".to_string(),
+            raw_text.trim().to_string(),
+        ));
+    }
+
+    let title = extract_html_title(&raw_text).unwrap_or_else(|| final_url.clone());
+    let (captured_kind, body) = if let Some(css) = sel {
+        (
+            format!("url selector ({css})"),
+            extract_selector_text_from_html(&raw_text, css)?,
+        )
+    } else if mode == CaptureMode::Full {
+        ("url (full)".to_string(), extract_full_body_text(&raw_text))
+    } else {
+        ("url (article)".to_string(), extract_clean_article(&raw_text))
+    };
+
+    if body.trim().is_empty() {
+        bail!("Fetched '{final_url}', but no readable text could be extracted.");
+    }
+
+    Ok((final_url, title, captured_kind, body))
 }
 
 impl AsyncTool for Tool {

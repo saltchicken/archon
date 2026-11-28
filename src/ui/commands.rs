@@ -275,6 +275,7 @@ impl TuiApp {
             return;
         }
 
+        let mut url: Option<String> = None;
         let mut tab_id: Option<String> = None;
         let mut mode: Option<CaptureMode> = None;
         let mut selector: Option<String> = None;
@@ -284,10 +285,16 @@ impl TuiApp {
                 if !sel.is_empty() {
                     selector = Some(sel.to_string());
                 }
+            } else if let Some(u) = tok.strip_prefix("url=") {
+                if !u.is_empty() {
+                    url = Some(u.to_string());
+                }
             } else if let Some(tid) = tok.strip_prefix("tab=") {
                 if !tid.is_empty() {
                     tab_id = Some(tid.to_string());
                 }
+            } else if tok.starts_with("http://") || tok.starts_with("https://") {
+                url = Some(tok.to_string());
             } else {
                 match tok.to_ascii_lowercase().as_str() {
                     "auto" => mode = Some(CaptureMode::Auto),
@@ -306,6 +313,7 @@ impl TuiApp {
         }
 
         let _ = self.cmd_tx.send(EngineCommand::PinPage {
+            url,
             tab_id,
             mode,
             selector,

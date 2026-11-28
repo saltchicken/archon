@@ -421,11 +421,12 @@ impl CoreEngine {
                 self.handle_manage_session_tools(action).await;
             }
             EngineCommand::PinPage {
+                url,
                 tab_id,
                 mode,
                 selector,
             } => {
-                self.handle_pin_page(tab_id, mode, selector).await;
+                self.handle_pin_page(url, tab_id, mode, selector).await;
             }
             EngineCommand::UnpinPage(target) => {
                 self.handle_unpin_page(target).await;
