@@ -67,8 +67,10 @@ pub struct PlanArgs {
     pub notes: Option<String>,
 }
 
-/// Formats active session plan tasks for injection into the system prompt so
-/// multi-step execution plans survive `/compact`.
+/// Formats active session plan tasks for injection into the system prompt each
+/// turn. Plans are backed by SQLite (see [`super::tasks`]), so they persist
+/// across `/compact` and session reloads; this function simply reads the current
+/// state and renders it for the model.
 pub fn format_active_plan_for_prompt(
     config: &Config,
     session_id: &str,
