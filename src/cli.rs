@@ -48,6 +48,7 @@ pub enum SkillCommand {
 #[derive(Debug, Default)]
 pub struct CliArgs {
     pub model: Option<String>,
+    pub workspace: Option<PathBuf>,
     pub prompt: Option<String>,
     pub system_prompt: Option<String>,
     pub skill: Option<String>,
@@ -91,6 +92,9 @@ impl CliArgs {
                 }
                 "-m" | "--model" => {
                     cli.model = Some(Self::require_value(&mut args, arg)?);
+                }
+                "-w" | "--workspace" | "-C" => {
+                    cli.workspace = Some(PathBuf::from(Self::require_value(&mut args, arg)?));
                 }
                 "-p" | "--prompt" => {
                     cli.prompt = Some(Self::require_value(&mut args, arg)?);
@@ -354,6 +358,7 @@ impl CliArgs {
         println!(
             "Usage: archon [OPTIONS] [MODEL]\n       archon schedule <sync|list|run|logs|clean> [OPTIONS]\n       archon skill <check|list> [OPTIONS]\n\n\
              Options:\n  \
+               -w, --workspace <PATH>  Run in a specific workspace directory (alias: -C)\n  \
                -p, --prompt <TEXT>     Run in headless CLI mode with the given prompt\n  \
                -m, --model <MODEL>     Model name to use\n  \
                -s, --system <PROMPT>   Custom base system prompt\n  \

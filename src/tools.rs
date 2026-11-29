@@ -52,7 +52,7 @@ use executor::utils::{
     path::{
         build_ancestor_dir_globset, build_globset, ensure_ancestor_within_root, ensure_within_root,
         has_git_dir_component, has_hidden_component, partition_negated_patterns,
-        resolve_existing_under, validate_relative_path, workspace_root,
+        resolve_existing_under, validate_relative_path, workspace_root_from_config,
     },
 };
 use std::{
@@ -333,7 +333,7 @@ impl ToolContext {
         max_output_size: usize,
     ) -> Result<Self> {
         Ok(Self {
-            root: workspace_root()?,
+            root: workspace_root_from_config(config)?,
             max_output_size,
             active_skill: active_skill.map(String::from),
             session_id: session_id.map(String::from),

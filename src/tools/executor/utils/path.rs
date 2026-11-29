@@ -9,6 +9,19 @@ pub fn workspace_root() -> Result<PathBuf> {
     Ok(dunce::canonicalize(env::current_dir()?)?)
 }
 
+pub fn workspace_root_from_config(config: &crate::config::Config) -> Result<PathBuf> {
+    if let Some(raw) = config
+        .workspace
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let expanded = crate::config::expand_tilde(raw);
+        return Ok(dunce::canonicalize(&expanded)?);
+    }
+    workspace_root()
+}
+
 pub fn ensure_within_root(path: &Path, root: &Path, label: &str) -> Result<PathBuf> {
     let canon = dunce::canonicalize(path)?;
     if !canon.starts_with(root) {
