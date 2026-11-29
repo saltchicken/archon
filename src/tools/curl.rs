@@ -213,6 +213,25 @@ impl AsyncTool for Tool {
         &["url", "method", "body", "json"]
     }
 
+    fn header_label(args: &Value) -> Option<String> {
+        let url = args.get("url").and_then(Value::as_str).unwrap_or("").trim();
+        if url.is_empty() {
+            return None;
+        }
+        let method = args
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_uppercase();
+        let method = if method.is_empty() { "GET" } else { method.as_str() };
+        Some(format!("{method} {url}"))
+    }
+
+    fn format_result(_args: &Value, result: &str, _is_error: bool) -> String {
+        result.to_string()
+    }
+
     async fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {
         if args.body.is_some() && args.json.is_some() {
             bail!("Provide either `body` or `json`, not both.");

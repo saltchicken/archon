@@ -15,6 +15,7 @@ use crate::processes::ProcessRegistry;
 use anyhow::{Result, bail};
 use schemars::JsonSchema;
 use serde::Deserialize;
+use serde_json::Value;
 
 pub struct Tool;
 
@@ -75,6 +76,23 @@ impl AsyncTool for Tool {
         } else {
             &["id"]
         }
+    }
+
+    fn header_label(args: &Value) -> Option<String> {
+        let action = args.get("action").and_then(Value::as_str).unwrap_or("");
+        if action.is_empty() {
+            return None;
+        }
+        let id = args.get("id").and_then(Value::as_str).unwrap_or("").trim();
+        if id.is_empty() {
+            Some(action.to_string())
+        } else {
+            Some(format!("{action} {id}"))
+        }
+    }
+
+    fn format_result(_args: &Value, result: &str, _is_error: bool) -> String {
+        result.to_string()
     }
 
     async fn execute(args: Self::Args, _ctx: &ToolContext) -> Result<String> {

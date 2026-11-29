@@ -160,6 +160,17 @@ impl AsyncTool for Tool {
         &["url"]
     }
 
+    fn header_label(args: &Value) -> Option<String> {
+        args.get("url")
+            .and_then(Value::as_str)
+            .map(|u| u.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    fn format_result(_args: &Value, result: &str, _is_error: bool) -> String {
+        result.to_string()
+    }
+
     async fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {
         let max_output_size = ctx.max_output_size;
         let mut target_url = Url::parse(args.url.trim())

@@ -8,6 +8,7 @@ use reqwest::Url;
 use schemars::JsonSchema;
 use scraper::{ElementRef, Html, Node, Selector};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -5422,6 +5423,40 @@ impl AsyncTool for Tool {
                 _ => &[],
             }
         }
+    }
+
+    fn header_label(args: &Value) -> Option<String> {
+        let action = args.get("action").and_then(Value::as_str).unwrap_or("");
+        if action.is_empty() {
+            return None;
+        }
+        // Pick the most informative secondary parameter for this action.
+        let detail: &str = match action {
+            "goto" | "download" => {
+                args.get("url").and_then(Value::as_str).unwrap_or("").trim()
+            }
+            "click" | "hover" | "type" | "paste" | "read" | "wait_for" | "remove" | "screenshot" => {
+                let sel = args.get("selector").and_then(Value::as_str).unwrap_or("").trim();
+                if !sel.is_empty() {
+                    sel
+                } else {
+                    args.get("label").and_then(Value::as_str).unwrap_or("").trim()
+                }
+            }
+            "key" => args.get("key").and_then(Value::as_str).unwrap_or("").trim(),
+            "find" => args.get("text").and_then(Value::as_str).unwrap_or("").trim(),
+            "locate" => args.get("description").and_then(Value::as_str).unwrap_or("").trim(),
+            _ => "",
+        };
+        if detail.is_empty() {
+            Some(action.to_string())
+        } else {
+            Some(format!("{action} {detail}"))
+        }
+    }
+
+    fn format_result(_args: &Value, result: &str, _is_error: bool) -> String {
+        result.to_string()
     }
 
     async fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {
