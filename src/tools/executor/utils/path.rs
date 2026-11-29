@@ -17,7 +17,11 @@ pub fn workspace_root_from_config(config: &crate::config::Config) -> Result<Path
         .filter(|s| !s.is_empty())
     {
         let expanded = crate::config::expand_tilde(raw);
-        return Ok(dunce::canonicalize(&expanded)?);
+        let canon = dunce::canonicalize(&expanded)?;
+        if !canon.is_dir() {
+            bail!("Workspace path is not a directory: '{}'", canon.display());
+        }
+        return Ok(canon);
     }
     workspace_root()
 }

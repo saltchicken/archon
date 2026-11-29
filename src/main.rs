@@ -5,6 +5,7 @@ use archon::config::{
     load_dotenv, workspaces_config_path,
 };
 use archon::engine::CoreEngine;
+use archon::processes::ProcessRegistry;
 use archon::provider::Provider;
 use archon::ui::TuiApp;
 use std::env;
@@ -88,6 +89,7 @@ async fn main() -> Result<()> {
     }
 
     let (mut config, config_err) = Config::load(&base_config_path, &workspaces_path, &cwd);
+    ProcessRegistry::global().init_root(cwd.clone());
     if let Some(ref allowed) = cli_args.allowed_tools {
         config.validate_allowed_tools(allowed)?;
         config.restrict_enabled_tools(allowed);

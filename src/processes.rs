@@ -186,6 +186,7 @@ fn terminate_running_jobs(map: &mut HashMap<String, Job>) -> usize {
 
 pub struct ProcessRegistry {
     jobs: Mutex<HashMap<String, Job>>,
+    root: std::sync::OnceLock<PathBuf>,
 }
 
 impl ProcessRegistry {
@@ -201,9 +202,25 @@ impl ProcessRegistry {
             .get_or_init(|| {
                 Arc::new(ProcessRegistry {
                     jobs: Mutex::new(HashMap::new()),
+                    root: std::sync::OnceLock::new(),
                 })
             })
             .clone()
+    }
+
+    /// Set the workspace root used for default job working directories.
+    /// Only the first call takes effect; subsequent calls are ignored.
+    pub fn init_root(&self, root: PathBuf) {
+        let _ = self.root.set(root);
+    }
+
+    /// Resolve the workspace root, falling back to the current directory if
+    /// [`init_root`](Self::init_root) has not been called yet (e.g. in tests).
+    fn resolved_root(&self) -> Result<PathBuf> {
+        if let Some(root) = self.root.get() {
+            return Ok(root.clone());
+        }
+        workspace_root()
     }
 
     /// Start a background job with the given options and return its handle.
@@ -222,7 +239,7 @@ impl ProcessRegistry {
         }
 
         // Resolve + validate the working directory (default to the workspace root).
-        let root = workspace_root()?;
+        let root = self.resolved_root()?;
         let workdir: PathBuf = match &opts.cwd {
             Some(raw) if !raw.trim().is_empty() => {
                 let raw = raw.trim();
