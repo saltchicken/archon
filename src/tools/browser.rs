@@ -2634,8 +2634,8 @@ impl HubState {
                         "navigation",
                         "load_complete",
                         Some(tid),
-                        format!("Page load finished ({method})"),
-                        None,
+                        "Page load finished".into(),
+                        Some(serde_json::json!({ "source": method })),
                     );
                     effects.push(HubSideEffect::Broadcast(rec));
                 }
@@ -2823,6 +2823,7 @@ impl HubState {
                     if let Some(req) = self.in_flight.remove(&key) {
                         let duration_ms = now.saturating_duration_since(req.started_at).as_millis() as u64;
                         let encoded_bytes = params.get("encodedDataLength").and_then(|v| v.as_f64());
+                        let summary = format!("{} {}", req.method, req.url);
                         let seq = self.alloc_seq();
                         let entry = NetworkEntry {
                             seq,
@@ -2845,7 +2846,7 @@ impl HubState {
                             category: "network".into(),
                             event: "network_finished".into(),
                             target_id: Some(tid),
-                            summary: String::new(),
+                            summary,
                             details: None,
                         };
                         // Broadcast internally so `wait_idle` wakes up immediately, without
@@ -4325,6 +4326,11 @@ impl BrowserRegistry {
             if let Some(ref desired) = resolved_page {
                 let need_switch = match guard.as_ref() {
                     Some(existing) => {
+                        // A pending JS dialog blocks CDP commands on that session,
+                        // so we skip the liveness probe to avoid a 2 s timeout.
+                        // Assumption: stale dialog entries are cleaned up by
+                        // `Target.targetDestroyed`; the only gap is an abrupt
+                        // WebSocket drop without a destroy event (rare).
                         let dialog_open = hub
                             .as_ref()
                             .is_some_and(|h| h.has_pending_dialog(&existing.target_id));
@@ -5939,11 +5945,18 @@ impl AsyncTool for Tool {
                     .limit
                     .unwrap_or(DEFAULT_EVENT_LIMIT)
                     .clamp(1, MAX_EVENT_QUERY_LIMIT);
-                let target_filter = if let Some(sel) = tab_sel.filter(|s| !s.trim().is_empty()) {
+                let target_filter = if args.all {
+                    None
+                } else if let Some(sel) = tab_sel.filter(|s| !s.trim().is_empty()) {
                     let pages = list_page_targets(cdp_port).await?;
                     Some(resolve_page_target(&pages, Some(sel))?.id.clone())
                 } else {
-                    None
+                    let pages = list_page_targets(cdp_port).await?;
+                    if pages.is_empty() {
+                        None
+                    } else {
+                        Some(hub.resolve_active_target(&pages, tab_sel).await?.id.clone())
+                    }
                 };
                 let (events, latest_seq) = hub.query_events(
                     target_filter.as_deref(),
