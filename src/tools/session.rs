@@ -5,23 +5,6 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use std::fmt::Write as _;
 
-/// Accepts a JSON number **or** a numeric string (LLMs often emit `"40"` instead of `40`).
-fn opt_usize<'de, D>(d: D) -> Result<Option<usize>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let v = Option::<serde_json::Value>::deserialize(d)?;
-    match v {
-        None => Ok(None),
-        Some(serde_json::Value::Number(n)) => n.as_u64().map(|n| Some(n as usize))
-            .ok_or_else(|| serde::de::Error::invalid_value(serde::de::Unexpected::Other("number"), &"usize")),
-        Some(serde_json::Value::String(s)) => s.trim().parse::<usize>()
-            .map(Some)
-            .map_err(|_| serde::de::Error::invalid_value(serde::de::Unexpected::Str(&s), &"usize")),
-        Some(_) => Err(serde::de::Error::invalid_type(serde::de::Unexpected::Other("value"), &"usize")),
-    }
-}
-
 const DEFAULT_LIMIT: usize = 20;
 const MAX_LIMIT: usize = 100;
 
@@ -64,10 +47,10 @@ pub struct SessionArgs {
     #[serde(default)]
     pub pinned_only: bool,
     /// 1-based starting message index for `read` (inclusive, default: 1).
-    #[serde(default, deserialize_with = "opt_usize")]
+    #[serde(default, deserialize_with = "super::executor::utils::serde_helpers::opt_usize")]
     pub start_message: Option<usize>,
     /// 1-based ending message index for `read` (inclusive).
-    #[serde(default, deserialize_with = "opt_usize")]
+    #[serde(default, deserialize_with = "super::executor::utils::serde_helpers::opt_usize")]
     pub end_message: Option<usize>,
     /// Include full `tool`, `local`, and `hook` outputs when reading a session (default: false).
     #[serde(default)]
@@ -79,7 +62,7 @@ pub struct SessionArgs {
     #[serde(default)]
     pub pinned: Option<bool>,
     /// Maximum number of sessions or matching sessions to return (default: 20, max: 100).
-    #[serde(default, deserialize_with = "opt_usize")]
+    #[serde(default, deserialize_with = "super::executor::utils::serde_helpers::opt_usize")]
     pub limit: Option<usize>,
 }
 

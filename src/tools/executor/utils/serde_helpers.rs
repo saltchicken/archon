@@ -138,6 +138,7 @@ macro_rules! impl_opt_numeric {
 impl_opt_numeric!(opt_u64, u64, "u64");
 impl_opt_numeric!(opt_usize, usize, "usize");
 impl_opt_numeric!(opt_u32, u32, "u32");
+impl_opt_numeric!(opt_u16, u16, "u16");
 impl_opt_numeric!(opt_i64, i64, "i64");
 
 #[cfg(test)]

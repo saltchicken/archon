@@ -93,7 +93,7 @@ pub struct CargoArgs {
     #[serde(default)]
     args: String,
     /// For `run`: if set, wait until the process opens this local port (1-65535) before reporting ready.
-    #[serde(default, deserialize_with = "deserialize_optional_port")]
+    #[serde(default, deserialize_with = "super::executor::utils::serde_helpers::opt_u16")]
     port: Option<u16>,
     /// For `test`: return raw, unsummarized Cargo/libtest output instead of a compact summary.
     #[serde(default)]
@@ -183,83 +183,6 @@ fn validate_port(port: Option<u16>) -> Result<Option<u16>> {
         Some(0) => bail!("'port' must be between 1 and 65535"),
         Some(p) => Ok(Some(p)),
     }
-}
-
-/// Parse a stringified optional readiness port (1-65535).
-fn parse_port_str(raw: &str) -> Result<Option<u16>> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    let port = match trimmed.parse::<u16>() {
-        Ok(p) => p,
-        Err(_) => bail!("'port' must be a number between 1 and 65535: '{trimmed}'"),
-    };
-    validate_port(Some(port))
-}
-
-/// Deserializes `port` from `null`, an integer (`8080`, as emitted by manual
-/// `#cargo run port=8080` or numeric JSON calls), or a string (`"8080"` / `""`).
-fn deserialize_optional_port<'de, D>(deserializer: D) -> std::result::Result<Option<u16>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    struct PortVisitor;
-
-    impl<'de> serde::de::Visitor<'de> for PortVisitor {
-        type Value = Option<u16>;
-
-        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-            f.write_str("null, a port number (1-65535), or a port string")
-        }
-
-        fn visit_none<E>(self) -> std::result::Result<Self::Value, E>
-        where
-            E: serde::de::Error,
-        {
-            Ok(None)
-        }
-
-        fn visit_unit<E>(self) -> std::result::Result<Self::Value, E>
-        where
-            E: serde::de::Error,
-        {
-            Ok(None)
-        }
-
-        fn visit_u64<E>(self, v: u64) -> std::result::Result<Self::Value, E>
-        where
-            E: serde::de::Error,
-        {
-            let port = u16::try_from(v).map_err(|_| {
-                E::custom(format!(
-                    "'port' must be a number between 1 and 65535: '{v}'"
-                ))
-            })?;
-            validate_port(Some(port)).map_err(E::custom)
-        }
-
-        fn visit_i64<E>(self, v: i64) -> std::result::Result<Self::Value, E>
-        where
-            E: serde::de::Error,
-        {
-            let port = u16::try_from(v).map_err(|_| {
-                E::custom(format!(
-                    "'port' must be a number between 1 and 65535: '{v}'"
-                ))
-            })?;
-            validate_port(Some(port)).map_err(E::custom)
-        }
-
-        fn visit_str<E>(self, v: &str) -> std::result::Result<Self::Value, E>
-        where
-            E: serde::de::Error,
-        {
-            parse_port_str(v).map_err(E::custom)
-        }
-    }
-
-    deserializer.deserialize_any(PortVisitor)
 }
 
 /// Kills a spawned background job if the enclosing future is dropped (e.g.
@@ -1132,7 +1055,7 @@ fn format_test_output(
 #[cfg(test)]
 mod tests {
     use super::{
-        CargoArgs, KillOnDrop, build_command_args, format_test_output, parse_port_str, spawn_run,
+        CargoArgs, KillOnDrop, build_command_args, format_test_output, spawn_run,
         validate_port, wait_for_port_with_timeout,
     };
     use crate::{
@@ -1325,15 +1248,10 @@ mod tests {
 
     #[test]
     fn port_deserialization_and_validation() {
-        assert_eq!(parse_port_str("").unwrap(), None);
-        assert_eq!(parse_port_str("3000").unwrap(), Some(3000));
-        assert!(parse_port_str("0").is_err());
-        assert!(parse_port_str("70000").is_err());
-        assert!(parse_port_str("abc").is_err());
         assert!(validate_port(Some(0)).is_err());
         assert_eq!(validate_port(Some(8080)).unwrap(), Some(8080));
 
-        // JSON accepts integer, string, empty string, null, or omitted.
+        // JSON accepts integer or numeric string.
         for (raw, expected) in [
             (
                 serde_json::json!({"action": "run", "port": 8080}),
@@ -1343,7 +1261,6 @@ mod tests {
                 serde_json::json!({"action": "run", "port": "8080"}),
                 Some(8080),
             ),
-            (serde_json::json!({"action": "run", "port": ""}), None),
             (serde_json::json!({"action": "run", "port": null}), None),
             (serde_json::json!({"action": "run"}), None),
         ] {
@@ -1353,7 +1270,6 @@ mod tests {
 
         // Invalid numeric/string ports fail deserialization.
         for bad in [
-            serde_json::json!({"action": "run", "port": 0}),
             serde_json::json!({"action": "run", "port": -1}),
             serde_json::json!({"action": "run", "port": 70000}),
             serde_json::json!({"action": "run", "port": "not-a-port"}),
