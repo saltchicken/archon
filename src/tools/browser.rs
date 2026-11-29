@@ -251,12 +251,9 @@ pub struct BrowserArgs {
     /// JavaScript snippet to execute (required for `eval`).
     #[serde(default)]
     pub script: Option<String>,
-    /// Relative workspace path to save screenshot PNG (optional for `screenshot`; defaults to a temp file).
+    /// Relative workspace path to save the downloaded file (optional for `download`; defaults to a temp file).
     #[serde(default)]
     pub path: Option<String>,
-    /// When true (for `screenshot`), stage the captured PNG as an image attachment for the next prompt.
-    #[serde(default)]
-    pub attach: bool,
     /// When true (for `screenshot`), capture the full scrollable page beyond the viewport.
     #[serde(default)]
     pub full_page: bool,
@@ -5351,7 +5348,7 @@ impl AsyncTool for Tool {
                 "find" => &["text", "scope"],
                 "locate" => &["description", "scope"],
                 "eval" => &["script"],
-                "screenshot" => &["selector", "path"],
+                "screenshot" => &["selector"],
                 "download" => &["url", "path"],
                 "events" | "console" | "network" => &["category", "text"],
                 "dialog" => &["dialog_action", "text"],
@@ -5896,34 +5893,23 @@ impl AsyncTool for Tool {
                     .filter(|s| !s.is_empty());
                 let png = session.screenshot(sel, args.full_page).await?;
 
-                let out_path: PathBuf = match args
-                    .path
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    Some(rel) => ctx.resolve_new_path(rel)?,
-                    None => std::env::temp_dir().join(format!(
-                        "archon-screenshot-{}.png",
-                        chrono::Local::now().format("%Y%m%d_%H%M%S_%3f")
-                    )),
-                };
-                if let Some(parent) = out_path.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
+                // Screenshots are never persisted to the workspace. They are written
+                // to a throwaway temp carrier that the engine imports into the
+                // ephemeral image-staging area as an attachment for the next prompt
+                // (and then discards), so nothing durable is left behind.
+                let out_path = std::env::temp_dir().join(format!(
+                    "archon-screenshot-{}.png",
+                    chrono::Local::now().format("%Y%m%d_%H%M%S_%3f")
+                ));
                 std::fs::write(&out_path, &png).with_context(|| {
                     format!("Failed to write screenshot to {}", out_path.display())
                 })?;
 
-                let mut msg = format!(
-                    "Saved screenshot ({} bytes) to {}",
+                Ok(format!(
+                    "Saved screenshot ({} bytes) to {}\nStaged as image attachment for the next prompt.",
                     png.len(),
                     out_path.display()
-                );
-                if args.attach {
-                    msg.push_str("\nStaged as image attachment for the next prompt.");
-                }
-                Ok(msg)
+                ))
             }
 
             BrowserAction::Snapshot => {
@@ -6241,15 +6227,15 @@ mod tests {
     }
 
     #[test]
-    fn browser_args_screenshot_attach_and_path_extraction() {
-        let args: BrowserArgs =
-            serde_json::from_str(r#"{"action":"screenshot","attach":true}"#).unwrap();
+    fn browser_args_screenshot_path_extraction() {
+        let args: BrowserArgs = serde_json::from_str(r#"{"action":"screenshot"}"#).unwrap();
         assert!(matches!(args.action, BrowserAction::Screenshot));
-        assert!(args.attach);
 
-        let default_args: BrowserArgs =
-            serde_json::from_str(r#"{"action":"screenshot"}"#).unwrap();
-        assert!(!default_args.attach);
+        // `attach` is no longer a parameter — screenshots are always staged as an
+        // attachment. Legacy payloads that still send it must deserialize cleanly.
+        let legacy: BrowserArgs =
+            serde_json::from_str(r#"{"action":"screenshot","attach":true}"#).unwrap();
+        assert!(matches!(legacy.action, BrowserAction::Screenshot));
 
         let out = "Saved screenshot (4096 bytes) to /tmp/archon-screenshot-1.png\nStaged as image attachment for the next prompt.";
         assert_eq!(

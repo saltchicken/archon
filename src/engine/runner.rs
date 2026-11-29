@@ -186,16 +186,16 @@ impl CoreEngine {
             .get("action")
             .and_then(serde_json::Value::as_str)
             == Some("screenshot");
-        let attach = arguments
-            .get("attach")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
-        if is_screenshot
-            && attach
-            && let Some(path) = tools::browser::extract_screenshot_path(output)
-        {
+        if is_screenshot && let Some(path) = tools::browser::extract_screenshot_path(output) {
             info!("Staging browser screenshot attachment: {}", path.display());
-            self.update_attachments(move |s| s.import_file(&path)).await;
+            self.update_attachments(move |s| {
+                let staged = s.import_file(&path)?;
+                // The carrier is a throwaway temp file — discard it so nothing
+                // persistent is left behind after the image is staged.
+                let _ = std::fs::remove_file(&path);
+                Ok(staged)
+            })
+            .await;
         }
     }
 

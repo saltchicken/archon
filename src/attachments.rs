@@ -159,6 +159,30 @@ impl ImageStaging {
         Ok(out_path)
     }
 
+    /// Stage a freshly captured browser screenshot, evicting any previously
+    /// staged screenshot first. Screenshots are transient "where am I now" views
+    /// of the current page, so only the latest one is kept — unlike user-pasted
+    /// or imported images, which persist in the attachment list.
+    pub fn stage_screenshot(&self, src: impl AsRef<Path>) -> Result<PathBuf> {
+        self.evict_prefix("screenshot_");
+        let src = src.as_ref();
+        let out_path = self.gen_path("screenshot");
+        image::open(src)
+            .with_context(|| format!("Cannot open image: {}", src.display()))?
+            .save_with_format(&out_path, ImageFormat::Png)?;
+        Ok(out_path)
+    }
+
+    /// Remove staged files whose name starts with `prefix` (e.g. prior browser
+    /// screenshots) so they don't accumulate in the attachment list.
+    fn evict_prefix(&self, prefix: &str) {
+        for entry in fs::read_dir(&self.img_dir).into_iter().flatten().flatten() {
+            if entry.file_name().to_string_lossy().starts_with(prefix) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+
     pub fn restore_from_bytes(&self, assets: &[(String, Vec<u8>)]) -> Vec<PathBuf> {
         self.clear();
         assets
@@ -187,5 +211,51 @@ impl ImageStaging {
             .unwrap_or_default()
             .as_micros();
         self.img_dir.join(format!("{prefix}_{ts}.png"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_png(dir: &Path) -> PathBuf {
+        let p = dir.join("shot.png");
+        image::ImageBuffer::from_fn(1, 1, |_, _| Rgba([255, 0, 0, 255])).save(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn stage_screenshot_keeps_only_latest() {
+        let staging = ImageStaging::new().unwrap();
+        let src_dir = tempfile::Builder::new().prefix("archon-test-src").tempdir().unwrap();
+        let src = make_png(src_dir.path());
+
+        let first = staging.stage_screenshot(&src).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let second = staging.stage_screenshot(&src).unwrap();
+
+        assert!(second.exists());
+        assert!(!first.exists(), "previous screenshot should be evicted");
+        let shots: Vec<_> = staging
+            .list_attachments()
+            .into_iter()
+            .filter(|a| a.name.starts_with("screenshot_"))
+            .collect();
+        assert_eq!(shots.len(), 1);
+    }
+
+    #[test]
+    fn stage_screenshot_preserves_other_attachments() {
+        let staging = ImageStaging::new().unwrap();
+        let src_dir = tempfile::Builder::new().prefix("archon-test-src").tempdir().unwrap();
+        let src = make_png(src_dir.path());
+
+        // Simulate a user-pasted image already sitting in the staging area.
+        let pasted = staging.img_dir.join("paste_123.png");
+        fs::copy(&src, &pasted).unwrap();
+
+        staging.stage_screenshot(&src).unwrap();
+
+        assert!(pasted.exists(), "non-screenshot attachments must survive");
     }
 }
