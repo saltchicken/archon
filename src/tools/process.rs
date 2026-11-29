@@ -42,10 +42,10 @@ pub struct ProcessArgs {
     #[serde(default)]
     id: String,
     /// Number of trailing output lines to return (action=output). 0 = the entire recorded output. Default 50.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::executor::utils::serde_helpers::opt_usize")]
     tail_lines: Option<usize>,
     /// How long to wait for new output/exit before returning (action=poll), in milliseconds. Default 5000.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::executor::utils::serde_helpers::opt_u64")]
     wait_ms: Option<u64>,
 }
 

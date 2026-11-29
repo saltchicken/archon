@@ -13,10 +13,10 @@ pub struct ReadFileArgs {
     /// `app.read_roots` (e.g. `~/.cargo/registry/src`).
     file_path: String,
     /// Optional 1-based starting line number (inclusive). If set, output lines are prefixed with line numbers.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::executor::utils::serde_helpers::opt_usize")]
     start_line: Option<usize>,
     /// Optional 1-based ending line number (inclusive). If set, output lines are prefixed with line numbers.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::executor::utils::serde_helpers::opt_usize")]
     end_line: Option<usize>,
 }
 

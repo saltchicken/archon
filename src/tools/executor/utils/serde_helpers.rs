@@ -1,6 +1,8 @@
-//! Serde helpers for tolerating LLM output where a `Vec<String>` field
-//! is sometimes sent as a single string (e.g. `"*.rs"`) instead of an
-//! array (e.g. `["*.rs"]`).
+//! Serde helpers for tolerating LLM output where:
+//! - A `Vec<String>` field is sometimes sent as a single string (e.g. `"*.rs"`) instead of an array.
+//! - A numeric field (`u64`, `usize`, `u32`, `i64`) is sometimes sent as a numeric string (e.g. `"8"` instead of `8`).
+
+use serde::Deserialize as _;
 
 /// Deserializes a JSON value into `Vec<String>`, accepting either
 /// a single string (`"*.rs"`) or an array of strings (`["*.rs", "src/**/*.toml"]`).
@@ -102,9 +104,108 @@ where
     deserializer.deserialize_any(OptStringListVisitor)
 }
 
+// ── Numeric deserializers (LLM tolerance) ─────────────────────────────────────
+// LLMs sometimes emit numeric JSON values as strings (e.g. `"8"` instead of `8`).
+// These helpers accept both a JSON number and a numeric string.
+
+macro_rules! impl_opt_numeric {
+    ($name:ident, $ty:ty, $ty_name:expr) => {
+        /// Deserializes a JSON value into `Option<$ty>`, accepting `null`,
+        /// a JSON number, or a numeric string (e.g. `"42"`).
+        pub fn $name<'de, D>(deserializer: D) -> Result<Option<$ty>, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            let v = Option::<serde_json::Value>::deserialize(deserializer)?;
+            match v {
+                None => Ok(None),
+                Some(serde_json::Value::Number(n)) => n.as_i64()
+                    .and_then(|i| <$ty>::try_from(i).ok())
+                    .map(Some)
+                    .ok_or_else(|| serde::de::Error::invalid_value(
+                        serde::de::Unexpected::Other("number"), &$ty_name)),
+                Some(serde_json::Value::String(s)) => s.trim().parse::<$ty>()
+                    .map(Some)
+                    .map_err(|_| serde::de::Error::invalid_value(
+                        serde::de::Unexpected::Str(&s), &$ty_name)),
+                Some(_) => Err(serde::de::Error::invalid_type(
+                    serde::de::Unexpected::Other("value"), &$ty_name)),
+            }
+        }
+    };
+}
+
+impl_opt_numeric!(opt_u64, u64, "u64");
+impl_opt_numeric!(opt_usize, usize, "usize");
+impl_opt_numeric!(opt_u32, u32, "u32");
+impl_opt_numeric!(opt_i64, i64, "i64");
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── Numeric deserializer tests ─────────────────────────────────────────────
+
+    #[derive(serde::Deserialize)]
+    struct NumArgs {
+        #[serde(default, deserialize_with = "opt_u64")]
+        a: Option<u64>,
+        #[serde(default, deserialize_with = "opt_usize")]
+        b: Option<usize>,
+        #[serde(default, deserialize_with = "opt_u32")]
+        c: Option<u32>,
+        #[serde(default, deserialize_with = "opt_i64")]
+        d: Option<i64>,
+    }
+
+    #[test]
+    fn numeric_accepts_json_number() {
+        let args: NumArgs = serde_json::from_value(serde_json::json!({
+            "a": 42, "b": 10, "c": 7, "d": -3
+        }))
+        .unwrap();
+        assert_eq!(args.a, Some(42));
+        assert_eq!(args.b, Some(10));
+        assert_eq!(args.c, Some(7));
+        assert_eq!(args.d, Some(-3));
+    }
+
+    #[test]
+    fn numeric_accepts_numeric_string() {
+        let args: NumArgs = serde_json::from_value(serde_json::json!({
+            "a": "42", "b": "10", "c": "7", "d": "-3"
+        }))
+        .unwrap();
+        assert_eq!(args.a, Some(42));
+        assert_eq!(args.b, Some(10));
+        assert_eq!(args.c, Some(7));
+        assert_eq!(args.d, Some(-3));
+    }
+
+    #[test]
+    fn numeric_accepts_null_and_missing() {
+        let args: NumArgs = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(args.a, None);
+        assert_eq!(args.b, None);
+        assert_eq!(args.c, None);
+        assert_eq!(args.d, None);
+
+        let args: NumArgs = serde_json::from_value(serde_json::json!({
+            "a": null, "b": null, "c": null, "d": null
+        }))
+        .unwrap();
+        assert_eq!(args.a, None);
+        assert_eq!(args.b, None);
+        assert_eq!(args.c, None);
+        assert_eq!(args.d, None);
+    }
+
+    #[test]
+    fn numeric_rejects_non_numeric_string() {
+        let result: Result<NumArgs, _> =
+            serde_json::from_value(serde_json::json!({ "a": "hello" }));
+        assert!(result.is_err());
+    }
 
     // Integration: verify the deserializers work on real struct fields via
     // `#[serde(deserialize_with)]`.

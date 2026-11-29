@@ -38,7 +38,7 @@ pub struct SqliteArgs {
     #[serde(default)]
     pub sql: Option<String>,
     /// Maximum number of rows to return for `query` (default: 50, max: 500).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::executor::utils::serde_helpers::opt_usize")]
     pub limit: Option<usize>,
 }
 

@@ -32,7 +32,7 @@ pub struct ScheduleArgs {
     #[serde(default)]
     pub name: Option<String>,
     /// Number of journalctl log lines to return for `logs` (default: 50, max: 500).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::executor::utils::serde_helpers::opt_usize")]
     pub lines: Option<usize>,
     /// Operate on global `~/.config/archon/config.toml` schedules instead of workspace schedules (default: false).
     #[serde(default)]

@@ -90,7 +90,7 @@ pub struct CurlArgs {
     #[serde(default = "default_show_headers")]
     show_headers: bool,
     /// Maximum seconds to wait for the whole request (default: 20).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::executor::utils::serde_helpers::opt_u64")]
     timeout_secs: Option<u64>,
 }
 

@@ -50,7 +50,7 @@ pub struct GitArgs {
     #[serde(default)]
     path: String,
     /// Maximum number of log entries to return for `log` (default: 15, max: 100).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::executor::utils::serde_helpers::opt_usize")]
     limit: Option<usize>,
     /// When `true` and `action` is `switch`, create the branch if it does not exist (`git switch -c <target>`). Defaults to `false` (`git switch <target>`).
     #[serde(default)]

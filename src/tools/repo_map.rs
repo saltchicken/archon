@@ -76,10 +76,10 @@ pub struct RepoMapArgs {
     #[serde(default = "default_true")]
     include_docs: bool,
     /// When `action` is `map`, approximate token budget for the rendered repository map (default: 8000, min: 500, max: 64000).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::executor::utils::serde_helpers::opt_usize")]
     max_tokens: Option<usize>,
     /// When `action` is `definition` or `references`, maximum number of matches to return (default: 20 for `definition`, 100 for `references`).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::executor::utils::serde_helpers::opt_usize")]
     max_results: Option<usize>,
 }
 

@@ -226,7 +226,7 @@ pub struct BrowserArgs {
     #[serde(default)]
     pub description: Option<String>,
     /// Walk up N parent levels from the matched element before removing (used by `remove`; default: 0).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::executor::utils::serde_helpers::opt_u32")]
     pub ancestors: Option<u32>,
     /// When true (for `remove`, `console`, `network`, or `events`), act on all matching elements or include all tabs instead of only the active tab.
     #[serde(default)]
@@ -259,22 +259,22 @@ pub struct BrowserArgs {
     #[serde(default)]
     pub full_page: bool,
     /// Max seconds to wait for `selector`, `label`, or `wait_idle` (default: 10).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::executor::utils::serde_helpers::opt_u64")]
     pub wait_secs: Option<u64>,
     /// Optional category/level filter for `events` (`target`, `focus`, `navigation`, `console`, `exception`, `network`, `dialog`, `download`), `console` (`error`, `warning`, `log`, `info`, `debug`, `exception`), or `network` (`failed`, `in_flight`, `xhr`, `fetch`, `document`).
     #[serde(default)]
     pub category: Option<String>,
     /// Maximum number of entries to return for `events`, `console`, or `network` (default: 50, max: 200).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::executor::utils::serde_helpers::opt_usize")]
     pub limit: Option<usize>,
     /// Sequence number cursor for `events` — only return events with `seq > since`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::executor::utils::serde_helpers::opt_u64")]
     pub since: Option<u64>,
     /// When true (for `events`, `console`, or `network`), clear the corresponding captured buffer.
     #[serde(default)]
     pub reset: bool,
     /// Quiet-network duration in milliseconds for `wait_idle` (default: 500).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::executor::utils::serde_helpers::opt_u64")]
     pub idle_ms: Option<u64>,
     /// Sub-action for `dialog` (`status`, `accept`, `dismiss`, `auto_accept`, `auto_dismiss`, or `manual`).
     #[serde(default)]
