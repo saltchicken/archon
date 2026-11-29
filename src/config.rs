@@ -131,6 +131,7 @@ pub struct Config {
     pub workspace_memory: Memory,
     pub workspace_snapshot: WorkspaceSnapshotSettings,
     pub browser: BrowserSettings,
+    pub knowledge: KnowledgeSettings,
     pub ollama: EndpointSettings,
     pub gemini: EndpointSettings,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -184,6 +185,22 @@ impl Default for BrowserSettings {
         Self {
             cdp_port: 9222,
             cdp_user_data_dir: "~/.config/chrome-cdp".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KnowledgeSettings {
+    pub chunk_chars: usize,
+    pub chunk_overlap: usize,
+}
+
+impl Default for KnowledgeSettings {
+    fn default() -> Self {
+        Self {
+            chunk_chars: 1500,
+            chunk_overlap: 200,
         }
     }
 }
@@ -363,6 +380,8 @@ impl Default for AppSettings {
                 "github_repo:list",
                 "github_repo:read",
                 "github_repo:search",
+                "knowledge:query",
+                "knowledge:list",
                 "workspace_snapshot",
                 "fs:list",
                 "git:status",
@@ -456,6 +475,7 @@ impl Default for Config {
             workspace_memory: Memory::empty(),
             workspace_snapshot: WorkspaceSnapshotSettings::default(),
             browser: BrowserSettings::default(),
+            knowledge: KnowledgeSettings::default(),
             ollama: EndpointSettings {
                 api_key: String::new(),
                 base_url: "http://localhost:11434".into(),
