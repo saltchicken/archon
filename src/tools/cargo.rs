@@ -1,7 +1,10 @@
 use super::{AsyncTool, ToolContext};
+use crate::processes::{ProcessRegistry, SpawnOptions};
 use anyhow::{Result, bail};
 use schemars::JsonSchema;
 use serde::Deserialize;
+use std::time::{Duration, Instant};
+use tokio::net::TcpStream;
 
 const CARGO_TIMEOUT_SECS: u64 = 120;
 /// `cargo test` compiles test harnesses (and their dependencies) before running,
@@ -24,6 +27,9 @@ const CARGO_BUILD_TIMEOUT_SECS: u64 = 300;
 /// graph, so they are network-bound; give them a generous budget to avoid
 /// spurious timeouts.
 const CARGO_NETWORK_TIMEOUT_SECS: u64 = 300;
+/// Max time to wait for a `cargo run` target to open its readiness port. This
+/// covers compile + startup; the wait bails early if the process exits first.
+const CARGO_RUN_READY_TIMEOUT_SECS: u64 = 120;
 
 pub struct Tool;
 
@@ -50,6 +56,8 @@ enum CargoAction {
     Tree,
     /// Build the package and all targets (`cargo build --all-targets`).
     Build,
+    /// Build and run a binary as a managed background job (`cargo run`), optionally waiting for it to open a port.
+    Run,
     /// Add a dependency to `Cargo.toml` (`cargo add <name>[@<version>]`).
     Add,
     /// Update dependencies in `Cargo.lock` (`cargo update [<name>] [--precise <version>]`).
@@ -72,6 +80,12 @@ pub struct CargoArgs {
     /// For `test`: optional test name filter substring (`cargo test <filter>`).
     #[serde(default)]
     filter: String,
+    /// For `run`: space-separated arguments passed to the binary after `--`.
+    #[serde(default)]
+    args: String,
+    /// For `run`: if set, wait until the process opens this local port before reporting ready.
+    #[serde(default)]
+    port: String,
     /// For `test`: return raw, unsummarized Cargo/libtest output instead of a compact summary.
     #[serde(default)]
     raw: bool,
@@ -136,9 +150,103 @@ fn validate_features(raw: &str) -> Result<Vec<String>> {
     Ok(out)
 }
 
+/// Split a space-separated `args` string into the binary's argv. These are passed
+/// after `--`, so cargo never interprets them as its own flags (leading `-` is
+/// allowed). Control characters are rejected to keep the argv well-formed.
+fn validate_run_args(raw: &str) -> Result<Vec<String>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    if trimmed.contains(['\0', '\n', '\r', '\t']) {
+        bail!("Invalid characters in 'args': '{trimmed}'");
+    }
+    Ok(trimmed.split_whitespace().map(String::from).collect())
+}
+
+/// Parse an optional readiness port (1-65535).
+fn validate_port(raw: &str) -> Result<Option<u16>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let port = match trimmed.parse::<u16>() {
+        Ok(p) => p,
+        Err(_) => bail!("'port' must be a number between 1 and 65535: '{trimmed}'"),
+    };
+    if port == 0 {
+        bail!("'port' must be between 1 and 65535");
+    }
+    Ok(Some(port))
+}
+
+/// Launch `cargo run` as a managed background job and (optionally) wait for it
+/// to open its readiness port. Returns a message telling the agent how to watch,
+/// talk to, and stop the job.
+async fn spawn_run(args: &CargoArgs) -> Result<String> {
+    let (cmd_args, _empty_msg) = build_command_args(args)?;
+
+    let reg = ProcessRegistry::global();
+    let job = reg
+        .start_with(&SpawnOptions {
+            command: "cargo".into(),
+            args: cmd_args,
+            cwd: None,
+            env: vec![],
+            source: "cargo".into(),
+        })
+        .await?;
+
+    match validate_port(&args.port)? {
+        Some(port) => {
+            wait_for_port(port, &job.id).await?;
+            Ok(format!(
+                "Started `cargo run` as background job {} (pid {}) — ready on port {port}.\n\
+                 Watch output: process action=output|poll id={}\n\
+                 Talk to it:   curl / fetch_url against http://127.0.0.1:{port}\n\
+                 Stop it:      process action=kill id={}",
+                job.id, job.pid, job.id, job.id
+            ))
+        }
+        None => Ok(format!(
+            "Started `cargo run` as background job {} (pid {}) — running.\n\
+             Watch output: process action=output|poll id={}\n\
+             Stop it:      process action=kill id={}",
+            job.id, job.pid, job.id, job.id
+        )),
+    }
+}
+
+/// Poll until `127.0.0.1:{port}` accepts a TCP connection, or the job exits, or
+/// the deadline passes. Mirrors the browser tool's CDP readiness wait.
+async fn wait_for_port(port: u16, job_id: &str) -> Result<()> {
+    let addr = format!("127.0.0.1:{port}");
+    let deadline = Instant::now() + Duration::from_secs(CARGO_RUN_READY_TIMEOUT_SECS);
+    let reg = ProcessRegistry::global();
+
+    while Instant::now() < deadline {
+        let finished = reg
+            .list()
+            .await
+            .into_iter()
+            .any(|j| j.id == job_id && j.finished);
+        if finished {
+            let out = reg.output(job_id, 30).await.unwrap_or_default();
+            bail!("Process exited before port {port} was ready (job {job_id}).\n{out}");
+        }
+        if TcpStream::connect(&addr).await.is_ok() {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+
+    let out = reg.output(job_id, 30).await.unwrap_or_default();
+    bail!("Timed out after {CARGO_RUN_READY_TIMEOUT_SECS}s waiting for port {port} (job {job_id}).\n{out}");
+}
+
 impl AsyncTool for Tool {
     const NAME: &'static str = "cargo";
-    const DESCRIPTION: &'static str = "Executes Cargo commands (check, clippy, test, fmt_check, fmt, doc, metadata, info, tree, build, add, update) within the workspace.";
+    const DESCRIPTION: &'static str = "Executes Cargo commands (check, clippy, test, fmt_check, fmt, doc, metadata, info, tree, build, run, add, update) within the workspace. `run` launches a binary as a managed background job.";
     const SUBACTIONS: &'static [&'static str] = &[
         "check",
         "clippy",
@@ -150,13 +258,14 @@ impl AsyncTool for Tool {
         "info",
         "tree",
         "build",
+        "run",
         "add",
         "update",
     ];
     const DEFAULT_ACTION: Option<&'static str> = Some("check");
     const PARAM_HINT: &'static str =
-        "<check|clippy|test|fmt|fmt_check|doc|metadata|info|tree|build|add|update> [package]";
-    const SHORT_SUMMARY: &'static str = "Run Cargo commands (check, clippy, test, fmt, doc, build, add, update, metadata, info, tree).";
+        "<check|clippy|test|fmt|fmt_check|doc|metadata|info|tree|build|run|add|update> [package] [bin] [args=...] [port=...]";
+    const SHORT_SUMMARY: &'static str = "Run Cargo commands (check, clippy, test, fmt, doc, build, run, add, update, metadata, info, tree). `run` starts a managed background job.";
     type Args = CargoArgs;
 
     fn positional_keys(
@@ -167,6 +276,10 @@ impl AsyncTool for Tool {
     }
 
     async fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {
+        if matches!(args.action, CargoAction::Run) {
+            return spawn_run(&args).await;
+        }
+
         let (cmd_args, empty_msg) = build_command_args(&args)?;
 
         let timeout_secs = match args.action {
@@ -264,6 +377,12 @@ fn build_command_args(args: &CargoArgs) -> Result<(Vec<String>, &'static str)> {
                 true,
                 "cargo build completed successfully.",
             ),
+            CargoAction::Run => (
+                &["run", "--color", "never"],
+                true,
+                true,
+                "cargo run started.",
+            ),
             CargoAction::Add => (
                 &["add", "--color", "never"],
                 false,
@@ -331,6 +450,13 @@ fn build_command_args(args: &CargoArgs) -> Result<(Vec<String>, &'static str)> {
             }
             if let Some(ver) = validate_identifier(&args.version, "version")? {
                 cmd_args.extend(["--precise".into(), ver.into()]);
+            }
+        }
+        CargoAction::Run => {
+            let extra = validate_run_args(&args.args)?;
+            if !extra.is_empty() {
+                cmd_args.push("--".into());
+                cmd_args.extend(extra);
             }
         }
         _ => {}
@@ -796,7 +922,7 @@ fn format_test_output(
 
 #[cfg(test)]
 mod tests {
-    use super::{CargoArgs, build_command_args, format_test_output};
+    use super::{CargoArgs, build_command_args, format_test_output, validate_port};
 
     fn cargo_args(
         action: &str,
@@ -811,6 +937,8 @@ mod tests {
             package: package.into(),
             bin: String::new(),
             filter: String::new(),
+            args: String::new(),
+            port: String::new(),
             raw: false,
             version: version.into(),
             dev,
@@ -836,7 +964,7 @@ mod tests {
         );
         assert!(
             msg.contains(
-                "unknown field `crate_name`, expected one of `action`, `package`, `bin`, `filter`, `raw`, `version`, `dev`, `build_dep`, `features`"
+                "unknown field `crate_name`, expected one of `action`, `package`, `bin`, `filter`, `args`, `port`, `raw`, `version`, `dev`, `build_dep`, `features`"
             ),
             "unexpected error: {msg}"
         );
@@ -907,6 +1035,51 @@ mod tests {
     fn add_requires_package() {
         let no_pkg = cargo_args("add", "", "", false, false, "");
         assert!(build_command_args(&no_pkg).is_err());
+    }
+
+    #[test]
+    fn run_builds_expected_argv() {
+        let mut args = cargo_args("run", "archon", "", false, false, "");
+        args.bin = "cli".into();
+        args.args = "--port 8080 --verbose".into();
+        let (argv, _) = build_command_args(&args).unwrap();
+        assert_eq!(
+            argv,
+            vec![
+                "run",
+                "--color",
+                "never",
+                "--package",
+                "archon",
+                "--bin",
+                "cli",
+                "--",
+                "--port",
+                "8080",
+                "--verbose",
+            ]
+        );
+
+        // No package/bin/args → bare `cargo run`.
+        let plain = cargo_args("run", "", "", false, false, "");
+        assert_eq!(
+            build_command_args(&plain).unwrap().0,
+            vec!["run", "--color", "never"]
+        );
+
+        // Control characters in args are rejected.
+        let mut evil = cargo_args("run", "", "", false, false, "");
+        evil.args = "a\nb".into();
+        assert!(build_command_args(&evil).is_err());
+    }
+
+    #[test]
+    fn validate_port_accepts_and_rejects() {
+        assert_eq!(validate_port("").unwrap(), None);
+        assert_eq!(validate_port("3000").unwrap(), Some(3000));
+        assert!(validate_port("0").is_err());
+        assert!(validate_port("70000").is_err());
+        assert!(validate_port("abc").is_err());
     }
 
     #[test]
