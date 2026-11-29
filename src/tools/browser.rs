@@ -98,24 +98,34 @@ pub struct Tool;
 pub enum BrowserAction {
     /// Navigate to a URL (optionally waiting for a CSS selector to appear).
     Goto,
-    /// Extract visible text from the page or a specific CSS selector.
+    /// Extract visible text from the page or a specific CSS selector / labeled element.
     Read,
     /// Capture highlighted text selection (or clean main article content if nothing is selected) from the active tab for conversation context.
     Capture,
     /// List open browser tabs (page targets) with their index, ID, title, and URL.
     Tabs,
-    /// Click an element matching a CSS selector.
+    /// Click an element matching a CSS selector or `label`.
     Click,
-    /// Type text into an input/textarea matching a CSS selector.
+    /// Move the cursor over an element matching a CSS selector or `label` to trigger hover-revealed UI.
+    Hover,
+    /// Type text into an input/textarea matching a CSS selector or `label`.
     Type,
     /// Paste large text (or a `source` such as `clipboard`, `workspace_snapshot`, or `workspace_snapshot_tree`) instantaneously into an input, textarea, or contenteditable element.
     Paste,
+    /// Press a keyboard key (e.g. "Escape", "Enter", "Tab", "ArrowDown"), optionally focusing a target element first.
+    Key,
+    /// Wait for an element matching a CSS selector or `label` to appear.
+    WaitFor,
     /// Execute JavaScript in the page context and return its JSON result.
     Eval,
     /// Extract structured data (text, attributes, href) from elements matching a CSS selector, parsed server-side with the `scraper` crate.
     Extract,
-    /// List visible interactive elements (inputs, buttons, links, etc.) with their attributes and suggested CSS selectors.
+    /// List visible interactive elements (inputs, buttons, links, etc.) with their attributes, `aria_label`, and suggested CSS selectors; optionally filter by `text` and/or `scope`.
     Find,
+    /// Locate elements matching a natural-language `description` (optionally within `scope`) and return top ranked candidates with unique CSS selectors.
+    Locate,
+    /// Remove element(s) matching a CSS selector or `label` from the DOM (optionally walking up `ancestors` levels or removing `all` matches).
+    Remove,
     /// Capture a PNG screenshot of the current viewport (or element) to a file.
     Screenshot,
     /// Capture a compact, indented accessibility tree snapshot of the current page.
@@ -157,10 +167,28 @@ pub struct BrowserArgs {
     /// Target URL (required for `goto`).
     #[serde(default)]
     pub url: Option<String>,
-    /// CSS selector to target (used by `read`, `capture`, `click`, `type`, `paste`, `extract`, `screenshot`, or as wait condition in `goto`).
+    /// CSS selector to target (used by `read`, `capture`, `click`, `hover`, `type`, `paste`, `key`, `wait_for`, `remove`, `extract`, `screenshot`, or as wait condition in `goto`).
     #[serde(default)]
     pub selector: Option<String>,
-    /// Text to type (required for `type`; optional for `paste`, which falls back to `source` when omitted).
+    /// Match an element by its `aria-label`, `<label>`, `title`, `placeholder`, or visible text (alternative to `selector` for `click`, `hover`, `type`, `paste`, `key`, `wait_for`, `remove`, `read`).
+    #[serde(default)]
+    pub label: Option<String>,
+    /// Optional CSS selector to scope `find`, `locate`, `label`, or `selector` lookups to a subtree.
+    #[serde(default)]
+    pub scope: Option<String>,
+    /// Natural-language description of what to find (required for `locate`, e.g. "close dismiss ad").
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Walk up N parent levels from the matched element before removing (used by `remove`; default: 0).
+    #[serde(default)]
+    pub ancestors: Option<u32>,
+    /// When true (for `remove`), remove all matching elements rather than only the first match.
+    #[serde(default)]
+    pub all: bool,
+    /// Key name to press (required for `key`, e.g. "Escape", "Enter", "Tab", "ArrowDown").
+    #[serde(default)]
+    pub key: Option<String>,
+    /// Text to type (`type`), optional text for `paste` (falls back to `source` when omitted), or case-insensitive filter substring for `find`.
     #[serde(default)]
     pub text: Option<String>,
     /// Source to read from for `paste` when `text` is omitted (`clipboard`, `workspace_snapshot`, or `workspace_snapshot_tree`; default: `clipboard`).
@@ -187,7 +215,7 @@ pub struct BrowserArgs {
     /// When true (for `screenshot`), capture the full scrollable page beyond the viewport.
     #[serde(default)]
     pub full_page: bool,
-    /// Max seconds to wait for `selector` to appear (default: 10).
+    /// Max seconds to wait for `selector` or `label` to appear (default: 10).
     #[serde(default)]
     pub wait_secs: Option<u64>,
 }
@@ -241,6 +269,335 @@ fn find_chrome_binary() -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Shared JS DOM helpers injected into CDP `Runtime.evaluate` calls for
+/// deep (Shadow DOM-piercing) queries, label resolution, and unique selector building.
+const JS_DOM_HELPERS: &str = r#"
+const __archonIsVisible = (el) => {
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+};
+
+const __archonQueryAllDeep = (root, sel) => {
+    const out = [];
+    const seen = new Set();
+    const visit = (node) => {
+        if (!node || !node.querySelectorAll) return;
+        for (const el of node.querySelectorAll(sel)) {
+            if (!seen.has(el)) {
+                seen.add(el);
+                out.push(el);
+            }
+        }
+        for (const el of node.querySelectorAll('*')) {
+            if (el.shadowRoot) visit(el.shadowRoot);
+        }
+    };
+    visit(root);
+    return out;
+};
+
+const __archonFindByLabel = (root, label) => {
+    const target = label.trim();
+    const lower = target.toLowerCase();
+    const sel = 'button, a, [role="button"], [role="menuitem"], [role="tab"], [role="link"], [role="combobox"], input, textarea, select, [contenteditable="true"], [aria-label]';
+    const els = __archonQueryAllDeep(root, sel).filter(__archonIsVisible);
+    const stringsFor = (el) => {
+        const list = [];
+        const al = el.getAttribute('aria-label');
+        if (al) list.push(al.trim());
+        const title = el.getAttribute('title');
+        if (title) list.push(title.trim());
+        const ph = el.getAttribute('placeholder');
+        if (ph) list.push(ph.trim());
+        if (el.labels && el.labels[0] && el.labels[0].textContent) {
+            list.push(el.labels[0].textContent.trim());
+        }
+        if (el.tagName === 'INPUT' && ['button', 'submit', 'reset'].includes((el.type || '').toLowerCase()) && el.value) {
+            list.push(el.value.trim());
+        }
+        const txt = (el.textContent || '').trim();
+        if (txt) list.push(txt);
+        return list;
+    };
+    let ciMatch = null;
+    for (const el of els) {
+        const vals = stringsFor(el);
+        if (vals.some(v => v === target)) return el;
+        if (!ciMatch && vals.some(v => v.toLowerCase() === lower)) ciMatch = el;
+    }
+    return ciMatch;
+};
+
+const __archonEscapeAttr = (val) => val.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+
+const __archonBuildSelector = (el) => {
+    const inShadow = el.getRootNode() !== document;
+    const buildInRoot = (node, rootNode) => {
+        if (node.id) {
+            const idSel = '#' + CSS.escape(node.id);
+            if (rootNode.querySelectorAll(idSel).length === 1) return idSel;
+        }
+        const al = node.getAttribute('aria-label');
+        if (al) {
+            const alSel = node.tagName.toLowerCase() + '[aria-label="' + __archonEscapeAttr(al) + '"]';
+            if (rootNode.querySelectorAll(alSel).length === 1) return alSel;
+        }
+        const testId = node.getAttribute('data-testid');
+        if (testId) {
+            const tidSel = '[data-testid="' + __archonEscapeAttr(testId) + '"]';
+            if (rootNode.querySelectorAll(tidSel).length === 1) return tidSel;
+        }
+        const parts = [];
+        let cur = node;
+        while (cur && cur !== rootNode && cur !== document.body && cur !== document.documentElement) {
+            let seg = cur.tagName.toLowerCase();
+            if (cur.id) {
+                const idSel = '#' + CSS.escape(cur.id);
+                if (rootNode.querySelectorAll(idSel).length === 1) {
+                    parts.unshift(idSel);
+                    break;
+                }
+            }
+            const parent = cur.parentElement;
+            if (parent) {
+                const sibs = Array.from(parent.children).filter(c => c.tagName === cur.tagName);
+                if (sibs.length > 1) {
+                    seg += ':nth-of-type(' + (sibs.indexOf(cur) + 1) + ')';
+                }
+            }
+            parts.unshift(seg);
+            cur = parent;
+        }
+        return parts.join(' > ');
+    };
+    const rootNode = el.getRootNode();
+    const sel = buildInRoot(el, rootNode);
+    if (!inShadow) return { selector: sel, in_shadow: false, shadow_host: '' };
+    const host = rootNode.host;
+    return {
+        selector: sel,
+        in_shadow: true,
+        shadow_host: host ? buildInRoot(host, host.getRootNode()) : ''
+    };
+};
+"#;
+
+#[derive(Clone, Copy)]
+enum ElementTarget<'a> {
+    Selector {
+        selector: &'a str,
+        scope: Option<&'a str>,
+    },
+    Label {
+        label: &'a str,
+        scope: Option<&'a str>,
+    },
+}
+
+impl<'a> ElementTarget<'a> {
+    fn from_args(
+        selector: Option<&'a str>,
+        label: Option<&'a str>,
+        scope: Option<&'a str>,
+        action: &str,
+    ) -> Result<Self> {
+        let sel = selector.map(str::trim).filter(|s| !s.is_empty());
+        let lbl = label.map(str::trim).filter(|s| !s.is_empty());
+        let sc = scope.map(str::trim).filter(|s| !s.is_empty());
+        match (sel, lbl) {
+            (Some(s), _) => Ok(Self::Selector {
+                selector: s,
+                scope: sc,
+            }),
+            (None, Some(l)) => Ok(Self::Label {
+                label: l,
+                scope: sc,
+            }),
+            (None, None) => bail!("'selector' or 'label' is required for browser:{action}"),
+        }
+    }
+
+    fn scope(&self) -> Option<&'a str> {
+        match self {
+            Self::Selector { scope, .. } | Self::Label { scope, .. } => *scope,
+        }
+    }
+
+    fn display(&self) -> String {
+        match (self, self.scope()) {
+            (Self::Selector { selector, .. }, None) => format!("'{selector}'"),
+            (Self::Selector { selector, .. }, Some(sc)) => format!("'{selector}' in '{sc}'"),
+            (Self::Label { label, .. }, None) => format!("label \"{label}\""),
+            (Self::Label { label, .. }, Some(sc)) => format!("label \"{label}\" in '{sc}'"),
+        }
+    }
+
+    /// JS expression returning the resolved DOM `Element` (or `null`).
+    /// Assumes `JS_DOM_HELPERS` is in scope when `scope` is set or `Label` is used.
+    fn resolve_js_expr(&self) -> String {
+        match *self {
+            Self::Selector {
+                selector,
+                scope: None,
+            } => format!("document.querySelector({})", js_str(selector)),
+            Self::Selector {
+                selector,
+                scope: Some(sc),
+            } => format!(
+                "(() => {{ const r = document.querySelector({sc}); return r ? (r.querySelector({sel}) || __archonQueryAllDeep(r, {sel})[0] || null) : null; }})()",
+                sc = js_str(sc),
+                sel = js_str(selector),
+            ),
+            Self::Label { label, scope } => {
+                let root_expr = match scope {
+                    Some(sc) => format!("document.querySelector({})", js_str(sc)),
+                    None => "document".to_string(),
+                };
+                format!(
+                    "(() => {{ const r = {root_expr}; return r ? __archonFindByLabel(r, {lbl}) : null; }})()",
+                    lbl = js_str(label),
+                )
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct KeyEventSpec {
+    key: String,
+    code: String,
+    vk: u32,
+    text: Option<String>,
+}
+
+fn key_event_spec(raw: &str) -> KeyEventSpec {
+    let trimmed = raw.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "escape" | "esc" => KeyEventSpec {
+            key: "Escape".into(),
+            code: "Escape".into(),
+            vk: 27,
+            text: None,
+        },
+        "enter" | "return" => KeyEventSpec {
+            key: "Enter".into(),
+            code: "Enter".into(),
+            vk: 13,
+            text: Some("\r".into()),
+        },
+        "tab" => KeyEventSpec {
+            key: "Tab".into(),
+            code: "Tab".into(),
+            vk: 9,
+            text: None,
+        },
+        "backspace" => KeyEventSpec {
+            key: "Backspace".into(),
+            code: "Backspace".into(),
+            vk: 8,
+            text: None,
+        },
+        "delete" | "del" => KeyEventSpec {
+            key: "Delete".into(),
+            code: "Delete".into(),
+            vk: 46,
+            text: None,
+        },
+        "space" | "spacebar" => KeyEventSpec {
+            key: " ".into(),
+            code: "Space".into(),
+            vk: 32,
+            text: Some(" ".into()),
+        },
+        "arrowup" | "up" => KeyEventSpec {
+            key: "ArrowUp".into(),
+            code: "ArrowUp".into(),
+            vk: 38,
+            text: None,
+        },
+        "arrowdown" | "down" => KeyEventSpec {
+            key: "ArrowDown".into(),
+            code: "ArrowDown".into(),
+            vk: 40,
+            text: None,
+        },
+        "arrowleft" | "left" => KeyEventSpec {
+            key: "ArrowLeft".into(),
+            code: "ArrowLeft".into(),
+            vk: 37,
+            text: None,
+        },
+        "arrowright" | "right" => KeyEventSpec {
+            key: "ArrowRight".into(),
+            code: "ArrowRight".into(),
+            vk: 39,
+            text: None,
+        },
+        "home" => KeyEventSpec {
+            key: "Home".into(),
+            code: "Home".into(),
+            vk: 36,
+            text: None,
+        },
+        "end" => KeyEventSpec {
+            key: "End".into(),
+            code: "End".into(),
+            vk: 35,
+            text: None,
+        },
+        "pageup" => KeyEventSpec {
+            key: "PageUp".into(),
+            code: "PageUp".into(),
+            vk: 33,
+            text: None,
+        },
+        "pagedown" => KeyEventSpec {
+            key: "PageDown".into(),
+            code: "PageDown".into(),
+            vk: 34,
+            text: None,
+        },
+        _ => {
+            if raw == " " {
+                return KeyEventSpec {
+                    key: " ".into(),
+                    code: "Space".into(),
+                    vk: 32,
+                    text: Some(" ".into()),
+                };
+            }
+            let mut chars = trimmed.chars();
+            if let (Some(ch), None) = (chars.next(), chars.next()) {
+                let code = if ch.is_ascii_alphabetic() {
+                    format!("Key{}", ch.to_ascii_uppercase())
+                } else if ch.is_ascii_digit() {
+                    format!("Digit{ch}")
+                } else {
+                    String::new()
+                };
+                let vk = if ch.is_ascii() {
+                    ch.to_ascii_uppercase() as u32
+                } else {
+                    0
+                };
+                KeyEventSpec {
+                    key: ch.to_string(),
+                    code,
+                    vk,
+                    text: Some(ch.to_string()),
+                }
+            } else {
+                KeyEventSpec {
+                    key: trimmed.to_string(),
+                    code: trimmed.to_string(),
+                    vk: 0,
+                    text: None,
+                }
+            }
+        }
+    }
 }
 
 /// Encode a string as a safe JavaScript string literal (double-quoted).
@@ -503,45 +860,349 @@ impl CdpSession {
 
     /// List the first `limit` visible interactive elements with their attributes
     /// and a suggested CSS selector. Used for diagnostics and the `find` action.
-    async fn list_interactive_elements(&self, limit: usize) -> Result<Vec<serde_json::Value>> {
-        // NOTE: JS object braces are escaped as {{ }} for Rust's format! macro.
+    /// Supports optional case-insensitive `text_filter` and subtree `scope` CSS selector.
+    async fn list_interactive_elements(
+        &self,
+        limit: usize,
+        text_filter: Option<&str>,
+        scope: Option<&str>,
+    ) -> Result<Vec<serde_json::Value>> {
+        let filter_js = text_filter
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| js_str(&s.to_lowercase()))
+            .unwrap_or_else(|| "null".to_string());
+        let scope_js = scope
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(js_str)
+            .unwrap_or_else(|| "null".to_string());
+
         let expr = format!(
-            r#"Array.from(document.querySelectorAll(
-                'input, textarea, select, button, a[href], [role="button"], [role="link"], [role="combobox"], [contenteditable="true"]'
-            ))
-            .filter(el => {{
-                const r = el.getBoundingClientRect();
-                return r.width > 0 && r.height > 0;
-            }})
-            .slice(0, {limit})
-            .map(el => ({{
-                tag: el.tagName.toLowerCase(),
-                id: el.id || '',
-                name: el.name || '',
-                type: el.type || '',
-                role: el.getAttribute('role') || '',
-                placeholder: el.placeholder || '',
-                label: (el.labels && el.labels[0] && el.labels[0].textContent) || '',
-                href: el.tagName === 'A' ? (el.getAttribute('href') || '').slice(0, 100) : '',
-                text: (el.textContent || el.value || '').trim().slice(0, 60),
-                suggested_selector: el.id ? '#' + el.id :
-                    (el.name ? el.tagName.toLowerCase() + '[name="' + el.name + '"]' :
-                        el.tagName.toLowerCase() === 'a' ? 'a[href="' + (el.getAttribute('href') || '') + '"]' :
-                            el.tagName.toLowerCase() + (el.type ? '[type="' + el.type + '"]' : ''))
-            }}))"#
+            r#"(() => {{
+                {JS_DOM_HELPERS}
+                const scopeSel = {scope_js};
+                const filterText = {filter_js};
+                let root = document;
+                if (scopeSel !== null) {{
+                    try {{
+                        root = document.querySelector(scopeSel);
+                    }} catch (e) {{
+                        return {{ error: 'Invalid scope CSS selector ' + JSON.stringify(scopeSel) + ': ' + String(e) }};
+                    }}
+                    if (!root) {{
+                        return {{ error: 'Scope element ' + JSON.stringify(scopeSel) + ' not found.' }};
+                    }}
+                }}
+                const interactiveSel = 'input, textarea, select, button, a[href], [role="button"], [role="link"], [role="combobox"], [role="menuitem"], [role="tab"], [contenteditable="true"]';
+                let els = __archonQueryAllDeep(root, interactiveSel).filter(__archonIsVisible);
+                if (filterText !== null) {{
+                    els = els.filter(el => {{
+                        const labelText = (el.labels && el.labels[0] && el.labels[0].textContent) || '';
+                        const haystack = [
+                            el.textContent || '',
+                            el.value || '',
+                            el.getAttribute('aria-label') || '',
+                            el.placeholder || '',
+                            el.getAttribute('title') || '',
+                            labelText,
+                            el.name || '',
+                        ].join(' ').toLowerCase();
+                        return haystack.includes(filterText);
+                    }});
+                }}
+                const items = els.slice(0, {limit}).map(el => {{
+                    const tag = el.tagName.toLowerCase();
+                    const ariaLabel = el.getAttribute('aria-label') || '';
+                    const href = el.tagName === 'A' ? (el.getAttribute('href') || '').slice(0, 100) : '';
+                    let suggested = '';
+                    if (el.id) {{
+                        suggested = '#' + el.id;
+                    }} else if (el.name) {{
+                        suggested = tag + '[name="' + __archonEscapeAttr(el.name) + '"]';
+                    }} else if (ariaLabel) {{
+                        suggested = tag + '[aria-label="' + __archonEscapeAttr(ariaLabel) + '"]';
+                    }} else if (el.tagName === 'A') {{
+                        suggested = 'a[href="' + __archonEscapeAttr(el.getAttribute('href') || '') + '"]';
+                    }} else {{
+                        suggested = tag + (el.type ? '[type="' + el.type + '"]' : '');
+                    }}
+                    return {{
+                        tag,
+                        id: el.id || '',
+                        name: el.name || '',
+                        type: el.type || '',
+                        role: el.getAttribute('role') || '',
+                        aria_label: ariaLabel,
+                        placeholder: el.placeholder || '',
+                        label: (el.labels && el.labels[0] && el.labels[0].textContent) || '',
+                        href,
+                        text: (el.textContent || el.value || '').trim().slice(0, 60),
+                        suggested_selector: suggested,
+                    }};
+                }});
+                return {{ items }};
+            }})()"#
         );
         let val = self.evaluate_raw(&expr).await?;
-        match val {
-            serde_json::Value::Array(items) => Ok(items),
-            other => {
-                // `evaluate_raw` may return a JSON-encoded array as a string
-                // (when the result isn't natively serializable).
-                if let Some(s) = other.as_str()
-                    && let Ok(parsed) = serde_json::from_str::<Vec<serde_json::Value>>(s)
-                {
-                    return Ok(parsed);
+        if let Some(err) = val.get("error").and_then(|v| v.as_str()) {
+            bail!("{err}");
+        }
+        if let Some(items) = val.get("items").and_then(|v| v.as_array()) {
+            return Ok(items.clone());
+        }
+        if let Some(s) = val.as_str()
+            && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(s)
+        {
+            if let Some(err) = parsed.get("error").and_then(|v| v.as_str()) {
+                bail!("{err}");
+            }
+            if let Some(items) = parsed.get("items").and_then(|v| v.as_array()) {
+                return Ok(items.clone());
+            }
+        }
+        Ok(vec![])
+    }
+
+    /// Locate elements matching a natural-language `description` (optionally scoped
+    /// to `scope`), returning top ranked candidates with unique CSS selectors.
+    async fn locate_elements(
+        &self,
+        description: &str,
+        scope: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<serde_json::Value>> {
+        let desc_js = js_str(&description.to_lowercase());
+        let scope_js = scope
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(js_str)
+            .unwrap_or_else(|| "null".to_string());
+
+        let expr = format!(
+            r#"(() => {{
+                {JS_DOM_HELPERS}
+                const desc = {desc_js};
+                const scopeSel = {scope_js};
+                let root = document;
+                if (scopeSel !== null) {{
+                    try {{
+                        root = document.querySelector(scopeSel);
+                    }} catch (e) {{
+                        return {{ error: 'Invalid scope CSS selector ' + JSON.stringify(scopeSel) + ': ' + String(e) }};
+                    }}
+                    if (!root) {{
+                        return {{ error: 'Scope element ' + JSON.stringify(scopeSel) + ' not found.' }};
+                    }}
+                }}
+                const terms = desc.split(/\s+/).map(t => t.trim()).filter(t => t.length > 0);
+                if (terms.length === 0) return {{ items: [] }};
+
+                const candidateSel = 'button, a, input, textarea, select, [role="button"], [role="menuitem"], [role="tab"], [role="link"], [role="combobox"], [aria-label], [data-testid], img[alt]';
+                const candidates = __archonQueryAllDeep(root, candidateSel).filter(__archonIsVisible);
+
+                const scored = [];
+                for (const el of candidates) {{
+                    const ariaLabel = el.getAttribute('aria-label') || '';
+                    const title = el.getAttribute('title') || '';
+                    const placeholder = el.placeholder || '';
+                    const alt = el.getAttribute('alt') || '';
+                    const testId = el.getAttribute('data-testid') || '';
+                    const labelText = (el.labels && el.labels[0] && el.labels[0].textContent) || '';
+                    const text = (el.textContent || el.value || '').trim().slice(0, 200);
+                    const cls = (typeof el.className === 'string' ? el.className : '') || '';
+                    const tag = el.tagName.toLowerCase();
+
+                    const primary = [ariaLabel, title, placeholder, alt, testId, el.id || '', el.name || '', labelText]
+                        .join(' ').toLowerCase();
+                    const secondary = [text, cls, tag].join(' ').toLowerCase();
+
+                    let score = 0;
+                    for (const t of terms) {{
+                        if (t.length === 1) {{
+                            const re = new RegExp('(^|\\W)' + t.replace(/[.*+?^${{}}()|[\]\\]/g, '\\$&') + '($|\\W)');
+                            if (re.test(primary)) score += 2;
+                            else if (re.test(secondary)) score += 1;
+                        }} else {{
+                            if (primary.includes(t)) score += t.length * 2;
+                            else if (secondary.includes(t)) score += t.length;
+                        }}
+                    }}
+                    if (score === 0) continue;
+
+                    if (['button', 'a', 'input', 'textarea', 'select'].includes(tag) || el.getAttribute('role') === 'button' || el.getAttribute('role') === 'menuitem') {{
+                        score += 1;
+                    }}
+
+                    const built = __archonBuildSelector(el);
+                    const entry = {{
+                        score,
+                        tag,
+                        text: text.slice(0, 60),
+                        aria_label: ariaLabel,
+                        selector: built.selector,
+                    }};
+                    if (built.in_shadow) {{
+                        entry.in_shadow = true;
+                        entry.shadow_host = built.shadow_host;
+                    }}
+                    scored.push(entry);
+                }}
+
+                scored.sort((a, b) => b.score - a.score);
+                return {{ items: scored.slice(0, {limit}) }};
+            }})()"#
+        );
+        let val = self.evaluate_raw(&expr).await?;
+        if let Some(err) = val.get("error").and_then(|v| v.as_str()) {
+            bail!("{err}");
+        }
+        if let Some(items) = val.get("items").and_then(|v| v.as_array()) {
+            return Ok(items.clone());
+        }
+        Ok(vec![])
+    }
+
+    async fn wait_for_target(&self, target: ElementTarget<'_>, timeout: Duration) -> Result<()> {
+        match target {
+            ElementTarget::Selector {
+                selector,
+                scope: None,
+            } => self.wait_for_selector(selector, timeout).await,
+            ElementTarget::Selector {
+                selector,
+                scope: Some(sc),
+            } => {
+                let sc_js = js_str(sc);
+                let sel_js = js_str(selector);
+                let expr = format!(
+                    r#"(() => {{
+                        {JS_DOM_HELPERS}
+                        let root;
+                        try {{
+                            root = document.querySelector({sc_js});
+                        }} catch (e) {{
+                            return {{ kind: 'scope_invalid', detail: String(e) }};
+                        }}
+                        if (!root) return {{ kind: 'scope_missing' }};
+                        try {{
+                            const found = root.querySelector({sel_js}) || __archonQueryAllDeep(root, {sel_js})[0] || null;
+                            return {{ kind: found !== null ? 'found' : 'missing' }};
+                        }} catch (e) {{
+                            return {{ kind: 'invalid', detail: String(e) }};
+                        }}
+                    }})()"#
+                );
+                let deadline = Instant::now() + timeout;
+                loop {
+                    let probe = self.evaluate_raw(&expr).await?;
+                    match probe
+                        .get("kind")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("missing")
+                    {
+                        "found" => return Ok(()),
+                        "scope_invalid" => {
+                            let detail = probe.get("detail").and_then(|v| v.as_str());
+                            return Err(self.selector_error(sc, true, detail, None, None).await);
+                        }
+                        "invalid" => {
+                            let detail = probe.get("detail").and_then(|v| v.as_str());
+                            return Err(
+                                self.selector_error(selector, true, detail, None, Some(sc)).await
+                            );
+                        }
+                        "scope_missing" => {
+                            if Instant::now() > deadline {
+                                return Err(self
+                                    .selector_error(sc, false, None, Some(timeout.as_secs()), None)
+                                    .await);
+                            }
+                            sleep(Duration::from_millis(200)).await;
+                        }
+                        _ => {
+                            if Instant::now() > deadline {
+                                return Err(self
+                                    .selector_error(
+                                        selector,
+                                        false,
+                                        None,
+                                        Some(timeout.as_secs()),
+                                        Some(sc),
+                                    )
+                                    .await);
+                            }
+                            sleep(Duration::from_millis(200)).await;
+                        }
+                    }
                 }
-                Ok(vec![])
+            }
+            ElementTarget::Label { label, scope } => {
+                let scope_js = scope.map(js_str).unwrap_or_else(|| "null".to_string());
+                let label_js = js_str(label);
+                let expr = format!(
+                    r#"(() => {{
+                        {JS_DOM_HELPERS}
+                        const scopeSel = {scope_js};
+                        let root = document;
+                        if (scopeSel !== null) {{
+                            try {{
+                                root = document.querySelector(scopeSel);
+                            }} catch (e) {{
+                                return {{ kind: 'scope_invalid', detail: String(e) }};
+                            }}
+                            if (!root) return {{ kind: 'scope_missing' }};
+                        }}
+                        return {{ kind: __archonFindByLabel(root, {label_js}) !== null ? 'found' : 'missing' }};
+                    }})()"#
+                );
+                let deadline = Instant::now() + timeout;
+                loop {
+                    let probe = self.evaluate_raw(&expr).await?;
+                    match probe
+                        .get("kind")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("missing")
+                    {
+                        "found" => return Ok(()),
+                        "scope_invalid" => {
+                            let sc = scope.unwrap_or("");
+                            let detail = probe.get("detail").and_then(|v| v.as_str());
+                            return Err(self.selector_error(sc, true, detail, None, None).await);
+                        }
+                        "scope_missing" => {
+                            if Instant::now() > deadline {
+                                let sc = scope.unwrap_or("");
+                                return Err(self
+                                    .selector_error(sc, false, None, Some(timeout.as_secs()), None)
+                                    .await);
+                            }
+                            sleep(Duration::from_millis(200)).await;
+                        }
+                        _ => {
+                            if Instant::now() > deadline {
+                                let elements =
+                                    self.list_interactive_elements(15, None, scope).await.ok();
+                                let el_list = match elements {
+                                    Some(ref list) => serde_json::to_string_pretty(list)
+                                        .unwrap_or_else(|_| "(unable to enumerate elements)".into()),
+                                    None => {
+                                        "(unable to enumerate elements — the page may be restricted)"
+                                            .into()
+                                    }
+                                };
+                                let scope_note = scope
+                                    .map(|sc| format!(" within scope '{sc}'"))
+                                    .unwrap_or_default();
+                                bail!(
+                                    "No visible element with label \"{label}\"{scope_note} found within {}s.\n\nAvailable interactive elements (first 15):\n{el_list}",
+                                    timeout.as_secs()
+                                );
+                            }
+                            sleep(Duration::from_millis(200)).await;
+                        }
+                    }
+                }
             }
         }
     }
@@ -573,13 +1234,13 @@ impl CdpSession {
                 "found" => return Ok(()),
                 "invalid" => {
                     let detail = probe.get("detail").and_then(|v| v.as_str());
-                    return Err(self.selector_error(sel, true, detail, None).await);
+                    return Err(self.selector_error(sel, true, detail, None, None).await);
                 }
                 // 'missing' (or unexpected) — the element may render late; wait.
                 _ => {
                     if Instant::now() > deadline {
                         return Err(self
-                            .selector_error(sel, false, None, Some(timeout.as_secs()))
+                            .selector_error(sel, false, None, Some(timeout.as_secs()), None)
                             .await);
                     }
                     sleep(Duration::from_millis(200)).await;
@@ -598,8 +1259,9 @@ impl CdpSession {
         invalid: bool,
         detail: Option<&str>,
         waited_secs: Option<u64>,
+        scope: Option<&str>,
     ) -> anyhow::Error {
-        let elements = match self.list_interactive_elements(15).await {
+        let elements = match self.list_interactive_elements(15, None, scope).await {
             Ok(list) => Some(list),
             Err(e) => {
                 warn!("failed to enumerate elements for selector diagnostics: {e}");
@@ -615,12 +1277,25 @@ impl CdpSession {
         ))
     }
 
-    async fn read_selector_text(&self, sel: &str, timeout: Duration) -> Result<String> {
-        self.wait_for_selector(sel, timeout).await?;
-        let escaped = js_str(sel);
-        let expr = format!("document.querySelector({escaped})?.textContent ?? ''");
+    async fn read_target_text(&self, target: ElementTarget<'_>, timeout: Duration) -> Result<String> {
+        self.wait_for_target(target, timeout).await?;
+        let resolve = target.resolve_js_expr();
+        let expr = format!(
+            "(() => {{ {JS_DOM_HELPERS} const el = {resolve}; return el?.textContent ?? ''; }})()"
+        );
         let val = self.evaluate_raw(&expr).await?;
         Ok(val.as_str().unwrap_or("").to_string())
+    }
+
+    async fn read_selector_text(&self, sel: &str, timeout: Duration) -> Result<String> {
+        self.read_target_text(
+            ElementTarget::Selector {
+                selector: sel,
+                scope: None,
+            },
+            timeout,
+        )
+        .await
     }
 
     async fn read_page_text(&self) -> Result<String> {
@@ -644,41 +1319,62 @@ impl CdpSession {
             .ok_or_else(|| anyhow::anyhow!("document outerHTML was not a string"))
     }
 
-    async fn click(&self, sel: &str, timeout: Duration) -> Result<()> {
-        // Resolve the element first so an invalid selector or a missing one
-        // surfaces the same self-correcting diagnostic as `type`/`read`.
-        self.wait_for_selector(sel, timeout).await?;
-
-        // Scroll into view, then read the post-scroll center point to click.
-        let escaped = js_str(sel);
+    async fn target_center_coords(
+        &self,
+        target: ElementTarget<'_>,
+        action_verb: &str,
+    ) -> Result<(f64, f64)> {
+        let resolve = target.resolve_js_expr();
         let expr = format!(
             r#"(() => {{
-                const el = document.querySelector({escaped});
+                {JS_DOM_HELPERS}
+                const el = {resolve};
                 if (!el) return null;
                 el.scrollIntoView({{block:'center'}});
                 const r = el.getBoundingClientRect();
                 return {{x: r.x + r.width/2, y: r.y + r.height/2, w: r.width, h: r.height}};
             }})()"#
         );
+        let desc = target.display();
         let coords = self.evaluate_raw(&expr).await?;
         let x = coords
             .get("x")
             .and_then(|v| v.as_f64())
-            .ok_or_else(|| anyhow::anyhow!("Element '{sel}' is no longer available to click"))?;
+            .ok_or_else(|| anyhow::anyhow!("Element {desc} is no longer available to {action_verb}"))?;
         let y = coords
             .get("y")
             .and_then(|v| v.as_f64())
-            .ok_or_else(|| anyhow::anyhow!("Element '{sel}' is no longer available to click"))?;
+            .ok_or_else(|| anyhow::anyhow!("Element {desc} is no longer available to {action_verb}"))?;
         let w = coords.get("w").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let h = coords.get("h").and_then(|v| v.as_f64()).unwrap_or(0.0);
 
-        // Add small positional jitter so we don't always hit the exact center,
-        // but clamp it to stay within the element bounds (leave 1 px margin).
         let max_jitter = (f64::min(w, h) / 2.0 - 1.0).max(0.0);
-        let jx = jitter_px(max_jitter);
-        let jy = jitter_px(max_jitter);
-        let cx = x + jx;
-        let cy = y + jy;
+        Ok((x + jitter_px(max_jitter), y + jitter_px(max_jitter)))
+    }
+
+    async fn hover_target(&self, target: ElementTarget<'_>, timeout: Duration) -> Result<()> {
+        self.wait_for_target(target, timeout).await?;
+        let (cx, cy) = self.target_center_coords(target, "hover").await?;
+
+        self.send_cmd(
+            "Input.dispatchMouseEvent",
+            serde_json::json!({
+                "type": "mouseMoved", "x": cx, "y": cy,
+                "button": "none", "clickCount": 0
+            }),
+        )
+        .await?;
+
+        // Give hover-revealed menus/tooltips a moment to render.
+        sleep(human_delay(120, 300)).await;
+        Ok(())
+    }
+
+    async fn click_target(&self, target: ElementTarget<'_>, timeout: Duration) -> Result<()> {
+        // Resolve the element first so an invalid selector or a missing one
+        // surfaces the same self-correcting diagnostic as `type`/`read`.
+        self.wait_for_target(target, timeout).await?;
+        let (cx, cy) = self.target_center_coords(target, "click").await?;
 
         // Simulate cursor movement to the target before clicking.
         self.send_cmd(
@@ -733,19 +1429,28 @@ impl CdpSession {
         }
     }
 
-    async fn type_text(&self, sel: &str, text: &str, clear: bool, timeout: Duration) -> Result<()> {
-        self.wait_for_selector(sel, timeout).await?;
-        let escaped = js_str(sel);
+    async fn type_target(
+        &self,
+        target: ElementTarget<'_>,
+        text: &str,
+        clear: bool,
+        timeout: Duration,
+    ) -> Result<()> {
+        self.wait_for_target(target, timeout).await?;
+        let resolve = target.resolve_js_expr();
 
         // Focus the element.
-        self.evaluate_raw(&format!("document.querySelector({escaped})?.focus()"))
-            .await?;
+        self.evaluate_raw(&format!(
+            "(() => {{ {JS_DOM_HELPERS} const el = {resolve}; el?.focus(); }})()"
+        ))
+        .await?;
 
         // Clear if requested.
         if clear {
             self.evaluate_raw(&format!(
                 r#"(() => {{
-                    const el = document.querySelector({escaped});
+                    {JS_DOM_HELPERS}
+                    const el = {resolve};
                     if (el) {{ el.value = ''; el.dispatchEvent(new Event('input', {{bubbles:true}})); }}
                 }})()"#
             ))
@@ -784,21 +1489,22 @@ impl CdpSession {
     /// Returns `true` when the target was a contenteditable element: rich
     /// editors track their own internal state and may ignore or revert the
     /// programmatic change, so the caller should temper the confirmation.
-    async fn paste_text(
+    async fn paste_target(
         &self,
-        sel: &str,
+        target: ElementTarget<'_>,
         text: &str,
         clear: bool,
         timeout: Duration,
     ) -> Result<bool> {
-        self.wait_for_selector(sel, timeout).await?;
-        let escaped_sel = js_str(sel);
+        self.wait_for_target(target, timeout).await?;
+        let resolve = target.resolve_js_expr();
         let escaped_text = js_str(text);
         let clear_flag = if clear { "true" } else { "false" };
 
         let expr = format!(
             r#"(() => {{
-                const el = document.querySelector({escaped_sel});
+                {JS_DOM_HELPERS}
+                const el = {resolve};
                 if (!el) return false;
                 el.focus();
                 const text = {escaped_text};
@@ -840,11 +1546,145 @@ impl CdpSession {
             }})()"#
         );
 
+        let desc = target.display();
         match self.evaluate_raw(&expr).await?.as_str() {
             Some("input") => Ok(false),
             Some("contenteditable") => Ok(true),
-            _ => bail!("Element '{sel}' is not an input, textarea, or contenteditable element"),
+            _ => bail!("Element {desc} is not an input, textarea, or contenteditable element"),
         }
+    }
+
+    async fn remove_target(
+        &self,
+        target: ElementTarget<'_>,
+        ancestors: u32,
+        all: bool,
+        timeout: Duration,
+    ) -> Result<String> {
+        self.wait_for_target(target, timeout).await?;
+
+        let collect_expr = match target {
+            ElementTarget::Selector { selector, scope } if all => {
+                let sel_js = js_str(selector);
+                let root_expr = match scope {
+                    Some(sc) => format!("document.querySelector({})", js_str(sc)),
+                    None => "document".to_string(),
+                };
+                format!(
+                    "(() => {{ const r = {root_expr}; return r ? __archonQueryAllDeep(r, {sel_js}) : []; }})()"
+                )
+            }
+            _ => {
+                let resolve = target.resolve_js_expr();
+                format!("(() => {{ const el = {resolve}; return el ? [el] : []; }})()")
+            }
+        };
+
+        let expr = format!(
+            r#"(() => {{
+                {JS_DOM_HELPERS}
+                const matches = {collect_expr};
+                if (!matches || matches.length === 0) {{
+                    return {{ error: 'No matching elements found to remove.' }};
+                }}
+                const up = {ancestors};
+                const targets = new Set();
+                for (const m of matches) {{
+                    let cur = m;
+                    for (let i = 0; i < up; i++) {{
+                        if (!cur.parentElement) {{
+                            return {{ error: 'Cannot walk up ' + up + ' ancestor(s): reached root.' }};
+                        }}
+                        cur = cur.parentElement;
+                    }}
+                    if (cur === document.body || cur === document.documentElement) {{
+                        return {{ error: 'Refusing to remove <' + cur.tagName.toLowerCase() + '> (ancestors=' + up + ' walked too far).' }};
+                    }}
+                    targets.add(cur);
+                }}
+                const removed = [];
+                for (const el of targets) {{
+                    const desc = '<' + el.tagName.toLowerCase() + (el.id ? '#' + el.id : '') + '>';
+                    el.remove();
+                    removed.push(desc);
+                }}
+                return {{ count: removed.length, removed: removed.slice(0, 10) }};
+            }})()"#
+        );
+
+        let val = self.evaluate_raw(&expr).await?;
+        if let Some(err) = val.get("error").and_then(|v| v.as_str()) {
+            bail!("{err}");
+        }
+        let count = val.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
+        let removed: Vec<&str> = val
+            .get("removed")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+            .unwrap_or_default();
+        if count == 1 && !removed.is_empty() {
+            Ok(format!("Removed {}.", removed[0]))
+        } else {
+            let suffix = if count as usize > removed.len() {
+                format!(" (showing first {})", removed.len())
+            } else {
+                String::new()
+            };
+            Ok(format!(
+                "Removed {count} element(s){suffix}: {}",
+                removed.join(", ")
+            ))
+        }
+    }
+
+    async fn press_key(
+        &self,
+        key: &str,
+        target: Option<ElementTarget<'_>>,
+        timeout: Duration,
+    ) -> Result<()> {
+        if let Some(t) = target {
+            self.wait_for_target(t, timeout).await?;
+            let resolve = t.resolve_js_expr();
+            self.evaluate_raw(&format!(
+                "(() => {{ {JS_DOM_HELPERS} const el = {resolve}; el?.focus(); }})()"
+            ))
+            .await?;
+        }
+
+        let spec = key_event_spec(key);
+        let down_type = if spec.text.is_some() {
+            "keyDown"
+        } else {
+            "rawKeyDown"
+        };
+        let mut down_params = serde_json::json!({
+            "type": down_type,
+            "key": spec.key,
+            "windowsVirtualKeyCode": spec.vk,
+            "nativeVirtualKeyCode": spec.vk,
+        });
+        if !spec.code.is_empty() {
+            down_params["code"] = serde_json::json!(spec.code);
+        }
+        if let Some(ref text) = spec.text {
+            down_params["text"] = serde_json::json!(text);
+        }
+        self.send_cmd("Input.dispatchKeyEvent", down_params).await?;
+
+        sleep(human_delay(40, 100)).await;
+
+        let mut up_params = serde_json::json!({
+            "type": "keyUp",
+            "key": spec.key,
+            "windowsVirtualKeyCode": spec.vk,
+            "nativeVirtualKeyCode": spec.vk,
+        });
+        if !spec.code.is_empty() {
+            up_params["code"] = serde_json::json!(spec.code);
+        }
+        self.send_cmd("Input.dispatchKeyEvent", up_params).await?;
+        Ok(())
     }
 
     async fn evaluate(&self, script: &str) -> Result<serde_json::Value> {
@@ -1931,25 +2771,30 @@ pub(crate) async fn capture_url_for_pin(
 
 impl AsyncTool for Tool {
     const NAME: &'static str = "browser";
-    const DESCRIPTION: &'static str = "Controls a visible Chrome browser via CDP to render JS pages, track and list open tabs, capture highlighted selections or clean main article content, interact with DOM elements, evaluate JavaScript, extract structured data, list interactive elements, paste large text (explicit text, the clipboard, or a generated workspace snapshot) into input, textarea, and contenteditable fields, capture accessibility tree snapshots, and take screenshots. Attaches to a running Chrome on browser.cdp_port (following the active tab unless tab_id is specified), or spawns a visible Chrome instance if none is listening.";
+    const DESCRIPTION: &'static str = "Controls a visible Chrome browser via CDP to render JS pages, track and list open tabs, capture highlighted selections or clean main article content, interact with DOM elements (by CSS selector or `label`), hover, press keys, wait for elements, locate elements by natural-language description, remove elements from the DOM, evaluate JavaScript, extract structured data, list interactive elements (with optional `text` and `scope` filters), paste large text into input/textarea/contenteditable fields, capture accessibility tree snapshots, and take screenshots. Attaches to a running Chrome on browser.cdp_port (following the active tab unless tab_id is specified), or spawns a visible Chrome instance if none is listening.";
     const SUBACTIONS: &'static [&'static str] = &[
         "goto",
         "read",
         "capture",
         "tabs",
         "click",
+        "hover",
         "type",
         "paste",
+        "key",
+        "wait_for",
         "eval",
         "extract",
         "find",
+        "locate",
+        "remove",
         "screenshot",
         "snapshot",
         "status",
         "close",
     ];
-    const PARAM_HINT: &'static str = "<action> [url|selector|mode] [text|source] [key=val]";
-    const SHORT_SUMMARY: &'static str = "Control a visible Chrome browser via CDP (navigate, capture, tabs, read, click, type, paste, eval, extract, screenshot, snapshot).";
+    const PARAM_HINT: &'static str = "<action> [url|selector|mode|key|description] [text|source|scope] [key=val]";
+    const SHORT_SUMMARY: &'static str = "Control a visible Chrome browser via CDP (navigate, capture, tabs, read, click, hover, type, paste, key, wait_for, eval, extract, find, locate, remove, screenshot, snapshot).";
     type Args = BrowserArgs;
 
     fn positional_keys(
@@ -1965,10 +2810,13 @@ impl AsyncTool for Tool {
                 .unwrap_or("")
             {
                 "goto" => &["url", "selector"],
-                "read" | "click" => &["selector"],
+                "read" | "click" | "hover" | "wait_for" | "remove" => &["selector"],
                 "capture" => &["mode", "selector"],
                 "type" => &["selector", "text"],
                 "paste" => &["selector", "text", "source"],
+                "key" => &["key", "selector"],
+                "find" => &["text", "scope"],
+                "locate" => &["description", "scope"],
                 "eval" => &["script"],
                 "screenshot" => &["selector", "path"],
                 _ => &[],
@@ -2110,14 +2958,20 @@ impl AsyncTool for Tool {
             BrowserAction::Read => {
                 sleep(human_delay(200, 600)).await;
                 let session = reg.get_or_init(cdp_port, profile_dir, tab_sel).await?;
-                let sel = args
+                let has_target = args
                     .selector
                     .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                let text = if let Some(s) = sel {
+                    .is_some_and(|s| !s.trim().is_empty())
+                    || args.label.as_deref().is_some_and(|s| !s.trim().is_empty());
+                let text = if has_target {
+                    let target = ElementTarget::from_args(
+                        args.selector.as_deref(),
+                        args.label.as_deref(),
+                        args.scope.as_deref(),
+                        "read",
+                    )?;
                     session
-                        .read_selector_text(s, Duration::from_secs(wait_secs))
+                        .read_target_text(target, Duration::from_secs(wait_secs))
                         .await?
                 } else {
                     session.read_page_text().await?
@@ -2129,47 +2983,68 @@ impl AsyncTool for Tool {
 
             BrowserAction::Click => {
                 sleep(human_delay(200, 600)).await;
-                let sel = args
-                    .selector
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .context("'selector' is required for browser:click")?;
+                let target = ElementTarget::from_args(
+                    args.selector.as_deref(),
+                    args.label.as_deref(),
+                    args.scope.as_deref(),
+                    "click",
+                )?;
+                let desc = target.display();
                 let session = reg.get_or_init(cdp_port, profile_dir, tab_sel).await?;
-                session.click(sel, Duration::from_secs(wait_secs)).await?;
+                session
+                    .click_target(target, Duration::from_secs(wait_secs))
+                    .await?;
                 let url = session.current_url().await.unwrap_or_default();
-                Ok(format!("Clicked '{sel}'. Current URL: {url}"))
+                Ok(format!("Clicked {desc}. Current URL: {url}"))
+            }
+
+            BrowserAction::Hover => {
+                sleep(human_delay(200, 600)).await;
+                let target = ElementTarget::from_args(
+                    args.selector.as_deref(),
+                    args.label.as_deref(),
+                    args.scope.as_deref(),
+                    "hover",
+                )?;
+                let desc = target.display();
+                let session = reg.get_or_init(cdp_port, profile_dir, tab_sel).await?;
+                session
+                    .hover_target(target, Duration::from_secs(wait_secs))
+                    .await?;
+                Ok(format!("Hovered over {desc}."))
             }
 
             BrowserAction::Type => {
                 sleep(human_delay(200, 600)).await;
-                let sel = args
-                    .selector
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .context("'selector' is required for browser:type")?;
+                let target = ElementTarget::from_args(
+                    args.selector.as_deref(),
+                    args.label.as_deref(),
+                    args.scope.as_deref(),
+                    "type",
+                )?;
+                let desc = target.display();
                 let text = args
                     .text
                     .as_deref()
                     .context("'text' is required for browser:type")?;
                 let session = reg.get_or_init(cdp_port, profile_dir, tab_sel).await?;
                 session
-                    .type_text(sel, text, args.clear, Duration::from_secs(wait_secs))
+                    .type_target(target, text, args.clear, Duration::from_secs(wait_secs))
                     .await?;
                 Ok(format!(
-                    "Typed {} chars into '{sel}'.",
+                    "Typed {} chars into {desc}.",
                     text.chars().count()
                 ))
             }
 
             BrowserAction::Paste => {
-                let sel = args
-                    .selector
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .context("'selector' is required for browser:paste")?;
+                let target = ElementTarget::from_args(
+                    args.selector.as_deref(),
+                    args.label.as_deref(),
+                    args.scope.as_deref(),
+                    "paste",
+                )?;
+                let desc = target.display();
                 let (text, label) = match (args.text, args.source) {
                     (Some(t), Some(_)) => (
                         t,
@@ -2217,19 +3092,66 @@ impl AsyncTool for Tool {
                 };
                 let session = reg.get_or_init(cdp_port, profile_dir, tab_sel).await?;
                 let contenteditable = session
-                    .paste_text(sel, &text, args.clear, Duration::from_secs(wait_secs))
+                    .paste_target(target, &text, args.clear, Duration::from_secs(wait_secs))
                     .await?;
                 if contenteditable {
                     Ok(format!(
-                        "Pasted {} chars{label} into contenteditable '{sel}' (verify the editor accepted it).",
+                        "Pasted {} chars{label} into contenteditable {desc} (verify the editor accepted it).",
                         text.chars().count()
                     ))
                 } else {
                     Ok(format!(
-                        "Pasted {} chars{label} into '{sel}'.",
+                        "Pasted {} chars{label} into {desc}.",
                         text.chars().count()
                     ))
                 }
+            }
+
+            BrowserAction::Key => {
+                let key = args
+                    .key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .context("'key' is required for browser:key")?;
+                let has_target = args
+                    .selector
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                    || args.label.as_deref().is_some_and(|s| !s.trim().is_empty());
+                let target = if has_target {
+                    Some(ElementTarget::from_args(
+                        args.selector.as_deref(),
+                        args.label.as_deref(),
+                        args.scope.as_deref(),
+                        "key",
+                    )?)
+                } else {
+                    None
+                };
+                let session = reg.get_or_init(cdp_port, profile_dir, tab_sel).await?;
+                session
+                    .press_key(key, target, Duration::from_secs(wait_secs))
+                    .await?;
+                match target {
+                    Some(t) => Ok(format!("Pressed key '{key}' on {}.", t.display())),
+                    None => Ok(format!("Pressed key '{key}'.")),
+                }
+            }
+
+            BrowserAction::WaitFor => {
+                let target = ElementTarget::from_args(
+                    args.selector.as_deref(),
+                    args.label.as_deref(),
+                    args.scope.as_deref(),
+                    "wait_for",
+                )?;
+                let desc = target.display();
+                let session = reg.get_or_init(cdp_port, profile_dir, tab_sel).await?;
+                session
+                    .wait_for_target(target, Duration::from_secs(wait_secs))
+                    .await?;
+                Ok(format!("Element {desc} is present."))
             }
 
             BrowserAction::Eval => {
@@ -2261,7 +3183,9 @@ impl AsyncTool for Tool {
             BrowserAction::Find => {
                 sleep(human_delay(200, 600)).await;
                 let session = reg.get_or_init(cdp_port, profile_dir, tab_sel).await?;
-                let elements = session.list_interactive_elements(30).await?;
+                let elements = session
+                    .list_interactive_elements(30, args.text.as_deref(), args.scope.as_deref())
+                    .await?;
                 let url = session.current_url().await.unwrap_or_default();
                 let title = session.title().await.unwrap_or_default();
                 let result = serde_json::json!({
@@ -2271,6 +3195,44 @@ impl AsyncTool for Tool {
                     "elements": elements
                 });
                 Ok(serde_json::to_string_pretty(&result)?)
+            }
+
+            BrowserAction::Locate => {
+                sleep(human_delay(200, 600)).await;
+                let desc = args
+                    .description
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .context("'description' is required for browser:locate")?;
+                let session = reg.get_or_init(cdp_port, profile_dir, tab_sel).await?;
+                let candidates = session
+                    .locate_elements(desc, args.scope.as_deref(), 8)
+                    .await?;
+                let url = session.current_url().await.unwrap_or_default();
+                let title = session.title().await.unwrap_or_default();
+                let result = serde_json::json!({
+                    "url": url,
+                    "title": title,
+                    "description": desc,
+                    "count": candidates.len(),
+                    "candidates": candidates
+                });
+                Ok(serde_json::to_string_pretty(&result)?)
+            }
+
+            BrowserAction::Remove => {
+                let target = ElementTarget::from_args(
+                    args.selector.as_deref(),
+                    args.label.as_deref(),
+                    args.scope.as_deref(),
+                    "remove",
+                )?;
+                let ancestors = args.ancestors.unwrap_or(0);
+                let session = reg.get_or_init(cdp_port, profile_dir, tab_sel).await?;
+                session
+                    .remove_target(target, ancestors, args.all, Duration::from_secs(wait_secs))
+                    .await
             }
 
             BrowserAction::Screenshot => {
@@ -2603,6 +3565,125 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn browser_args_new_actions_and_params() {
+        let hover: BrowserArgs =
+            serde_json::from_str(r#"{"action":"hover","label":"Open menu","scope":".card"}"#)
+                .unwrap();
+        assert!(matches!(hover.action, BrowserAction::Hover));
+        assert_eq!(hover.label.as_deref(), Some("Open menu"));
+        assert_eq!(hover.scope.as_deref(), Some(".card"));
+
+        let key: BrowserArgs =
+            serde_json::from_str(r##"{"action":"key","key":"Escape","selector":"#modal"}"##)
+                .unwrap();
+        assert!(matches!(key.action, BrowserAction::Key));
+        assert_eq!(key.key.as_deref(), Some("Escape"));
+        assert_eq!(key.selector.as_deref(), Some("#modal"));
+
+        let wait_for: BrowserArgs =
+            serde_json::from_str(r#"{"action":"wait_for","label":"Hide ad","wait_secs":3}"#)
+                .unwrap();
+        assert!(matches!(wait_for.action, BrowserAction::WaitFor));
+        assert_eq!(wait_for.label.as_deref(), Some("Hide ad"));
+        assert_eq!(wait_for.wait_secs, Some(3));
+
+        let locate: BrowserArgs = serde_json::from_str(
+            r#"{"action":"locate","description":"close dismiss ad","scope":"shreddit-ad-post"}"#,
+        )
+        .unwrap();
+        assert!(matches!(locate.action, BrowserAction::Locate));
+        assert_eq!(locate.description.as_deref(), Some("close dismiss ad"));
+        assert_eq!(locate.scope.as_deref(), Some("shreddit-ad-post"));
+
+        let remove: BrowserArgs = serde_json::from_str(
+            r#"{"action":"remove","label":"Promoted","ancestors":2,"all":true}"#,
+        )
+        .unwrap();
+        assert!(matches!(remove.action, BrowserAction::Remove));
+        assert_eq!(remove.label.as_deref(), Some("Promoted"));
+        assert_eq!(remove.ancestors, Some(2));
+        assert!(remove.all);
+
+        let find_filtered: BrowserArgs =
+            serde_json::from_str(r#"{"action":"find","text":"close","scope":".ad-card"}"#)
+                .unwrap();
+        assert!(matches!(find_filtered.action, BrowserAction::Find));
+        assert_eq!(find_filtered.text.as_deref(), Some("close"));
+        assert_eq!(find_filtered.scope.as_deref(), Some(".ad-card"));
+    }
+
+    #[test]
+    fn key_event_spec_maps_named_and_char_keys() {
+        let esc = key_event_spec("Escape");
+        assert_eq!(esc.key, "Escape");
+        assert_eq!(esc.code, "Escape");
+        assert_eq!(esc.vk, 27);
+        assert_eq!(esc.text, None);
+
+        let enter = key_event_spec("enter");
+        assert_eq!(enter.key, "Enter");
+        assert_eq!(enter.vk, 13);
+        assert_eq!(enter.text.as_deref(), Some("\r"));
+
+        let space = key_event_spec("Space");
+        assert_eq!(space.key, " ");
+        assert_eq!(space.code, "Space");
+        assert_eq!(space.vk, 32);
+        assert_eq!(space.text.as_deref(), Some(" "));
+
+        let down = key_event_spec("ArrowDown");
+        assert_eq!(down.key, "ArrowDown");
+        assert_eq!(down.vk, 40);
+
+        let ch = key_event_spec("a");
+        assert_eq!(ch.key, "a");
+        assert_eq!(ch.code, "KeyA");
+        assert_eq!(ch.vk, 'A' as u32);
+        assert_eq!(ch.text.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn element_target_from_args_prefers_selector_then_label() {
+        let sel = ElementTarget::from_args(Some("#id"), Some("Lbl"), Some(".sc"), "click").unwrap();
+        assert!(matches!(
+            sel,
+            ElementTarget::Selector {
+                selector: "#id",
+                scope: Some(".sc")
+            }
+        ));
+
+        let lbl = ElementTarget::from_args(None, Some("Close"), Some(".ad"), "click").unwrap();
+        assert!(matches!(
+            lbl,
+            ElementTarget::Label {
+                label: "Close",
+                scope: Some(".ad")
+            }
+        ));
+
+        assert!(ElementTarget::from_args(None, Some("  "), None, "click").is_err());
+    }
+
+    #[test]
+    fn positional_keys_cover_new_subactions() {
+        let mut map = serde_json::Map::new();
+        assert_eq!(Tool::positional_keys("remove", &map), &["action"]);
+
+        map.insert("action".into(), serde_json::json!("locate"));
+        assert_eq!(Tool::positional_keys("x", &map), &["description", "scope"]);
+
+        map.insert("action".into(), serde_json::json!("find"));
+        assert_eq!(Tool::positional_keys("x", &map), &["text", "scope"]);
+
+        map.insert("action".into(), serde_json::json!("key"));
+        assert_eq!(Tool::positional_keys("x", &map), &["key", "selector"]);
+
+        map.insert("action".into(), serde_json::json!("remove"));
+        assert_eq!(Tool::positional_keys("x", &map), &["selector"]);
+    }
+
     // ── selector-error diagnostic formatting tests ─────────────────────────
 
     #[test]
@@ -2878,7 +3959,7 @@ mod tests {
             .expect("connect_cdp failed");
 
         // Navigate to a data URL (no network needed).
-        let page = "data:text/html,<html><head><title>CDP Test Page</title></head><body><h1>Hello CDP</h1><p id='para'>Test paragraph text</p><button id='btn'>Click me</button><input id='inp' type='text' value='initial'></body></html>";
+        let page = "data:text/html,<html><head><title>CDP Test Page</title></head><body><h1>Hello CDP</h1><p id='para'>Test paragraph text</p><div class='card'><button id='btn' aria-label='Dismiss card'>Click me</button><span id='ad-marker'>Promoted</span></div><input id='inp' type='text' value='initial'></body></html>";
         session.goto(page).await.expect("goto failed");
 
         // title
@@ -2923,7 +4004,7 @@ mod tests {
 
         // list_interactive_elements (page has <button id='btn'> and <input id='inp'>)
         let elements = session
-            .list_interactive_elements(10)
+            .list_interactive_elements(10, None, None)
             .await
             .expect("list_interactive_elements failed");
         assert!(
@@ -2936,6 +4017,48 @@ mod tests {
         let btn = elements.iter().find(|e| e["id"] == "btn");
         assert!(btn.is_some(), "button#btn should be in the list");
         assert_eq!(btn.unwrap()["tag"], "button");
+        assert_eq!(btn.unwrap()["aria_label"], "Dismiss card");
+
+        // find with text filter & scope
+        let filtered = session
+            .list_interactive_elements(10, Some("dismiss"), Some(".card"))
+            .await
+            .expect("filtered find failed");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0]["id"], "btn");
+
+        // locate by natural-language description
+        let located = session
+            .locate_elements("dismiss card", None, 5)
+            .await
+            .expect("locate_elements failed");
+        assert!(!located.is_empty(), "locate should match button#btn");
+        assert_eq!(located[0]["selector"], "#btn");
+
+        // hover_target by label + scope
+        session
+            .hover_target(
+                ElementTarget::Label {
+                    label: "Dismiss card",
+                    scope: Some(".card"),
+                },
+                Duration::from_secs(3),
+            )
+            .await
+            .expect("hover_target failed");
+
+        // press_key
+        session
+            .press_key(
+                "Escape",
+                Some(ElementTarget::Selector {
+                    selector: "#inp",
+                    scope: None,
+                }),
+                Duration::from_secs(3),
+            )
+            .await
+            .expect("press_key failed");
 
         // wait_for_selector diagnostics: a valid-but-missing selector waits then
         // reports "not found" with the interactive-element menu attached.
@@ -2961,16 +4084,44 @@ mod tests {
         assert!(invalid_msg.contains("Invalid CSS selector"));
         assert!(!invalid_msg.contains("not found within"));
 
-        // type_text (clear + type)
+        // type_target (clear + type)
         session
-            .type_text("#inp", "hello world", true, Duration::from_secs(3))
+            .type_target(
+                ElementTarget::Selector {
+                    selector: "#inp",
+                    scope: None,
+                },
+                "hello world",
+                true,
+                Duration::from_secs(3),
+            )
             .await
-            .expect("type_text failed");
+            .expect("type_target failed");
         let inp_val = session
             .evaluate("document.querySelector('#inp').value")
             .await
             .expect("read input value failed");
         assert_eq!(inp_val, serde_json::json!("hello world"));
+
+        // remove_target walking up 1 ancestor to remove .card via label
+        let removed_msg = session
+            .remove_target(
+                ElementTarget::Label {
+                    label: "Dismiss card",
+                    scope: None,
+                },
+                1,
+                false,
+                Duration::from_secs(3),
+            )
+            .await
+            .expect("remove_target failed");
+        assert!(removed_msg.contains("Removed <div>"), "got: {removed_msg}");
+        let card_still_there = session
+            .evaluate("document.querySelector('.card') !== null")
+            .await
+            .expect("eval card check failed");
+        assert_eq!(card_still_there, serde_json::json!(false));
 
         // screenshot (viewport)
         let png = session.screenshot(None, false).await.expect("screenshot failed");
