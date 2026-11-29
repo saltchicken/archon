@@ -184,6 +184,9 @@ pub struct BrowserArgs {
     /// When true (for `screenshot`), stage the captured PNG as an image attachment for the next prompt.
     #[serde(default)]
     pub attach: bool,
+    /// When true (for `screenshot`), capture the full scrollable page beyond the viewport.
+    #[serde(default)]
+    pub full_page: bool,
     /// Max seconds to wait for `selector` to appear (default: 10).
     #[serde(default)]
     pub wait_secs: Option<u64>,
@@ -855,7 +858,7 @@ impl CdpSession {
         self.evaluate_raw(&expr).await
     }
 
-    async fn screenshot(&self, sel: Option<&str>) -> Result<Vec<u8>> {
+    async fn screenshot(&self, sel: Option<&str>, full_page: bool) -> Result<Vec<u8>> {
         let params = if let Some(s) = sel {
             let escaped = js_str(s);
             let box_expr = format!(
@@ -878,6 +881,8 @@ impl CdpSession {
                     "scale": 1
                 }
             })
+        } else if full_page {
+            serde_json::json!({"format": "png", "captureBeyondViewport": true})
         } else {
             serde_json::json!({"format": "png"})
         };
@@ -2276,7 +2281,7 @@ impl AsyncTool for Tool {
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
-                let png = session.screenshot(sel).await?;
+                let png = session.screenshot(sel, args.full_page).await?;
 
                 let out_path: PathBuf = match args
                     .path
@@ -2968,7 +2973,7 @@ mod tests {
         assert_eq!(inp_val, serde_json::json!("hello world"));
 
         // screenshot (viewport)
-        let png = session.screenshot(None).await.expect("screenshot failed");
+        let png = session.screenshot(None, false).await.expect("screenshot failed");
         assert!(png.len() > 1000, "PNG too small: {} bytes", png.len());
         assert!(
             png.starts_with(&[0x89, 0x50, 0x4E, 0x47]),
@@ -2977,7 +2982,7 @@ mod tests {
 
         // screenshot (element)
         let el_png = session
-            .screenshot(Some("h1"))
+            .screenshot(Some("h1"), false)
             .await
             .expect("element screenshot failed");
         assert!(
