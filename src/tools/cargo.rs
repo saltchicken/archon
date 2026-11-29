@@ -3,6 +3,7 @@ use crate::processes::{ProcessRegistry, SpawnOptions};
 use anyhow::{Result, bail};
 use schemars::JsonSchema;
 use serde::Deserialize;
+use serde_json::Value;
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     path::Path,
@@ -464,6 +465,19 @@ impl AsyncTool for Tool {
         _map: &serde_json::Map<String, serde_json::Value>,
     ) -> &'static [&'static str] {
         &["action", "package"]
+    }
+
+    fn header_label(args: &Value) -> Option<String> {
+        let action = args.get("action").and_then(Value::as_str).unwrap_or("");
+        let package = args.get("package").and_then(Value::as_str).unwrap_or("").trim();
+        if action.is_empty() {
+            return None;
+        }
+        if package.is_empty() {
+            Some(action.to_string())
+        } else {
+            Some(format!("{action} {package}"))
+        }
     }
 
     async fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {

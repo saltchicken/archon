@@ -8,6 +8,7 @@ use anyhow::{Result, bail};
 use ignore::WalkBuilder;
 use schemars::JsonSchema;
 use serde::Deserialize;
+use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
     fmt::Write as _,
@@ -1649,6 +1650,26 @@ impl BlockingTool for Tool {
         } else {
             &["symbol", "target_path"]
         }
+    }
+
+    fn header_label(args: &Value) -> Option<String> {
+        let action = args.get("action").and_then(Value::as_str).unwrap_or("map");
+        let symbol = args.get("symbol").and_then(Value::as_str).unwrap_or("").trim();
+        let crate_name = args.get("crate_name").and_then(Value::as_str).unwrap_or("").trim();
+        let github_repo = args.get("github_repo").and_then(Value::as_str).unwrap_or("").trim();
+        let target_path = args.get("target_path").and_then(Value::as_str).unwrap_or("").trim();
+
+        let mut parts = vec![action.to_string()];
+        if !symbol.is_empty() {
+            parts.push(symbol.to_string());
+        } else if !crate_name.is_empty() {
+            parts.push(crate_name.to_string());
+        } else if !github_repo.is_empty() {
+            parts.push(github_repo.to_string());
+        } else if !target_path.is_empty() {
+            parts.push(target_path.to_string());
+        }
+        Some(parts.join(": "))
     }
 
     fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {

@@ -5,6 +5,7 @@ use super::{
 use anyhow::{Result, bail};
 use schemars::JsonSchema;
 use serde::Deserialize;
+use serde_json::Value;
 
 pub struct Tool;
 
@@ -57,6 +58,13 @@ impl BlockingTool for Tool {
         _map: &serde_json::Map<String, serde_json::Value>,
     ) -> &'static [&'static str] {
         &["pattern", "path"]
+    }
+
+    fn header_label(args: &Value) -> Option<String> {
+        args.get("pattern")
+            .and_then(Value::as_str)
+            .map(|p| p.trim().to_string())
+            .filter(|s| !s.is_empty())
     }
 
     fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {

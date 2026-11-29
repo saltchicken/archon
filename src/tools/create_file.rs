@@ -44,4 +44,8 @@ impl BlockingTool for Tool {
             .and_then(Value::as_str)
             .map(|p| p.trim().to_string())
     }
+
+    fn format_result(_args: &Value, result: &str, _is_error: bool) -> String {
+        result.to_string()
+    }
 }

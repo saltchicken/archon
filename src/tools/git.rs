@@ -1,7 +1,8 @@
-use super::{AsyncTool, ToolContext};
+use super::{AsyncTool, ToolContext, display};
 use anyhow::{Result, bail};
 use schemars::JsonSchema;
 use serde::Deserialize;
+use serde_json::Value;
 
 pub struct Tool;
 
@@ -149,6 +150,35 @@ impl AsyncTool for Tool {
                 "commit" => &["message", "target", "path"],
                 _ => &["target", "path"],
             }
+        }
+    }
+
+    fn header_label(args: &Value) -> Option<String> {
+        let action = args.get("action").and_then(Value::as_str).unwrap_or("");
+        let target = args.get("target").and_then(Value::as_str).unwrap_or("").trim();
+        let path = args.get("path").and_then(Value::as_str).unwrap_or("").trim();
+
+        let mut label = action.to_string();
+        if !target.is_empty() {
+            label.push(' ');
+            label.push_str(target);
+        } else if !path.is_empty() && matches!(action, "blame" | "add" | "unstage") {
+            label.push(' ');
+            label.push_str(path);
+        }
+        (!label.is_empty()).then_some(label)
+    }
+
+    fn format_result(args: &Value, result: &str, is_error: bool) -> String {
+        if is_error || result.trim().is_empty() {
+            return result.to_string();
+        }
+        let action = args.get("action").and_then(Value::as_str).unwrap_or("");
+        if matches!(action, "diff" | "show") {
+            let fence = display::fence_for_content(result);
+            format!("{fence}diff\n{result}\n{fence}")
+        } else {
+            result.to_string()
         }
     }
 
