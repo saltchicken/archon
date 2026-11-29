@@ -5,6 +5,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    path::Path,
     time::{Duration, Instant},
 };
 use tokio::net::TcpStream;
@@ -314,7 +315,7 @@ async fn probe_local_port(port: u16, timeout: Duration) -> Option<IpAddr> {
 /// Launch `cargo run` as a managed background job and (optionally) wait for it
 /// to open its readiness port. Returns a message telling the agent how to watch,
 /// talk to, and stop the job.
-async fn spawn_run(args: &CargoArgs, http_policy: &SsrfPolicy) -> Result<String> {
+async fn spawn_run(args: &CargoArgs, http_policy: &SsrfPolicy, cwd: &Path) -> Result<String> {
     let (cmd_args, _empty_msg) = build_command_args(args)?;
     let port = validate_port(args.port)?;
 
@@ -331,7 +332,7 @@ async fn spawn_run(args: &CargoArgs, http_policy: &SsrfPolicy) -> Result<String>
         .start_with(&SpawnOptions {
             command: "cargo".into(),
             args: cmd_args,
-            cwd: None,
+            cwd: Some(cwd.to_string_lossy().into_owned()),
             env: vec![],
             source: "cargo".into(),
         })
@@ -471,7 +472,7 @@ impl AsyncTool for Tool {
                 ctx.config.app.http_allow_private,
                 &ctx.config.app.http_allowed_cidrs,
             );
-            return spawn_run(&args, &policy).await;
+            return spawn_run(&args, &policy, &ctx.root).await;
         }
 
         let (cmd_args, empty_msg) = build_command_args(&args)?;
@@ -1370,15 +1371,19 @@ mod tests {
         let before_ids = cargo_job_ids().await;
         let policy = SsrfPolicy::default();
 
+        let root = std::env::current_dir().unwrap();
         let mut invalid = cargo_args("run", "", "", false, false, "");
         invalid.port = Some(0);
-        assert!(spawn_run(&invalid, &policy).await.is_err());
+        assert!(spawn_run(&invalid, &policy, &root).await.is_err());
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let occupied_port = listener.local_addr().unwrap().port();
         let mut occupied = cargo_args("run", "", "", false, false, "");
         occupied.port = Some(occupied_port);
-        let err = spawn_run(&occupied, &policy).await.unwrap_err().to_string();
+        let err = spawn_run(&occupied, &policy, &root)
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("already in use"), "unexpected error: {err}");
         drop(listener);
 

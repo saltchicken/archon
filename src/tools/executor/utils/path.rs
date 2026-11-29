@@ -9,6 +9,16 @@ pub fn workspace_root() -> Result<PathBuf> {
     Ok(dunce::canonicalize(env::current_dir()?)?)
 }
 
+pub fn canonicalize_workspace_dir(raw: &str) -> Result<PathBuf> {
+    let expanded = crate::config::expand_tilde(raw);
+    let canon = dunce::canonicalize(&expanded)
+        .with_context(|| format!("Workspace directory does not exist: '{raw}'"))?;
+    if !canon.is_dir() {
+        bail!("Workspace path is not a directory: '{}'", canon.display());
+    }
+    Ok(canon)
+}
+
 pub fn workspace_root_from_config(config: &crate::config::Config) -> Result<PathBuf> {
     if let Some(raw) = config
         .workspace
@@ -16,12 +26,7 @@ pub fn workspace_root_from_config(config: &crate::config::Config) -> Result<Path
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let expanded = crate::config::expand_tilde(raw);
-        let canon = dunce::canonicalize(&expanded)?;
-        if !canon.is_dir() {
-            bail!("Workspace path is not a directory: '{}'", canon.display());
-        }
-        return Ok(canon);
+        return canonicalize_workspace_dir(raw);
     }
     workspace_root()
 }
@@ -164,4 +169,66 @@ pub fn build_ancestor_dir_globset(patterns: &[String]) -> Result<GlobSet> {
         }
     }
     Ok(builder.build()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use tempfile::TempDir;
+
+    #[test]
+    fn workspace_root_from_config_uses_configured_directory() {
+        let dir = TempDir::new().unwrap();
+        let cfg = Config {
+            workspace: Some(format!("  {}  ", dir.path().display())),
+            ..Config::default()
+        };
+        let resolved = workspace_root_from_config(&cfg).unwrap();
+        assert_eq!(resolved, dunce::canonicalize(dir.path()).unwrap());
+    }
+
+    #[test]
+    fn workspace_root_from_config_rejects_file_and_missing_paths() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("not-a-dir.txt");
+        fs::write(&file, "hello").unwrap();
+
+        let file_cfg = Config {
+            workspace: Some(file.to_string_lossy().into_owned()),
+            ..Config::default()
+        };
+        let err = workspace_root_from_config(&file_cfg).unwrap_err();
+        assert!(err.to_string().contains("not a directory"), "{err}");
+
+        let missing = dir.path().join("does-not-exist");
+        let missing_cfg = Config {
+            workspace: Some(missing.to_string_lossy().into_owned()),
+            ..Config::default()
+        };
+        let err = workspace_root_from_config(&missing_cfg).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Workspace directory does not exist"),
+            "{err}"
+        );
+        assert!(err.to_string().contains("does-not-exist"), "{err}");
+    }
+
+    #[test]
+    fn workspace_root_from_config_falls_back_when_blank_or_none() {
+        let expected = workspace_root().unwrap();
+
+        let none_cfg = Config {
+            workspace: None,
+            ..Config::default()
+        };
+        assert_eq!(workspace_root_from_config(&none_cfg).unwrap(), expected);
+
+        let blank_cfg = Config {
+            workspace: Some("   ".to_string()),
+            ..Config::default()
+        };
+        assert_eq!(workspace_root_from_config(&blank_cfg).unwrap(), expected);
+    }
 }

@@ -1,12 +1,13 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use archon::cli::{CliApp, CliArgs};
 use archon::config::{
-    Config, WorkspaceEnsureOutcome, archon_config_root, ensure_workspace_config, expand_tilde,
-    load_dotenv, workspaces_config_path,
+    Config, WorkspaceEnsureOutcome, archon_config_root, ensure_workspace_config, load_dotenv,
+    workspaces_config_path,
 };
 use archon::engine::CoreEngine;
 use archon::processes::ProcessRegistry;
 use archon::provider::Provider;
+use archon::tools::{canonicalize_workspace_dir, workspace_root_from_config};
 use archon::ui::TuiApp;
 use std::env;
 use tokio::sync::mpsc;
@@ -14,17 +15,17 @@ use tracing::{error, info, warn};
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let cli_args = CliArgs::parse()?;
+    let mut cli_args = CliArgs::parse()?;
 
+    let initial_cwd = env::current_dir()?;
     let cwd = match cli_args.workspace.as_deref() {
         Some(raw) => {
-            let expanded = expand_tilde(&raw.to_string_lossy());
-            let canon = dunce::canonicalize(&expanded).with_context(|| {
-                format!("Workspace directory does not exist: '{}'", raw.display())
-            })?;
-            if !canon.is_dir() {
-                bail!("Workspace path is not a directory: '{}'", canon.display());
+            for img in &mut cli_args.images {
+                if !img.is_absolute() {
+                    *img = initial_cwd.join(&*img);
+                }
             }
+            let canon = canonicalize_workspace_dir(&raw.to_string_lossy())?;
             env::set_current_dir(&canon).with_context(|| {
                 format!(
                     "Failed to change working directory to '{}'",
@@ -33,7 +34,7 @@ async fn main() -> Result<()> {
             })?;
             canon
         }
-        None => env::current_dir()?,
+        None => dunce::canonicalize(initial_cwd)?,
     };
     let config_root = archon_config_root();
     let base_config_path = config_root.join("config.toml");
@@ -89,7 +90,8 @@ async fn main() -> Result<()> {
     }
 
     let (mut config, config_err) = Config::load(&base_config_path, &workspaces_path, &cwd);
-    ProcessRegistry::global().init_root(cwd.clone());
+    let registry_root = workspace_root_from_config(&config).unwrap_or_else(|_| cwd.clone());
+    ProcessRegistry::global().init_root(registry_root)?;
     if let Some(ref allowed) = cli_args.allowed_tools {
         config.validate_allowed_tools(allowed)?;
         config.restrict_enabled_tools(allowed);

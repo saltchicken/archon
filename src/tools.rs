@@ -33,6 +33,7 @@ pub use executor::groups::{
     is_known_tool_or_group, resolve_tool_group,
 };
 use executor::load_tools;
+pub use executor::utils::path::{canonicalize_workspace_dir, workspace_root_from_config};
 pub use manual::parse_manual_tool_call;
 
 pub const LOAD_TOOLS_NAME: &str = executor::load_tools::Tool::NAME;
@@ -52,7 +53,7 @@ use executor::utils::{
     path::{
         build_ancestor_dir_globset, build_globset, ensure_ancestor_within_root, ensure_within_root,
         has_git_dir_component, has_hidden_component, partition_negated_patterns,
-        resolve_existing_under, validate_relative_path, workspace_root_from_config,
+        resolve_existing_under, validate_relative_path,
     },
 };
 use std::{

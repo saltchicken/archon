@@ -209,9 +209,29 @@ impl ProcessRegistry {
     }
 
     /// Set the workspace root used for default job working directories.
-    /// Only the first call takes effect; subsequent calls are ignored.
-    pub fn init_root(&self, root: PathBuf) {
-        let _ = self.root.set(root);
+    /// Canonicalizes and verifies that `root` is an existing directory before
+    /// storing it. Only the first successful call takes effect; subsequent
+    /// calls are ignored.
+    pub fn init_root(&self, root: PathBuf) -> Result<()> {
+        let canon = dunce::canonicalize(&root).with_context(|| {
+            format!("Process registry root does not exist: '{}'", root.display())
+        })?;
+        if !canon.is_dir() {
+            bail!(
+                "Process registry root is not a directory: '{}'",
+                canon.display()
+            );
+        }
+        let _ = self.root.set(canon);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn new_isolated() -> Arc<Self> {
+        Arc::new(Self {
+            jobs: Mutex::new(HashMap::new()),
+            root: std::sync::OnceLock::new(),
+        })
     }
 
     /// Resolve the workspace root, falling back to the current directory if
@@ -502,11 +522,82 @@ fn job_by_id<'a>(map: &'a HashMap<String, Job>, id: &str) -> Result<&'a Job> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::TempDir;
 
     #[tokio::test]
     async fn unknown_id_is_a_helpful_error() {
         let reg = ProcessRegistry::global();
         let err = reg.output("does-not-exist", 10).await.unwrap_err();
         assert!(err.to_string().contains("Unknown job id"), "{err}");
+    }
+
+    #[test]
+    fn init_root_canonicalizes_valid_dir_and_rejects_invalid_paths() {
+        let reg = ProcessRegistry::new_isolated();
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("file.txt");
+        std::fs::write(&file, "x").unwrap();
+
+        let err = reg.init_root(file).unwrap_err();
+        assert!(err.to_string().contains("not a directory"), "{err}");
+        assert!(reg.root.get().is_none());
+
+        let missing = dir.path().join("missing");
+        let err = reg.init_root(missing).unwrap_err();
+        assert!(err.to_string().contains("does not exist"), "{err}");
+        assert!(reg.root.get().is_none());
+
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let uncanonical = sub.join("..");
+        reg.init_root(uncanonical).unwrap();
+        assert_eq!(
+            reg.resolved_root().unwrap(),
+            dunce::canonicalize(dir.path()).unwrap()
+        );
+
+        // Subsequent calls do not overwrite the initialized root.
+        reg.init_root(sub).unwrap();
+        assert_eq!(
+            reg.resolved_root().unwrap(),
+            dunce::canonicalize(dir.path()).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn start_with_enforces_cwd_within_initialized_root() {
+        let reg = ProcessRegistry::new_isolated();
+        let root_dir = TempDir::new().unwrap();
+        let outside_dir = TempDir::new().unwrap();
+        let sub_dir = root_dir.path().join("nested");
+        std::fs::create_dir(&sub_dir).unwrap();
+
+        // Initialize with an uncanonical path to confirm containment still passes.
+        reg.init_root(sub_dir.join("..")).unwrap();
+
+        let err = reg
+            .start_with(&SpawnOptions {
+                command: "cargo".into(),
+                args: vec!["--version".into()],
+                cwd: Some(outside_dir.path().to_string_lossy().into_owned()),
+                env: vec![],
+                source: "test".into(),
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("escapes workspace"), "{err}");
+
+        let job = reg
+            .start_with(&SpawnOptions {
+                command: "cargo".into(),
+                args: vec!["--version".into()],
+                cwd: Some("nested".into()),
+                env: vec![],
+                source: "test".into(),
+            })
+            .await
+            .unwrap();
+        assert!(!job.id.is_empty());
+        reg.shutdown().await;
     }
 }

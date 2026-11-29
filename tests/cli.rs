@@ -84,3 +84,22 @@ fn parse_schedule_rejects_extra_or_missing_positional_args() {
     assert!(parse_sched(&["run", "one", "two"]).is_err());
     assert!(parse_sched(&["logs", "one", "two"]).is_err());
 }
+
+#[test]
+fn parse_workspace_flags_and_missing_value() {
+    for flag in ["-w", "--workspace", "-C"] {
+        let cli = CliArgs::parse_from(
+            [flag, "/tmp/my-repo", "-p", "hello"]
+                .into_iter()
+                .map(String::from),
+            None,
+        )
+        .unwrap();
+        assert_eq!(cli.workspace, Some(PathBuf::from("/tmp/my-repo")));
+        assert_eq!(cli.prompt.as_deref(), Some("hello"));
+        assert!(cli.headless);
+
+        let err = CliArgs::parse_from([flag].into_iter().map(String::from), None).unwrap_err();
+        assert!(err.to_string().contains("Missing value"), "{err}");
+    }
+}

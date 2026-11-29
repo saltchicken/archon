@@ -67,8 +67,26 @@ pub struct CliArgs {
 
 impl CliArgs {
     pub fn parse() -> Result<Self> {
+        let raw_args: Vec<String> = env::args().skip(1).collect();
+        let is_subcommand = raw_args
+            .first()
+            .is_some_and(|a| a == "schedule" || a == "skill");
+        let piped_stdin = if !is_subcommand && !io::stdin().is_terminal() {
+            let mut piped = String::new();
+            io::stdin().read_to_string(&mut piped)?;
+            Some(piped)
+        } else {
+            None
+        };
+        Self::parse_from(raw_args, piped_stdin.as_deref())
+    }
+
+    pub fn parse_from<I>(args: I, piped_stdin: Option<&str>) -> Result<Self>
+    where
+        I: IntoIterator<Item = String>,
+    {
         let mut cli = Self::default();
-        let mut args = env::args().skip(1).peekable();
+        let mut args = args.into_iter().peekable();
 
         if args.peek().is_some_and(|a| a == "schedule") {
             args.next();
@@ -155,10 +173,12 @@ impl CliArgs {
             }
         }
 
+        let stdin_is_tty = piped_stdin.is_none();
+
         // Backwards compatibility: if a single positional arg is passed with interactive stdin,
         // treat it as a prompt if it contains spaces or starts with `@`, otherwise treat as `<model>`.
         if cli.prompt.is_none() && !positional.is_empty() {
-            if cli.model.is_none() && positional.len() == 1 && io::stdin().is_terminal() {
+            if cli.model.is_none() && positional.len() == 1 && stdin_is_tty {
                 if positional[0].contains(char::is_whitespace) || positional[0].starts_with('@') {
                     cli.prompt = Some(positional.remove(0));
                     cli.headless = true;
@@ -172,17 +192,12 @@ impl CliArgs {
         }
 
         // Read piped stdin if available
-        if !io::stdin().is_terminal() {
-            let mut piped = String::new();
-            io::stdin().read_to_string(&mut piped)?;
-            let piped = piped.trim();
-            if !piped.is_empty() {
-                cli.prompt = Some(match cli.prompt.take() {
-                    Some(existing) => format!("{existing}\n\n{piped}"),
-                    None => piped.to_string(),
-                });
-                cli.headless = true;
-            }
+        if let Some(piped) = piped_stdin.map(str::trim).filter(|s| !s.is_empty()) {
+            cli.prompt = Some(match cli.prompt.take() {
+                Some(existing) => format!("{existing}\n\n{piped}"),
+                None => piped.to_string(),
+            });
+            cli.headless = true;
         }
 
         Ok(cli)
