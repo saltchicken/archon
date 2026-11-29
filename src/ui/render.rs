@@ -221,10 +221,8 @@ impl TuiApp {
                 )];
 
                 if let Some(call) = call
-                    && let Some(label) = tools::tool_header_label(
-                        &call.function.name,
-                        &call.function.arguments,
-                    )
+                    && let Some(label) =
+                        tools::tool_header_label(&call.function.name, &call.function.arguments)
                 {
                     let path_style = Style::default()
                         .fg(theme::SIDEBAR_DIR)

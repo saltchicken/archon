@@ -1514,7 +1514,7 @@ pub async fn run_manual_command(
     let ctx = match ToolContext::new(config, None, None, &empty_tools, capture_limit) {
         Ok(c) => c,
         Err(e) => {
-            return ToolExecutionOutput::error(format!("Error resolving workspace root: {e}"));
+            return ToolExecutionOutput::error(format!("Error resolving workspace root: {e:#}"));
         }
     };
 
@@ -1523,7 +1523,7 @@ pub async fn run_manual_command(
         .await
     {
         Ok(out) => package_tool_output(out, max_size, full_cap),
-        Err(e) => ToolExecutionOutput::error(format!("Error: {e}")),
+        Err(e) => ToolExecutionOutput::error(format!("Error: {e:#}")),
     }
 }
 
@@ -1581,8 +1581,8 @@ async fn execute_with_filter(
             packaged
         }
         Err(e) => {
-            error!("Tool '{name}' failed: {e}");
-            ToolExecutionOutput::error(format!("Error: {e}"))
+            error!("Tool '{name}' failed: {e:#}");
+            ToolExecutionOutput::error(format!("Error: {e:#}"))
         }
     }
 }
@@ -1707,6 +1707,43 @@ mod tests {
 
         let resolved = ctx.resolve_readable_path(f.to_str().unwrap()).unwrap();
         assert_eq!(resolved, f);
+    }
+
+    #[tokio::test]
+    async fn execute_surfaces_full_cause_chain_for_invalid_args() {
+        let config = Config::default();
+        let call = super::ToolCall {
+            function: super::ToolFunction {
+                name: "cargo".to_string(),
+                arguments: serde_json::json!({
+                    "action": "fmt",
+                    "check": true
+                }),
+            },
+            thought_signature: None,
+        };
+        let out = super::execute(
+            &call,
+            &config,
+            None,
+            None,
+            &SessionToolState::default(),
+            4096,
+            16384,
+        )
+        .await;
+        assert!(out.is_error);
+        assert!(
+            out.truncated_output
+                .contains("Invalid arguments provided to cargo"),
+            "unexpected output: {}",
+            out.truncated_output
+        );
+        assert!(
+            out.truncated_output.contains("unknown field `check`"),
+            "expected root cause in output, got: {}",
+            out.truncated_output
+        );
     }
 
     #[test]

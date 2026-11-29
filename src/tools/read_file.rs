@@ -66,10 +66,7 @@ impl BlockingTool for Tool {
         if is_error || result.trim().is_empty() {
             return result.to_string();
         }
-        let path = args
-            .get("file_path")
-            .and_then(Value::as_str)
-            .unwrap_or("");
+        let path = args.get("file_path").and_then(Value::as_str).unwrap_or("");
         let lang = display::lang_for_path(path);
         let fence = display::fence_for_content(result);
         format!("{fence}{lang}\n{result}\n{fence}")
