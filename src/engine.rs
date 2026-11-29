@@ -107,6 +107,8 @@ pub struct CoreEngine {
     model: String,
     provider: Provider,
     config: Config,
+    config_path: PathBuf,
+    workspaces_path: PathBuf,
     client: Client,
     attachments: Arc<ImageStaging>,
     sessions: Arc<SessionManager>,
@@ -135,11 +137,15 @@ impl CoreEngine {
         let client = provider.build_client(&config)?;
         let num_ctx = config.context_for_model(&model);
         let active_max_tool_output_size = config.max_tool_output_for_model(&model);
+        let config_path = crate::config::archon_config_root().join("config.toml");
+        let workspaces_path = crate::config::workspaces_config_path();
 
         Ok(Self {
             model,
             provider,
             config,
+            config_path,
+            workspaces_path,
             client,
             attachments,
             sessions,
@@ -164,6 +170,11 @@ impl CoreEngine {
 
     pub fn set_save_session(&mut self, save: bool) {
         self.save_session = save;
+    }
+
+    pub fn set_config_paths(&mut self, config_path: PathBuf, workspaces_path: PathBuf) {
+        self.config_path = config_path;
+        self.workspaces_path = workspaces_path;
     }
 
     fn finish_active_task(&mut self) -> bool {
@@ -397,6 +408,9 @@ impl CoreEngine {
             } => {
                 self.handle_switch_model(model, num_ctx, max_tool_output_size)
                     .await;
+            }
+            EngineCommand::SwitchWorkspace(target) => {
+                self.handle_switch_workspace(target).await;
             }
             EngineCommand::SetTurnConfig(new_turn) => {
                 self.handle_set_turn_config(new_turn).await;

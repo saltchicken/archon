@@ -1,6 +1,8 @@
 use super::{ActiveModal, MsgUiState, PendingTruncatedUi, SessionView, TuiApp};
+use crate::config::Config;
 use crate::engine::EngineEvent;
 use crate::session::{ChatMessage, SessionSummary, ThoughtPart};
+use crate::tools::SessionToolState;
 
 impl TuiApp {
     pub(super) fn handle_engine_event(&mut self, ev: EngineEvent) {
@@ -160,6 +162,14 @@ impl TuiApp {
                 if let Some(idx) = self.config.models.iter().position(|m| m.name == self.model) {
                     self.model_idx = idx;
                 }
+            }
+            EngineEvent::WorkspaceSwitched {
+                config,
+                model,
+                num_ctx,
+                max_tool_output_size,
+            } => {
+                self.on_workspace_switched(*config, model, num_ctx, max_tool_output_size);
             }
             EngineEvent::SessionToolsUpdated(session_tools) => {
                 self.session_tools = session_tools;
@@ -346,6 +356,67 @@ impl TuiApp {
         self.scroll_to_bottom();
     }
 
+    pub(super) fn push_local_message(&mut self, tool_name: &str, content: String) {
+        self.messages.push(ChatMessage {
+            include_in_context: false,
+            tool_name: Some(tool_name.to_string()),
+            ..ChatMessage::new("local", content)
+        });
+        let total_slots = self.messages.len() + 1 + self.queued_messages.len();
+        self.msg_states.resize(total_slots, MsgUiState::default());
+        if let Some(last_idx) = self.messages.len().checked_sub(1) {
+            self.msg_states[last_idx].unfolded = true;
+        }
+        self.scroll_to_bottom();
+    }
+
+    fn on_workspace_switched(
+        &mut self,
+        config: Config,
+        model: String,
+        num_ctx: u32,
+        max_tool_output_size: usize,
+    ) {
+        let current_sys = self.current_system_prompt_text();
+        self.config = config;
+        self.model = model;
+        self.num_ctx = num_ctx;
+        self.max_tool_output_size = max_tool_output_size;
+        self.model_idx = self
+            .config
+            .models
+            .iter()
+            .position(|m| m.name == self.model)
+            .unwrap_or(0);
+
+        self.sys_preset_idx = 0;
+        self.sync_system_prompt(&current_sys);
+
+        self.global_memory_draft = self.config.global_memory.clone();
+        self.workspace_memory_draft = self.config.workspace_memory.clone();
+        self.load_active_memory_scope_draft();
+
+        self.sessions.clear();
+        self.session_idx = 0;
+        self.session_view = SessionView::Recent;
+        self.sessions_modal_just_opened = false;
+
+        self.active_turn_skill = None;
+        self.session_tools = SessionToolState::default();
+        self.session_auto_approve_count = 0;
+        self.pinned_pages.clear();
+        self.attachments.clear();
+        self.sidebar_scroll = 0;
+        self.context_menu = None;
+        self.modal = ActiveModal::None;
+        self.used_tokens = 0;
+        self.used_tokens_estimated = true;
+        self.styled_messages.clear();
+        self.msg_states.clear();
+        self.copied_code_flash = None;
+        self.fork_flash = None;
+    }
+
     pub(super) fn sync_system_prompt(&mut self, system_prompt: &str) {
         if let Some(idx) = self
             .config
@@ -358,5 +429,68 @@ impl TuiApp {
         } else {
             self.custom_system_prompt = (!system_prompt.is_empty()).then(|| system_prompt.into());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Memory, ModelPreset};
+    use tokio::sync::mpsc;
+
+    #[test]
+    fn workspace_switched_event_updates_tui_state_and_drafts() {
+        let cfg_a = Config {
+            workspace: Some("/tmp/ws-a".into()),
+            workspace_name: Some("alpha".into()),
+            global_memory: Memory::new(vec!["global fact".into()], true),
+            workspace_memory: Memory::new(vec!["alpha fact".into()], true),
+            ..Default::default()
+        };
+
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let mut app = TuiApp::new("qwen3.8:27b".into(), cfg_a, cmd_tx);
+        app.sessions.push(SessionSummary {
+            id: "old_sess".into(),
+            title: "Old".into(),
+            messages: 3,
+            pinned: false,
+        });
+        app.session_auto_approve_count = 2;
+
+        let mut cfg_b = Config {
+            workspace: Some("/tmp/ws-b".into()),
+            workspace_name: Some("beta".into()),
+            global_memory: Memory::new(vec!["global fact".into()], true),
+            workspace_memory: Memory::new(vec!["beta fact".into()], true),
+            ..Default::default()
+        };
+        cfg_b.models.push(ModelPreset {
+            name: "custom-beta:14b".into(),
+            context: 65536,
+            max_tool_output_size: 262_144,
+            num_predict: None,
+            temperature: None,
+            repeat_penalty: None,
+            num_batch: None,
+        });
+
+        app.handle_engine_event(EngineEvent::WorkspaceSwitched {
+            config: Box::new(cfg_b),
+            model: "custom-beta:14b".into(),
+            num_ctx: 65536,
+            max_tool_output_size: 262_144,
+        });
+
+        assert_eq!(app.config.workspace.as_deref(), Some("/tmp/ws-b"));
+        assert_eq!(app.config.workspace_name.as_deref(), Some("beta"));
+        assert_eq!(app.model, "custom-beta:14b");
+        assert_eq!(app.num_ctx, 65536);
+        assert_eq!(app.max_tool_output_size, 262_144);
+        assert_eq!(app.workspace_memory_draft.items, vec!["beta fact"]);
+        assert_eq!(app.global_memory_draft.items, vec!["global fact"]);
+        assert!(app.sessions.is_empty());
+        assert_eq!(app.session_auto_approve_count, 0);
+        assert_eq!(app.config.models[app.model_idx].name, "custom-beta:14b");
     }
 }

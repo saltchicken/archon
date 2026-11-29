@@ -1,6 +1,6 @@
 use crate::{
     attachments::ImageAttachment,
-    config::{Memory, MemoryScope},
+    config::{Config, Memory, MemoryScope},
     session::{ChatMessage, PinnedPage, SessionSummary, ThoughtPart},
     skills::SkillDefinition,
     tools::{SessionToolState, ToolCall, ToolExecutionOutput, browser::CaptureMode},
@@ -107,6 +107,7 @@ pub enum EngineCommand {
         num_ctx: u32,
         max_tool_output_size: usize,
     },
+    SwitchWorkspace(String),
     SetTurnConfig(TurnConfig),
     SetMemory {
         scope: MemoryScope,
@@ -204,6 +205,12 @@ pub enum EngineEvent {
         workspace_memory: Memory,
     },
     ModelConfigUpdated {
+        model: String,
+        num_ctx: u32,
+        max_tool_output_size: usize,
+    },
+    WorkspaceSwitched {
+        config: Box<Config>,
         model: String,
         num_ctx: u32,
         max_tool_output_size: usize,

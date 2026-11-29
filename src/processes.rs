@@ -186,7 +186,7 @@ fn terminate_running_jobs(map: &mut HashMap<String, Job>) -> usize {
 
 pub struct ProcessRegistry {
     jobs: Mutex<HashMap<String, Job>>,
-    root: std::sync::OnceLock<PathBuf>,
+    root: std::sync::RwLock<Option<PathBuf>>,
 }
 
 impl ProcessRegistry {
@@ -202,17 +202,13 @@ impl ProcessRegistry {
             .get_or_init(|| {
                 Arc::new(ProcessRegistry {
                     jobs: Mutex::new(HashMap::new()),
-                    root: std::sync::OnceLock::new(),
+                    root: std::sync::RwLock::new(None),
                 })
             })
             .clone()
     }
 
-    /// Set the workspace root used for default job working directories.
-    /// Canonicalizes and verifies that `root` is an existing directory before
-    /// storing it. Only the first successful call takes effect; subsequent
-    /// calls are ignored.
-    pub fn init_root(&self, root: PathBuf) -> Result<()> {
+    fn canonicalize_root(root: PathBuf) -> Result<PathBuf> {
         let canon = dunce::canonicalize(&root).with_context(|| {
             format!("Process registry root does not exist: '{}'", root.display())
         })?;
@@ -222,7 +218,29 @@ impl ProcessRegistry {
                 canon.display()
             );
         }
-        let _ = self.root.set(canon);
+        Ok(canon)
+    }
+
+    /// Set the workspace root used for default job working directories.
+    /// Canonicalizes and verifies that `root` is an existing directory before
+    /// storing it. Only the first successful call takes effect; subsequent
+    /// calls are ignored. Use [`set_root`](Self::set_root) when switching
+    /// workspaces mid-session.
+    pub fn init_root(&self, root: PathBuf) -> Result<()> {
+        let canon = Self::canonicalize_root(root)?;
+        let mut guard = self.root.write().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(canon);
+        }
+        Ok(())
+    }
+
+    /// Replace the workspace root used for default job working directories
+    /// (for example, after a mid-session workspace switch).
+    pub fn set_root(&self, root: PathBuf) -> Result<()> {
+        let canon = Self::canonicalize_root(root)?;
+        let mut guard = self.root.write().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(canon);
         Ok(())
     }
 
@@ -230,14 +248,14 @@ impl ProcessRegistry {
     fn new_isolated() -> Arc<Self> {
         Arc::new(Self {
             jobs: Mutex::new(HashMap::new()),
-            root: std::sync::OnceLock::new(),
+            root: std::sync::RwLock::new(None),
         })
     }
 
     /// Resolve the workspace root, falling back to the current directory if
     /// [`init_root`](Self::init_root) has not been called yet (e.g. in tests).
     fn resolved_root(&self) -> Result<PathBuf> {
-        if let Some(root) = self.root.get() {
+        if let Some(root) = self.root.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
             return Ok(root.clone());
         }
         workspace_root()
@@ -540,12 +558,12 @@ mod tests {
 
         let err = reg.init_root(file).unwrap_err();
         assert!(err.to_string().contains("not a directory"), "{err}");
-        assert!(reg.root.get().is_none());
+        assert!(reg.root.read().unwrap().is_none());
 
         let missing = dir.path().join("missing");
         let err = reg.init_root(missing).unwrap_err();
         assert!(err.to_string().contains("does not exist"), "{err}");
-        assert!(reg.root.get().is_none());
+        assert!(reg.root.read().unwrap().is_none());
 
         let sub = dir.path().join("sub");
         std::fs::create_dir(&sub).unwrap();
@@ -556,11 +574,18 @@ mod tests {
             dunce::canonicalize(dir.path()).unwrap()
         );
 
-        // Subsequent calls do not overwrite the initialized root.
-        reg.init_root(sub).unwrap();
+        // Subsequent init_root calls do not overwrite the initialized root.
+        reg.init_root(sub.clone()).unwrap();
         assert_eq!(
             reg.resolved_root().unwrap(),
             dunce::canonicalize(dir.path()).unwrap()
+        );
+
+        // set_root explicitly updates the root (for mid-session workspace switching).
+        reg.set_root(sub.clone()).unwrap();
+        assert_eq!(
+            reg.resolved_root().unwrap(),
+            dunce::canonicalize(&sub).unwrap()
         );
     }
 

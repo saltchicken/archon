@@ -537,6 +537,137 @@ pub fn workspaces_config_path() -> PathBuf {
     archon_config_root().join("workspaces.toml")
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfiguredWorkspace {
+    pub name: Option<String>,
+    pub path: PathBuf,
+}
+
+fn strip_matching_quotes(s: &str) -> &str {
+    s.strip_prefix('"')
+        .and_then(|inner| inner.strip_suffix('"'))
+        .or_else(|| {
+            s.strip_prefix('\'')
+                .and_then(|inner| inner.strip_suffix('\''))
+        })
+        .unwrap_or(s)
+}
+
+/// Lists all workspaces declared in the given `workspaces.toml` file,
+/// sorted with named entries first (case-insensitively by name) followed by
+/// path-keyed entries. Returns an empty list if the file does not exist.
+pub fn list_configured_workspaces_from(workspaces_path: &Path) -> Result<Vec<ConfiguredWorkspace>> {
+    let raw = match fs::read_to_string(workspaces_path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(e).with_context(|| format!("Failed to read {}", workspaces_path.display()));
+        }
+    };
+    let entries = parse_workspaces_toml(&raw)?;
+    let mut workspaces: Vec<ConfiguredWorkspace> = entries
+        .into_iter()
+        .map(|e| ConfiguredWorkspace {
+            name: e.name,
+            path: e.path,
+        })
+        .collect();
+    workspaces.sort_by(|a, b| {
+        a.name
+            .is_none()
+            .cmp(&b.name.is_none())
+            .then_with(|| {
+                a.name
+                    .as_deref()
+                    .map(str::to_ascii_lowercase)
+                    .cmp(&b.name.as_deref().map(str::to_ascii_lowercase))
+            })
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    Ok(workspaces)
+}
+
+/// Lists all workspaces declared in `~/.config/archon/workspaces.toml`.
+pub fn list_configured_workspaces() -> Result<Vec<ConfiguredWorkspace>> {
+    list_configured_workspaces_from(&workspaces_config_path())
+}
+
+/// Resolves a workspace target (named entry in `workspaces_path` or a
+/// filesystem path with tilde expansion / relative resolution against
+/// `current_workspace`) into a canonicalized existing directory.
+pub fn resolve_workspace_target_from(
+    workspaces_path: &Path,
+    target: &str,
+    current_workspace: &Path,
+) -> Result<PathBuf> {
+    let trimmed = strip_matching_quotes(target.trim()).trim();
+    if trimmed.is_empty() {
+        bail!("Workspace target cannot be empty.");
+    }
+
+    let mut parse_err: Option<anyhow::Error> = None;
+    match list_configured_workspaces_from(workspaces_path) {
+        Ok(entries) => {
+            let matched = entries
+                .iter()
+                .find(|e| e.name.as_deref() == Some(trimmed))
+                .or_else(|| {
+                    entries.iter().find(|e| {
+                        e.name
+                            .as_deref()
+                            .is_some_and(|n| n.eq_ignore_ascii_case(trimmed))
+                    })
+                });
+            if let Some(entry) = matched {
+                let canon = dunce::canonicalize(&entry.path).with_context(|| {
+                    format!(
+                        "Configured workspace '{trimmed}' does not exist: '{}'",
+                        entry.path.display()
+                    )
+                })?;
+                if !canon.is_dir() {
+                    bail!(
+                        "Configured workspace '{trimmed}' is not a directory: '{}'",
+                        canon.display()
+                    );
+                }
+                return Ok(canon);
+            }
+        }
+        Err(e) => {
+            parse_err = Some(e);
+        }
+    }
+
+    let expanded = expand_tilde(trimmed);
+    let candidate = if expanded.is_absolute() {
+        expanded
+    } else {
+        current_workspace.join(expanded)
+    };
+
+    let canon = dunce::canonicalize(&candidate).with_context(|| {
+        if let Some(err) = parse_err {
+            format!(
+                "Workspace directory does not exist: '{trimmed}' (also failed to read {}: {err})",
+                workspaces_path.display()
+            )
+        } else {
+            format!("Workspace directory does not exist: '{trimmed}'")
+        }
+    })?;
+    if !canon.is_dir() {
+        bail!("Workspace path is not a directory: '{}'", canon.display());
+    }
+    Ok(canon)
+}
+
+/// Resolves a workspace name or path against `~/.config/archon/workspaces.toml`
+/// and `current_workspace`.
+pub fn resolve_workspace_target(target: &str, current_workspace: &Path) -> Result<PathBuf> {
+    resolve_workspace_target_from(&workspaces_config_path(), target, current_workspace)
+}
+
 #[derive(Debug, Clone)]
 struct WorkspaceEntry {
     name: Option<String>,
@@ -1327,5 +1458,92 @@ mod tests {
         let err =
             parse_workspaces_toml("[broken]\n[broken.app]\nallow_hidden = true\n").unwrap_err();
         assert!(err.to_string().contains("missing `workspace"), "{err}");
+    }
+
+    #[test]
+    fn list_and_resolve_configured_workspaces() {
+        let root = tempfile::tempdir().unwrap();
+        let ws_a = root.path().join("alpha");
+        let ws_b = root.path().join("beta");
+        let sub_b = ws_b.join("sub");
+        let file_in_a = ws_a.join("file.txt");
+        fs::create_dir_all(&ws_a).unwrap();
+        fs::create_dir_all(&sub_b).unwrap();
+        fs::write(&file_in_a, "hi").unwrap();
+
+        let canon_a = dunce::canonicalize(&ws_a).unwrap();
+        let canon_b = dunce::canonicalize(&ws_b).unwrap();
+        let canon_sub_b = dunce::canonicalize(&sub_b).unwrap();
+
+        let ws_toml_path = root.path().join("workspaces.toml");
+        // Missing file lists empty.
+        assert!(
+            list_configured_workspaces_from(&ws_toml_path)
+                .unwrap()
+                .is_empty()
+        );
+
+        fs::write(
+            &ws_toml_path,
+            format!(
+                r#"
+                [insight]
+                workspace = "{}"
+
+                [fractals]
+                workspace = "{}"
+                "#,
+                canon_a.display(),
+                canon_b.display(),
+            ),
+        )
+        .unwrap();
+
+        let list = list_configured_workspaces_from(&ws_toml_path).unwrap();
+        assert_eq!(list.len(), 2);
+        // Sorted alphabetically by name.
+        assert_eq!(list[0].name.as_deref(), Some("fractals"));
+        assert_eq!(list[0].path, canon_b);
+        assert_eq!(list[1].name.as_deref(), Some("insight"));
+        assert_eq!(list[1].path, canon_a);
+
+        // Named match (exact & case-insensitive & quoted).
+        assert_eq!(
+            resolve_workspace_target_from(&ws_toml_path, "insight", &canon_b).unwrap(),
+            canon_a
+        );
+        assert_eq!(
+            resolve_workspace_target_from(&ws_toml_path, "FRACTALS", &canon_a).unwrap(),
+            canon_b
+        );
+        assert_eq!(
+            resolve_workspace_target_from(&ws_toml_path, "\"insight\"", &canon_b).unwrap(),
+            canon_a
+        );
+
+        // Relative path resolution against current workspace.
+        assert_eq!(
+            resolve_workspace_target_from(&ws_toml_path, "sub", &canon_b).unwrap(),
+            canon_sub_b
+        );
+        assert_eq!(
+            resolve_workspace_target_from(&ws_toml_path, "..", &canon_sub_b).unwrap(),
+            canon_b
+        );
+
+        // Absolute path fallback.
+        assert_eq!(
+            resolve_workspace_target_from(&ws_toml_path, &canon_sub_b.to_string_lossy(), &canon_a)
+                .unwrap(),
+            canon_sub_b
+        );
+
+        // Rejects non-existent path, file path, and empty target.
+        assert!(resolve_workspace_target_from(&ws_toml_path, "   ", &canon_a).is_err());
+        assert!(resolve_workspace_target_from(&ws_toml_path, "missing", &canon_a).is_err());
+        let file_err = resolve_workspace_target_from(&ws_toml_path, "file.txt", &canon_a)
+            .unwrap_err()
+            .to_string();
+        assert!(file_err.contains("not a directory"), "{file_err}");
     }
 }
