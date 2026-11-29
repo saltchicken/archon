@@ -269,55 +269,27 @@ impl TuiApp {
         self.record_prompt_and_clear(raw_prompt);
         self.scroll_to_bottom();
 
-        let trimmed = args.trim();
-        if trimmed.eq_ignore_ascii_case("session") {
-            let _ = self.cmd_tx.send(EngineCommand::TogglePinSession(None));
-            return;
-        }
-
-        let mut url: Option<String> = None;
-        let mut tab_id: Option<String> = None;
-        let mut mode: Option<CaptureMode> = None;
-        let mut selector: Option<String> = None;
-
-        for tok in trimmed.split_whitespace() {
-            if let Some(sel) = tok.strip_prefix("selector=") {
-                if !sel.is_empty() {
-                    selector = Some(sel.to_string());
-                }
-            } else if let Some(u) = tok.strip_prefix("url=") {
-                if !u.is_empty() {
-                    url = Some(u.to_string());
-                }
-            } else if let Some(tid) = tok.strip_prefix("tab=") {
-                if !tid.is_empty() {
-                    tab_id = Some(tid.to_string());
-                }
-            } else if tok.starts_with("http://") || tok.starts_with("https://") {
-                url = Some(tok.to_string());
-            } else {
-                match tok.to_ascii_lowercase().as_str() {
-                    "auto" => mode = Some(CaptureMode::Auto),
-                    "selection" => mode = Some(CaptureMode::Selection),
-                    "article" => mode = Some(CaptureMode::Article),
-                    "full" => mode = Some(CaptureMode::Full),
-                    _ => {
-                        if tab_id.is_none() {
-                            tab_id = Some(tok.to_string());
-                        } else if selector.is_none() {
-                            selector = Some(tok.to_string());
-                        }
-                    }
-                }
+        match parse_pin_slash_args(args) {
+            Ok(PinSlashAction::ToggleSession) => {
+                let _ = self.cmd_tx.send(EngineCommand::TogglePinSession(None));
+            }
+            Ok(PinSlashAction::PinPage {
+                url,
+                tab_id,
+                mode,
+                selector,
+            }) => {
+                let _ = self.cmd_tx.send(EngineCommand::PinPage {
+                    url,
+                    tab_id,
+                    mode,
+                    selector,
+                });
+            }
+            Err(err) => {
+                self.push_error_message(err);
             }
         }
-
-        let _ = self.cmd_tx.send(EngineCommand::PinPage {
-            url,
-            tab_id,
-            mode,
-            selector,
-        });
     }
 
     fn handle_unpin_slash_command(&mut self, raw_prompt: &str, args: &str) {
@@ -473,5 +445,218 @@ impl TuiApp {
         self.scroll_to_bottom();
         let _ = self.cmd_tx.send(EngineCommand::SendPrompt { prompt, turn });
         false
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PinSlashAction {
+    ToggleSession,
+    PinPage {
+        url: Option<String>,
+        tab_id: Option<String>,
+        mode: Option<CaptureMode>,
+        selector: Option<String>,
+    },
+}
+
+fn looks_like_css_selector(tok: &str) -> bool {
+    tok.starts_with(['#', '.', '['])
+        || tok.contains(|c: char| {
+            c.is_whitespace() || matches!(c, '>' | '+' | '~' | ':' | ',' | '[' | ']')
+        })
+}
+
+fn split_pin_args(input: &str) -> Result<Vec<String>, String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                } else {
+                    cur.push(ch);
+                }
+            }
+            Some('"') => {
+                if ch == '"' {
+                    quote = None;
+                } else if ch == '\\'
+                    && let Some(&next) = chars.peek()
+                    && matches!(next, '"' | '\\')
+                {
+                    cur.push(chars.next().unwrap());
+                } else {
+                    cur.push(ch);
+                }
+            }
+            None => {
+                if ch.is_whitespace() {
+                    if in_token {
+                        tokens.push(std::mem::take(&mut cur));
+                        in_token = false;
+                    }
+                } else if ch == '\'' || ch == '"' {
+                    quote = Some(ch);
+                    in_token = true;
+                } else if ch == '\\'
+                    && let Some(next) = chars.next()
+                {
+                    cur.push(next);
+                    in_token = true;
+                } else {
+                    cur.push(ch);
+                    in_token = true;
+                }
+            }
+            Some(_) => unreachable!(),
+        }
+    }
+
+    if quote.is_some() {
+        return Err("Unmatched quotes in /pin arguments.".to_string());
+    }
+    if in_token {
+        tokens.push(cur);
+    }
+    Ok(tokens)
+}
+
+fn parse_pin_slash_args(args: &str) -> Result<PinSlashAction, String> {
+    let trimmed = args.trim();
+    if trimmed.eq_ignore_ascii_case("session") {
+        return Ok(PinSlashAction::ToggleSession);
+    }
+    if trimmed.is_empty() {
+        return Ok(PinSlashAction::PinPage {
+            url: None,
+            tab_id: None,
+            mode: None,
+            selector: None,
+        });
+    }
+
+    let tokens = split_pin_args(trimmed)?;
+
+    let mut url: Option<String> = None;
+    let mut tab_id: Option<String> = None;
+    let mut mode: Option<CaptureMode> = None;
+    let mut selector: Option<String> = None;
+
+    for tok in tokens {
+        if let Some(sel) = tok.strip_prefix("selector=") {
+            if !sel.is_empty() {
+                selector = Some(sel.to_string());
+            }
+        } else if let Some(u) = tok.strip_prefix("url=") {
+            if !u.is_empty() {
+                url = Some(u.to_string());
+            }
+        } else if let Some(tid) = tok.strip_prefix("tab=") {
+            if !tid.is_empty() {
+                tab_id = Some(tid.to_string());
+            }
+        } else if tok.starts_with("http://") || tok.starts_with("https://") {
+            url = Some(tok);
+        } else {
+            match tok.to_ascii_lowercase().as_str() {
+                "auto" => mode = Some(CaptureMode::Auto),
+                "selection" => mode = Some(CaptureMode::Selection),
+                "article" => mode = Some(CaptureMode::Article),
+                "full" => mode = Some(CaptureMode::Full),
+                _ => {
+                    if looks_like_css_selector(&tok) {
+                        if selector.is_none() {
+                            selector = Some(tok);
+                        }
+                    } else if url.is_none() && tab_id.is_none() {
+                        tab_id = Some(tok);
+                    } else if selector.is_none() {
+                        selector = Some(tok);
+                    }
+                }
+            }
+        }
+    }
+
+    if url.is_some() && tab_id.is_some() {
+        return Err("Cannot specify both a URL and a tab ID for /pin.".to_string());
+    }
+
+    Ok(PinSlashAction::PinPage {
+        url,
+        tab_id,
+        mode,
+        selector,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_pin_slash_args_handles_url_selector_and_quotes() {
+        assert_eq!(
+            parse_pin_slash_args("session"),
+            Ok(PinSlashAction::ToggleSession)
+        );
+
+        assert_eq!(
+            parse_pin_slash_args("https://example.com #main"),
+            Ok(PinSlashAction::PinPage {
+                url: Some("https://example.com".into()),
+                tab_id: None,
+                mode: None,
+                selector: Some("#main".into()),
+            })
+        );
+
+        assert_eq!(
+            parse_pin_slash_args("https://example.com article main"),
+            Ok(PinSlashAction::PinPage {
+                url: Some("https://example.com".into()),
+                tab_id: None,
+                mode: Some(CaptureMode::Article),
+                selector: Some("main".into()),
+            })
+        );
+
+        assert_eq!(
+            parse_pin_slash_args(r#"https://example.com selector="main > article""#),
+            Ok(PinSlashAction::PinPage {
+                url: Some("https://example.com".into()),
+                tab_id: None,
+                mode: None,
+                selector: Some("main > article".into()),
+            })
+        );
+
+        assert_eq!(
+            parse_pin_slash_args("1 'div .body'"),
+            Ok(PinSlashAction::PinPage {
+                url: None,
+                tab_id: Some("1".into()),
+                mode: None,
+                selector: Some("div .body".into()),
+            })
+        );
+
+        assert_eq!(
+            parse_pin_slash_args("#content"),
+            Ok(PinSlashAction::PinPage {
+                url: None,
+                tab_id: None,
+                mode: None,
+                selector: Some("#content".into()),
+            })
+        );
+
+        assert!(parse_pin_slash_args("https://example.com tab=1").is_err());
+        assert!(parse_pin_slash_args(r#"selector="unclosed"#).is_err());
     }
 }

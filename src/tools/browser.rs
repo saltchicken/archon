@@ -1094,30 +1094,37 @@ impl BrowserRegistry {
         cdp_profile_dir: &str,
         tab_selector: Option<&str>,
     ) -> Result<Arc<CdpSession>> {
+        let tab_sel = tab_selector.map(str::trim).filter(|s| !s.is_empty());
         let mut guard = self.session.lock().await;
 
         if let Some(ref existing) = *guard {
             let alive = existing.is_alive().await;
             if alive {
-                if let Ok(pages) = list_page_targets(port).await
-                    && !pages.is_empty()
-                {
-                    let desired = resolve_page_target(&pages, tab_selector)?;
-                    if desired.id == existing.target_id {
+                match list_page_targets(port).await {
+                    Ok(pages) if !pages.is_empty() => {
+                        let desired = resolve_page_target(&pages, tab_sel)?;
+                        if desired.id == existing.target_id {
+                            return Ok(Arc::clone(existing));
+                        }
+                        info!(
+                            "Switching CDP session from tab '{}' to '{}'",
+                            existing.target_id, desired.id
+                        );
+                        let next = CdpSession::connect_target(desired).await?;
+                        next.set_managed_job(existing.take_managed_job());
+                        let next = Arc::new(next);
+                        *guard = Some(Arc::clone(&next));
+                        return Ok(next);
+                    }
+                    Ok(_) if tab_sel.is_some() => {
+                        bail!("No 'page' target found in CDP target list. Is a tab open?");
+                    }
+                    Err(e) if tab_sel.is_some() => {
+                        return Err(e);
+                    }
+                    Ok(_) | Err(_) => {
                         return Ok(Arc::clone(existing));
                     }
-                    info!(
-                        "Switching CDP session from tab '{}' to '{}'",
-                        existing.target_id, desired.id
-                    );
-                    let next = CdpSession::connect_target(desired).await?;
-                    next.set_managed_job(existing.take_managed_job());
-                    let next = Arc::new(next);
-                    *guard = Some(Arc::clone(&next));
-                    return Ok(next);
-                }
-                if tab_selector.is_none() {
-                    return Ok(Arc::clone(existing));
                 }
             }
             warn!("Existing browser session is stale; reconnecting...");
@@ -1127,7 +1134,10 @@ impl BrowserRegistry {
         }
 
         let session = Self::connect_cdp(port, cdp_profile_dir).await?;
-        if let Some(sel) = tab_selector.map(str::trim).filter(|s| !s.is_empty()) {
+        // Store immediately so a managed Chrome process is never leaked if tab switching fails.
+        *guard = Some(Arc::clone(&session));
+
+        if let Some(sel) = tab_sel {
             let pages = list_page_targets(port).await?;
             let desired = resolve_page_target(&pages, Some(sel))?;
             if desired.id != session.target_id {
@@ -1139,9 +1149,7 @@ impl BrowserRegistry {
             }
         }
 
-        let cloned = Arc::clone(&session);
-        *guard = Some(session);
-        Ok(cloned)
+        Ok(session)
     }
 
     pub async fn status(&self) -> String {
@@ -1733,6 +1741,27 @@ pub(crate) async fn capture_page_for_pin(
 const MAX_URL_PIN_FETCH_BYTES: usize = 2 * 1024 * 1024;
 const MAX_URL_PIN_REDIRECTS: usize = 5;
 
+fn is_binary_content_type(content_type: &str) -> bool {
+    let media_type = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    ["image/", "audio/", "video/", "font/"]
+        .iter()
+        .any(|p| media_type.starts_with(p))
+        || matches!(
+            media_type.as_str(),
+            "application/octet-stream"
+                | "application/pdf"
+                | "application/zip"
+                | "application/gzip"
+                | "application/x-tar"
+                | "application/wasm"
+        )
+}
+
 fn extract_html_title(html: &str) -> Option<String> {
     let doc = Html::parse_document(html);
     let sel = Selector::parse("title").ok()?;
@@ -1836,6 +1865,10 @@ pub(crate) async fn capture_url_for_pin(
         .unwrap_or("")
         .to_ascii_lowercase();
 
+    if is_binary_content_type(&content_type) {
+        bail!("Refusing to pin binary content-type '{content_type}' from '{target_url}'");
+    }
+
     let mut bytes = Vec::new();
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
@@ -1844,7 +1877,11 @@ pub(crate) async fn capture_url_for_pin(
         if remaining == 0 {
             break;
         }
-        bytes.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+        let take = chunk.len().min(remaining);
+        bytes.extend_from_slice(&chunk[..take]);
+        if take < chunk.len() || bytes.len() >= MAX_URL_PIN_FETCH_BYTES {
+            break;
+        }
     }
 
     let raw_text = String::from_utf8_lossy(&bytes).into_owned();
@@ -1856,11 +1893,15 @@ pub(crate) async fn capture_url_for_pin(
         || content_type.starts_with("application/json");
 
     if is_plain {
+        let trimmed = raw_text.trim().to_string();
+        if trimmed.is_empty() {
+            bail!("Fetched '{final_url}', but the response body was empty.");
+        }
         return Ok((
             final_url.clone(),
             final_url,
             "url (plain)".to_string(),
-            raw_text.trim().to_string(),
+            trimmed,
         ));
     }
 
@@ -2465,6 +2506,20 @@ mod tests {
         assert!(resolve_page_target(&pages, Some("5")).is_err());
         assert!(resolve_page_target(&pages, Some("NOPE")).is_err());
         assert!(resolve_page_target(&[], None).is_err());
+    }
+
+    #[test]
+    fn binary_content_type_detection() {
+        assert!(is_binary_content_type("image/png"));
+        assert!(is_binary_content_type("application/pdf; charset=binary"));
+        assert!(is_binary_content_type("application/octet-stream"));
+        assert!(is_binary_content_type("audio/mpeg"));
+        assert!(is_binary_content_type("video/mp4"));
+        assert!(is_binary_content_type("font/woff2"));
+        assert!(!is_binary_content_type("text/html; charset=utf-8"));
+        assert!(!is_binary_content_type("text/plain"));
+        assert!(!is_binary_content_type("application/json"));
+        assert!(!is_binary_content_type(""));
     }
 
     #[test]
