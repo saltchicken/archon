@@ -28,8 +28,9 @@ const CARGO_BUILD_TIMEOUT_SECS: u64 = 300;
 /// spurious timeouts.
 const CARGO_NETWORK_TIMEOUT_SECS: u64 = 300;
 /// Max time to wait for a `cargo run` target to open its readiness port. This
-/// covers compile + startup; the wait bails early if the process exits first.
-const CARGO_RUN_READY_TIMEOUT_SECS: u64 = 120;
+/// covers compile + startup (matching the build budget); the wait bails early if
+/// the process exits first.
+const CARGO_RUN_READY_TIMEOUT_SECS: u64 = CARGO_BUILD_TIMEOUT_SECS;
 
 pub struct Tool;
 
@@ -150,9 +151,10 @@ fn validate_features(raw: &str) -> Result<Vec<String>> {
     Ok(out)
 }
 
-/// Split a space-separated `args` string into the binary's argv. These are passed
-/// after `--`, so cargo never interprets them as its own flags (leading `-` is
-/// allowed). Control characters are rejected to keep the argv well-formed.
+/// Split a `args` string into the binary's argv using POSIX shell quoting
+/// rules. These are passed after `--`, so cargo never interprets them as its
+/// own flags (leading `-` is allowed). Control characters are rejected to keep
+/// the argv well-formed.
 fn validate_run_args(raw: &str) -> Result<Vec<String>> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -161,7 +163,7 @@ fn validate_run_args(raw: &str) -> Result<Vec<String>> {
     if trimmed.contains(['\0', '\n', '\r', '\t']) {
         bail!("Invalid characters in 'args': '{trimmed}'");
     }
-    Ok(trimmed.split_whitespace().map(String::from).collect())
+    shlex::split(trimmed).ok_or_else(|| anyhow::anyhow!("Unmatched quotes in 'args': '{trimmed}'"))
 }
 
 /// Parse an optional readiness port (1-65535).
@@ -180,11 +182,24 @@ fn validate_port(raw: &str) -> Result<Option<u16>> {
     Ok(Some(port))
 }
 
+/// Return `true` if either IPv4 or IPv6 loopback accepts a TCP connection on `port`.
+async fn is_local_port_open(port: u16) -> bool {
+    TcpStream::connect(("127.0.0.1", port)).await.is_ok()
+        || TcpStream::connect(("::1", port)).await.is_ok()
+}
+
 /// Launch `cargo run` as a managed background job and (optionally) wait for it
 /// to open its readiness port. Returns a message telling the agent how to watch,
 /// talk to, and stop the job.
 async fn spawn_run(args: &CargoArgs) -> Result<String> {
     let (cmd_args, _empty_msg) = build_command_args(args)?;
+    let port = validate_port(&args.port)?;
+
+    if let Some(port) = port
+        && is_local_port_open(port).await
+    {
+        bail!("Port {port} is already in use on localhost before starting `cargo run`.");
+    }
 
     let reg = ProcessRegistry::global();
     let job = reg
@@ -197,9 +212,18 @@ async fn spawn_run(args: &CargoArgs) -> Result<String> {
         })
         .await?;
 
-    match validate_port(&args.port)? {
+    match port {
         Some(port) => {
-            wait_for_port(port, &job.id).await?;
+            if let Err(err) = wait_for_port_with_timeout(
+                port,
+                &job.id,
+                Duration::from_secs(CARGO_RUN_READY_TIMEOUT_SECS),
+            )
+            .await
+            {
+                let _ = reg.kill(&job.id).await;
+                return Err(err);
+            }
             Ok(format!(
                 "Started `cargo run` as background job {} (pid {}) — ready on port {port}.\n\
                  Watch output: process action=output|poll id={}\n\
@@ -217,11 +241,10 @@ async fn spawn_run(args: &CargoArgs) -> Result<String> {
     }
 }
 
-/// Poll until `127.0.0.1:{port}` accepts a TCP connection, or the job exits, or
-/// the deadline passes. Mirrors the browser tool's CDP readiness wait.
-async fn wait_for_port(port: u16, job_id: &str) -> Result<()> {
-    let addr = format!("127.0.0.1:{port}");
-    let deadline = Instant::now() + Duration::from_secs(CARGO_RUN_READY_TIMEOUT_SECS);
+/// Poll until localhost (`127.0.0.1` or `::1`) accepts a TCP connection on `port`,
+/// or the job exits, or `timeout` elapses. Mirrors the browser tool's CDP readiness wait.
+async fn wait_for_port_with_timeout(port: u16, job_id: &str, timeout: Duration) -> Result<()> {
+    let deadline = Instant::now() + timeout;
     let reg = ProcessRegistry::global();
 
     while Instant::now() < deadline {
@@ -234,14 +257,17 @@ async fn wait_for_port(port: u16, job_id: &str) -> Result<()> {
             let out = reg.output(job_id, 30).await.unwrap_or_default();
             bail!("Process exited before port {port} was ready (job {job_id}).\n{out}");
         }
-        if TcpStream::connect(&addr).await.is_ok() {
+        if is_local_port_open(port).await {
             return Ok(());
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
 
     let out = reg.output(job_id, 30).await.unwrap_or_default();
-    bail!("Timed out after {CARGO_RUN_READY_TIMEOUT_SECS}s waiting for port {port} (job {job_id}).\n{out}");
+    bail!(
+        "Timed out after {}s waiting for port {port} (job {job_id}).\n{out}",
+        timeout.as_secs()
+    );
 }
 
 impl AsyncTool for Tool {
@@ -263,8 +289,7 @@ impl AsyncTool for Tool {
         "update",
     ];
     const DEFAULT_ACTION: Option<&'static str> = Some("check");
-    const PARAM_HINT: &'static str =
-        "<check|clippy|test|fmt|fmt_check|doc|metadata|info|tree|build|run|add|update> [package] [bin] [args=...] [port=...]";
+    const PARAM_HINT: &'static str = "<check|clippy|test|fmt|fmt_check|doc|metadata|info|tree|build|run|add|update> [package] [bin] [args=...] [port=...]";
     const SHORT_SUMMARY: &'static str = "Run Cargo commands (check, clippy, test, fmt, doc, build, run, add, update, metadata, info, tree). `run` starts a managed background job.";
     type Args = CargoArgs;
 
@@ -922,7 +947,13 @@ fn format_test_output(
 
 #[cfg(test)]
 mod tests {
-    use super::{CargoArgs, build_command_args, format_test_output, validate_port};
+    use super::{
+        CargoArgs, build_command_args, format_test_output, spawn_run, validate_port,
+        wait_for_port_with_timeout,
+    };
+    use crate::processes::{ProcessRegistry, SpawnOptions};
+    use std::time::Duration;
+    use tokio::net::TcpListener;
 
     fn cargo_args(
         action: &str,
@@ -1067,6 +1098,26 @@ mod tests {
             vec!["run", "--color", "never"]
         );
 
+        // Quoted args preserve spaces via shlex splitting; unmatched quotes error.
+        let mut quoted = cargo_args("run", "", "", false, false, "");
+        quoted.args = r#"--msg "hello world" --flag='a b'"#.into();
+        assert_eq!(
+            build_command_args(&quoted).unwrap().0,
+            vec![
+                "run",
+                "--color",
+                "never",
+                "--",
+                "--msg",
+                "hello world",
+                "--flag=a b"
+            ]
+        );
+
+        let mut unclosed = cargo_args("run", "", "", false, false, "");
+        unclosed.args = r#"--msg "unterminated"#.into();
+        assert!(build_command_args(&unclosed).is_err());
+
         // Control characters in args are rejected.
         let mut evil = cargo_args("run", "", "", false, false, "");
         evil.args = "a\nb".into();
@@ -1080,6 +1131,85 @@ mod tests {
         assert!(validate_port("0").is_err());
         assert!(validate_port("70000").is_err());
         assert!(validate_port("abc").is_err());
+    }
+
+    #[tokio::test]
+    async fn spawn_run_rejects_invalid_and_occupied_ports_without_spawning() {
+        let reg = ProcessRegistry::global();
+        let before_ids: std::collections::HashSet<String> =
+            reg.list().await.into_iter().map(|j| j.id).collect();
+
+        let mut invalid = cargo_args("run", "", "", false, false, "");
+        invalid.port = "not-a-port".into();
+        assert!(spawn_run(&invalid).await.is_err());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let occupied_port = listener.local_addr().unwrap().port();
+        let mut occupied = cargo_args("run", "", "", false, false, "");
+        occupied.port = occupied_port.to_string();
+        let err = spawn_run(&occupied).await.unwrap_err().to_string();
+        assert!(err.contains("already in use"), "unexpected error: {err}");
+        drop(listener);
+
+        let after_ids: std::collections::HashSet<String> =
+            reg.list().await.into_iter().map(|j| j.id).collect();
+        assert_eq!(before_ids, after_ids);
+    }
+
+    #[tokio::test]
+    async fn wait_for_port_detects_ipv4_ipv6_timeout_and_early_exit() {
+        // Succeeds on IPv4 listener.
+        let v4 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let v4_port = v4.local_addr().unwrap().port();
+        wait_for_port_with_timeout(v4_port, "no-such-job", Duration::from_secs(2))
+            .await
+            .unwrap();
+        drop(v4);
+
+        // Succeeds on IPv6-only listener when available.
+        if let Ok(v6) = TcpListener::bind("[::1]:0").await {
+            let v6_port = v6.local_addr().unwrap().port();
+            wait_for_port_with_timeout(v6_port, "no-such-job", Duration::from_secs(2))
+                .await
+                .unwrap();
+            drop(v6);
+        }
+
+        // Bails on timeout when nothing is listening.
+        let unused_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = unused_listener.local_addr().unwrap().port();
+        drop(unused_listener);
+        let timeout_err =
+            wait_for_port_with_timeout(closed_port, "no-such-job", Duration::from_millis(200))
+                .await
+                .unwrap_err()
+                .to_string();
+        assert!(
+            timeout_err.contains("Timed out"),
+            "unexpected error: {timeout_err}"
+        );
+
+        // Bails early when the tracked job exits before the port opens.
+        let reg = ProcessRegistry::global();
+        let job = reg
+            .start_with(&SpawnOptions {
+                command: "cargo".into(),
+                args: vec!["--version".into()],
+                cwd: None,
+                env: vec![],
+                source: "cargo-test".into(),
+            })
+            .await
+            .unwrap();
+        let exit_err = wait_for_port_with_timeout(closed_port, &job.id, Duration::from_secs(10))
+            .await
+            .unwrap_err()
+            .to_string();
+        let _ = reg.kill(&job.id).await;
+        assert!(
+            exit_err.contains("exited before port"),
+            "unexpected error: {exit_err}"
+        );
     }
 
     #[test]
