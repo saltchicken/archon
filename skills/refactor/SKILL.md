@@ -2,8 +2,6 @@
 name = "refactor"
 command = "refactor"
 description = "Advanced refactoring to shrink code footprint, reduce cyclomatic complexity, and eliminate bloaters and dispensables."
-extends = "base-rust"
-tools = ["edit_file", "create_file", "git"]
 +++
 Act as an expert software engineer specializing in advanced refactoring. Review the following code and refactor it to drastically shrink its footprint, reduce cyclomatic complexity, and eliminate "bloaters" and "dispensables."
 
