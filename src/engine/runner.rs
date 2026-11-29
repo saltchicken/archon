@@ -189,7 +189,9 @@ impl CoreEngine {
         if is_screenshot && let Some(path) = tools::browser::extract_screenshot_path(output) {
             info!("Staging browser screenshot attachment: {}", path.display());
             self.update_attachments(move |s| {
-                let staged = s.import_file(&path)?;
+                // Screenshots are transient "current view" snapshots — staging a
+                // new one evicts the previous screenshot so they don't pile up.
+                let staged = s.stage_screenshot(&path)?;
                 // The carrier is a throwaway temp file — discard it so nothing
                 // persistent is left behind after the image is staged.
                 let _ = std::fs::remove_file(&path);

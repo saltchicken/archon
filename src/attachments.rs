@@ -220,7 +220,7 @@ mod tests {
 
     fn make_png(dir: &Path) -> PathBuf {
         let p = dir.join("shot.png");
-        image::ImageBuffer::from_fn(1, 1, |_, _| Rgba([255, 0, 0, 255])).save(&p).unwrap();
+        image::ImageBuffer::from_fn(1, 1, |_, _| Rgba([255u8, 0, 0, 255])).save(&p).unwrap();
         p
     }
 
