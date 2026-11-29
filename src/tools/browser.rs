@@ -126,6 +126,8 @@ pub enum BrowserAction {
     Locate,
     /// Remove element(s) matching a CSS selector or `label` from the DOM (optionally walking up `ancestors` levels or removing `all` matches).
     Remove,
+    /// Download a URL's binary content (image, PDF, etc.) to a local file.
+    Download,
     /// Capture a PNG screenshot of the current viewport (or element) to a file.
     Screenshot,
     /// Capture a compact, indented accessibility tree snapshot of the current page.
@@ -2521,6 +2523,122 @@ fn extract_clean_article(html: &str) -> String {
     normalize_captured_text(&buf)
 }
 
+/// Download a URL to a local file using the SSRF-protected HTTP client.
+///
+/// Follows up to `MAX_URL_PIN_REDIRECTS` redirects, streams the response body
+/// to disk in chunks, and enforces `MAX_DOWNLOAD_BYTES` as a hard cap.
+/// Returns the final resolved URL, content type, and byte count.
+async fn download_url_to_file(
+    raw_url: &str,
+    out_path: &std::path::Path,
+    http_allow_private: bool,
+    http_allowed_cidrs: &[String],
+) -> Result<(String, String, u64)> {
+    let policy = SsrfPolicy::from_config(http_allow_private, http_allowed_cidrs);
+    let mut target_url =
+        Url::parse(raw_url.trim()).with_context(|| format!("Invalid URL: '{raw_url}'"))?;
+
+    // Ensure parent directory exists.
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create directory {}", parent.display()))?;
+    }
+
+    let mut resp = None;
+    for _ in 0..=MAX_URL_PIN_REDIRECTS {
+        let addrs = validate_public_url(&target_url, &policy).await?;
+        let client = build_pinned_client(&target_url, &addrs)?;
+        let r = client
+            .get(target_url.as_str())
+            .send()
+            .await
+            .with_context(|| format!("Failed to download '{target_url}'"))?;
+
+        if r.status().is_redirection() {
+            let loc = r
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .context("Redirect response missing Location header")?;
+            target_url = target_url
+                .join(loc)
+                .with_context(|| format!("Invalid redirect target '{loc}'"))?;
+            continue;
+        }
+
+        if !r.status().is_success() {
+            bail!("HTTP {} while downloading '{target_url}'", r.status());
+        }
+        resp = Some(r);
+        break;
+    }
+
+    let resp = resp.ok_or_else(|| {
+        anyhow::anyhow!("Too many redirects (>{MAX_URL_PIN_REDIRECTS}) while downloading '{raw_url}'")
+    })?;
+
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream")
+        .to_string();
+
+    // Stream to file with a hard byte cap.
+    let mut file = std::fs::File::create(out_path).with_context(|| {
+        format!("Failed to create output file {}", out_path.display())
+    })?;
+    use std::io::Write as _;
+
+    let mut bytes_written: u64 = 0;
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.with_context(|| format!("Error reading response from '{target_url}'"))?;
+        let remaining = MAX_DOWNLOAD_BYTES.saturating_sub(bytes_written);
+        if remaining == 0 {
+            bail!(
+                "Download from '{target_url}' exceeded the {MAX_DOWNLOAD_BYTES}-byte limit; \
+                 file was truncated."
+            );
+        }
+        let take = chunk.len().min(remaining as usize);
+        file.write_all(&chunk[..take])
+            .with_context(|| format!("Failed to write to {}", out_path.display()))?;
+        bytes_written += take as u64;
+        if take < chunk.len() {
+            bail!(
+                "Download from '{target_url}' exceeded the {MAX_DOWNLOAD_BYTES}-byte limit; \
+                 file was truncated."
+            );
+        }
+    }
+
+    let final_url = target_url.to_string();
+    Ok((final_url, content_type, bytes_written))
+}
+
+/// Derive a reasonable filename from a URL's path (last segment), falling back
+/// to a timestamp-based name when the URL has no usable extension.
+fn derive_filename(url: &Url) -> String {
+    let path = url.path();
+    let last_segment = path.rsplit('/').next().unwrap_or("");
+    if !last_segment.is_empty() && last_segment.contains('.') {
+        // Sanitize: keep only alphanumeric, dot, dash, underscore.
+        let sanitized: String = last_segment
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-' || *c == '_')
+            .collect();
+        if !sanitized.is_empty() && sanitized != "." {
+            return sanitized;
+        }
+    }
+    // Fallback: timestamp-based name.
+    format!(
+        "download_{}",
+        chrono::Local::now().format("%Y%m%d_%H%M%S_%3f")
+    )
+}
+
 pub(crate) async fn capture_page_for_pin(
     config: &crate::config::Config,
     tab_id: Option<&str>,
@@ -2585,6 +2703,8 @@ pub(crate) async fn capture_page_for_pin(
 
 const MAX_URL_PIN_FETCH_BYTES: usize = 2 * 1024 * 1024;
 const MAX_URL_PIN_REDIRECTS: usize = 5;
+/// Maximum bytes to download via `browser:download` (default 200 MiB).
+const MAX_DOWNLOAD_BYTES: u64 = 200 * 1024 * 1024;
 
 fn is_binary_content_type(content_type: &str) -> bool {
     let media_type = content_type
@@ -2788,6 +2908,7 @@ impl AsyncTool for Tool {
         "find",
         "locate",
         "remove",
+        "download",
         "screenshot",
         "snapshot",
         "status",
@@ -2819,6 +2940,7 @@ impl AsyncTool for Tool {
                 "locate" => &["description", "scope"],
                 "eval" => &["script"],
                 "screenshot" => &["selector", "path"],
+                "download" => &["url", "path"],
                 _ => &[],
             }
         }
@@ -3233,6 +3355,43 @@ impl AsyncTool for Tool {
                 session
                     .remove_target(target, ancestors, args.all, Duration::from_secs(wait_secs))
                     .await
+            }
+
+            BrowserAction::Download => {
+                let raw_url = args
+                    .url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .context("'url' is required for browser:download")?;
+
+                let parsed =
+                    Url::parse(raw_url).with_context(|| format!("Invalid URL: '{raw_url}'"))?;
+
+                // Resolve output path.
+                let out_path: PathBuf = match args
+                    .path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(rel) => ctx.resolve_new_path(rel)?,
+                    None => std::env::temp_dir().join(derive_filename(&parsed)),
+                };
+
+                let (final_url, content_type, bytes) = download_url_to_file(
+                    raw_url,
+                    &out_path,
+                    ctx.config.app.http_allow_private,
+                    &ctx.config.app.http_allowed_cidrs,
+                )
+                .await?;
+
+                let path_display = out_path.display().to_string();
+                Ok(format!(
+                    "Downloaded {path_display} ({} bytes, {content_type})\nSource: {final_url}",
+                    bytes
+                ))
             }
 
             BrowserAction::Screenshot => {
