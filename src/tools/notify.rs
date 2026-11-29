@@ -47,7 +47,10 @@ pub struct NotifyArgs {
     #[serde(default)]
     pub urgency: NotifyUrgency,
     /// Optional expire timeout in milliseconds (e.g. 5000 for 5s, 0 for persistent).
-    #[serde(default, deserialize_with = "super::executor::utils::serde_helpers::opt_u32")]
+    #[serde(
+        default,
+        deserialize_with = "super::executor::utils::serde_helpers::opt_u32"
+    )]
     pub timeout_ms: Option<u32>,
     /// Optional action buttons displayed in dunst. When present, the notification
     /// blocks until the user clicks a button or dismisses it. The clicked action's

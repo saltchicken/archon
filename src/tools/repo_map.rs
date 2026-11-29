@@ -76,10 +76,16 @@ pub struct RepoMapArgs {
     #[serde(default = "default_true")]
     include_docs: bool,
     /// When `action` is `map`, approximate token budget for the rendered repository map (default: 8000, min: 500, max: 64000).
-    #[serde(default, deserialize_with = "super::executor::utils::serde_helpers::opt_usize")]
+    #[serde(
+        default,
+        deserialize_with = "super::executor::utils::serde_helpers::opt_usize"
+    )]
     max_tokens: Option<usize>,
     /// When `action` is `definition` or `references`, maximum number of matches to return (default: 20 for `definition`, 100 for `references`).
-    #[serde(default, deserialize_with = "super::executor::utils::serde_helpers::opt_usize")]
+    #[serde(
+        default,
+        deserialize_with = "super::executor::utils::serde_helpers::opt_usize"
+    )]
     max_results: Option<usize>,
 }
 
@@ -1654,10 +1660,26 @@ impl BlockingTool for Tool {
 
     fn header_label(args: &Value) -> Option<String> {
         let action = args.get("action").and_then(Value::as_str).unwrap_or("map");
-        let symbol = args.get("symbol").and_then(Value::as_str).unwrap_or("").trim();
-        let crate_name = args.get("crate_name").and_then(Value::as_str).unwrap_or("").trim();
-        let github_repo = args.get("github_repo").and_then(Value::as_str).unwrap_or("").trim();
-        let target_path = args.get("target_path").and_then(Value::as_str).unwrap_or("").trim();
+        let symbol = args
+            .get("symbol")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let crate_name = args
+            .get("crate_name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let github_repo = args
+            .get("github_repo")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let target_path = args
+            .get("target_path")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
 
         let mut parts = vec![action.to_string()];
         if !symbol.is_empty() {

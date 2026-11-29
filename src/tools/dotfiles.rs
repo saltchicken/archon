@@ -108,10 +108,16 @@ pub struct DotfilesArgs {
     #[serde(default)]
     pub path: String,
     /// Optional 1-based starting line number (inclusive) when `action` is `read`.
-    #[serde(default, deserialize_with = "super::executor::utils::serde_helpers::opt_usize")]
+    #[serde(
+        default,
+        deserialize_with = "super::executor::utils::serde_helpers::opt_usize"
+    )]
     pub start_line: Option<usize>,
     /// Optional 1-based ending line number (inclusive) when `action` is `read`.
-    #[serde(default, deserialize_with = "super::executor::utils::serde_helpers::opt_usize")]
+    #[serde(
+        default,
+        deserialize_with = "super::executor::utils::serde_helpers::opt_usize"
+    )]
     pub end_line: Option<usize>,
     /// Disjoint search/replace hunks when `action` is `edit`.
     #[serde(default)]
@@ -138,13 +144,22 @@ pub struct DotfilesArgs {
     #[serde(default)]
     pub case_sensitive: Option<bool>,
     /// Surrounding context lines (0 to 5) for `search`.
-    #[serde(default, deserialize_with = "super::executor::utils::serde_helpers::opt_usize")]
+    #[serde(
+        default,
+        deserialize_with = "super::executor::utils::serde_helpers::opt_usize"
+    )]
     pub context_lines: Option<usize>,
     /// Maximum number of matches to return for `search` (default: 100, max: 500).
-    #[serde(default, deserialize_with = "super::executor::utils::serde_helpers::opt_usize")]
+    #[serde(
+        default,
+        deserialize_with = "super::executor::utils::serde_helpers::opt_usize"
+    )]
     pub max_results: Option<usize>,
     /// Maximum directory traversal depth when `action` is `list` (default: 2, max: 5).
-    #[serde(default, deserialize_with = "super::executor::utils::serde_helpers::opt_usize")]
+    #[serde(
+        default,
+        deserialize_with = "super::executor::utils::serde_helpers::opt_usize"
+    )]
     pub max_depth: Option<usize>,
 }
 

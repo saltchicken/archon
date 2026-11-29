@@ -62,7 +62,10 @@ pub struct SystemArgs {
     #[serde(default)]
     pub kernel: bool,
     /// Maximum number of lines/entries to return (default: 50–100 depending on action, max: 500).
-    #[serde(default, deserialize_with = "super::executor::utils::serde_helpers::opt_usize")]
+    #[serde(
+        default,
+        deserialize_with = "super::executor::utils::serde_helpers::opt_usize"
+    )]
     pub limit: Option<usize>,
 }
 

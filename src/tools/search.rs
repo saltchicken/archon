@@ -38,10 +38,16 @@ pub struct SearchArgs {
     #[serde(default)]
     case_sensitive: Option<bool>,
     /// Number of surrounding context lines to show before and after each match (0 to 5, default: 0). Ignored when `files_with_matches: true`.
-    #[serde(default, deserialize_with = "super::executor::utils::serde_helpers::opt_usize")]
+    #[serde(
+        default,
+        deserialize_with = "super::executor::utils::serde_helpers::opt_usize"
+    )]
     context_lines: Option<usize>,
     /// Maximum number of matching lines (or matching files when `files_with_matches: true`) to return across the workspace (default: 100, max: 500).
-    #[serde(default, deserialize_with = "super::executor::utils::serde_helpers::opt_usize")]
+    #[serde(
+        default,
+        deserialize_with = "super::executor::utils::serde_helpers::opt_usize"
+    )]
     max_results: Option<usize>,
 }
 

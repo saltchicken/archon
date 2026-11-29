@@ -96,10 +96,16 @@ pub struct GithubRepoArgs {
     #[serde(default)]
     pub case_sensitive: Option<bool>,
     /// Surrounding context lines (0 to 5) for `search`.
-    #[serde(default, deserialize_with = "super::executor::utils::serde_helpers::opt_usize")]
+    #[serde(
+        default,
+        deserialize_with = "super::executor::utils::serde_helpers::opt_usize"
+    )]
     pub context_lines: Option<usize>,
     /// Maximum number of matches to return for `search` (default: 100, max: 500).
-    #[serde(default, deserialize_with = "super::executor::utils::serde_helpers::opt_usize")]
+    #[serde(
+        default,
+        deserialize_with = "super::executor::utils::serde_helpers::opt_usize"
+    )]
     pub max_results: Option<usize>,
 }
 

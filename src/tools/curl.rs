@@ -90,7 +90,10 @@ pub struct CurlArgs {
     #[serde(default = "default_show_headers")]
     show_headers: bool,
     /// Maximum seconds to wait for the whole request (default: 20).
-    #[serde(default, deserialize_with = "super::executor::utils::serde_helpers::opt_u64")]
+    #[serde(
+        default,
+        deserialize_with = "super::executor::utils::serde_helpers::opt_u64"
+    )]
     timeout_secs: Option<u64>,
 }
 
@@ -224,7 +227,11 @@ impl AsyncTool for Tool {
             .unwrap_or("")
             .trim()
             .to_ascii_uppercase();
-        let method = if method.is_empty() { "GET" } else { method.as_str() };
+        let method = if method.is_empty() {
+            "GET"
+        } else {
+            method.as_str()
+        };
         Some(format!("{method} {url}"))
     }
 

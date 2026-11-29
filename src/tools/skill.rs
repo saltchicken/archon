@@ -93,10 +93,16 @@ pub struct SkillArgs {
     #[serde(default)]
     pub edits: Vec<EditHunk>,
     /// Optional 1-based starting line number (inclusive) when `action` is `read`.
-    #[serde(default, deserialize_with = "super::executor::utils::serde_helpers::opt_usize")]
+    #[serde(
+        default,
+        deserialize_with = "super::executor::utils::serde_helpers::opt_usize"
+    )]
     pub start_line: Option<usize>,
     /// Optional 1-based ending line number (inclusive) when `action` is `read`.
-    #[serde(default, deserialize_with = "super::executor::utils::serde_helpers::opt_usize")]
+    #[serde(
+        default,
+        deserialize_with = "super::executor::utils::serde_helpers::opt_usize"
+    )]
     pub end_line: Option<usize>,
 }
 

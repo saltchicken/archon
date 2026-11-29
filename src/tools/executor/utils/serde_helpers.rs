@@ -119,17 +119,25 @@ macro_rules! impl_opt_numeric {
             let v = Option::<serde_json::Value>::deserialize(deserializer)?;
             match v {
                 None => Ok(None),
-                Some(serde_json::Value::Number(n)) => n.as_i64()
+                Some(serde_json::Value::Number(n)) => n
+                    .as_i64()
                     .and_then(|i| <$ty>::try_from(i).ok())
                     .map(Some)
-                    .ok_or_else(|| serde::de::Error::invalid_value(
-                        serde::de::Unexpected::Other("number"), &$ty_name)),
-                Some(serde_json::Value::String(s)) => s.trim().parse::<$ty>()
-                    .map(Some)
-                    .map_err(|_| serde::de::Error::invalid_value(
-                        serde::de::Unexpected::Str(&s), &$ty_name)),
+                    .ok_or_else(|| {
+                        serde::de::Error::invalid_value(
+                            serde::de::Unexpected::Other("number"),
+                            &$ty_name,
+                        )
+                    }),
+                Some(serde_json::Value::String(s)) => {
+                    s.trim().parse::<$ty>().map(Some).map_err(|_| {
+                        serde::de::Error::invalid_value(serde::de::Unexpected::Str(&s), &$ty_name)
+                    })
+                }
                 Some(_) => Err(serde::de::Error::invalid_type(
-                    serde::de::Unexpected::Other("value"), &$ty_name)),
+                    serde::de::Unexpected::Other("value"),
+                    &$ty_name,
+                )),
             }
         }
     };

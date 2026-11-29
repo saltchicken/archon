@@ -44,7 +44,10 @@ pub struct FsArgs {
     #[serde(default)]
     destination: String,
     /// When `action` is `list`, maximum directory traversal depth (default: 1, max: 5).
-    #[serde(default, deserialize_with = "super::executor::utils::serde_helpers::opt_usize")]
+    #[serde(
+        default,
+        deserialize_with = "super::executor::utils::serde_helpers::opt_usize"
+    )]
     max_depth: Option<usize>,
     /// When `action` is `remove`, set to `true` to allow deleting a non-empty directory recursively.
     #[serde(default)]

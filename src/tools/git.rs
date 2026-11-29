@@ -50,7 +50,10 @@ pub struct GitArgs {
     #[serde(default)]
     path: String,
     /// Maximum number of log entries to return for `log` (default: 15, max: 100).
-    #[serde(default, deserialize_with = "super::executor::utils::serde_helpers::opt_usize")]
+    #[serde(
+        default,
+        deserialize_with = "super::executor::utils::serde_helpers::opt_usize"
+    )]
     limit: Option<usize>,
     /// When `true` and `action` is `switch`, create the branch if it does not exist (`git switch -c <target>`). Defaults to `false` (`git switch <target>`).
     #[serde(default)]
@@ -155,18 +158,24 @@ impl AsyncTool for Tool {
 
     fn header_label(args: &Value) -> Option<String> {
         let action = args.get("action").and_then(Value::as_str).unwrap_or("");
-        let target = args.get("target").and_then(Value::as_str).unwrap_or("").trim();
-        let path = args.get("path").and_then(Value::as_str).unwrap_or("").trim();
+        let target = args
+            .get("target")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let path = args
+            .get("path")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
 
-        let mut label = action.to_string();
         if !target.is_empty() {
-            label.push(' ');
-            label.push_str(target);
+            Some(target.to_string())
         } else if !path.is_empty() && matches!(action, "blame" | "add" | "unstage") {
-            label.push(' ');
-            label.push_str(path);
+            Some(path.to_string())
+        } else {
+            None
         }
-        (!label.is_empty()).then_some(label)
     }
 
     fn format_result(args: &Value, result: &str, is_error: bool) -> String {

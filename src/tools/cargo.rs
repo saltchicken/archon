@@ -93,7 +93,10 @@ pub struct CargoArgs {
     #[serde(default)]
     args: String,
     /// For `run`: if set, wait until the process opens this local port (1-65535) before reporting ready.
-    #[serde(default, deserialize_with = "super::executor::utils::serde_helpers::opt_u16")]
+    #[serde(
+        default,
+        deserialize_with = "super::executor::utils::serde_helpers::opt_u16"
+    )]
     port: Option<u16>,
     /// For `test`: return raw, unsummarized Cargo/libtest output instead of a compact summary.
     #[serde(default)]
@@ -392,7 +395,11 @@ impl AsyncTool for Tool {
 
     fn header_label(args: &Value) -> Option<String> {
         let action = args.get("action").and_then(Value::as_str).unwrap_or("");
-        let package = args.get("package").and_then(Value::as_str).unwrap_or("").trim();
+        let package = args
+            .get("package")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
         if action.is_empty() {
             return None;
         }
@@ -1055,8 +1062,8 @@ fn format_test_output(
 #[cfg(test)]
 mod tests {
     use super::{
-        CargoArgs, KillOnDrop, build_command_args, format_test_output, spawn_run,
-        validate_port, wait_for_port_with_timeout,
+        CargoArgs, KillOnDrop, build_command_args, format_test_output, spawn_run, validate_port,
+        wait_for_port_with_timeout,
     };
     use crate::{
         processes::{ProcessRegistry, SpawnOptions},

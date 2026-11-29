@@ -51,7 +51,10 @@ pub struct PlanArgs {
     #[serde(default)]
     pub action: Action,
     /// Task ID (for `update` or `remove`).
-    #[serde(default, deserialize_with = "super::executor::utils::serde_helpers::opt_i64")]
+    #[serde(
+        default,
+        deserialize_with = "super::executor::utils::serde_helpers::opt_i64"
+    )]
     pub id: Option<i64>,
     /// Task title (for single `add` or `update`).
     #[serde(default)]
