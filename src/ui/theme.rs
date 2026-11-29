@@ -81,7 +81,7 @@ pub const MD_CODE_BORDER: Color = Color::Blue;
 pub const MD_CODE_TEXT: Color = Color::Cyan;
 
 pub const MD_TABLE_HEADER: Color = Color::Cyan;
-pub const MD_TABLE_BORDER: Color = Color::LightGreen;
+pub const MD_TABLE_BORDER: Color = Color::Blue;
 
 pub const MD_H1: Color = Color::LightCyan;
 pub const MD_H2: Color = Color::Cyan;
