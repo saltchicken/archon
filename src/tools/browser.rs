@@ -7,18 +7,18 @@ use futures_util::{SinkExt, StreamExt};
 use reqwest::Url;
 use schemars::JsonSchema;
 use scraper::{ElementRef, Html, Node, Selector};
-use serde::Deserialize;
-use std::collections::HashMap;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::{
     path::PathBuf,
     sync::{Arc, OnceLock},
     time::Duration,
 };
 use tokio::{
-    sync::Mutex,
-    time::{Instant, sleep},
+    sync::{Mutex, broadcast, mpsc, oneshot},
+    time::{Instant, sleep, timeout},
 };
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tracing::{debug, info, warn};
@@ -32,6 +32,22 @@ const CDP_START_TIMEOUT_SECS: u64 = 10;
 const MAX_EXTRACT_ELEMENTS: usize = 200;
 /// Max number of rendered lines for `snapshot` accessibility-tree output.
 const MAX_AX_TREE_LINES: usize = 500;
+/// Max entries retained in the unified browser event ring buffer.
+const MAX_EVENT_LOG: usize = 400;
+/// Max entries retained in the captured console/exception ring buffer.
+const MAX_CONSOLE_LOG: usize = 250;
+/// Max entries retained in the completed/failed network ring buffer.
+const MAX_NETWORK_LOG: usize = 300;
+/// Default number of entries returned by `events`, `console`, and `network`.
+const DEFAULT_EVENT_LIMIT: usize = 50;
+/// Maximum number of entries returned by `events`, `console`, and `network`.
+const MAX_EVENT_QUERY_LIMIT: usize = 200;
+/// Default quiet-network window for `wait_idle`.
+const DEFAULT_IDLE_MS: u64 = 500;
+/// Capacity of the internal broadcast channel for live browser events.
+const EVENT_BROADCAST_CAPACITY: usize = 256;
+/// Default timeout for browser-level CDP commands sent through `BrowserEventHub`.
+const HUB_CMD_TIMEOUT_SECS: u64 = 10;
 
 /// Returns a pseudo-random duration in `[min_ms, max_ms]` milliseconds.
 ///
@@ -132,10 +148,37 @@ pub enum BrowserAction {
     Screenshot,
     /// Capture a compact, indented accessibility tree snapshot of the current page.
     Snapshot,
-    /// Show current URL, title, and session status.
+    /// Inspect the real-time browser event stream (tab switches, navigations, console errors, failed network requests, dialogs, downloads).
+    Events,
+    /// Inspect captured JavaScript console logs and uncaught exceptions across open tabs.
+    Console,
+    /// Inspect observed network activity (in-flight requests and recent completed/failed requests).
+    Network,
+    /// Event-driven wait until the target page finishes loading and network activity settles for `idle_ms`.
+    WaitIdle,
+    /// Inspect or handle JavaScript dialogs (`alert`/`confirm`/`prompt`/`beforeunload`) or configure auto-handling policy.
+    Dialog,
+    /// Show current active tab URL, title, Event Hub state, and session diagnostics.
     Status,
     /// Close the active browser session and free resources.
     Close,
+}
+
+#[derive(Deserialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DialogAction {
+    /// Inspect any pending JavaScript dialog(s) and the current auto-handling policy (default).
+    Status,
+    /// Accept the currently open JavaScript dialog (optionally providing `text` for `prompt()`).
+    Accept,
+    /// Dismiss the currently open JavaScript dialog.
+    Dismiss,
+    /// Automatically accept all future JavaScript dialogs (and accept any currently pending dialog).
+    AutoAccept,
+    /// Automatically dismiss all future JavaScript dialogs (and dismiss any currently pending dialog).
+    AutoDismiss,
+    /// Switch back to manual dialog handling (record pending dialogs without auto-responding).
+    Manual,
 }
 
 #[derive(Deserialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq)]
@@ -184,13 +227,13 @@ pub struct BrowserArgs {
     /// Walk up N parent levels from the matched element before removing (used by `remove`; default: 0).
     #[serde(default)]
     pub ancestors: Option<u32>,
-    /// When true (for `remove`), remove all matching elements rather than only the first match.
+    /// When true (for `remove`, `console`, `network`, or `events`), act on all matching elements or include all tabs instead of only the active tab.
     #[serde(default)]
     pub all: bool,
     /// Key name to press (required for `key`, e.g. "Escape", "Enter", "Tab", "ArrowDown").
     #[serde(default)]
     pub key: Option<String>,
-    /// Text to type (`type`), optional text for `paste` (falls back to `source` when omitted), or case-insensitive filter substring for `find`.
+    /// Text to type (`type`), optional text for `paste` (falls back to `source` when omitted), prompt input for `dialog`, or case-insensitive filter substring for `find`, `events`, `console`, and `network`.
     #[serde(default)]
     pub text: Option<String>,
     /// Source to read from for `paste` when `text` is omitted (`clipboard`, `workspace_snapshot`, or `workspace_snapshot_tree`; default: `clipboard`).
@@ -217,9 +260,27 @@ pub struct BrowserArgs {
     /// When true (for `screenshot`), capture the full scrollable page beyond the viewport.
     #[serde(default)]
     pub full_page: bool,
-    /// Max seconds to wait for `selector` or `label` to appear (default: 10).
+    /// Max seconds to wait for `selector`, `label`, or `wait_idle` (default: 10).
     #[serde(default)]
     pub wait_secs: Option<u64>,
+    /// Optional category/level filter for `events` (`target`, `focus`, `navigation`, `console`, `exception`, `network`, `dialog`, `download`), `console` (`error`, `warning`, `log`, `info`, `debug`, `exception`), or `network` (`failed`, `in_flight`, `xhr`, `fetch`, `document`).
+    #[serde(default)]
+    pub category: Option<String>,
+    /// Maximum number of entries to return for `events`, `console`, or `network` (default: 50, max: 200).
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// Sequence number cursor for `events` — only return events with `seq > since`.
+    #[serde(default)]
+    pub since: Option<u64>,
+    /// When true (for `events`, `console`, or `network`), clear the corresponding captured buffer.
+    #[serde(default)]
+    pub reset: bool,
+    /// Quiet-network duration in milliseconds for `wait_idle` (default: 500).
+    #[serde(default)]
+    pub idle_ms: Option<u64>,
+    /// Sub-action for `dialog` (`status`, `accept`, `dismiss`, `auto_accept`, `auto_dismiss`, or `manual`).
+    #[serde(default)]
+    pub dialog_action: Option<DialogAction>,
 }
 
 pub(crate) fn extract_screenshot_path(output: &str) -> Option<PathBuf> {
@@ -1784,7 +1845,9 @@ impl CdpSession {
     }
 
     async fn is_alive(&self) -> bool {
-        self.evaluate_raw("'alive'").await.is_ok()
+        timeout(Duration::from_secs(2), self.evaluate_raw("'alive'"))
+            .await
+            .is_ok_and(|res| res.is_ok())
     }
 
     async fn close(&self) -> Result<()> {
@@ -1803,8 +1866,2195 @@ impl CdpSession {
     }
 }
 
+/// JS hook injected into every attached page target so Chrome pushes real-time
+/// tab visibility and focus transitions to `BrowserEventHub` via `Runtime.bindingCalled`.
+const JS_VISIBILITY_HOOK: &str = r#"(() => {
+    const readState = () => ({
+        state: document.visibilityState || 'hidden',
+        focused: typeof document.hasFocus === 'function' ? document.hasFocus() : false,
+        url: location.href || '',
+        title: document.title || '',
+    });
+    if (!window.__archonFocusHooked) {
+        window.__archonFocusHooked = true;
+        const report = (reason) => {
+            try {
+                if (typeof window.__archonVisibility === 'function') {
+                    const s = readState();
+                    window.__archonVisibility(JSON.stringify({
+                        state: s.state,
+                        focused: s.focused,
+                        reason,
+                        url: s.url,
+                        title: s.title,
+                    }));
+                }
+            } catch (_) {}
+        };
+        document.addEventListener('visibilitychange', () => report('visibilitychange'), true);
+        window.addEventListener('focus', () => report('focus'), true);
+        window.addEventListener('pageshow', () => report('pageshow'), true);
+        report('init');
+    }
+    return readState();
+})()"#;
+
+fn now_epoch_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+fn push_capped<T>(buf: &mut VecDeque<T>, item: T, cap: usize) {
+    if cap == 0 {
+        return;
+    }
+    if buf.len() >= cap {
+        buf.pop_front();
+    }
+    buf.push_back(item);
+}
+
+fn should_ignore_page_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.starts_with("devtools://") || lower.starts_with("chrome-extension://")
+}
+
+/// Format CDP `Runtime.consoleAPICalled` arguments into a readable message.
+fn format_cdp_console_args(args: &[serde_json::Value]) -> String {
+    let mut parts = Vec::with_capacity(args.len());
+    for arg in args {
+        if let Some(val) = arg.get("value") {
+            match val {
+                serde_json::Value::String(s) => parts.push(s.clone()),
+                other => parts.push(other.to_string()),
+            }
+        } else if let Some(desc) = arg.get("description").and_then(|v| v.as_str()) {
+            parts.push(desc.to_string());
+        } else if let Some(unser) = arg.get("unserializableValue").and_then(|v| v.as_str()) {
+            parts.push(unser.to_string());
+        } else if let Some(ty) = arg.get("type").and_then(|v| v.as_str()) {
+            parts.push(format!("[{ty}]"));
+        }
+    }
+    parts.join(" ")
+}
+
+/// Extract `(message, url, line_number)` from CDP `Runtime.exceptionThrown` `exceptionDetails`.
+fn format_cdp_exception(details: &serde_json::Value) -> (String, Option<String>, Option<i64>) {
+    let desc = details
+        .pointer("/exception/description")
+        .and_then(|v| v.as_str())
+        .or_else(|| details.pointer("/exception/value").and_then(|v| v.as_str()))
+        .or_else(|| details.get("text").and_then(|v| v.as_str()))
+        .unwrap_or("Uncaught exception")
+        .to_string();
+    let url = details
+        .get("url")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let line = details
+        .get("lineNumber")
+        .and_then(|v| v.as_i64())
+        .map(|l| l + 1); // CDP lineNumber is 0-based
+    (desc, url, line)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum DialogPolicy {
+    Manual,
+    AutoAccept,
+    AutoDismiss,
+}
+
+impl DialogPolicy {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::AutoAccept => "auto_accept",
+            Self::AutoDismiss => "auto_dismiss",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct TrackedTarget {
+    id: String,
+    title: String,
+    url: String,
+    visible: bool,
+    focused: bool,
+    is_loading: bool,
+    last_visible_at: Option<Instant>,
+    last_focused_at: Option<Instant>,
+    last_navigation_at: Option<Instant>,
+    last_load_finished_at: Option<Instant>,
+}
+
+impl TrackedTarget {
+    fn new(id: String, title: String, url: String) -> Self {
+        Self {
+            id,
+            title,
+            url,
+            visible: false,
+            focused: false,
+            is_loading: false,
+            last_visible_at: None,
+            last_focused_at: None,
+            last_navigation_at: None,
+            last_load_finished_at: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct BrowserEventRecord {
+    seq: u64,
+    timestamp_ms: i64,
+    category: String,
+    event: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target_id: Option<String>,
+    summary: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    details: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ConsoleEntry {
+    seq: u64,
+    timestamp_ms: i64,
+    target_id: String,
+    level: String,
+    message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    line: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+struct InFlightRequest {
+    target_id: String,
+    method: String,
+    url: String,
+    resource_type: String,
+    started_at: Instant,
+    started_at_ms: i64,
+    status: Option<u64>,
+    mime_type: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct NetworkEntry {
+    seq: u64,
+    timestamp_ms: i64,
+    target_id: String,
+    method: String,
+    url: String,
+    resource_type: String,
+    state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mime_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    duration_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    encoded_bytes: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error_text: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct DialogInfo {
+    target_id: String,
+    dialog_type: String,
+    message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default_prompt: Option<String>,
+    url: String,
+    opened_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct DownloadInfo {
+    guid: String,
+    url: String,
+    suggested_filename: String,
+    state: String,
+    received_bytes: f64,
+    total_bytes: f64,
+    updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Default)]
+struct TargetBadges {
+    visible: bool,
+    focused: bool,
+    loading: bool,
+    has_dialog: bool,
+    in_flight_requests: usize,
+    console_errors: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+struct HubSummaryCounts {
+    tracked_targets: usize,
+    total_events: usize,
+    console_errors: usize,
+    in_flight_requests: usize,
+    failed_requests: usize,
+    active_downloads: usize,
+    dialog_policy: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct IdleWaitReport {
+    target_id: String,
+    settled: bool,
+    elapsed_ms: u64,
+    idle_window_ms: u64,
+    remaining_in_flight: usize,
+    console_errors_during_wait: usize,
+    failed_requests_during_wait: usize,
+}
+
+/// Side effects emitted by pure `HubState::process_event` transitions so the
+/// async event loop can execute CDP follow-up commands without holding the state lock.
+enum HubSideEffect {
+    AttachTarget {
+        target_id: String,
+        url: String,
+    },
+    AutoHandleDialog {
+        session_id: String,
+        accept: bool,
+        prompt_text: Option<String>,
+    },
+    Broadcast(BrowserEventRecord),
+}
+
+fn is_idle_blocking_request(req: &InFlightRequest, now: Instant) -> bool {
+    if matches!(req.resource_type.as_str(), "EventSource" | "WebSocket") {
+        return false;
+    }
+    if req.url.starts_with("data:") || req.url.starts_with("blob:") {
+        return false;
+    }
+    now.saturating_duration_since(req.started_at) < Duration::from_secs(30)
+}
+
+/// Choose the most likely active/focused tab among `pages` using tracked
+/// visibility & focus timestamps from `BrowserEventHub`.
+fn pick_active_target_id<'a>(
+    pages: &'a [PageTarget],
+    targets: &HashMap<String, TrackedTarget>,
+    active_hint: Option<&str>,
+) -> Option<&'a str> {
+    if pages.is_empty() {
+        return None;
+    }
+
+    // Prefer tabs currently known to be visible; break ties (e.g. multiple
+    // browser windows) by most recent OS focus, then most recent visibility.
+    let mut best_visible: Option<(&str, Option<Instant>, Option<Instant>)> = None;
+    for page in pages {
+        if let Some(t) = targets.get(&page.id)
+            && t.visible
+        {
+            let candidate = (page.id.as_str(), t.last_focused_at, t.last_visible_at);
+            let is_better = match best_visible {
+                None => true,
+                Some((_, best_focus, best_vis)) => {
+                    (candidate.1, candidate.2) > (best_focus, best_vis)
+                }
+            };
+            if is_better {
+                best_visible = Some(candidate);
+            }
+        }
+    }
+    if let Some((id, _, _)) = best_visible {
+        return Some(id);
+    }
+
+    // Fall back to explicit active hint if that tab is still open.
+    if let Some(hint) = active_hint
+        && let Some(p) = pages.iter().find(|p| p.id == hint)
+    {
+        return Some(p.id.as_str());
+    }
+
+    None
+}
+
+struct HubState {
+    next_seq: u64,
+    targets: HashMap<String, TrackedTarget>,
+    session_to_target: HashMap<String, String>,
+    target_to_session: HashMap<String, String>,
+    attaching: HashSet<String>,
+    active_target_id: Option<String>,
+    events: VecDeque<BrowserEventRecord>,
+    console: VecDeque<ConsoleEntry>,
+    in_flight: HashMap<String, InFlightRequest>,
+    network: VecDeque<NetworkEntry>,
+    pending_dialogs: HashMap<String, DialogInfo>,
+    dialog_policy: DialogPolicy,
+    downloads: HashMap<String, DownloadInfo>,
+    last_network_change: HashMap<String, Instant>,
+}
+
+impl HubState {
+    fn new() -> Self {
+        Self {
+            next_seq: 1,
+            targets: HashMap::new(),
+            session_to_target: HashMap::new(),
+            target_to_session: HashMap::new(),
+            attaching: HashSet::new(),
+            active_target_id: None,
+            events: VecDeque::with_capacity(MAX_EVENT_LOG),
+            console: VecDeque::with_capacity(MAX_CONSOLE_LOG),
+            in_flight: HashMap::new(),
+            network: VecDeque::with_capacity(MAX_NETWORK_LOG),
+            pending_dialogs: HashMap::new(),
+            dialog_policy: DialogPolicy::Manual,
+            downloads: HashMap::new(),
+            last_network_change: HashMap::new(),
+        }
+    }
+
+    fn alloc_seq(&mut self) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        seq
+    }
+
+    fn record_event(
+        &mut self,
+        category: &str,
+        event: &str,
+        target_id: Option<String>,
+        summary: String,
+        details: Option<serde_json::Value>,
+    ) -> BrowserEventRecord {
+        let rec = BrowserEventRecord {
+            seq: self.alloc_seq(),
+            timestamp_ms: now_epoch_ms(),
+            category: category.to_string(),
+            event: event.to_string(),
+            target_id,
+            summary,
+            details,
+        };
+        push_capped(&mut self.events, rec.clone(), MAX_EVENT_LOG);
+        rec
+    }
+
+    fn update_target_visibility(
+        &mut self,
+        target_id: &str,
+        visible: bool,
+        focused: bool,
+        reason: &str,
+        url: Option<&str>,
+        title: Option<&str>,
+    ) -> Option<BrowserEventRecord> {
+        let now = Instant::now();
+        let entry = self
+            .targets
+            .entry(target_id.to_string())
+            .or_insert_with(|| TrackedTarget::new(target_id.to_string(), String::new(), String::new()));
+
+        let prev_visible = entry.visible;
+        let prev_focused = entry.focused;
+        entry.visible = visible;
+        entry.focused = focused;
+        if let Some(u) = url
+            && !u.is_empty()
+        {
+            entry.url = u.to_string();
+        }
+        if let Some(t) = title
+            && !t.is_empty()
+        {
+            entry.title = t.to_string();
+        }
+        if visible {
+            entry.last_visible_at = Some(now);
+        }
+        if focused {
+            entry.last_focused_at = Some(now);
+        }
+
+        let target_url = entry.url.clone();
+        let target_title = entry.title.clone();
+
+        if visible && (focused || reason != "init" || self.active_target_id.is_none()) {
+            self.active_target_id = Some(target_id.to_string());
+        } else if !visible && self.active_target_id.as_deref() == Some(target_id) {
+            // Re-point active_target_id to another visible target if one exists.
+            let next_visible = self
+                .targets
+                .values()
+                .filter(|t| t.visible && t.id != target_id)
+                .max_by_key(|t| (t.last_focused_at, t.last_visible_at))
+                .map(|t| t.id.clone());
+            if let Some(next_id) = next_visible {
+                self.active_target_id = Some(next_id);
+            }
+        }
+
+        // Only emit a focus timeline event on real transitions (not duplicate init probes).
+        if (visible && !prev_visible) || (focused && !prev_focused && reason != "init") {
+            let label = if target_title.is_empty() {
+                target_url.as_str()
+            } else {
+                target_title.as_str()
+            };
+            return Some(self.record_event(
+                "focus",
+                "tab_focus",
+                Some(target_id.to_string()),
+                format!("Active tab switched ({reason}): {label}"),
+                Some(serde_json::json!({
+                    "visible": visible,
+                    "focused": focused,
+                    "reason": reason,
+                    "url": target_url,
+                    "title": target_title,
+                })),
+            ));
+        }
+
+        None
+    }
+
+    fn process_event(
+        &mut self,
+        session_id: Option<&str>,
+        method: &str,
+        params: &serde_json::Value,
+    ) -> Vec<HubSideEffect> {
+        let mut effects = Vec::new();
+        let target_id_for_session = session_id
+            .and_then(|sid| self.session_to_target.get(sid))
+            .cloned();
+
+        match method {
+            "Target.targetCreated" => {
+                if let Some(info) = params.get("targetInfo")
+                    && info.get("type").and_then(|v| v.as_str()) == Some("page")
+                    && let Some(id) = info.get("targetId").and_then(|v| v.as_str())
+                {
+                    let url = info
+                        .get("url")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let title = info
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if should_ignore_page_url(&url) {
+                        return effects;
+                    }
+                    let is_new = !self.targets.contains_key(id);
+                    self.targets
+                        .entry(id.to_string())
+                        .and_modify(|t| {
+                            if !title.is_empty() {
+                                t.title = title.clone();
+                            }
+                            if !url.is_empty() {
+                                t.url = url.clone();
+                            }
+                        })
+                        .or_insert_with(|| TrackedTarget::new(id.to_string(), title.clone(), url.clone()));
+
+                    if is_new {
+                        let rec = self.record_event(
+                            "target",
+                            "target_created",
+                            Some(id.to_string()),
+                            format!("Tab opened: {}", if url.is_empty() { "(blank)" } else { &url }),
+                            Some(serde_json::json!({ "url": url, "title": title })),
+                        );
+                        effects.push(HubSideEffect::Broadcast(rec));
+                    }
+
+                    if !self.target_to_session.contains_key(id) && !self.attaching.contains(id) {
+                        effects.push(HubSideEffect::AttachTarget {
+                            target_id: id.to_string(),
+                            url,
+                        });
+                    }
+                }
+            }
+
+            "Target.targetInfoChanged" => {
+                if let Some(info) = params.get("targetInfo")
+                    && info.get("type").and_then(|v| v.as_str()) == Some("page")
+                    && let Some(id) = info.get("targetId").and_then(|v| v.as_str())
+                {
+                    let url = info
+                        .get("url")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let title = info
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if should_ignore_page_url(&url) {
+                        return effects;
+                    }
+                    let changed = if let Some(existing) = self.targets.get_mut(id) {
+                        let diff = existing.url != url || existing.title != title;
+                        existing.url = url.clone();
+                        existing.title = title.clone();
+                        diff
+                    } else {
+                        self.targets
+                            .insert(id.to_string(), TrackedTarget::new(id.to_string(), title.clone(), url.clone()));
+                        true
+                    };
+                    if changed {
+                        let rec = self.record_event(
+                            "target",
+                            "target_changed",
+                            Some(id.to_string()),
+                            format!("Tab updated: {} ({})", title, url),
+                            Some(serde_json::json!({ "url": url, "title": title })),
+                        );
+                        effects.push(HubSideEffect::Broadcast(rec));
+                    }
+                }
+            }
+
+            "Target.targetDestroyed" => {
+                if let Some(id) = params.get("targetId").and_then(|v| v.as_str()) {
+                    let removed = self.targets.remove(id);
+                    if let Some(sid) = self.target_to_session.remove(id) {
+                        self.session_to_target.remove(&sid);
+                    }
+                    self.attaching.remove(id);
+                    self.pending_dialogs.remove(id);
+                    self.last_network_change.remove(id);
+                    self.in_flight.retain(|_, req| req.target_id != id);
+                    if self.active_target_id.as_deref() == Some(id) {
+                        self.active_target_id = self
+                            .targets
+                            .values()
+                            .filter(|t| t.visible)
+                            .max_by_key(|t| (t.last_focused_at, t.last_visible_at))
+                            .map(|t| t.id.clone());
+                    }
+                    if let Some(t) = removed {
+                        let rec = self.record_event(
+                            "target",
+                            "target_destroyed",
+                            Some(id.to_string()),
+                            format!("Tab closed: {}", if t.title.is_empty() { t.url } else { t.title }),
+                            None,
+                        );
+                        effects.push(HubSideEffect::Broadcast(rec));
+                    }
+                }
+            }
+
+            "Target.detachedFromTarget" => {
+                if let Some(sid) = params.get("sessionId").and_then(|v| v.as_str())
+                    && let Some(tid) = self.session_to_target.remove(sid)
+                {
+                    if self.target_to_session.get(&tid).map(String::as_str) == Some(sid) {
+                        self.target_to_session.remove(&tid);
+                    }
+                    self.attaching.remove(&tid);
+                }
+            }
+
+            "Runtime.bindingCalled" => {
+                if params.get("name").and_then(|v| v.as_str()) == Some("__archonVisibility")
+                    && let Some(tid) = target_id_for_session
+                    && let Some(payload_str) = params.get("payload").and_then(|v| v.as_str())
+                    && let Ok(payload) = serde_json::from_str::<serde_json::Value>(payload_str)
+                {
+                    let visible = payload.get("state").and_then(|v| v.as_str()) == Some("visible");
+                    let focused = payload
+                        .get("focused")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let reason = payload
+                        .get("reason")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("visibilitychange");
+                    let url = payload.get("url").and_then(|v| v.as_str());
+                    let title = payload.get("title").and_then(|v| v.as_str());
+                    if let Some(rec) =
+                        self.update_target_visibility(&tid, visible, focused, reason, url, title)
+                    {
+                        effects.push(HubSideEffect::Broadcast(rec));
+                    }
+                }
+            }
+
+            "Runtime.consoleAPICalled" => {
+                if let Some(tid) = target_id_for_session {
+                    let level = params
+                        .get("type")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("log")
+                        .to_string();
+                    let args = params
+                        .get("args")
+                        .and_then(|v| v.as_array())
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    let message = format_cdp_console_args(args);
+                    let url = params
+                        .pointer("/stackTrace/callFrames/0/url")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    let line = params
+                        .pointer("/stackTrace/callFrames/0/lineNumber")
+                        .and_then(|v| v.as_i64())
+                        .map(|l| l + 1);
+                    let seq = self.alloc_seq();
+                    let entry = ConsoleEntry {
+                        seq,
+                        timestamp_ms: now_epoch_ms(),
+                        target_id: tid.clone(),
+                        level: level.clone(),
+                        message: message.clone(),
+                        url: url.clone(),
+                        line,
+                    };
+                    push_capped(&mut self.console, entry, MAX_CONSOLE_LOG);
+
+                    if matches!(level.as_str(), "error" | "warning" | "assert") {
+                        let truncated: String = message.chars().take(200).collect();
+                        let rec = self.record_event(
+                            "console",
+                            &format!("console_{level}"),
+                            Some(tid),
+                            format!("[console.{level}] {truncated}"),
+                            Some(serde_json::json!({ "level": level, "url": url, "line": line })),
+                        );
+                        effects.push(HubSideEffect::Broadcast(rec));
+                    }
+                }
+            }
+
+            "Runtime.exceptionThrown" => {
+                if let Some(tid) = target_id_for_session
+                    && let Some(details) = params.get("exceptionDetails")
+                {
+                    let (message, url, line) = format_cdp_exception(details);
+                    let seq = self.alloc_seq();
+                    let entry = ConsoleEntry {
+                        seq,
+                        timestamp_ms: now_epoch_ms(),
+                        target_id: tid.clone(),
+                        level: "exception".into(),
+                        message: message.clone(),
+                        url: url.clone(),
+                        line,
+                    };
+                    push_capped(&mut self.console, entry, MAX_CONSOLE_LOG);
+
+                    let truncated: String = message.chars().take(200).collect();
+                    let rec = self.record_event(
+                        "exception",
+                        "exception_thrown",
+                        Some(tid),
+                        format!("Uncaught JS exception: {truncated}"),
+                        Some(serde_json::json!({ "url": url, "line": line })),
+                    );
+                    effects.push(HubSideEffect::Broadcast(rec));
+                }
+            }
+
+            "Page.frameStartedLoading" => {
+                if let Some(tid) = target_id_for_session {
+                    if let Some(t) = self.targets.get_mut(&tid) {
+                        t.is_loading = true;
+                    }
+                    self.last_network_change.insert(tid.clone(), Instant::now());
+                    let rec = self.record_event(
+                        "navigation",
+                        "frame_started_loading",
+                        Some(tid),
+                        "Page started loading".into(),
+                        None,
+                    );
+                    effects.push(HubSideEffect::Broadcast(rec));
+                }
+            }
+
+            "Page.frameNavigated" => {
+                if let Some(tid) = target_id_for_session
+                    && let Some(frame) = params.get("frame")
+                    && frame.get("parentId").is_none()
+                {
+                    let url = frame
+                        .get("url")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if let Some(t) = self.targets.get_mut(&tid) {
+                        t.url = url.clone();
+                        t.last_navigation_at = Some(Instant::now());
+                    }
+                    let rec = self.record_event(
+                        "navigation",
+                        "frame_navigated",
+                        Some(tid),
+                        format!("Navigated to {url}"),
+                        Some(serde_json::json!({ "url": url })),
+                    );
+                    effects.push(HubSideEffect::Broadcast(rec));
+                }
+            }
+
+            "Page.frameStoppedLoading" | "Page.loadEventFired" => {
+                if let Some(tid) = target_id_for_session {
+                    if let Some(t) = self.targets.get_mut(&tid) {
+                        t.is_loading = false;
+                        t.last_load_finished_at = Some(Instant::now());
+                    }
+                    self.last_network_change.insert(tid.clone(), Instant::now());
+                    let rec = self.record_event(
+                        "navigation",
+                        "load_complete",
+                        Some(tid),
+                        format!("Page load finished ({method})"),
+                        None,
+                    );
+                    effects.push(HubSideEffect::Broadcast(rec));
+                }
+            }
+
+            "Page.javascriptDialogOpening" => {
+                if let Some(tid) = target_id_for_session {
+                    let dialog_type = params
+                        .get("type")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("alert")
+                        .to_string();
+                    let message = params
+                        .get("message")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let default_prompt = params
+                        .get("defaultPrompt")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    let url = params
+                        .get("url")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+
+                    let info = DialogInfo {
+                        target_id: tid.clone(),
+                        dialog_type: dialog_type.clone(),
+                        message: message.clone(),
+                        default_prompt: default_prompt.clone(),
+                        url: url.clone(),
+                        opened_at_ms: now_epoch_ms(),
+                    };
+                    self.pending_dialogs.insert(tid.clone(), info);
+
+                    let policy = self.dialog_policy;
+                    let rec = self.record_event(
+                        "dialog",
+                        "dialog_opened",
+                        Some(tid.clone()),
+                        format!("JS {dialog_type} dialog opened: {message:?} (policy={})", policy.as_str()),
+                        Some(serde_json::json!({
+                            "type": dialog_type,
+                            "message": message,
+                            "default_prompt": default_prompt,
+                            "url": url,
+                            "policy": policy.as_str(),
+                        })),
+                    );
+                    effects.push(HubSideEffect::Broadcast(rec));
+
+                    if let Some(sid) = session_id {
+                        match policy {
+                            DialogPolicy::AutoAccept => {
+                                effects.push(HubSideEffect::AutoHandleDialog {
+                                    session_id: sid.to_string(),
+                                    accept: true,
+                                    prompt_text: default_prompt,
+                                });
+                            }
+                            DialogPolicy::AutoDismiss => {
+                                effects.push(HubSideEffect::AutoHandleDialog {
+                                    session_id: sid.to_string(),
+                                    accept: false,
+                                    prompt_text: None,
+                                });
+                            }
+                            DialogPolicy::Manual => {}
+                        }
+                    }
+                }
+            }
+
+            "Page.javascriptDialogClosed" => {
+                if let Some(tid) = target_id_for_session {
+                    self.pending_dialogs.remove(&tid);
+                    let accepted = params
+                        .get("result")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let rec = self.record_event(
+                        "dialog",
+                        "dialog_closed",
+                        Some(tid),
+                        format!("JS dialog closed (accepted={accepted})"),
+                        Some(serde_json::json!({ "accepted": accepted })),
+                    );
+                    effects.push(HubSideEffect::Broadcast(rec));
+                }
+            }
+
+            "Network.requestWillBeSent" => {
+                if let Some(tid) = target_id_for_session
+                    && let Some(req_id) = params.get("requestId").and_then(|v| v.as_str())
+                {
+                    let url = params
+                        .pointer("/request/url")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if url.starts_with("data:") {
+                        return effects;
+                    }
+                    let method_str = params
+                        .pointer("/request/method")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("GET")
+                        .to_string();
+                    let resource_type = params
+                        .get("type")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Other")
+                        .to_string();
+                    let key = format!("{tid}:{req_id}");
+                    let now = Instant::now();
+                    self.in_flight.insert(
+                        key,
+                        InFlightRequest {
+                            target_id: tid.clone(),
+                            method: method_str,
+                            url,
+                            resource_type,
+                            started_at: now,
+                            started_at_ms: now_epoch_ms(),
+                            status: None,
+                            mime_type: None,
+                        },
+                    );
+                    self.last_network_change.insert(tid, now);
+                }
+            }
+
+            "Network.responseReceived" => {
+                if let Some(tid) = target_id_for_session
+                    && let Some(req_id) = params.get("requestId").and_then(|v| v.as_str())
+                {
+                    let key = format!("{tid}:{req_id}");
+                    let status = params.pointer("/response/status").and_then(|v| v.as_u64());
+                    let mime_type = params
+                        .pointer("/response/mimeType")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned);
+                    let resp_url = params
+                        .pointer("/response/url")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let method_str = if let Some(req) = self.in_flight.get_mut(&key) {
+                        req.status = status;
+                        req.mime_type = mime_type.clone();
+                        req.method.clone()
+                    } else {
+                        "GET".to_string()
+                    };
+                    if let Some(code) = status
+                        && code >= 400
+                    {
+                        let rec = self.record_event(
+                            "network",
+                            "network_http_error",
+                            Some(tid),
+                            format!("HTTP {code} {method_str} {resp_url}"),
+                            Some(serde_json::json!({
+                                "status": code,
+                                "method": method_str,
+                                "url": resp_url,
+                                "mime_type": mime_type,
+                            })),
+                        );
+                        effects.push(HubSideEffect::Broadcast(rec));
+                    }
+                }
+            }
+
+            "Network.loadingFinished" => {
+                if let Some(tid) = target_id_for_session
+                    && let Some(req_id) = params.get("requestId").and_then(|v| v.as_str())
+                {
+                    let key = format!("{tid}:{req_id}");
+                    let now = Instant::now();
+                    self.last_network_change.insert(tid.clone(), now);
+                    if let Some(req) = self.in_flight.remove(&key) {
+                        let duration_ms = now.saturating_duration_since(req.started_at).as_millis() as u64;
+                        let encoded_bytes = params.get("encodedDataLength").and_then(|v| v.as_f64());
+                        let seq = self.alloc_seq();
+                        let entry = NetworkEntry {
+                            seq,
+                            timestamp_ms: now_epoch_ms(),
+                            target_id: req.target_id,
+                            method: req.method,
+                            url: req.url,
+                            resource_type: req.resource_type,
+                            state: "completed".into(),
+                            status: req.status,
+                            mime_type: req.mime_type,
+                            duration_ms: Some(duration_ms),
+                            encoded_bytes,
+                            error_text: None,
+                        };
+                        push_capped(&mut self.network, entry, MAX_NETWORK_LOG);
+                        let rec = BrowserEventRecord {
+                            seq: self.alloc_seq(),
+                            timestamp_ms: now_epoch_ms(),
+                            category: "network".into(),
+                            event: "network_finished".into(),
+                            target_id: Some(tid),
+                            summary: String::new(),
+                            details: None,
+                        };
+                        // Broadcast internally so `wait_idle` wakes up immediately, without
+                        // flooding the user-facing unified event log with every asset request.
+                        effects.push(HubSideEffect::Broadcast(rec));
+                    }
+                }
+            }
+
+            "Network.loadingFailed" => {
+                if let Some(tid) = target_id_for_session
+                    && let Some(req_id) = params.get("requestId").and_then(|v| v.as_str())
+                {
+                    let key = format!("{tid}:{req_id}");
+                    let now = Instant::now();
+                    self.last_network_change.insert(tid.clone(), now);
+                    let error_text = params
+                        .get("errorText")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("request failed")
+                        .to_string();
+                    let canceled = params
+                        .get("canceled")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    if let Some(req) = self.in_flight.remove(&key) {
+                        let duration_ms = now.saturating_duration_since(req.started_at).as_millis() as u64;
+                        let seq = self.alloc_seq();
+                        let entry = NetworkEntry {
+                            seq,
+                            timestamp_ms: now_epoch_ms(),
+                            target_id: req.target_id.clone(),
+                            method: req.method.clone(),
+                            url: req.url.clone(),
+                            resource_type: req.resource_type.clone(),
+                            state: "failed".into(),
+                            status: req.status,
+                            mime_type: req.mime_type,
+                            duration_ms: Some(duration_ms),
+                            encoded_bytes: None,
+                            error_text: Some(error_text.clone()),
+                        };
+                        push_capped(&mut self.network, entry, MAX_NETWORK_LOG);
+                        if !canceled {
+                            let rec = self.record_event(
+                                "network",
+                                "network_failed",
+                                Some(tid),
+                                format!("Network failed ({error_text}): {} {}", req.method, req.url),
+                                Some(serde_json::json!({
+                                    "method": req.method,
+                                    "url": req.url,
+                                    "resource_type": req.resource_type,
+                                    "error_text": error_text,
+                                })),
+                            );
+                            effects.push(HubSideEffect::Broadcast(rec));
+                        } else {
+                            let rec = BrowserEventRecord {
+                                seq: self.alloc_seq(),
+                                timestamp_ms: now_epoch_ms(),
+                                category: "network".into(),
+                                event: "network_canceled".into(),
+                                target_id: Some(tid),
+                                summary: String::new(),
+                                details: None,
+                            };
+                            effects.push(HubSideEffect::Broadcast(rec));
+                        }
+                    }
+                }
+            }
+
+            "Browser.downloadWillBegin" => {
+                if let Some(guid) = params.get("guid").and_then(|v| v.as_str()) {
+                    let url = params
+                        .get("url")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let suggested = params
+                        .get("suggestedFilename")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    self.downloads.insert(
+                        guid.to_string(),
+                        DownloadInfo {
+                            guid: guid.to_string(),
+                            url: url.clone(),
+                            suggested_filename: suggested.clone(),
+                            state: "inProgress".into(),
+                            received_bytes: 0.0,
+                            total_bytes: 0.0,
+                            updated_at_ms: now_epoch_ms(),
+                        },
+                    );
+                    let rec = self.record_event(
+                        "download",
+                        "download_begin",
+                        None,
+                        format!("Browser download started: {suggested} ({url})"),
+                        Some(serde_json::json!({
+                            "guid": guid,
+                            "url": url,
+                            "suggested_filename": suggested,
+                        })),
+                    );
+                    effects.push(HubSideEffect::Broadcast(rec));
+                }
+            }
+
+            "Browser.downloadProgress" => {
+                if let Some(guid) = params.get("guid").and_then(|v| v.as_str()) {
+                    let state = params
+                        .get("state")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("inProgress")
+                        .to_string();
+                    let received = params
+                        .get("receivedBytes")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0);
+                    let total = params
+                        .get("totalBytes")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0);
+                    let filename = if let Some(dl) = self.downloads.get_mut(guid) {
+                        dl.state = state.clone();
+                        dl.received_bytes = received;
+                        dl.total_bytes = total;
+                        dl.updated_at_ms = now_epoch_ms();
+                        dl.suggested_filename.clone()
+                    } else {
+                        guid.to_string()
+                    };
+                    if state == "completed" || state == "canceled" {
+                        let rec = self.record_event(
+                            "download",
+                            "download_progress",
+                            None,
+                            format!(
+                                "Browser download {state}: {filename} ({} bytes)",
+                                received as u64
+                            ),
+                            Some(serde_json::json!({
+                                "guid": guid,
+                                "state": state,
+                                "received_bytes": received,
+                                "total_bytes": total,
+                            })),
+                        );
+                        effects.push(HubSideEffect::Broadcast(rec));
+                    }
+                }
+            }
+
+            _ => {}
+        }
+
+        effects
+    }
+}
+
+async fn fetch_browser_ws_url(port: u16) -> Result<String> {
+    let url = format!("http://127.0.0.1:{port}/json/version");
+    let info: serde_json::Value = reqwest::get(&url)
+        .await
+        .with_context(|| format!("Failed to query CDP browser endpoint at {url}"))?
+        .json()
+        .await
+        .context("Failed to parse CDP /json/version response")?;
+    info.get("webSocketDebuggerUrl")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow::anyhow!("CDP /json/version response missing 'webSocketDebuggerUrl'"))
+}
+
+/// Persistent browser-level CDP event hub.
+///
+/// Maintains a single multiplexed WebSocket connection to Chrome's browser
+/// target (`/devtools/browser/...`), subscribes to target lifecycle events,
+/// attaches flattened sessions to open page targets, and streams real-time
+/// tab focus, navigation, console/exception, network, dialog, and download
+/// state without polling.
+struct BrowserEventHub {
+    port: u16,
+    connected: AtomicBool,
+    next_id: AtomicU64,
+    outgoing_tx: mpsc::UnboundedSender<String>,
+    pending: Arc<std::sync::Mutex<HashMap<u64, oneshot::Sender<Result<serde_json::Value>>>>>,
+    state: Arc<std::sync::Mutex<HubState>>,
+    broadcast_tx: broadcast::Sender<BrowserEventRecord>,
+    tasks: std::sync::Mutex<Vec<tokio::task::AbortHandle>>,
+}
+
+impl BrowserEventHub {
+    async fn connect(port: u16) -> Result<Arc<Self>> {
+        let ws_url = fetch_browser_ws_url(port).await?;
+        info!("Connecting BrowserEventHub to {ws_url}");
+        let (ws, _) = connect_async(&ws_url)
+            .await
+            .with_context(|| format!("BrowserEventHub WebSocket connection failed at {ws_url}"))?;
+
+        let (mut ws_sink, mut ws_stream) = ws.split();
+        let (outgoing_tx, mut outgoing_rx) = mpsc::unbounded_channel::<String>();
+        let (broadcast_tx, _) = broadcast::channel(EVENT_BROADCAST_CAPACITY);
+
+        let hub = Arc::new(Self {
+            port,
+            connected: AtomicBool::new(true),
+            next_id: AtomicU64::new(1),
+            outgoing_tx,
+            pending: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            state: Arc::new(std::sync::Mutex::new(HubState::new())),
+            broadcast_tx,
+            tasks: std::sync::Mutex::new(Vec::new()),
+        });
+
+        let writer_hub = Arc::clone(&hub);
+        let writer_handle = tokio::spawn(async move {
+            while let Some(msg) = outgoing_rx.recv().await {
+                if let Err(e) = ws_sink.send(Message::text(msg)).await {
+                    debug!("BrowserEventHub writer closed: {e}");
+                    break;
+                }
+            }
+            writer_hub.connected.store(false, Ordering::SeqCst);
+        });
+
+        let reader_hub = Arc::clone(&hub);
+        let reader_handle = tokio::spawn(async move {
+            while let Some(frame) = ws_stream.next().await {
+                match frame {
+                    Ok(Message::Text(text)) => {
+                        let Ok(json) = serde_json::from_str::<serde_json::Value>(text.as_str())
+                        else {
+                            continue;
+                        };
+                        if let Some(id) = json.get("id").and_then(|v| v.as_u64()) {
+                            let tx = reader_hub
+                                .pending
+                                .lock()
+                                .ok()
+                                .and_then(|mut map| map.remove(&id));
+                            if let Some(tx) = tx {
+                                if let Some(err) = json.get("error") {
+                                    let _ = tx.send(Err(anyhow::anyhow!("CDP error: {err}")));
+                                } else {
+                                    let res = json
+                                        .get("result")
+                                        .cloned()
+                                        .unwrap_or(serde_json::Value::Null);
+                                    let _ = tx.send(Ok(res));
+                                }
+                            }
+                        } else if let Some(method) = json.get("method").and_then(|v| v.as_str()) {
+                            let sid = json.get("sessionId").and_then(|v| v.as_str());
+                            let params = json
+                                .get("params")
+                                .cloned()
+                                .unwrap_or(serde_json::Value::Null);
+                            let effects = {
+                                match reader_hub.state.lock() {
+                                    Ok(mut st) => st.process_event(sid, method, &params),
+                                    Err(_) => Vec::new(),
+                                }
+                            };
+                            reader_hub.dispatch_side_effects(effects);
+                        }
+                    }
+                    Ok(Message::Close(_)) => break,
+                    Ok(_) => {}
+                    Err(e) => {
+                        debug!("BrowserEventHub reader error: {e}");
+                        break;
+                    }
+                }
+            }
+
+            reader_hub.connected.store(false, Ordering::SeqCst);
+            if let Ok(mut pending) = reader_hub.pending.lock() {
+                for (_, tx) in pending.drain() {
+                    let _ = tx.send(Err(anyhow::anyhow!("BrowserEventHub WebSocket closed")));
+                }
+            }
+            debug!("BrowserEventHub reader exited (port {})", reader_hub.port);
+        });
+
+        if let Ok(mut tasks) = hub.tasks.lock() {
+            tasks.push(writer_handle.abort_handle());
+            tasks.push(reader_handle.abort_handle());
+        }
+
+        // Enable target discovery across the entire browser.
+        hub.send_cmd(
+            None,
+            "Target.setDiscoverTargets",
+            serde_json::json!({ "discover": true }),
+        )
+        .await?;
+
+        // Enable download progress events without changing Chrome's default download behavior.
+        let _ = hub
+            .send_cmd_timeout(
+                None,
+                "Browser.setDownloadBehavior",
+                serde_json::json!({ "behavior": "default", "eventsEnabled": true }),
+                Duration::from_secs(2),
+            )
+            .await;
+
+        // Deterministically attach to all currently open page targets so initial
+        // focus/visibility state is populated before the first browser action runs.
+        if let Ok(res) = hub
+            .send_cmd_timeout(
+                None,
+                "Target.getTargets",
+                serde_json::json!({}),
+                Duration::from_secs(3),
+            )
+            .await
+            && let Some(infos) = res.get("targetInfos").and_then(|v| v.as_array())
+        {
+            let mut initial_pages = Vec::new();
+            for info in infos {
+                if info.get("type").and_then(|v| v.as_str()) != Some("page") {
+                    continue;
+                }
+                let Some(id) = info.get("targetId").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let url = info.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                let title = info.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                if should_ignore_page_url(url) {
+                    continue;
+                }
+                if let Ok(mut st) = hub.state.lock() {
+                    st.targets
+                        .entry(id.to_string())
+                        .or_insert_with(|| TrackedTarget::new(id.to_string(), title.into(), url.into()));
+                }
+                initial_pages.push((id.to_string(), url.to_string()));
+            }
+
+            let mut handles = Vec::with_capacity(initial_pages.len());
+            for (tid, url) in initial_pages {
+                let h = Arc::clone(&hub);
+                handles.push(tokio::spawn(async move {
+                    let _ = h.attach_page_target(&tid, Some(&url)).await;
+                }));
+            }
+            for h in handles {
+                let _ = timeout(Duration::from_secs(3), h).await;
+            }
+        }
+
+        info!("BrowserEventHub ready on port {port}");
+        Ok(hub)
+    }
+
+    fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::SeqCst)
+    }
+
+    fn dispatch_side_effects(self: &Arc<Self>, effects: Vec<HubSideEffect>) {
+        for effect in effects {
+            match effect {
+                HubSideEffect::Broadcast(rec) => {
+                    let _ = self.broadcast_tx.send(rec);
+                }
+                HubSideEffect::AttachTarget { target_id, url } => {
+                    let hub = Arc::clone(self);
+                    tokio::spawn(async move {
+                        if let Err(e) = hub.attach_page_target(&target_id, Some(&url)).await {
+                            debug!("BrowserEventHub attach failed for target {target_id}: {e}");
+                        }
+                    });
+                }
+                HubSideEffect::AutoHandleDialog {
+                    session_id,
+                    accept,
+                    prompt_text,
+                } => {
+                    let hub = Arc::clone(self);
+                    tokio::spawn(async move {
+                        let mut params = serde_json::json!({ "accept": accept });
+                        if let Some(txt) = prompt_text {
+                            params["promptText"] = serde_json::json!(txt);
+                        }
+                        if let Err(e) = hub
+                            .send_cmd_timeout(
+                                Some(&session_id),
+                                "Page.handleJavaScriptDialog",
+                                params,
+                                Duration::from_secs(3),
+                            )
+                            .await
+                        {
+                            debug!("BrowserEventHub auto-handle dialog failed: {e}");
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    async fn send_cmd(
+        &self,
+        session_id: Option<&str>,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        self.send_cmd_timeout(
+            session_id,
+            method,
+            params,
+            Duration::from_secs(HUB_CMD_TIMEOUT_SECS),
+        )
+        .await
+    }
+
+    async fn send_cmd_timeout(
+        &self,
+        session_id: Option<&str>,
+        method: &str,
+        params: serde_json::Value,
+        dur: Duration,
+    ) -> Result<serde_json::Value> {
+        if !self.is_connected() {
+            bail!("BrowserEventHub is disconnected");
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let mut msg = serde_json::json!({
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        if let Some(sid) = session_id {
+            msg["sessionId"] = serde_json::json!(sid);
+        }
+
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut pending = self
+                .pending
+                .lock()
+                .map_err(|_| anyhow::anyhow!("BrowserEventHub pending lock poisoned"))?;
+            pending.insert(id, tx);
+        }
+
+        if let Err(e) = self.outgoing_tx.send(msg.to_string()) {
+            if let Ok(mut pending) = self.pending.lock() {
+                pending.remove(&id);
+            }
+            bail!("Failed to enqueue BrowserEventHub command {method}: {e}");
+        }
+
+        match timeout(dur, rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => bail!("BrowserEventHub command {method} canceled (connection closed)"),
+            Err(_) => {
+                if let Ok(mut pending) = self.pending.lock() {
+                    pending.remove(&id);
+                }
+                bail!("BrowserEventHub command {method} timed out after {}ms", dur.as_millis());
+            }
+        }
+    }
+
+    async fn attach_page_target(
+        self: &Arc<Self>,
+        target_id: &str,
+        url: Option<&str>,
+    ) -> Result<()> {
+        if let Some(u) = url
+            && should_ignore_page_url(u)
+        {
+            return Ok(());
+        }
+
+        {
+            let mut st = self
+                .state
+                .lock()
+                .map_err(|_| anyhow::anyhow!("HubState lock poisoned"))?;
+            if st.target_to_session.contains_key(target_id) || !st.attaching.insert(target_id.to_string()) {
+                return Ok(());
+            }
+        }
+
+        let attach_res = self
+            .send_cmd_timeout(
+                None,
+                "Target.attachToTarget",
+                serde_json::json!({
+                    "targetId": target_id,
+                    "flatten": true,
+                }),
+                Duration::from_secs(3),
+            )
+            .await;
+
+        let session_id = match attach_res {
+            Ok(val) => match val.get("sessionId").and_then(|v| v.as_str()) {
+                Some(sid) => sid.to_string(),
+                None => {
+                    if let Ok(mut st) = self.state.lock() {
+                        st.attaching.remove(target_id);
+                    }
+                    bail!("Target.attachToTarget returned no sessionId");
+                }
+            },
+            Err(e) => {
+                if let Ok(mut st) = self.state.lock() {
+                    st.attaching.remove(target_id);
+                }
+                return Err(e);
+            }
+        };
+
+        if let Ok(mut st) = self.state.lock() {
+            st.attaching.remove(target_id);
+            st.session_to_target
+                .insert(session_id.clone(), target_id.to_string());
+            st.target_to_session
+                .insert(target_id.to_string(), session_id.clone());
+        }
+
+        // Best-effort domain enables and visibility hook on the flattened session.
+        let short = Duration::from_secs(2);
+        let _ = self
+            .send_cmd_timeout(Some(&session_id), "Page.enable", serde_json::json!({}), short)
+            .await;
+        let _ = self
+            .send_cmd_timeout(Some(&session_id), "Runtime.enable", serde_json::json!({}), short)
+            .await;
+        let _ = self
+            .send_cmd_timeout(Some(&session_id), "Network.enable", serde_json::json!({}), short)
+            .await;
+        let _ = self
+            .send_cmd_timeout(
+                Some(&session_id),
+                "Runtime.addBinding",
+                serde_json::json!({ "name": "__archonVisibility" }),
+                short,
+            )
+            .await;
+        let _ = self
+            .send_cmd_timeout(
+                Some(&session_id),
+                "Page.addScriptToEvaluateOnNewDocument",
+                serde_json::json!({ "source": JS_VISIBILITY_HOOK }),
+                short,
+            )
+            .await;
+
+        // Immediately evaluate the hook so we capture current visibility/focus
+        // even for tabs that were already open before the hub connected.
+        if let Ok(eval_res) = self
+            .send_cmd_timeout(
+                Some(&session_id),
+                "Runtime.evaluate",
+                serde_json::json!({
+                    "expression": JS_VISIBILITY_HOOK,
+                    "returnByValue": true,
+                }),
+                Duration::from_millis(800),
+            )
+            .await
+            && let Some(val) = eval_res.pointer("/result/value")
+        {
+            let visible = val.get("state").and_then(|v| v.as_str()) == Some("visible");
+            let focused = val
+                .get("focused")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let page_url = val.get("url").and_then(|v| v.as_str());
+            let page_title = val.get("title").and_then(|v| v.as_str());
+            if let Ok(mut st) = self.state.lock() {
+                let _ = st.update_target_visibility(
+                    target_id, visible, focused, "init", page_url, page_title,
+                );
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn ensure_targets_attached(self: &Arc<Self>, pages: &[PageTarget]) {
+        let missing: Vec<(String, String)> = {
+            let Ok(st) = self.state.lock() else {
+                return;
+            };
+            pages
+                .iter()
+                .filter(|p| {
+                    !should_ignore_page_url(&p.url)
+                        && !st.target_to_session.contains_key(&p.id)
+                        && !st.attaching.contains(&p.id)
+                })
+                .map(|p| (p.id.clone(), p.url.clone()))
+                .collect()
+        };
+
+        if missing.is_empty() {
+            return;
+        }
+
+        let mut handles = Vec::with_capacity(missing.len());
+        for (tid, url) in missing {
+            let hub = Arc::clone(self);
+            handles.push(tokio::spawn(async move {
+                let _ = hub.attach_page_target(&tid, Some(&url)).await;
+            }));
+        }
+        for h in handles {
+            let _ = timeout(Duration::from_secs(2), h).await;
+        }
+    }
+
+    /// Lightweight live visibility probe across attached page sessions when
+    /// no tab is currently marked visible (e.g. after closing the active tab).
+    async fn probe_visibility(self: &Arc<Self>, pages: &[PageTarget]) {
+        let targets_to_probe: Vec<(String, String)> = {
+            let Ok(st) = self.state.lock() else {
+                return;
+            };
+            pages
+                .iter()
+                .filter_map(|p| {
+                    if st.pending_dialogs.contains_key(&p.id) {
+                        return None;
+                    }
+                    let sid = st.target_to_session.get(&p.id)?;
+                    Some((p.id.clone(), sid.clone()))
+                })
+                .collect()
+        };
+
+        let mut handles = Vec::with_capacity(targets_to_probe.len());
+        for (tid, sid) in targets_to_probe {
+            let hub = Arc::clone(self);
+            handles.push(tokio::spawn(async move {
+                let expr = "({ state: document.visibilityState || 'hidden', focused: typeof document.hasFocus === 'function' ? document.hasFocus() : false, url: location.href || '', title: document.title || '' })";
+                if let Ok(res) = hub
+                    .send_cmd_timeout(
+                        Some(&sid),
+                        "Runtime.evaluate",
+                        serde_json::json!({ "expression": expr, "returnByValue": true }),
+                        Duration::from_millis(400),
+                    )
+                    .await
+                    && let Some(val) = res.pointer("/result/value")
+                {
+                    let visible = val.get("state").and_then(|v| v.as_str()) == Some("visible");
+                    let focused = val
+                        .get("focused")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let url = val.get("url").and_then(|v| v.as_str());
+                    let title = val.get("title").and_then(|v| v.as_str());
+                    if let Ok(mut st) = hub.state.lock() {
+                        let _ = st.update_target_visibility(
+                            &tid, visible, focused, "probe", url, title,
+                        );
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            let _ = timeout(Duration::from_millis(500), h).await;
+        }
+    }
+
+    async fn resolve_active_target<'a>(
+        self: &Arc<Self>,
+        pages: &'a [PageTarget],
+        tab_selector: Option<&str>,
+    ) -> Result<&'a PageTarget> {
+        if pages.is_empty() {
+            bail!("No 'page' target found in CDP target list. Is a tab open?");
+        }
+        if tab_selector.is_some_and(|s| !s.trim().is_empty()) {
+            return resolve_page_target(pages, tab_selector);
+        }
+
+        self.ensure_targets_attached(pages).await;
+
+        if pages.len() == 1 {
+            return Ok(&pages[0]);
+        }
+
+        let picked = self.state.lock().ok().and_then(|st| {
+            pick_active_target_id(pages, &st.targets, st.active_target_id.as_deref())
+                .map(str::to_owned)
+        });
+        if let Some(id) = picked
+            && let Some(found) = pages.iter().find(|p| p.id == id)
+        {
+            return Ok(found);
+        }
+
+        // No visible tab recorded yet — probe attached sessions directly.
+        self.probe_visibility(pages).await;
+        let picked = self.state.lock().ok().and_then(|st| {
+            pick_active_target_id(pages, &st.targets, st.active_target_id.as_deref())
+                .map(str::to_owned)
+        });
+        if let Some(id) = picked
+            && let Some(found) = pages.iter().find(|p| p.id == id)
+        {
+            return Ok(found);
+        }
+
+        Ok(&pages[0])
+    }
+
+    fn has_pending_dialog(&self, target_id: &str) -> bool {
+        self.state
+            .lock()
+            .ok()
+            .is_some_and(|st| st.pending_dialogs.contains_key(target_id))
+    }
+
+    fn pending_dialogs(&self) -> Vec<DialogInfo> {
+        self.state
+            .lock()
+            .ok()
+            .map(|st| st.pending_dialogs.values().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    fn dialog_policy(&self) -> DialogPolicy {
+        self.state
+            .lock()
+            .ok()
+            .map(|st| st.dialog_policy)
+            .unwrap_or(DialogPolicy::Manual)
+    }
+
+    fn set_dialog_policy(&self, policy: DialogPolicy) {
+        if let Ok(mut st) = self.state.lock() {
+            st.dialog_policy = policy;
+        }
+    }
+
+    async fn handle_dialog(
+        self: &Arc<Self>,
+        target_id: Option<&str>,
+        accept: bool,
+        prompt_text: Option<&str>,
+    ) -> Result<String> {
+        let (tid, sid, dialog) = {
+            let st = self
+                .state
+                .lock()
+                .map_err(|_| anyhow::anyhow!("HubState lock poisoned"))?;
+            let chosen = if let Some(id) = target_id {
+                st.pending_dialogs.get(id).cloned()
+            } else if let Some(ref active) = st.active_target_id {
+                st.pending_dialogs
+                    .get(active)
+                    .cloned()
+                    .or_else(|| st.pending_dialogs.values().next().cloned())
+            } else {
+                st.pending_dialogs.values().next().cloned()
+            };
+            let Some(info) = chosen else {
+                bail!("No open JavaScript dialog found.");
+            };
+            let Some(sid) = st.target_to_session.get(&info.target_id).cloned() else {
+                bail!(
+                    "Dialog is open on tab '{}', but the Event Hub has no attached session for it.",
+                    info.target_id
+                );
+            };
+            (info.target_id.clone(), sid, info)
+        };
+
+        let mut params = serde_json::json!({ "accept": accept });
+        if let Some(txt) = prompt_text {
+            params["promptText"] = serde_json::json!(txt);
+        }
+        self.send_cmd_timeout(
+            Some(&sid),
+            "Page.handleJavaScriptDialog",
+            params,
+            Duration::from_secs(5),
+        )
+        .await?;
+
+        if let Ok(mut st) = self.state.lock() {
+            st.pending_dialogs.remove(&tid);
+        }
+
+        let verb = if accept { "Accepted" } else { "Dismissed" };
+        Ok(format!(
+            "{verb} {} dialog on tab {tid}: {:?}",
+            dialog.dialog_type, dialog.message
+        ))
+    }
+
+    fn active_blocking_requests(&self, target_id: &str) -> usize {
+        let now = Instant::now();
+        self.state
+            .lock()
+            .ok()
+            .map(|st| {
+                st.in_flight
+                    .values()
+                    .filter(|r| r.target_id == target_id && is_idle_blocking_request(r, now))
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    fn is_target_loading(&self, target_id: &str) -> bool {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|st| st.targets.get(target_id).map(|t| t.is_loading))
+            .unwrap_or(false)
+    }
+
+    fn latest_event_seq(&self) -> u64 {
+        self.state
+            .lock()
+            .ok()
+            .map(|st| st.next_seq.saturating_sub(1))
+            .unwrap_or(0)
+    }
+
+    fn target_badges(&self, target_id: &str) -> TargetBadges {
+        let now = Instant::now();
+        let Ok(st) = self.state.lock() else {
+            return TargetBadges::default();
+        };
+        let target = st.targets.get(target_id);
+        let in_flight_requests = st
+            .in_flight
+            .values()
+            .filter(|r| r.target_id == target_id && is_idle_blocking_request(r, now))
+            .count();
+        let console_errors = st
+            .console
+            .iter()
+            .filter(|c| {
+                c.target_id == target_id && matches!(c.level.as_str(), "error" | "exception")
+            })
+            .count();
+        TargetBadges {
+            visible: target.is_some_and(|t| t.visible),
+            focused: target.is_some_and(|t| t.focused),
+            loading: target.is_some_and(|t| t.is_loading),
+            has_dialog: st.pending_dialogs.contains_key(target_id),
+            in_flight_requests,
+            console_errors,
+        }
+    }
+
+    fn summary_counts(&self, target_id: Option<&str>) -> HubSummaryCounts {
+        let now = Instant::now();
+        let Ok(st) = self.state.lock() else {
+            return HubSummaryCounts::default();
+        };
+        let matches_target = |tid: &str| target_id.is_none_or(|wanted| wanted == tid);
+        HubSummaryCounts {
+            tracked_targets: st.targets.len(),
+            total_events: st.events.len(),
+            console_errors: st
+                .console
+                .iter()
+                .filter(|c| {
+                    matches_target(&c.target_id)
+                        && matches!(c.level.as_str(), "error" | "exception")
+                })
+                .count(),
+            in_flight_requests: st
+                .in_flight
+                .values()
+                .filter(|r| matches_target(&r.target_id) && is_idle_blocking_request(r, now))
+                .count(),
+            failed_requests: st
+                .network
+                .iter()
+                .filter(|n| {
+                    matches_target(&n.target_id)
+                        && (n.state == "failed" || n.status.is_some_and(|s| s >= 400))
+                })
+                .count(),
+            active_downloads: st
+                .downloads
+                .values()
+                .filter(|d| d.state == "inProgress")
+                .count(),
+            dialog_policy: st.dialog_policy.as_str(),
+        }
+    }
+
+    fn query_events(
+        &self,
+        target_id: Option<&str>,
+        category: Option<&str>,
+        text: Option<&str>,
+        since: Option<u64>,
+        limit: usize,
+    ) -> (Vec<BrowserEventRecord>, u64) {
+        let Ok(st) = self.state.lock() else {
+            return (Vec::new(), 0);
+        };
+        let cat_lower = category
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        let text_lower = text
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+
+        let mut matched: Vec<BrowserEventRecord> = st
+            .events
+            .iter()
+            .filter(|e| since.is_none_or(|s| e.seq > s))
+            .filter(|e| target_id.is_none_or(|tid| e.target_id.as_deref() == Some(tid)))
+            .filter(|e| {
+                cat_lower.as_ref().is_none_or(|c| {
+                    e.category.to_ascii_lowercase() == *c || e.event.to_ascii_lowercase().contains(c)
+                })
+            })
+            .filter(|e| {
+                text_lower.as_ref().is_none_or(|q| {
+                    e.summary.to_ascii_lowercase().contains(q)
+                        || e.event.to_ascii_lowercase().contains(q)
+                        || e.details
+                            .as_ref()
+                            .is_some_and(|d| d.to_string().to_ascii_lowercase().contains(q))
+                })
+            })
+            .cloned()
+            .collect();
+
+        if matched.len() > limit {
+            matched = matched.split_off(matched.len() - limit);
+        }
+        let latest_seq = st.next_seq.saturating_sub(1);
+        (matched, latest_seq)
+    }
+
+    fn query_console(
+        &self,
+        target_id: Option<&str>,
+        level: Option<&str>,
+        text: Option<&str>,
+        limit: usize,
+    ) -> Vec<ConsoleEntry> {
+        let Ok(st) = self.state.lock() else {
+            return Vec::new();
+        };
+        let level_lower = level
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        let text_lower = text
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+
+        let mut matched: Vec<ConsoleEntry> = st
+            .console
+            .iter()
+            .filter(|c| target_id.is_none_or(|tid| c.target_id == tid))
+            .filter(|c| {
+                level_lower.as_ref().is_none_or(|lvl| match lvl.as_str() {
+                    "errors" => matches!(c.level.as_str(), "error" | "exception"),
+                    "warn" => c.level == "warning",
+                    other => c.level.to_ascii_lowercase() == other,
+                })
+            })
+            .filter(|c| {
+                text_lower.as_ref().is_none_or(|q| {
+                    c.message.to_ascii_lowercase().contains(q)
+                        || c.url
+                            .as_deref()
+                            .is_some_and(|u| u.to_ascii_lowercase().contains(q))
+                })
+            })
+            .cloned()
+            .collect();
+
+        if matched.len() > limit {
+            matched = matched.split_off(matched.len() - limit);
+        }
+        matched
+    }
+
+    fn query_network(
+        &self,
+        target_id: Option<&str>,
+        filter: Option<&str>,
+        text: Option<&str>,
+        limit: usize,
+    ) -> (Vec<NetworkEntry>, usize) {
+        let Ok(st) = self.state.lock() else {
+            return (Vec::new(), 0);
+        };
+        let now = Instant::now();
+        let filter_lower = filter
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        let text_lower = text
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+
+        let in_flight_entries: Vec<NetworkEntry> = st
+            .in_flight
+            .values()
+            .filter(|r| target_id.is_none_or(|tid| r.target_id == tid))
+            .map(|r| NetworkEntry {
+                seq: 0,
+                timestamp_ms: r.started_at_ms,
+                target_id: r.target_id.clone(),
+                method: r.method.clone(),
+                url: r.url.clone(),
+                resource_type: r.resource_type.clone(),
+                state: "in_flight".into(),
+                status: r.status,
+                mime_type: r.mime_type.clone(),
+                duration_ms: Some(now.saturating_duration_since(r.started_at).as_millis() as u64),
+                encoded_bytes: None,
+                error_text: None,
+            })
+            .collect();
+        let in_flight_count = in_flight_entries.len();
+
+        let mut combined: Vec<NetworkEntry> = st
+            .network
+            .iter()
+            .filter(|n| target_id.is_none_or(|tid| n.target_id == tid))
+            .cloned()
+            .collect();
+        combined.extend(in_flight_entries);
+
+        let mut matched: Vec<NetworkEntry> = combined
+            .into_iter()
+            .filter(|n| {
+                filter_lower.as_ref().is_none_or(|f| match f.as_str() {
+                    "failed" | "error" | "errors" => {
+                        n.state == "failed" || n.status.is_some_and(|s| s >= 400)
+                    }
+                    "in_flight" | "pending" | "active" => n.state == "in_flight",
+                    "completed" | "ok" => {
+                        n.state == "completed" && n.status.is_none_or(|s| s < 400)
+                    }
+                    other => n.resource_type.to_ascii_lowercase() == other,
+                })
+            })
+            .filter(|n| {
+                text_lower.as_ref().is_none_or(|q| {
+                    n.url.to_ascii_lowercase().contains(q)
+                        || n.method.to_ascii_lowercase().contains(q)
+                        || n.mime_type
+                            .as_deref()
+                            .is_some_and(|m| m.to_ascii_lowercase().contains(q))
+                        || n.error_text
+                            .as_deref()
+                            .is_some_and(|e| e.to_ascii_lowercase().contains(q))
+                })
+            })
+            .collect();
+
+        if matched.len() > limit {
+            matched = matched.split_off(matched.len() - limit);
+        }
+        (matched, in_flight_count)
+    }
+
+    fn reset_events(&self) {
+        if let Ok(mut st) = self.state.lock() {
+            st.events.clear();
+        }
+    }
+
+    fn reset_console(&self) {
+        if let Ok(mut st) = self.state.lock() {
+            st.console.clear();
+        }
+    }
+
+    fn reset_network(&self) {
+        if let Ok(mut st) = self.state.lock() {
+            st.network.clear();
+        }
+    }
+
+    /// Event-driven wait until `target_id` finishes loading and has zero
+    /// blocking in-flight network requests for `idle_window`, up to `max_wait`.
+    async fn wait_for_idle(
+        &self,
+        target_id: &str,
+        idle_window: Duration,
+        max_wait: Duration,
+    ) -> IdleWaitReport {
+        let start = Instant::now();
+        let deadline = start + max_wait;
+        let baseline_seq = self.latest_event_seq();
+        let mut rx = self.broadcast_tx.subscribe();
+        let mut quiet_since: Option<Instant> = None;
+
+        let settled = loop {
+            let now = Instant::now();
+            let busy = self.is_target_loading(target_id) || self.active_blocking_requests(target_id) > 0;
+            if busy {
+                quiet_since = None;
+            } else {
+                let since = *quiet_since.get_or_insert(now);
+                if now.saturating_duration_since(since) >= idle_window {
+                    break true;
+                }
+            }
+
+            if now >= deadline {
+                break false;
+            }
+
+            let next_wake = match quiet_since {
+                Some(since) => (since + idle_window).min(deadline),
+                None => (now + Duration::from_millis(200)).min(deadline),
+            };
+            let wait_dur = next_wake.saturating_duration_since(Instant::now());
+
+            tokio::select! {
+                ev = rx.recv() => {
+                    match ev {
+                        Ok(rec) if rec.target_id.as_deref() == Some(target_id) => {
+                            if matches!(
+                                rec.event.as_str(),
+                                "frame_started_loading" | "frame_navigated"
+                            ) {
+                                quiet_since = None;
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Closed) => break false,
+                    }
+                }
+                _ = sleep(wait_dur) => {}
+            }
+        };
+
+        let (console_errors, failed_requests) = self
+            .state
+            .lock()
+            .ok()
+            .map(|st| {
+                let errs = st
+                    .console
+                    .iter()
+                    .filter(|c| {
+                        c.seq > baseline_seq
+                            && c.target_id == target_id
+                            && matches!(c.level.as_str(), "error" | "exception")
+                    })
+                    .count();
+                let fails = st
+                    .network
+                    .iter()
+                    .filter(|n| {
+                        n.seq > baseline_seq
+                            && n.target_id == target_id
+                            && (n.state == "failed" || n.status.is_some_and(|s| s >= 400))
+                    })
+                    .count();
+                (errs, fails)
+            })
+            .unwrap_or((0, 0));
+
+        IdleWaitReport {
+            target_id: target_id.to_string(),
+            settled,
+            elapsed_ms: start.elapsed().as_millis() as u64,
+            idle_window_ms: idle_window.as_millis() as u64,
+            remaining_in_flight: self.active_blocking_requests(target_id),
+            console_errors_during_wait: console_errors,
+            failed_requests_during_wait: failed_requests,
+        }
+    }
+
+    fn close(&self) {
+        self.connected.store(false, Ordering::SeqCst);
+        if let Ok(mut tasks) = self.tasks.lock() {
+            for handle in tasks.drain(..) {
+                handle.abort();
+            }
+        }
+        if let Ok(mut pending) = self.pending.lock() {
+            for (_, tx) in pending.drain() {
+                let _ = tx.send(Err(anyhow::anyhow!("BrowserEventHub closed")));
+            }
+        }
+    }
+}
+
 pub struct BrowserRegistry {
     session: Mutex<Option<Arc<CdpSession>>>,
+    hub: Mutex<Option<Arc<BrowserEventHub>>>,
 }
 
 impl BrowserRegistry {
@@ -1814,9 +4064,33 @@ impl BrowserRegistry {
             .get_or_init(|| {
                 Arc::new(Self {
                     session: Mutex::new(None),
+                    hub: Mutex::new(None),
                 })
             })
             .clone()
+    }
+
+    /// Ensure the persistent `BrowserEventHub` is connected to Chrome on `port`.
+    async fn ensure_hub(&self, port: u16) -> Result<Arc<BrowserEventHub>> {
+        let mut guard = self.hub.lock().await;
+        if let Some(ref existing) = *guard {
+            if existing.port == port && existing.is_connected() {
+                return Ok(Arc::clone(existing));
+            }
+            existing.close();
+            *guard = None;
+        }
+        let hub = BrowserEventHub::connect(port).await?;
+        *guard = Some(Arc::clone(&hub));
+        Ok(hub)
+    }
+
+    async fn current_hub(&self, port: u16) -> Option<Arc<BrowserEventHub>> {
+        let guard = self.hub.lock().await;
+        guard
+            .as_ref()
+            .filter(|h| h.port == port && h.is_connected())
+            .cloned()
     }
 
     /// `true` if a CDP endpoint is already serving on `port`.
@@ -1945,11 +4219,18 @@ impl BrowserRegistry {
         let mut guard = self.session.lock().await;
 
         if let Some(ref existing) = *guard {
-            let alive = existing.is_alive().await;
+            let hub = self.ensure_hub(port).await.ok();
+            let dialog_blocking = hub
+                .as_ref()
+                .is_some_and(|h| h.has_pending_dialog(&existing.target_id));
+            let alive = dialog_blocking || existing.is_alive().await;
             if alive {
                 match list_page_targets(port).await {
                     Ok(pages) if !pages.is_empty() => {
-                        let desired = resolve_page_target(&pages, tab_sel)?;
+                        let desired = match hub.as_ref() {
+                            Some(h) => h.resolve_active_target(&pages, tab_sel).await?,
+                            None => resolve_page_target(&pages, tab_sel)?,
+                        };
                         if desired.id == existing.target_id {
                             return Ok(Arc::clone(existing));
                         }
@@ -1984,7 +4265,24 @@ impl BrowserRegistry {
         // Store immediately so a managed Chrome process is never leaked if tab switching fails.
         *guard = Some(Arc::clone(&session));
 
-        if let Some(sel) = tab_sel {
+        // Start the persistent browser-level Event Hub now that Chrome is guaranteed up.
+        let hub = self.ensure_hub(port).await.ok();
+
+        if let Ok(pages) = list_page_targets(port).await
+            && !pages.is_empty()
+        {
+            let desired = match hub.as_ref() {
+                Some(h) => h.resolve_active_target(&pages, tab_sel).await?,
+                None => resolve_page_target(&pages, tab_sel)?,
+            };
+            if desired.id != session.target_id {
+                let next = CdpSession::connect_target(desired).await?;
+                next.set_managed_job(session.take_managed_job());
+                let next = Arc::new(next);
+                *guard = Some(Arc::clone(&next));
+                return Ok(next);
+            }
+        } else if let Some(sel) = tab_sel {
             let pages = list_page_targets(port).await?;
             let desired = resolve_page_target(&pages, Some(sel))?;
             if desired.id != session.target_id {
@@ -1999,18 +4297,118 @@ impl BrowserRegistry {
         Ok(session)
     }
 
-    pub async fn status(&self) -> String {
-        let guard = self.session.lock().await;
-        let Some(ref session) = *guard else {
-            return "Browser status: inactive (no open session).".into();
+    pub async fn status(&self, port: u16, tab_selector: Option<&str>) -> String {
+        let reachable = Self::cdp_reachable(port).await;
+        if !reachable {
+            let has_session = self.session.lock().await.is_some();
+            if !has_session {
+                return "Browser status: inactive (no open session).".into();
+            }
+            return "Browser status: disconnected (CDP endpoint unreachable).".into();
+        }
+
+        let hub = self.ensure_hub(port).await.ok();
+        let pages = list_page_targets(port).await.unwrap_or_default();
+
+        // Re-resolve the live active tab (or explicit tab_id) instead of returning stale state.
+        let resolved_page = if !pages.is_empty() {
+            match hub.as_ref() {
+                Some(h) => h.resolve_active_target(&pages, tab_selector).await.ok().cloned(),
+                None => resolve_page_target(&pages, tab_selector).ok().cloned(),
+            }
+        } else {
+            None
         };
-        let url = session.current_url().await.unwrap_or_default();
-        let title = session.title().await.unwrap_or_default();
-        let label = session.label();
-        format!("Browser status: active ({label})\nURL: {url}\nTitle: {title}")
+
+        let (label, url, title, target_id) = {
+            let mut guard = self.session.lock().await;
+            if let Some(ref desired) = resolved_page {
+                let need_switch = match guard.as_ref() {
+                    Some(existing) => {
+                        let dialog_open = hub
+                            .as_ref()
+                            .is_some_and(|h| h.has_pending_dialog(&existing.target_id));
+                        existing.target_id != desired.id || (!dialog_open && !existing.is_alive().await)
+                    }
+                    None => true,
+                };
+                if need_switch && let Ok(next) = CdpSession::connect_target(desired).await {
+                    if let Some(ref prev) = *guard {
+                        next.set_managed_job(prev.take_managed_job());
+                    }
+                    *guard = Some(Arc::new(next));
+                }
+            }
+
+            if let Some(ref session) = *guard {
+                let dialog_open = hub
+                    .as_ref()
+                    .is_some_and(|h| h.has_pending_dialog(&session.target_id));
+                let (u, t) = if dialog_open {
+                    let fallback = resolved_page.as_ref();
+                    (
+                        fallback.map(|p| p.url.clone()).unwrap_or_default(),
+                        fallback.map(|p| p.title.clone()).unwrap_or_default(),
+                    )
+                } else {
+                    (
+                        session.current_url().await.unwrap_or_else(|_| {
+                            resolved_page.as_ref().map(|p| p.url.clone()).unwrap_or_default()
+                        }),
+                        session.title().await.unwrap_or_else(|_| {
+                            resolved_page.as_ref().map(|p| p.title.clone()).unwrap_or_default()
+                        }),
+                    )
+                };
+                (session.label(), u, t, session.target_id.clone())
+            } else if let Some(ref page) = resolved_page {
+                ("CDP (attached)".into(), page.url.clone(), page.title.clone(), page.id.clone())
+            } else {
+                return "Browser status: active (no open page tabs).".into();
+            }
+        };
+
+        let mut out = format!(
+            "Browser status: active ({label})\nActive Tab: {target_id}\nURL: {url}\nTitle: {title}\nOpen Tabs: {}",
+            pages.len()
+        );
+
+        if let Some(ref h) = hub {
+            let counts = h.summary_counts(Some(&target_id));
+            let _ = write!(
+                out,
+                "\nEvent Hub: connected ({} tracked tab(s), {} buffered event(s))\nTab Telemetry: {} console error(s), {} in-flight request(s), {} failed/4xx+ request(s)\nDialog Policy: {}",
+                counts.tracked_targets,
+                counts.total_events,
+                counts.console_errors,
+                counts.in_flight_requests,
+                counts.failed_requests,
+                counts.dialog_policy,
+            );
+            if counts.active_downloads > 0 {
+                let _ = write!(out, "\nActive Downloads: {}", counts.active_downloads);
+            }
+            let dialogs = h.pending_dialogs();
+            if !dialogs.is_empty() {
+                for d in dialogs {
+                    let _ = write!(
+                        out,
+                        "\nPending Dialog [{}]: {} {:?}",
+                        d.target_id, d.dialog_type, d.message
+                    );
+                }
+            }
+        } else {
+            out.push_str("\nEvent Hub: unavailable");
+        }
+
+        out
     }
 
     pub async fn close(&self) -> Result<String> {
+        if let Some(hub) = self.hub.lock().await.take() {
+            hub.close();
+        }
         let existing = self.session.lock().await.take();
         match existing {
             Some(session) => {
@@ -2023,6 +4421,9 @@ impl BrowserRegistry {
 
     /// Called by `CoreEngine::run` on shutdown.
     pub async fn shutdown(&self) {
+        if let Some(hub) = self.hub.lock().await.take() {
+            hub.close();
+        }
         if let Some(session) = self.session.lock().await.take() {
             info!("Shutting down active browser session...");
             let _ = session.close().await;
@@ -2891,7 +5292,7 @@ pub(crate) async fn capture_url_for_pin(
 
 impl AsyncTool for Tool {
     const NAME: &'static str = "browser";
-    const DESCRIPTION: &'static str = "Controls a visible Chrome browser via CDP to render JS pages, track and list open tabs, capture highlighted selections or clean main article content, interact with DOM elements (by CSS selector or `label`), hover, press keys, wait for elements, locate elements by natural-language description, remove elements from the DOM, evaluate JavaScript, extract structured data, list interactive elements (with optional `text` and `scope` filters), paste large text into input/textarea/contenteditable fields, capture accessibility tree snapshots, and take screenshots. Attaches to a running Chrome on browser.cdp_port (following the active tab unless tab_id is specified), or spawns a visible Chrome instance if none is listening.";
+    const DESCRIPTION: &'static str = "Controls a visible Chrome browser via CDP with a persistent browser-level Event Hub that tracks real-time active tab focus, tab lifecycle, JavaScript console logs/exceptions, network activity, page load/idle stability, downloads, and JS dialogs across all open tabs. Supports navigation, text/article/selection capture, DOM interaction (by CSS selector or `label`), hover, keyboard keys, waiting for elements or network idle (`wait_idle`), natural-language element location, DOM removal, JS evaluation, structured extraction, interactive element listing, instant pasting, binary file downloads, accessibility snapshots, screenshots, and live telemetry (`events`, `console`, `network`, `dialog`). Attaches to a running Chrome on browser.cdp_port (automatically following the active visible tab unless tab_id is specified), or spawns a visible Chrome instance if none is listening.";
     const SUBACTIONS: &'static [&'static str] = &[
         "goto",
         "read",
@@ -2903,6 +5304,7 @@ impl AsyncTool for Tool {
         "paste",
         "key",
         "wait_for",
+        "wait_idle",
         "eval",
         "extract",
         "find",
@@ -2911,11 +5313,15 @@ impl AsyncTool for Tool {
         "download",
         "screenshot",
         "snapshot",
+        "events",
+        "console",
+        "network",
+        "dialog",
         "status",
         "close",
     ];
-    const PARAM_HINT: &'static str = "<action> [url|selector|mode|key|description] [text|source|scope] [key=val]";
-    const SHORT_SUMMARY: &'static str = "Control a visible Chrome browser via CDP (navigate, capture, tabs, read, click, hover, type, paste, key, wait_for, eval, extract, find, locate, remove, screenshot, snapshot).";
+    const PARAM_HINT: &'static str = "<action> [url|selector|mode|key|description|category|dialog_action] [text|source|scope] [key=val]";
+    const SHORT_SUMMARY: &'static str = "Control a visible Chrome browser via CDP with a persistent Event Hub (navigate, active-tab tracking, capture, tabs, read, click, hover, type, paste, key, wait_for, wait_idle, eval, extract, find, locate, remove, download, screenshot, snapshot, events, console, network, dialog).";
     type Args = BrowserArgs;
 
     fn positional_keys(
@@ -2941,6 +5347,8 @@ impl AsyncTool for Tool {
                 "eval" => &["script"],
                 "screenshot" => &["selector", "path"],
                 "download" => &["url", "path"],
+                "events" | "console" | "network" => &["category", "text"],
+                "dialog" => &["dialog_action", "text"],
                 _ => &[],
             }
         }
@@ -2956,32 +5364,70 @@ impl AsyncTool for Tool {
         match args.action {
             BrowserAction::Close => reg.close().await,
 
-            BrowserAction::Status => Ok(reg.status().await),
+            BrowserAction::Status => Ok(reg.status(cdp_port, tab_sel).await),
 
             BrowserAction::Tabs => {
                 let pages = list_page_targets(cdp_port).await?;
                 if pages.is_empty() {
                     return Ok("No open browser tabs found.".into());
                 }
-                let attached_id = reg
-                    .session
-                    .lock()
-                    .await
-                    .as_ref()
-                    .map(|s| s.target_id.clone());
+                let hub = reg.ensure_hub(cdp_port).await.ok();
+                let active_id = match hub.as_ref() {
+                    Some(h) => h
+                        .resolve_active_target(&pages, None)
+                        .await
+                        .ok()
+                        .map(|p| p.id.clone()),
+                    None => reg
+                        .session
+                        .lock()
+                        .await
+                        .as_ref()
+                        .map(|s| s.target_id.clone()),
+                };
                 let mut out = format!("Open browser tabs ({}):\n", pages.len());
                 for (idx, p) in pages.iter().enumerate() {
-                    let marker = if attached_id.as_deref() == Some(p.id.as_str()) {
-                        "*"
-                    } else {
-                        " "
-                    };
+                    let is_active = active_id.as_deref() == Some(p.id.as_str());
+                    let marker = if is_active { "*" } else { " " };
                     let title = if p.title.trim().is_empty() {
                         "(untitled)"
                     } else {
                         p.title.trim()
                     };
-                    let _ = writeln!(out, "{marker} [{idx}] {title}\n      URL: {}\n      ID:  {}", p.url, p.id);
+                    let mut badges = Vec::new();
+                    if is_active {
+                        badges.push("active".to_string());
+                    }
+                    if let Some(ref h) = hub {
+                        let b = h.target_badges(&p.id);
+                        if b.focused {
+                            badges.push("focused".to_string());
+                        } else if b.visible && !is_active {
+                            badges.push("visible".to_string());
+                        }
+                        if b.loading {
+                            badges.push("loading".to_string());
+                        }
+                        if b.has_dialog {
+                            badges.push("dialog".to_string());
+                        }
+                        if b.in_flight_requests > 0 {
+                            badges.push(format!("{} req", b.in_flight_requests));
+                        }
+                        if b.console_errors > 0 {
+                            badges.push(format!("{} err", b.console_errors));
+                        }
+                    }
+                    let badge_str = if badges.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" [{}]", badges.join(", "))
+                    };
+                    let _ = writeln!(
+                        out,
+                        "{marker} [{idx}] {title}{badge_str}\n      URL: {}\n      ID:  {}",
+                        p.url, p.id
+                    );
                 }
                 Ok(out.trim_end().to_string())
             }
@@ -3059,6 +5505,8 @@ impl AsyncTool for Tool {
                 validate_public_url(&parsed, &policy).await?;
 
                 let session = reg.get_or_init(cdp_port, profile_dir, tab_sel).await?;
+                let hub = reg.current_hub(cdp_port).await;
+                let baseline_seq = hub.as_ref().map(|h| h.latest_event_seq()).unwrap_or(0);
                 session.goto(parsed.as_str()).await?;
 
                 if let Some(sel) = args
@@ -3074,7 +5522,45 @@ impl AsyncTool for Tool {
 
                 let final_url = session.current_url().await?;
                 let title = session.title().await.unwrap_or_default();
-                Ok(format!("Navigated to: {final_url}\nTitle: {title}"))
+                let mut out = format!("Navigated to: {final_url}\nTitle: {title}");
+                if let Some(ref h) = hub {
+                    let (new_events, _) = h.query_events(
+                        Some(&session.target_id),
+                        None,
+                        None,
+                        Some(baseline_seq),
+                        50,
+                    );
+                    let js_errors = new_events
+                        .iter()
+                        .filter(|e| e.category == "exception" || e.event == "console_error")
+                        .count();
+                    let net_errors = new_events
+                        .iter()
+                        .filter(|e| {
+                            e.event == "network_failed" || e.event == "network_http_error"
+                        })
+                        .count();
+                    let has_dialog = h.has_pending_dialog(&session.target_id);
+                    if js_errors > 0 || net_errors > 0 || has_dialog {
+                        let mut notes = Vec::new();
+                        if js_errors > 0 {
+                            notes.push(format!("{js_errors} JS/console error(s)"));
+                        }
+                        if net_errors > 0 {
+                            notes.push(format!("{net_errors} failed/4xx+ request(s)"));
+                        }
+                        if has_dialog {
+                            notes.push("JS dialog open".to_string());
+                        }
+                        let _ = write!(
+                            out,
+                            "\nObserved during navigation: {} (inspect with browser:console / browser:network / browser:dialog)",
+                            notes.join(", ")
+                        );
+                    }
+                }
+                Ok(out)
             }
 
             BrowserAction::Read => {
@@ -3441,6 +5927,182 @@ impl AsyncTool for Tool {
                 let title = session.title().await.unwrap_or_default();
                 let tree = session.snapshot_ax_tree().await?;
                 Ok(format!("URL: {url}\nTitle: {title}\n\n{}", tree.trim_end()))
+            }
+
+            BrowserAction::Events => {
+                let hub = reg.ensure_hub(cdp_port).await?;
+                if args.reset {
+                    hub.reset_events();
+                    return Ok("Cleared browser event log.".into());
+                }
+                let limit = args
+                    .limit
+                    .unwrap_or(DEFAULT_EVENT_LIMIT)
+                    .clamp(1, MAX_EVENT_QUERY_LIMIT);
+                let target_filter = if let Some(sel) = tab_sel.filter(|s| !s.trim().is_empty()) {
+                    let pages = list_page_targets(cdp_port).await?;
+                    Some(resolve_page_target(&pages, Some(sel))?.id.clone())
+                } else {
+                    None
+                };
+                let (events, latest_seq) = hub.query_events(
+                    target_filter.as_deref(),
+                    args.category.as_deref(),
+                    args.text.as_deref(),
+                    args.since,
+                    limit,
+                );
+                let result = serde_json::json!({
+                    "latest_seq": latest_seq,
+                    "count": events.len(),
+                    "events": events,
+                });
+                Ok(serde_json::to_string_pretty(&result)?)
+            }
+
+            BrowserAction::Console => {
+                let hub = reg.ensure_hub(cdp_port).await?;
+                if args.reset {
+                    hub.reset_console();
+                    return Ok("Cleared captured browser console log.".into());
+                }
+                let limit = args
+                    .limit
+                    .unwrap_or(DEFAULT_EVENT_LIMIT)
+                    .clamp(1, MAX_EVENT_QUERY_LIMIT);
+                let target_filter = if args.all {
+                    None
+                } else {
+                    let pages = list_page_targets(cdp_port).await?;
+                    if pages.is_empty() {
+                        None
+                    } else {
+                        Some(hub.resolve_active_target(&pages, tab_sel).await?.id.clone())
+                    }
+                };
+                let entries = hub.query_console(
+                    target_filter.as_deref(),
+                    args.category.as_deref(),
+                    args.text.as_deref(),
+                    limit,
+                );
+                let result = serde_json::json!({
+                    "target_id": target_filter,
+                    "count": entries.len(),
+                    "entries": entries,
+                });
+                Ok(serde_json::to_string_pretty(&result)?)
+            }
+
+            BrowserAction::Network => {
+                let hub = reg.ensure_hub(cdp_port).await?;
+                if args.reset {
+                    hub.reset_network();
+                    return Ok("Cleared captured browser network log.".into());
+                }
+                let limit = args
+                    .limit
+                    .unwrap_or(DEFAULT_EVENT_LIMIT)
+                    .clamp(1, MAX_EVENT_QUERY_LIMIT);
+                let target_filter = if args.all {
+                    None
+                } else {
+                    let pages = list_page_targets(cdp_port).await?;
+                    if pages.is_empty() {
+                        None
+                    } else {
+                        Some(hub.resolve_active_target(&pages, tab_sel).await?.id.clone())
+                    }
+                };
+                let (requests, in_flight_count) = hub.query_network(
+                    target_filter.as_deref(),
+                    args.category.as_deref(),
+                    args.text.as_deref(),
+                    limit,
+                );
+                let result = serde_json::json!({
+                    "target_id": target_filter,
+                    "in_flight_count": in_flight_count,
+                    "count": requests.len(),
+                    "requests": requests,
+                });
+                Ok(serde_json::to_string_pretty(&result)?)
+            }
+
+            BrowserAction::WaitIdle => {
+                let session = reg.get_or_init(cdp_port, profile_dir, tab_sel).await?;
+                let hub = reg.ensure_hub(cdp_port).await?;
+                let idle_ms = args.idle_ms.unwrap_or(DEFAULT_IDLE_MS).clamp(50, 10_000);
+                let report = hub
+                    .wait_for_idle(
+                        &session.target_id,
+                        Duration::from_millis(idle_ms),
+                        Duration::from_secs(wait_secs),
+                    )
+                    .await;
+                let url = session.current_url().await.unwrap_or_default();
+                let title = session.title().await.unwrap_or_default();
+                let result = serde_json::json!({
+                    "url": url,
+                    "title": title,
+                    "report": report,
+                });
+                Ok(serde_json::to_string_pretty(&result)?)
+            }
+
+            BrowserAction::Dialog => {
+                let hub = reg.ensure_hub(cdp_port).await?;
+                let target_filter = if let Some(sel) = tab_sel.filter(|s| !s.trim().is_empty()) {
+                    let pages = list_page_targets(cdp_port).await?;
+                    Some(resolve_page_target(&pages, Some(sel))?.id.clone())
+                } else {
+                    None
+                };
+                let action = args.dialog_action.unwrap_or(DialogAction::Status);
+                match action {
+                    DialogAction::Status => {
+                        let result = serde_json::json!({
+                            "policy": hub.dialog_policy(),
+                            "pending_dialogs": hub.pending_dialogs(),
+                        });
+                        Ok(serde_json::to_string_pretty(&result)?)
+                    }
+                    DialogAction::Accept => {
+                        hub.handle_dialog(target_filter.as_deref(), true, args.text.as_deref())
+                            .await
+                    }
+                    DialogAction::Dismiss => {
+                        hub.handle_dialog(target_filter.as_deref(), false, None)
+                            .await
+                    }
+                    DialogAction::AutoAccept => {
+                        hub.set_dialog_policy(DialogPolicy::AutoAccept);
+                        let mut msg = "Dialog policy set to auto_accept.".to_string();
+                        if !hub.pending_dialogs().is_empty()
+                            && let Ok(handled) = hub
+                                .handle_dialog(target_filter.as_deref(), true, args.text.as_deref())
+                                .await
+                        {
+                            let _ = write!(msg, "\n{handled}");
+                        }
+                        Ok(msg)
+                    }
+                    DialogAction::AutoDismiss => {
+                        hub.set_dialog_policy(DialogPolicy::AutoDismiss);
+                        let mut msg = "Dialog policy set to auto_dismiss.".to_string();
+                        if !hub.pending_dialogs().is_empty()
+                            && let Ok(handled) =
+                                hub.handle_dialog(target_filter.as_deref(), false, None).await
+                        {
+                            let _ = write!(msg, "\n{handled}");
+                        }
+                        Ok(msg)
+                    }
+                    DialogAction::Manual => {
+                        hub.set_dialog_policy(DialogPolicy::Manual);
+                        Ok("Dialog policy set to manual.".into())
+                    }
+                }
             }
         }
     }
@@ -4322,6 +6984,522 @@ mod tests {
         assert!(still_up, "Chrome should still be running after CDP close");
 
         // Cleanup: kill the spawned Chrome.
+        chrome_proc.kill().await.ok();
+        chrome_proc.wait().await.ok();
+    }
+
+    // ── BrowserEventHub unit tests ────────────────────────────────────────
+
+    #[test]
+    fn browser_args_event_hub_actions_and_params() {
+        let ev: BrowserArgs = serde_json::from_str(
+            r#"{"action":"events","category":"focus","since":10,"limit":25,"text":"reddit"}"#,
+        )
+        .unwrap();
+        assert!(matches!(ev.action, BrowserAction::Events));
+        assert_eq!(ev.category.as_deref(), Some("focus"));
+        assert_eq!(ev.since, Some(10));
+        assert_eq!(ev.limit, Some(25));
+        assert_eq!(ev.text.as_deref(), Some("reddit"));
+        assert!(!ev.reset);
+
+        let con: BrowserArgs =
+            serde_json::from_str(r#"{"action":"console","category":"error","all":true,"reset":true}"#)
+                .unwrap();
+        assert!(matches!(con.action, BrowserAction::Console));
+        assert_eq!(con.category.as_deref(), Some("error"));
+        assert!(con.all);
+        assert!(con.reset);
+
+        let net: BrowserArgs =
+            serde_json::from_str(r#"{"action":"network","category":"failed","text":"api"}"#)
+                .unwrap();
+        assert!(matches!(net.action, BrowserAction::Network));
+        assert_eq!(net.category.as_deref(), Some("failed"));
+        assert_eq!(net.text.as_deref(), Some("api"));
+
+        let idle: BrowserArgs =
+            serde_json::from_str(r#"{"action":"wait_idle","idle_ms":300,"wait_secs":8}"#).unwrap();
+        assert!(matches!(idle.action, BrowserAction::WaitIdle));
+        assert_eq!(idle.idle_ms, Some(300));
+        assert_eq!(idle.wait_secs, Some(8));
+
+        let dlg: BrowserArgs = serde_json::from_str(
+            r#"{"action":"dialog","dialog_action":"accept","text":"hello"}"#,
+        )
+        .unwrap();
+        assert!(matches!(dlg.action, BrowserAction::Dialog));
+        assert_eq!(dlg.dialog_action, Some(DialogAction::Accept));
+        assert_eq!(dlg.text.as_deref(), Some("hello"));
+
+        let mut map = serde_json::Map::new();
+        assert_eq!(Tool::positional_keys("events", &map), &["action"]);
+        assert_eq!(Tool::positional_keys("wait_idle", &map), &["action"]);
+        map.insert("action".into(), serde_json::json!("dialog"));
+        assert_eq!(Tool::positional_keys("accept", &map), &["dialog_action", "text"]);
+        map.insert("action".into(), serde_json::json!("console"));
+        assert_eq!(Tool::positional_keys("error", &map), &["category", "text"]);
+    }
+
+    #[test]
+    fn hub_state_tracks_targets_and_focus_transitions() {
+        let mut st = HubState::new();
+        let pages = vec![
+            PageTarget {
+                id: "TAB_A".into(),
+                title: "Sheets".into(),
+                url: "https://docs.google.com/spreadsheets".into(),
+                ws_url: "ws://127.0.0.1:9222/devtools/page/TAB_A".into(),
+            },
+            PageTarget {
+                id: "TAB_B".into(),
+                title: "Reddit".into(),
+                url: "https://www.reddit.com/".into(),
+                ws_url: "ws://127.0.0.1:9222/devtools/page/TAB_B".into(),
+            },
+        ];
+
+        // Target creation emits AttachTarget effects.
+        let eff_a = st.process_event(
+            None,
+            "Target.targetCreated",
+            &serde_json::json!({
+                "targetInfo": { "targetId": "TAB_A", "type": "page", "title": "Sheets", "url": "https://docs.google.com/spreadsheets" }
+            }),
+        );
+        assert!(eff_a
+            .iter()
+            .any(|e| matches!(e, HubSideEffect::AttachTarget { target_id, .. } if target_id == "TAB_A")));
+
+        let eff_b = st.process_event(
+            None,
+            "Target.targetCreated",
+            &serde_json::json!({
+                "targetInfo": { "targetId": "TAB_B", "type": "page", "title": "Reddit", "url": "https://www.reddit.com/" }
+            }),
+        );
+        assert!(eff_b
+            .iter()
+            .any(|e| matches!(e, HubSideEffect::AttachTarget { target_id, .. } if target_id == "TAB_B")));
+
+        st.session_to_target.insert("S_A".into(), "TAB_A".into());
+        st.target_to_session.insert("TAB_A".into(), "S_A".into());
+        st.session_to_target.insert("S_B".into(), "TAB_B".into());
+        st.target_to_session.insert("TAB_B".into(), "S_B".into());
+
+        // TAB_B becomes visible & focused (even though TAB_A is pages[0]).
+        let payload_b = serde_json::json!({
+            "state": "visible",
+            "focused": true,
+            "reason": "visibilitychange",
+            "url": "https://www.reddit.com/",
+            "title": "Reddit"
+        })
+        .to_string();
+        st.process_event(
+            Some("S_B"),
+            "Runtime.bindingCalled",
+            &serde_json::json!({ "name": "__archonVisibility", "payload": payload_b }),
+        );
+        assert_eq!(
+            pick_active_target_id(&pages, &st.targets, st.active_target_id.as_deref()),
+            Some("TAB_B")
+        );
+
+        // User switches back to TAB_A (TAB_B hidden, TAB_A visible).
+        let payload_b_hide = serde_json::json!({
+            "state": "hidden",
+            "focused": false,
+            "reason": "visibilitychange",
+        })
+        .to_string();
+        st.process_event(
+            Some("S_B"),
+            "Runtime.bindingCalled",
+            &serde_json::json!({ "name": "__archonVisibility", "payload": payload_b_hide }),
+        );
+        let payload_a_show = serde_json::json!({
+            "state": "visible",
+            "focused": false,
+            "reason": "visibilitychange",
+            "url": "https://docs.google.com/spreadsheets",
+            "title": "Google Sheets"
+        })
+        .to_string();
+        st.process_event(
+            Some("S_A"),
+            "Runtime.bindingCalled",
+            &serde_json::json!({ "name": "__archonVisibility", "payload": payload_a_show }),
+        );
+        assert_eq!(
+            pick_active_target_id(&pages, &st.targets, st.active_target_id.as_deref()),
+            Some("TAB_A")
+        );
+
+        // Destroying TAB_A removes it cleanly.
+        st.process_event(
+            None,
+            "Target.targetDestroyed",
+            &serde_json::json!({ "targetId": "TAB_A" }),
+        );
+        assert!(!st.targets.contains_key("TAB_A"));
+        assert!(!st.target_to_session.contains_key("TAB_A"));
+    }
+
+    #[test]
+    fn hub_state_captures_console_and_exceptions() {
+        let mut st = HubState::new();
+        st.session_to_target.insert("S1".into(), "T1".into());
+        st.target_to_session.insert("T1".into(), "S1".into());
+
+        st.process_event(
+            Some("S1"),
+            "Runtime.consoleAPICalled",
+            &serde_json::json!({
+                "type": "error",
+                "args": [
+                    { "type": "string", "value": "Failed to load:" },
+                    { "type": "number", "value": 404 }
+                ],
+                "stackTrace": {
+                    "callFrames": [{ "url": "https://example.com/app.js", "lineNumber": 41 }]
+                }
+            }),
+        );
+        st.process_event(
+            Some("S1"),
+            "Runtime.exceptionThrown",
+            &serde_json::json!({
+                "exceptionDetails": {
+                    "text": "Uncaught",
+                    "url": "https://example.com/app.js",
+                    "lineNumber": 9,
+                    "exception": { "description": "TypeError: x is undefined" }
+                }
+            }),
+        );
+
+        assert_eq!(st.console.len(), 2);
+        assert_eq!(st.console[0].level, "error");
+        assert_eq!(st.console[0].message, "Failed to load: 404");
+        assert_eq!(st.console[0].line, Some(42));
+        assert_eq!(st.console[1].level, "exception");
+        assert_eq!(st.console[1].message, "TypeError: x is undefined");
+        assert_eq!(st.console[1].line, Some(10));
+        assert_eq!(st.events.len(), 2);
+    }
+
+    #[test]
+    fn hub_state_tracks_network_lifecycle_and_idle_blocking() {
+        let mut st = HubState::new();
+        st.session_to_target.insert("S1".into(), "T1".into());
+
+        // Start an XHR and a WebSocket.
+        st.process_event(
+            Some("S1"),
+            "Network.requestWillBeSent",
+            &serde_json::json!({
+                "requestId": "R1",
+                "type": "XHR",
+                "request": { "url": "https://api.example.com/data", "method": "GET" }
+            }),
+        );
+        st.process_event(
+            Some("S1"),
+            "Network.requestWillBeSent",
+            &serde_json::json!({
+                "requestId": "R_WS",
+                "type": "WebSocket",
+                "request": { "url": "wss://api.example.com/live", "method": "GET" }
+            }),
+        );
+
+        let now = Instant::now();
+        let blocking: Vec<_> = st
+            .in_flight
+            .values()
+            .filter(|r| is_idle_blocking_request(r, now))
+            .collect();
+        assert_eq!(blocking.len(), 1);
+        assert_eq!(blocking[0].url, "https://api.example.com/data");
+
+        // Receive 500 response then complete.
+        st.process_event(
+            Some("S1"),
+            "Network.responseReceived",
+            &serde_json::json!({
+                "requestId": "R1",
+                "response": { "status": 500, "mimeType": "application/json", "url": "https://api.example.com/data" }
+            }),
+        );
+        st.process_event(
+            Some("S1"),
+            "Network.loadingFinished",
+            &serde_json::json!({ "requestId": "R1", "encodedDataLength": 128.0 }),
+        );
+        assert!(!st.in_flight.contains_key("T1:R1"));
+        assert_eq!(st.network.len(), 1);
+        assert_eq!(st.network[0].status, Some(500));
+        assert_eq!(st.network[0].state, "completed");
+        assert!(st.events.iter().any(|e| e.event == "network_http_error"));
+
+        // Failed request.
+        st.process_event(
+            Some("S1"),
+            "Network.requestWillBeSent",
+            &serde_json::json!({
+                "requestId": "R2",
+                "type": "Fetch",
+                "request": { "url": "https://api.example.com/fail", "method": "POST" }
+            }),
+        );
+        st.process_event(
+            Some("S1"),
+            "Network.loadingFailed",
+            &serde_json::json!({ "requestId": "R2", "errorText": "net::ERR_FAILED", "canceled": false }),
+        );
+        assert_eq!(st.network.len(), 2);
+        assert_eq!(st.network[1].state, "failed");
+        assert_eq!(st.network[1].error_text.as_deref(), Some("net::ERR_FAILED"));
+        assert!(st.events.iter().any(|e| e.event == "network_failed"));
+    }
+
+    #[test]
+    fn hub_state_dialog_manual_and_auto_policies() {
+        let mut st = HubState::new();
+        st.session_to_target.insert("S1".into(), "T1".into());
+
+        // Manual policy: records dialog, emits no AutoHandleDialog.
+        let eff_manual = st.process_event(
+            Some("S1"),
+            "Page.javascriptDialogOpening",
+            &serde_json::json!({
+                "type": "confirm",
+                "message": "Delete item?",
+                "url": "https://example.com"
+            }),
+        );
+        assert!(st.pending_dialogs.contains_key("T1"));
+        assert!(!eff_manual
+            .iter()
+            .any(|e| matches!(e, HubSideEffect::AutoHandleDialog { .. })));
+
+        st.process_event(
+            Some("S1"),
+            "Page.javascriptDialogClosed",
+            &serde_json::json!({ "result": false }),
+        );
+        assert!(!st.pending_dialogs.contains_key("T1"));
+
+        // AutoAccept policy: emits AutoHandleDialog(accept = true).
+        st.dialog_policy = DialogPolicy::AutoAccept;
+        let eff_auto = st.process_event(
+            Some("S1"),
+            "Page.javascriptDialogOpening",
+            &serde_json::json!({
+                "type": "prompt",
+                "message": "Enter name",
+                "defaultPrompt": "Archon",
+                "url": "https://example.com"
+            }),
+        );
+        assert!(eff_auto.iter().any(|e| matches!(
+            e,
+            HubSideEffect::AutoHandleDialog {
+                session_id,
+                accept: true,
+                prompt_text: Some(p)
+            } if session_id == "S1" && p == "Archon"
+        )));
+    }
+
+    #[test]
+    fn hub_state_tracks_browser_downloads() {
+        let mut st = HubState::new();
+        st.process_event(
+            None,
+            "Browser.downloadWillBegin",
+            &serde_json::json!({
+                "guid": "dl-1",
+                "url": "https://example.com/file.pdf",
+                "suggestedFilename": "file.pdf"
+            }),
+        );
+        assert_eq!(st.downloads.get("dl-1").unwrap().state, "inProgress");
+
+        st.process_event(
+            None,
+            "Browser.downloadProgress",
+            &serde_json::json!({
+                "guid": "dl-1",
+                "state": "completed",
+                "receivedBytes": 2048.0,
+                "totalBytes": 2048.0
+            }),
+        );
+        let dl = st.downloads.get("dl-1").unwrap();
+        assert_eq!(dl.state, "completed");
+        assert_eq!(dl.received_bytes, 2048.0);
+        assert_eq!(
+            st.events.iter().filter(|e| e.category == "download").count(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn cdp_event_hub_end_to_end() {
+        let chrome = find_chrome_binary()
+            .expect("Chrome not found. Set CHROME_BIN=/path/to/chrome or install google-chrome.");
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let mut chrome_proc = tokio::process::Command::new(&chrome)
+            .arg("--headless")
+            .arg(format!("--remote-debugging-port={port}"))
+            .arg("--no-sandbox")
+            .arg("--disable-gpu")
+            .arg("--window-size=1280,720")
+            .arg("about:blank")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("Failed to spawn Chrome");
+
+        let targets_url = format!("http://127.0.0.1:{port}/json");
+        let mut ready = false;
+        for _ in 0..50 {
+            if reqwest::get(&targets_url)
+                .await
+                .map(|r| r.status().is_success())
+                .unwrap_or(false)
+            {
+                ready = true;
+                break;
+            }
+            sleep(Duration::from_millis(200)).await;
+        }
+        assert!(ready, "CDP endpoint not ready within 10s");
+
+        let hub = BrowserEventHub::connect(port)
+            .await
+            .expect("BrowserEventHub::connect failed");
+        assert!(hub.is_connected());
+
+        let pages = list_page_targets(port).await.expect("list_page_targets failed");
+        assert!(!pages.is_empty());
+        let first_id = pages[0].id.clone();
+
+        // Connect page session to trigger console output & uncaught exception.
+        let session = CdpSession::connect_target(&pages[0])
+            .await
+            .expect("connect_target failed");
+        session
+            .goto("data:text/html,<title>Hub Test 1</title><script>console.log('hub-hello'); console.error('hub-boom'); setTimeout(() => { throw new Error('hub-uncaught'); }, 20);</script>")
+            .await
+            .expect("goto failed");
+
+        // Give events a moment to stream in.
+        sleep(Duration::from_millis(250)).await;
+
+        let console_entries = hub.query_console(Some(&first_id), None, None, 50);
+        assert!(
+            console_entries.iter().any(|c| c.message.contains("hub-hello")),
+            "expected console.log in {console_entries:?}"
+        );
+        assert!(
+            console_entries
+                .iter()
+                .any(|c| c.level == "error" && c.message.contains("hub-boom")),
+            "expected console.error in {console_entries:?}"
+        );
+        assert!(
+            console_entries
+                .iter()
+                .any(|c| c.level == "exception" && c.message.contains("hub-uncaught")),
+            "expected uncaught exception in {console_entries:?}"
+        );
+
+        // wait_for_idle should settle promptly on a quiet page.
+        let idle = hub
+            .wait_for_idle(&first_id, Duration::from_millis(150), Duration::from_secs(3))
+            .await;
+        assert!(idle.settled, "expected page to settle: {idle:?}");
+        assert_eq!(idle.remaining_in_flight, 0);
+
+        // Open a second tab via browser-level CDP and verify automatic target discovery.
+        let created = hub
+            .send_cmd(
+                None,
+                "Target.createTarget",
+                serde_json::json!({ "url": "data:text/html,<title>Hub Test 2</title><h1>Tab Two</h1>" }),
+            )
+            .await
+            .expect("Target.createTarget failed");
+        let second_id = created["targetId"]
+            .as_str()
+            .expect("targetId in createTarget")
+            .to_string();
+
+        sleep(Duration::from_millis(300)).await;
+
+        let pages2 = list_page_targets(port).await.expect("list_page_targets 2");
+        assert!(pages2.iter().any(|p| p.id == second_id));
+
+        // Activate second tab and ensure hub tracks it.
+        hub.send_cmd(
+            None,
+            "Target.activateTarget",
+            serde_json::json!({ "targetId": second_id }),
+        )
+        .await
+        .expect("Target.activateTarget failed");
+        sleep(Duration::from_millis(250)).await;
+
+        let resolved = hub
+            .resolve_active_target(&pages2, None)
+            .await
+            .expect("resolve_active_target failed");
+        assert_eq!(resolved.id, second_id, "hub should follow activated second tab");
+
+        // Trigger a JS alert() on the second tab (non-blocking via setTimeout) and handle it via the hub.
+        let session2 = CdpSession::connect_target(resolved)
+            .await
+            .expect("connect_target 2");
+        let _ = session2
+            .evaluate("setTimeout(() => alert('hello-dialog'), 10); 'scheduled'")
+            .await
+            .expect("schedule alert failed");
+
+        let mut saw_dialog = false;
+        for _ in 0..20 {
+            if hub.has_pending_dialog(&second_id) {
+                saw_dialog = true;
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        assert!(saw_dialog, "hub should have detected opening JS alert dialog");
+
+        let handled = hub
+            .handle_dialog(Some(&second_id), true, None)
+            .await
+            .expect("handle_dialog failed");
+        assert!(handled.contains("Accepted alert dialog"), "got: {handled}");
+        assert!(!hub.has_pending_dialog(&second_id));
+
+        // Auto-accept policy handles a confirm() dialog automatically.
+        hub.set_dialog_policy(DialogPolicy::AutoAccept);
+        let confirm_val = session2
+            .evaluate("confirm('auto-ok?')")
+            .await
+            .expect("auto-accepted confirm should not hang");
+        assert_eq!(confirm_val, serde_json::json!(true));
+
+        hub.close();
+        assert!(!hub.is_connected());
         chrome_proc.kill().await.ok();
         chrome_proc.wait().await.ok();
     }
