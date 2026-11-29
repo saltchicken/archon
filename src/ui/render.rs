@@ -179,6 +179,12 @@ fn format_tool_display(messages: &[ChatMessage], tool_msg_idx: usize, m: &ChatMe
                 diff_block
             }
         }
+        "load_tools" => {
+            if m.is_error || body.trim().is_empty() {
+                return body;
+            }
+            body
+        }
         _ => {
             let mut param_lines = vec![String::from("Parameters:")];
             for (k, v) in obj {
@@ -441,6 +447,23 @@ impl TuiApp {
                             {
                                 spans.push(Span::styled(sanitize_line(path.trim()), path_style));
                                 spans.push(Span::raw(" "));
+                            }
+                        }
+                        "load_tools" => {
+                            if let Some(names) =
+                                obj.get("names").and_then(serde_json::Value::as_array)
+                            {
+                                let names_str: Vec<&str> = names
+                                    .iter()
+                                    .filter_map(serde_json::Value::as_str)
+                                    .collect();
+                                if !names_str.is_empty() {
+                                    spans.push(Span::styled(
+                                        sanitize_line(&names_str.join(", ")),
+                                        path_style,
+                                    ));
+                                    spans.push(Span::raw(" "));
+                                }
                             }
                         }
                         _ => {}
