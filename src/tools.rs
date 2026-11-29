@@ -3,6 +3,7 @@ pub(crate) mod browser;
 mod cargo;
 mod create_file;
 mod curl;
+pub mod display;
 mod dotfiles;
 mod edit_file;
 pub(crate) mod executor;
@@ -194,6 +195,18 @@ pub trait BlockingTool {
     ) {
         executor::approval::format_generic_approval(out, obj);
     }
+
+    /// Extra label shown after the tool name in the conversation header.
+    /// Returns `None` for no extra label (default).
+    fn header_label(_args: &Value) -> Option<String> {
+        None
+    }
+
+    /// Format the result body for display in the conversation window.
+    /// `result` is already sanitized. Default: "Parameters:" dump + result.
+    fn format_result(args: &Value, result: &str, _is_error: bool) -> String {
+        display::default_format_result(args, result)
+    }
 }
 
 pub trait AsyncTool {
@@ -234,6 +247,16 @@ pub trait AsyncTool {
         _active_skill: Option<&str>,
     ) {
         executor::approval::format_generic_approval(out, obj);
+    }
+
+    /// Extra label shown after the tool name in the conversation header.
+    fn header_label(_args: &Value) -> Option<String> {
+        None
+    }
+
+    /// Format the result body for display. Default: "Parameters:" dump + result.
+    fn format_result(args: &Value, result: &str, _is_error: bool) -> String {
+        display::default_format_result(args, result)
     }
 }
 
@@ -1247,6 +1270,27 @@ macro_rules! register_tools {
             }
         }
 
+        pub fn tool_header_label(tool_name: &str, args: &Value) -> Option<String> {
+            match tool_name {
+                LOAD_TOOLS_NAME => register_tools!(@header_label blocking, load_tools)(args),
+                $( $mod::Tool::NAME => register_tools!(@header_label $kind, $mod)(args), )*
+                _ => None,
+            }
+        }
+
+        pub fn tool_format_result(
+            tool_name: &str,
+            args: &Value,
+            result: &str,
+            is_error: bool,
+        ) -> String {
+            match tool_name {
+                LOAD_TOOLS_NAME => register_tools!(@format_result blocking, load_tools)(args, result, is_error),
+                $( $mod::Tool::NAME => register_tools!(@format_result $kind, $mod)(args, result, is_error), )*
+                _ => display::default_format_result(args, result),
+            }
+        }
+
         pub fn tool_schema_by_name(name: &str) -> Option<Value> {
             match name {
                 LOAD_TOOLS_NAME => Some(register_tools!(@schema blocking, load_tools)),
@@ -1347,6 +1391,18 @@ macro_rules! register_tools {
     };
     (@format_approval async, $mod:ident, $out:ident, $args:ident, $obj:ident, $config:ident, $active_skill:ident) => {
         <$mod::Tool as AsyncTool>::format_approval($out, $args, $obj, $config, $active_skill)
+    };
+    (@header_label blocking, $mod:ident) => {
+        <$mod::Tool as BlockingTool>::header_label
+    };
+    (@header_label async, $mod:ident) => {
+        <$mod::Tool as AsyncTool>::header_label
+    };
+    (@format_result blocking, $mod:ident) => {
+        <$mod::Tool as BlockingTool>::format_result
+    };
+    (@format_result async, $mod:ident) => {
+        <$mod::Tool as AsyncTool>::format_result
     };
     (@schema blocking, $mod:ident) => {
         auto_schema::<<$mod::Tool as BlockingTool>::Args>($mod::Tool::NAME, $mod::Tool::DESCRIPTION)

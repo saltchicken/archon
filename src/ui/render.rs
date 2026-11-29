@@ -18,8 +18,6 @@ use ratatui::{
     text::{Line, Span},
     widgets::{List, ListItem, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState},
 };
-use similar::{ChangeTag, TextDiff};
-use std::path::Path;
 use textwrap::core::display_width;
 
 /// Horizontal columns occupied by the leading `"  "` body indent before message text.
@@ -29,177 +27,26 @@ pub(super) fn sanitize_line(s: &str) -> String {
     s.replace(['\r', '\u{fe0f}'], "").replace('\t', "    ")
 }
 
-fn format_param_value(v: &serde_json::Value) -> String {
-    match v {
-        serde_json::Value::String(s) => truncate_str(&s.replace('\n', "\\n"), 120),
-        serde_json::Value::Array(arr) if arr.iter().all(serde_json::Value::is_object) => {
-            format!("[{} items]", arr.len())
-        }
-        _ => {
-            let s = serde_json::to_string(v).unwrap_or_default();
-            truncate_str(&s.replace('\n', "\\n"), 120)
-        }
-    }
-}
-
-fn fence_for_content(content: &str) -> String {
-    let mut max_run = 2usize;
-    let mut cur = 0usize;
-    for b in content.bytes() {
-        if b == b'`' {
-            cur += 1;
-            if cur > max_run {
-                max_run = cur;
-            }
-        } else {
-            cur = 0;
-        }
-    }
-    "`".repeat(max_run + 1)
-}
-
-fn lang_for_path(path: &str) -> &'static str {
-    match Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("rs") => "rs",
-        Some("toml") => "toml",
-        Some("json" | "jsonc" | "jsonl") => "json",
-        Some("yaml" | "yml") => "yaml",
-        Some("sh" | "bash" | "zsh" | "fish") => "sh",
-        Some("py") => "py",
-        Some("ts" | "tsx") => "ts",
-        Some("js" | "jsx") => "js",
-        Some("go") => "go",
-        Some("lua") => "lua",
-        Some("sql") => "sql",
-        Some("diff" | "patch") => "diff",
-        Some("c" | "h" | "cpp" | "hpp" | "cc" | "cxx") => "cpp",
-        Some("css" | "scss") => "css",
-        _ => "",
-    }
-}
-
-fn edit_hunk_stats(edits: &[serde_json::Value]) -> (usize, usize) {
-    let mut added = 0usize;
-    let mut removed = 0usize;
-    for hunk in edits {
-        let search = hunk
-            .get("search_string")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("");
-        let replace = hunk
-            .get("replace_string")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("");
-        let diff = TextDiff::from_lines(search, replace);
-        for change in diff.iter_all_changes() {
-            match change.tag() {
-                ChangeTag::Insert => added += 1,
-                ChangeTag::Delete => removed += 1,
-                ChangeTag::Equal => {}
-            }
-        }
-    }
-    (added, removed)
-}
-
-fn format_edit_hunks_diff(edits: &[serde_json::Value]) -> String {
-    let mut sections = Vec::with_capacity(edits.len());
-    for (idx, hunk) in edits.iter().enumerate() {
-        let search = hunk
-            .get("search_string")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("");
-        let replace = hunk
-            .get("replace_string")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("");
-
-        let mut hunk_lines = Vec::new();
-        if edits.len() > 1 {
-            hunk_lines.push(format!("@@ edit {}/{} @@", idx + 1, edits.len()));
-        }
-        let diff = TextDiff::from_lines(search, replace);
-        for change in diff.iter_all_changes() {
-            let prefix = match change.tag() {
-                ChangeTag::Delete => "-",
-                ChangeTag::Insert => "+",
-                ChangeTag::Equal => " ",
-            };
-            let line = change.value().trim_end_matches(['\r', '\n']);
-            hunk_lines.push(format!("{prefix}{line}"));
-        }
-        sections.push(hunk_lines.join("\n"));
-    }
-    sections.join("\n")
-}
-
 fn format_tool_display(messages: &[ChatMessage], tool_msg_idx: usize, m: &ChatMessage) -> String {
     let body = sanitize_line(&m.content);
     let Some(call) = find_associated_tool_call(messages, tool_msg_idx) else {
         return body;
     };
-    let Some(obj) = call
+    if call
         .function
         .arguments
         .as_object()
-        .filter(|o| !o.is_empty())
-    else {
+        .is_none_or(|o| o.is_empty())
+    {
         return body;
-    };
-
-    match call.function.name.as_str() {
-        "read_file" => {
-            if m.is_error || body.trim().is_empty() {
-                return body;
-            }
-            let path = obj
-                .get("file_path")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("");
-            let lang = lang_for_path(path);
-            let fence = fence_for_content(&body);
-            format!("{fence}{lang}\n{body}\n{fence}")
-        }
-        "edit_file" => {
-            let edits = obj.get("edits").and_then(serde_json::Value::as_array);
-            let Some(edits) = edits.filter(|e| !e.is_empty()) else {
-                return body;
-            };
-            let diff_body = sanitize_line(&format_edit_hunks_diff(edits));
-            let fence = fence_for_content(&diff_body);
-            let diff_block = format!("{fence}diff\n{diff_body}\n{fence}");
-            if m.is_error && !body.trim().is_empty() {
-                format!("{body}\n\n{diff_block}")
-            } else {
-                diff_block
-            }
-        }
-        "load_tools" => {
-            if m.is_error || body.trim().is_empty() {
-                return body;
-            }
-            body
-        }
-        _ => {
-            let mut param_lines = vec![String::from("Parameters:")];
-            for (k, v) in obj {
-                let val_str = sanitize_line(&format_param_value(v));
-                param_lines.push(format!("  {k}: {val_str}"));
-            }
-            let params_block = param_lines.join("\n");
-
-            if body.trim().is_empty() {
-                params_block
-            } else {
-                format!("{params_block}\n\n{body}")
-            }
-        }
     }
+
+    sanitize_line(&tools::tool_format_result(
+        &call.function.name,
+        &call.function.arguments,
+        &body,
+        m.is_error,
+    ))
 }
 
 pub(super) fn format_assistant_display(m: &ChatMessage) -> String {
@@ -374,100 +221,16 @@ impl TuiApp {
                 )];
 
                 if let Some(call) = call
-                    && let Some(obj) = call.function.arguments.as_object()
+                    && let Some(label) = tools::tool_header_label(
+                        &call.function.name,
+                        &call.function.arguments,
+                    )
                 {
                     let path_style = Style::default()
                         .fg(theme::SIDEBAR_DIR)
                         .add_modifier(Modifier::BOLD);
-                    match call.function.name.as_str() {
-                        "read_file" => {
-                            if let Some(path) =
-                                obj.get("file_path").and_then(serde_json::Value::as_str)
-                            {
-                                let start =
-                                    obj.get("start_line").and_then(serde_json::Value::as_u64);
-                                let end = obj.get("end_line").and_then(serde_json::Value::as_u64);
-                                let range = match (start, end) {
-                                    (Some(s), Some(e)) => format!(":{s}-{e}"),
-                                    (Some(s), None) => format!(":{s}-"),
-                                    (None, Some(e)) => format!(":1-{e}"),
-                                    (None, None) => String::new(),
-                                };
-                                spans.push(Span::styled(sanitize_line(path.trim()), path_style));
-                                if !range.is_empty() {
-                                    spans.push(Span::styled(
-                                        range,
-                                        Style::default().fg(theme::MODAL_MUTED),
-                                    ));
-                                }
-                                spans.push(Span::raw(" "));
-                            }
-                        }
-                        "edit_file" => {
-                            if let Some(path) =
-                                obj.get("file_path").and_then(serde_json::Value::as_str)
-                            {
-                                spans.push(Span::styled(sanitize_line(path.trim()), path_style));
-                                if let Some(edits) =
-                                    obj.get("edits").and_then(serde_json::Value::as_array)
-                                    && !edits.is_empty()
-                                {
-                                    let (added, removed) = edit_hunk_stats(edits);
-                                    if added > 0 || removed > 0 {
-                                        if added > 0 {
-                                            spans.push(Span::styled(
-                                                format!(" +{added}"),
-                                                Style::default()
-                                                    .fg(theme::DIFF_ADD)
-                                                    .add_modifier(Modifier::BOLD),
-                                            ));
-                                        }
-                                        if removed > 0 {
-                                            spans.push(Span::styled(
-                                                format!(" -{removed}"),
-                                                Style::default()
-                                                    .fg(theme::DIFF_DELETE)
-                                                    .add_modifier(Modifier::BOLD),
-                                            ));
-                                        }
-                                    } else {
-                                        let label = if edits.len() == 1 { "edit" } else { "edits" };
-                                        spans.push(Span::styled(
-                                            format!(" ({} {label})", edits.len()),
-                                            Style::default().fg(theme::MODAL_MUTED),
-                                        ));
-                                    }
-                                }
-                                spans.push(Span::raw(" "));
-                            }
-                        }
-                        "create_file" => {
-                            if let Some(path) =
-                                obj.get("file_path").and_then(serde_json::Value::as_str)
-                            {
-                                spans.push(Span::styled(sanitize_line(path.trim()), path_style));
-                                spans.push(Span::raw(" "));
-                            }
-                        }
-                        "load_tools" => {
-                            if let Some(names) =
-                                obj.get("names").and_then(serde_json::Value::as_array)
-                            {
-                                let names_str: Vec<&str> = names
-                                    .iter()
-                                    .filter_map(serde_json::Value::as_str)
-                                    .collect();
-                                if !names_str.is_empty() {
-                                    spans.push(Span::styled(
-                                        sanitize_line(&names_str.join(", ")),
-                                        path_style,
-                                    ));
-                                    spans.push(Span::raw(" "));
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
+                    spans.push(Span::styled(sanitize_line(&label), path_style));
+                    spans.push(Span::raw(" "));
                 }
 
                 spans

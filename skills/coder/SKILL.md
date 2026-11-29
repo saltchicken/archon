@@ -8,6 +8,7 @@ tools = [
     "search",
     "repo_map",
     "knowledge",
+    "cargo",
 ]
 
 # ── Retrieval: pull relevant past lessons before the model starts ──
@@ -61,3 +62,27 @@ When storing:
 
 Ask yourself: *"If I came back to this codebase in three months with no
 context, would this note save me more than two minutes?"* If yes, store it.
+
+## Verification Protocol
+
+After making **any** code change, you must run build inspections before
+considering the task complete. This is non-negotiable — do not skip it even
+if you are confident the code is correct.
+
+### Required steps (in order):
+
+1. **`cargo check`** — catches type errors, missing imports, and API mismatches.
+   Always run this first. It is fast and catches the vast majority of issues.
+2. **`cargo clippy`** — catches logic issues, unnecessary clones, and anti-patterns.
+   Run after `cargo check` passes.
+3. **`cargo build`** — full compilation including linking. Catches issues that
+   `check` misses (e.g., missing system libraries, linker errors).
+4. **`cargo test`** (if the project has tests) — run after build succeeds.
+
+### Rules:
+
+- If any step fails, fix the errors and re-run from step 1.
+- Do not report a task as done until at minimum `cargo check` and `cargo build` pass.
+- If the project uses external crates you are less familiar with, inspect their
+  source via `repo_map(crate_name=...)` or `read_file` on the registry path
+  **before** writing code against them. Never rely on memory of a crate's API.

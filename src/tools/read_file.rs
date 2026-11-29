@@ -1,7 +1,8 @@
-use super::{BlockingTool, ToolContext, executor::utils::fs::read_file_contents};
+use super::{BlockingTool, ToolContext, display, executor::utils::fs::read_file_contents};
 use anyhow::Result;
 use schemars::JsonSchema;
 use serde::Deserialize;
+use serde_json::Value;
 
 pub struct Tool;
 
@@ -53,5 +54,24 @@ impl BlockingTool for Tool {
             args.end_line,
             ctx.max_output_size,
         )
+    }
+
+    fn header_label(args: &Value) -> Option<String> {
+        args.get("file_path")
+            .and_then(Value::as_str)
+            .map(|p| p.trim().to_string())
+    }
+
+    fn format_result(args: &Value, result: &str, is_error: bool) -> String {
+        if is_error || result.trim().is_empty() {
+            return result.to_string();
+        }
+        let path = args
+            .get("file_path")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let lang = display::lang_for_path(path);
+        let fence = display::fence_for_content(result);
+        format!("{fence}{lang}\n{result}\n{fence}")
     }
 }

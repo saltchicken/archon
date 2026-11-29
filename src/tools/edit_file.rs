@@ -1,5 +1,5 @@
 use super::{
-    BlockingTool, SessionToolState, ToolContext,
+    BlockingTool, SessionToolState, ToolContext, display,
     executor::approval,
     executor::utils::{
         edit::{EditHunk, apply_hunks_to_str},
@@ -11,6 +11,7 @@ use crate::config::Config;
 use anyhow::{Context, Result, bail};
 use schemars::JsonSchema;
 use serde::Deserialize;
+use serde_json::Value;
 use std::{fmt::Write as _, fs, path::PathBuf};
 
 pub struct Tool;
@@ -105,6 +106,27 @@ impl BlockingTool for Tool {
             Ok(format!("Successfully edited {path}"))
         } else {
             Ok(format!("Successfully applied {hunk_count} edits to {path}"))
+        }
+    }
+
+    fn header_label(args: &Value) -> Option<String> {
+        args.get("file_path")
+            .and_then(Value::as_str)
+            .map(|p| p.trim().to_string())
+    }
+
+    fn format_result(args: &Value, result: &str, is_error: bool) -> String {
+        let edits = args.get("edits").and_then(Value::as_array);
+        let Some(edits) = edits.filter(|e| !e.is_empty()) else {
+            return result.to_string();
+        };
+        let diff_body = display::format_edit_hunks_diff(edits);
+        let fence = display::fence_for_content(&diff_body);
+        let diff_block = format!("{fence}diff\n{diff_body}\n{fence}");
+        if is_error && !result.trim().is_empty() {
+            format!("{result}\n\n{diff_block}")
+        } else {
+            diff_block
         }
     }
 }

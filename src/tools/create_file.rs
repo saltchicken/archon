@@ -5,6 +5,7 @@ use super::{
 use anyhow::{Context, Result};
 use schemars::JsonSchema;
 use serde::Deserialize;
+use serde_json::Value;
 
 pub struct Tool;
 
@@ -36,5 +37,11 @@ impl BlockingTool for Tool {
         ensure_parent_dir(&target_path, &ctx.root, "created path")?;
         atomic_write_file(&target_path, &args.content).context("Error writing new file")?;
         Ok(format!("Successfully created {}", args.file_path.trim()))
+    }
+
+    fn header_label(args: &Value) -> Option<String> {
+        args.get("file_path")
+            .and_then(Value::as_str)
+            .map(|p| p.trim().to_string())
     }
 }

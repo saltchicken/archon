@@ -6,6 +6,7 @@ use crate::tools::{ALL_TOOL_NAMES, BlockingTool, SessionToolState, ToolContext};
 use anyhow::{Result, bail};
 use schemars::JsonSchema;
 use serde::Deserialize;
+use serde_json::Value;
 
 pub struct Tool;
 
@@ -238,5 +239,21 @@ impl BlockingTool for Tool {
         } else {
             Ok(parts.join(" "))
         }
+    }
+
+    fn header_label(args: &Value) -> Option<String> {
+        args.get("names")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .filter(|s| !s.is_empty())
+    }
+
+    fn format_result(_args: &Value, result: &str, _is_error: bool) -> String {
+        result.to_string()
     }
 }
