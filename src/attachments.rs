@@ -220,14 +220,19 @@ mod tests {
 
     fn make_png(dir: &Path) -> PathBuf {
         let p = dir.join("shot.png");
-        image::ImageBuffer::from_fn(1, 1, |_, _| Rgba([255u8, 0, 0, 255])).save(&p).unwrap();
+        image::ImageBuffer::from_fn(1, 1, |_, _| Rgba([255u8, 0, 0, 255]))
+            .save(&p)
+            .unwrap();
         p
     }
 
     #[test]
     fn stage_screenshot_keeps_only_latest() {
         let staging = ImageStaging::new().unwrap();
-        let src_dir = tempfile::Builder::new().prefix("archon-test-src").tempdir().unwrap();
+        let src_dir = tempfile::Builder::new()
+            .prefix("archon-test-src")
+            .tempdir()
+            .unwrap();
         let src = make_png(src_dir.path());
 
         let first = staging.stage_screenshot(&src).unwrap();
@@ -247,7 +252,10 @@ mod tests {
     #[test]
     fn stage_screenshot_preserves_other_attachments() {
         let staging = ImageStaging::new().unwrap();
-        let src_dir = tempfile::Builder::new().prefix("archon-test-src").tempdir().unwrap();
+        let src_dir = tempfile::Builder::new()
+            .prefix("archon-test-src")
+            .tempdir()
+            .unwrap();
         let src = make_png(src_dir.path());
 
         // Simulate a user-pasted image already sitting in the staging area.

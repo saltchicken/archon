@@ -182,10 +182,8 @@ impl CoreEngine {
         if is_error || tool_name != "browser" {
             return;
         }
-        let is_screenshot = arguments
-            .get("action")
-            .and_then(serde_json::Value::as_str)
-            == Some("screenshot");
+        let is_screenshot =
+            arguments.get("action").and_then(serde_json::Value::as_str) == Some("screenshot");
         if is_screenshot && let Some(path) = tools::browser::extract_screenshot_path(output) {
             info!("Staging browser screenshot attachment: {}", path.display());
             self.update_attachments(move |s| {

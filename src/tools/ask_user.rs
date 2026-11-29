@@ -114,7 +114,12 @@ impl BlockingTool for Tool {
         if q.is_empty() {
             bail!("'question' cannot be empty");
         }
-        if let Some(def) = args.default.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(def) = args
+            .default
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             return Ok(format!("Default answer: {def}"));
         }
         Ok(format!(

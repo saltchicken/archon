@@ -872,7 +872,10 @@ impl BlockingTool for Tool {
                 fs::create_dir_all(&root_dir).with_context(|| {
                     format!("Failed to create skills root {}", root_dir.display())
                 })?;
-                ensure_parent_dir(&target_path, &root_dir, "created skill directory")?;
+                let canon_root = dunce::canonicalize(&root_dir).with_context(|| {
+                    format!("Failed to resolve skills root {}", root_dir.display())
+                })?;
+                ensure_parent_dir(&target_path, &canon_root, "created skill directory")?;
                 atomic_write_file(&target_path, &rendered).context("Error writing skill file")?;
 
                 let mut msg = format!("Successfully created {display}");
@@ -902,5 +905,123 @@ impl BlockingTool for Tool {
                 Ok(msg)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::skills::{SkillArgType, parse_skill_markdown};
+
+    fn test_ctx(skills_dir: &Path) -> ToolContext {
+        let mut config = Config::default();
+        config.app.skills_dir = skills_dir.to_string_lossy().into_owned();
+        ToolContext {
+            root: skills_dir.to_path_buf(),
+            max_output_size: 8192,
+            active_skill: None,
+            session_id: None,
+            session_tools: SessionToolState::default(),
+            config,
+        }
+    }
+
+    fn create_args(name: &str) -> SkillArgs {
+        SkillArgs {
+            action: SkillAction::Create,
+            name: name.to_string(),
+            description: Some("Craft music generation prompts".to_string()),
+            command: Some("music".to_string()),
+            extends: None,
+            is_abstract: None,
+            tools: Some(vec!["create_file".to_string()]),
+            auto_approve: Some(vec!["create_file".to_string()]),
+            hooks: None,
+            args: Some(vec![SkillArgDef {
+                name: "mood".to_string(),
+                arg_type: SkillArgType::String,
+                required: false,
+                default: None,
+                choices: Vec::new(),
+                description: "Target mood".to_string(),
+            }]),
+            prompt: Some("# Music Prompting\n\nGenerate prompts.".to_string()),
+            content: None,
+            edits: Vec::new(),
+            start_line: None,
+            end_line: None,
+        }
+    }
+
+    #[test]
+    fn skill_create_creates_missing_skills_root_and_writes_skill_md() {
+        let tmp = tempfile::tempdir().unwrap();
+        let skills_dir = tmp.path().join("nested").join("skills");
+        let ctx = test_ctx(&skills_dir);
+
+        let out = Tool::execute(create_args("yue2-music"), &ctx).unwrap();
+        assert!(out.contains("Successfully created"), "{out}");
+
+        let created = skills_dir.join("yue2-music").join("SKILL.md");
+        assert!(created.is_file());
+        let raw = fs::read_to_string(&created).unwrap();
+        let parsed = parse_skill_markdown(&raw, created.parent().unwrap()).unwrap();
+        assert_eq!(parsed.name, "yue2-music");
+        assert_eq!(parsed.command, "music");
+        assert_eq!(parsed.tools, vec!["create_file"]);
+        assert_eq!(parsed.auto_approve, vec!["create_file"]);
+        assert_eq!(parsed.args.len(), 1);
+        assert_eq!(parsed.args[0].name, "mood");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skill_create_works_when_skills_dir_is_a_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let real_skills = tmp.path().join("repo").join("skills");
+        fs::create_dir_all(&real_skills).unwrap();
+
+        let config_dir = tmp.path().join("config").join("archon");
+        fs::create_dir_all(&config_dir).unwrap();
+        let symlink_skills = config_dir.join("skills");
+        symlink(&real_skills, &symlink_skills).unwrap();
+
+        let ctx = test_ctx(&symlink_skills);
+        let out = Tool::execute(create_args("yue2-music"), &ctx).unwrap();
+        assert!(out.contains("Successfully created"), "{out}");
+
+        let created_in_real = real_skills.join("yue2-music").join("SKILL.md");
+        assert!(created_in_real.is_file());
+        assert!(symlink_skills.join("yue2-music").join("SKILL.md").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skill_create_works_when_skills_dir_has_symlink_ancestor() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let real_archon = tmp.path().join("dotfiles").join("archon");
+        fs::create_dir_all(&real_archon).unwrap();
+
+        let config_dir = tmp.path().join("config");
+        fs::create_dir_all(&config_dir).unwrap();
+        let symlink_archon = config_dir.join("archon");
+        symlink(&real_archon, &symlink_archon).unwrap();
+
+        let skills_dir = symlink_archon.join("skills");
+        let ctx = test_ctx(&skills_dir);
+        let out = Tool::execute(create_args("yue2-music"), &ctx).unwrap();
+        assert!(out.contains("Successfully created"), "{out}");
+
+        assert!(
+            real_archon
+                .join("skills")
+                .join("yue2-music")
+                .join("SKILL.md")
+                .is_file()
+        );
     }
 }

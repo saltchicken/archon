@@ -1168,9 +1168,9 @@ impl CdpSession {
                         }
                         "invalid" => {
                             let detail = probe.get("detail").and_then(|v| v.as_str());
-                            return Err(
-                                self.selector_error(selector, true, detail, None, Some(sc)).await
-                            );
+                            return Err(self
+                                .selector_error(selector, true, detail, None, Some(sc))
+                                .await);
                         }
                         "scope_missing" => {
                             if Instant::now() > deadline {
@@ -1337,7 +1337,11 @@ impl CdpSession {
         ))
     }
 
-    async fn read_target_text(&self, target: ElementTarget<'_>, timeout: Duration) -> Result<String> {
+    async fn read_target_text(
+        &self,
+        target: ElementTarget<'_>,
+        timeout: Duration,
+    ) -> Result<String> {
         self.wait_for_target(target, timeout).await?;
         let resolve = target.resolve_js_expr();
         let expr = format!(
@@ -1397,14 +1401,12 @@ impl CdpSession {
         );
         let desc = target.display();
         let coords = self.evaluate_raw(&expr).await?;
-        let x = coords
-            .get("x")
-            .and_then(|v| v.as_f64())
-            .ok_or_else(|| anyhow::anyhow!("Element {desc} is no longer available to {action_verb}"))?;
-        let y = coords
-            .get("y")
-            .and_then(|v| v.as_f64())
-            .ok_or_else(|| anyhow::anyhow!("Element {desc} is no longer available to {action_verb}"))?;
+        let x = coords.get("x").and_then(|v| v.as_f64()).ok_or_else(|| {
+            anyhow::anyhow!("Element {desc} is no longer available to {action_verb}")
+        })?;
+        let y = coords.get("y").and_then(|v| v.as_f64()).ok_or_else(|| {
+            anyhow::anyhow!("Element {desc} is no longer available to {action_verb}")
+        })?;
         let w = coords.get("w").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let h = coords.get("h").and_then(|v| v.as_f64()).unwrap_or(0.0);
 
@@ -2264,7 +2266,9 @@ impl HubState {
         let entry = self
             .targets
             .entry(target_id.to_string())
-            .or_insert_with(|| TrackedTarget::new(target_id.to_string(), String::new(), String::new()));
+            .or_insert_with(|| {
+                TrackedTarget::new(target_id.to_string(), String::new(), String::new())
+            });
 
         let prev_visible = entry.visible;
         let prev_focused = entry.focused;
@@ -2371,14 +2375,19 @@ impl HubState {
                                 t.url = url.clone();
                             }
                         })
-                        .or_insert_with(|| TrackedTarget::new(id.to_string(), title.clone(), url.clone()));
+                        .or_insert_with(|| {
+                            TrackedTarget::new(id.to_string(), title.clone(), url.clone())
+                        });
 
                     if is_new {
                         let rec = self.record_event(
                             "target",
                             "target_created",
                             Some(id.to_string()),
-                            format!("Tab opened: {}", if url.is_empty() { "(blank)" } else { &url }),
+                            format!(
+                                "Tab opened: {}",
+                                if url.is_empty() { "(blank)" } else { &url }
+                            ),
                             Some(serde_json::json!({ "url": url, "title": title })),
                         );
                         effects.push(HubSideEffect::Broadcast(rec));
@@ -2417,8 +2426,10 @@ impl HubState {
                         existing.title = title.clone();
                         diff
                     } else {
-                        self.targets
-                            .insert(id.to_string(), TrackedTarget::new(id.to_string(), title.clone(), url.clone()));
+                        self.targets.insert(
+                            id.to_string(),
+                            TrackedTarget::new(id.to_string(), title.clone(), url.clone()),
+                        );
                         true
                     };
                     if changed {
@@ -2457,7 +2468,10 @@ impl HubState {
                             "target",
                             "target_destroyed",
                             Some(id.to_string()),
-                            format!("Tab closed: {}", if t.title.is_empty() { t.url } else { t.title }),
+                            format!(
+                                "Tab closed: {}",
+                                if t.title.is_empty() { t.url } else { t.title }
+                            ),
                             None,
                         );
                         effects.push(HubSideEffect::Broadcast(rec));
@@ -2676,7 +2690,10 @@ impl HubState {
                         "dialog",
                         "dialog_opened",
                         Some(tid.clone()),
-                        format!("JS {dialog_type} dialog opened: {message:?} (policy={})", policy.as_str()),
+                        format!(
+                            "JS {dialog_type} dialog opened: {message:?} (policy={})",
+                            policy.as_str()
+                        ),
                         Some(serde_json::json!({
                             "type": dialog_type,
                             "message": message,
@@ -2818,8 +2835,10 @@ impl HubState {
                     let now = Instant::now();
                     self.last_network_change.insert(tid.clone(), now);
                     if let Some(req) = self.in_flight.remove(&key) {
-                        let duration_ms = now.saturating_duration_since(req.started_at).as_millis() as u64;
-                        let encoded_bytes = params.get("encodedDataLength").and_then(|v| v.as_f64());
+                        let duration_ms =
+                            now.saturating_duration_since(req.started_at).as_millis() as u64;
+                        let encoded_bytes =
+                            params.get("encodedDataLength").and_then(|v| v.as_f64());
                         let summary = format!("{} {}", req.method, req.url);
                         let seq = self.alloc_seq();
                         let entry = NetworkEntry {
@@ -2870,7 +2889,8 @@ impl HubState {
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
                     if let Some(req) = self.in_flight.remove(&key) {
-                        let duration_ms = now.saturating_duration_since(req.started_at).as_millis() as u64;
+                        let duration_ms =
+                            now.saturating_duration_since(req.started_at).as_millis() as u64;
                         let seq = self.alloc_seq();
                         let entry = NetworkEntry {
                             seq,
@@ -2892,7 +2912,10 @@ impl HubState {
                                 "network",
                                 "network_failed",
                                 Some(tid),
-                                format!("Network failed ({error_text}): {} {}", req.method, req.url),
+                                format!(
+                                    "Network failed ({error_text}): {} {}",
+                                    req.method, req.url
+                                ),
                                 Some(serde_json::json!({
                                     "method": req.method,
                                     "url": req.url,
@@ -3182,9 +3205,9 @@ impl BrowserEventHub {
                     continue;
                 }
                 if let Ok(mut st) = hub.state.lock() {
-                    st.targets
-                        .entry(id.to_string())
-                        .or_insert_with(|| TrackedTarget::new(id.to_string(), title.into(), url.into()));
+                    st.targets.entry(id.to_string()).or_insert_with(|| {
+                        TrackedTarget::new(id.to_string(), title.into(), url.into())
+                    });
                 }
                 initial_pages.push((id.to_string(), url.to_string()));
             }
@@ -3309,7 +3332,10 @@ impl BrowserEventHub {
                 if let Ok(mut pending) = self.pending.lock() {
                     pending.remove(&id);
                 }
-                bail!("BrowserEventHub command {method} timed out after {}ms", dur.as_millis());
+                bail!(
+                    "BrowserEventHub command {method} timed out after {}ms",
+                    dur.as_millis()
+                );
             }
         }
     }
@@ -3330,7 +3356,9 @@ impl BrowserEventHub {
                 .state
                 .lock()
                 .map_err(|_| anyhow::anyhow!("HubState lock poisoned"))?;
-            if st.target_to_session.contains_key(target_id) || !st.attaching.insert(target_id.to_string()) {
+            if st.target_to_session.contains_key(target_id)
+                || !st.attaching.insert(target_id.to_string())
+            {
                 return Ok(());
             }
         }
@@ -3376,13 +3404,28 @@ impl BrowserEventHub {
         // Best-effort domain enables and visibility hook on the flattened session.
         let short = Duration::from_secs(2);
         let _ = self
-            .send_cmd_timeout(Some(&session_id), "Page.enable", serde_json::json!({}), short)
+            .send_cmd_timeout(
+                Some(&session_id),
+                "Page.enable",
+                serde_json::json!({}),
+                short,
+            )
             .await;
         let _ = self
-            .send_cmd_timeout(Some(&session_id), "Runtime.enable", serde_json::json!({}), short)
+            .send_cmd_timeout(
+                Some(&session_id),
+                "Runtime.enable",
+                serde_json::json!({}),
+                short,
+            )
             .await;
         let _ = self
-            .send_cmd_timeout(Some(&session_id), "Network.enable", serde_json::json!({}), short)
+            .send_cmd_timeout(
+                Some(&session_id),
+                "Network.enable",
+                serde_json::json!({}),
+                short,
+            )
             .await;
         let _ = self
             .send_cmd_timeout(
@@ -3771,7 +3814,8 @@ impl BrowserEventHub {
             .filter(|e| target_id.is_none_or(|tid| e.target_id.as_deref() == Some(tid)))
             .filter(|e| {
                 cat_lower.as_ref().is_none_or(|c| {
-                    e.category.to_ascii_lowercase() == *c || e.event.to_ascii_lowercase().contains(c)
+                    e.category.to_ascii_lowercase() == *c
+                        || e.event.to_ascii_lowercase().contains(c)
                 })
             })
             .filter(|e| {
@@ -3957,7 +4001,8 @@ impl BrowserEventHub {
 
         let settled = loop {
             let now = Instant::now();
-            let busy = self.is_target_loading(target_id) || self.active_blocking_requests(target_id) > 0;
+            let busy =
+                self.is_target_loading(target_id) || self.active_blocking_requests(target_id) > 0;
             if busy {
                 quiet_since = None;
             } else {
@@ -4311,7 +4356,11 @@ impl BrowserRegistry {
         // Re-resolve the live active tab (or explicit tab_id) instead of returning stale state.
         let resolved_page = if !pages.is_empty() {
             match hub.as_ref() {
-                Some(h) => h.resolve_active_target(&pages, tab_selector).await.ok().cloned(),
+                Some(h) => h
+                    .resolve_active_target(&pages, tab_selector)
+                    .await
+                    .ok()
+                    .cloned(),
                 None => resolve_page_target(&pages, tab_selector).ok().cloned(),
             }
         } else {
@@ -4331,7 +4380,8 @@ impl BrowserRegistry {
                         let dialog_open = hub
                             .as_ref()
                             .is_some_and(|h| h.has_pending_dialog(&existing.target_id));
-                        existing.target_id != desired.id || (!dialog_open && !existing.is_alive().await)
+                        existing.target_id != desired.id
+                            || (!dialog_open && !existing.is_alive().await)
                     }
                     None => true,
                 };
@@ -4356,16 +4406,27 @@ impl BrowserRegistry {
                 } else {
                     (
                         session.current_url().await.unwrap_or_else(|_| {
-                            resolved_page.as_ref().map(|p| p.url.clone()).unwrap_or_default()
+                            resolved_page
+                                .as_ref()
+                                .map(|p| p.url.clone())
+                                .unwrap_or_default()
                         }),
                         session.title().await.unwrap_or_else(|_| {
-                            resolved_page.as_ref().map(|p| p.title.clone()).unwrap_or_default()
+                            resolved_page
+                                .as_ref()
+                                .map(|p| p.title.clone())
+                                .unwrap_or_default()
                         }),
                     )
                 };
                 (session.label(), u, t, session.target_id.clone())
             } else if let Some(ref page) = resolved_page {
-                ("CDP (attached)".into(), page.url.clone(), page.title.clone(), page.id.clone())
+                (
+                    "CDP (attached)".into(),
+                    page.url.clone(),
+                    page.title.clone(),
+                    page.id.clone(),
+                )
             } else {
                 return "Browser status: active (no open page tabs).".into();
             }
@@ -4978,7 +5039,9 @@ async fn download_url_to_file(
     }
 
     let resp = resp.ok_or_else(|| {
-        anyhow::anyhow!("Too many redirects (>{MAX_URL_PIN_REDIRECTS}) while downloading '{raw_url}'")
+        anyhow::anyhow!(
+            "Too many redirects (>{MAX_URL_PIN_REDIRECTS}) while downloading '{raw_url}'"
+        )
     })?;
 
     let content_type = resp
@@ -4989,9 +5052,8 @@ async fn download_url_to_file(
         .to_string();
 
     // Stream to file with a hard byte cap.
-    let mut file = std::fs::File::create(out_path).with_context(|| {
-        format!("Failed to create output file {}", out_path.display())
-    })?;
+    let mut file = std::fs::File::create(out_path)
+        .with_context(|| format!("Failed to create output file {}", out_path.display()))?;
     use std::io::Write as _;
 
     let mut bytes_written: u64 = 0;
@@ -5147,8 +5209,8 @@ fn extract_html_title(html: &str) -> Option<String> {
 
 fn extract_selector_text_from_html(html: &str, css: &str) -> Result<String> {
     let doc = Html::parse_document(html);
-    let sel = Selector::parse(css)
-        .map_err(|e| anyhow::anyhow!("Invalid CSS selector '{css}': {e}"))?;
+    let sel =
+        Selector::parse(css).map_err(|e| anyhow::anyhow!("Invalid CSS selector '{css}': {e}"))?;
     let mut out = String::new();
     for el in doc.select(&sel) {
         if !out.is_empty() {
@@ -5184,7 +5246,9 @@ pub(crate) async fn capture_url_for_pin(
 ) -> Result<(String, String, String, String)> {
     let mode = mode.unwrap_or(CaptureMode::Auto);
     if mode == CaptureMode::Selection && selector.is_none() {
-        bail!("Selection mode requires an open browser tab; omit 'selection' or use 'article'/'full' when pinning a URL directly.");
+        bail!(
+            "Selection mode requires an open browser tab; omit 'selection' or use 'article'/'full' when pinning a URL directly."
+        );
     }
 
     let policy = SsrfPolicy::from_config(
@@ -5283,7 +5347,10 @@ pub(crate) async fn capture_url_for_pin(
     } else if mode == CaptureMode::Full {
         ("url (full)".to_string(), extract_full_body_text(&raw_text))
     } else {
-        ("url (article)".to_string(), extract_clean_article(&raw_text))
+        (
+            "url (article)".to_string(),
+            extract_clean_article(&raw_text),
+        )
     };
 
     if body.trim().is_empty() {
@@ -5456,7 +5523,9 @@ impl AsyncTool for Tool {
                         CaptureMode::Selection => {
                             let selected = session.read_selection().await?;
                             if selected.is_empty() {
-                                bail!("No text is currently highlighted in the active browser tab.");
+                                bail!(
+                                    "No text is currently highlighted in the active browser tab."
+                                );
                             }
                             ("selection".to_string(), selected)
                         }
@@ -5540,9 +5609,7 @@ impl AsyncTool for Tool {
                         .count();
                     let net_errors = new_events
                         .iter()
-                        .filter(|e| {
-                            e.event == "network_failed" || e.event == "network_http_error"
-                        })
+                        .filter(|e| e.event == "network_failed" || e.event == "network_http_error")
                         .count();
                     let has_dialog = h.has_pending_dialog(&session.target_id);
                     if js_errors > 0 || net_errors > 0 || has_dialog {
@@ -5642,10 +5709,7 @@ impl AsyncTool for Tool {
                 session
                     .type_target(target, text, args.clear, Duration::from_secs(wait_secs))
                     .await?;
-                Ok(format!(
-                    "Typed {} chars into {desc}.",
-                    text.chars().count()
-                ))
+                Ok(format!("Typed {} chars into {desc}.", text.chars().count()))
             }
 
             BrowserAction::Paste => {
@@ -6090,8 +6154,9 @@ impl AsyncTool for Tool {
                         hub.set_dialog_policy(DialogPolicy::AutoDismiss);
                         let mut msg = "Dialog policy set to auto_dismiss.".to_string();
                         if !hub.pending_dialogs().is_empty()
-                            && let Ok(handled) =
-                                hub.handle_dialog(target_filter.as_deref(), false, None).await
+                            && let Ok(handled) = hub
+                                .handle_dialog(target_filter.as_deref(), false, None)
+                                .await
                         {
                             let _ = write!(msg, "\n{handled}");
                         }
@@ -6255,10 +6320,9 @@ mod tests {
         assert!(cap_default.mode.is_none());
         assert!(cap_default.tab_id.is_none());
 
-        let cap_opts: BrowserArgs = serde_json::from_str(
-            r#"{"action":"capture","mode":"selection","tab_id":"1"}"#,
-        )
-        .unwrap();
+        let cap_opts: BrowserArgs =
+            serde_json::from_str(r#"{"action":"capture","mode":"selection","tab_id":"1"}"#)
+                .unwrap();
         assert!(matches!(cap_opts.action, BrowserAction::Capture));
         assert_eq!(cap_opts.mode, Some(CaptureMode::Selection));
         assert_eq!(cap_opts.tab_id.as_deref(), Some("1"));
@@ -6340,7 +6404,10 @@ mod tests {
             cleaned.contains("Pinning guarantees self-referential futures"),
             "{cleaned}"
         );
-        assert!(!cleaned.contains("Subscribe to our newsletter"), "{cleaned}");
+        assert!(
+            !cleaned.contains("Subscribe to our newsletter"),
+            "{cleaned}"
+        );
         assert!(!cleaned.contains("Copyright 2026"), "{cleaned}");
         assert!(!cleaned.contains("ignore me"), "{cleaned}");
         assert!(!cleaned.contains("Hidden screen-reader noise"), "{cleaned}");
@@ -6426,8 +6493,7 @@ mod tests {
         assert!(remove.all);
 
         let find_filtered: BrowserArgs =
-            serde_json::from_str(r#"{"action":"find","text":"close","scope":".ad-card"}"#)
-                .unwrap();
+            serde_json::from_str(r#"{"action":"find","text":"close","scope":".ad-card"}"#).unwrap();
         assert!(matches!(find_filtered.action, BrowserAction::Find));
         assert_eq!(find_filtered.text.as_deref(), Some("close"));
         assert_eq!(find_filtered.scope.as_deref(), Some(".ad-card"));
@@ -6944,7 +7010,10 @@ mod tests {
         assert_eq!(card_still_there, serde_json::json!(false));
 
         // screenshot (viewport)
-        let png = session.screenshot(None, false).await.expect("screenshot failed");
+        let png = session
+            .screenshot(None, false)
+            .await
+            .expect("screenshot failed");
         assert!(png.len() > 1000, "PNG too small: {} bytes", png.len());
         assert!(
             png.starts_with(&[0x89, 0x50, 0x4E, 0x47]),
@@ -7002,9 +7071,10 @@ mod tests {
         assert_eq!(ev.text.as_deref(), Some("reddit"));
         assert!(!ev.reset);
 
-        let con: BrowserArgs =
-            serde_json::from_str(r#"{"action":"console","category":"error","all":true,"reset":true}"#)
-                .unwrap();
+        let con: BrowserArgs = serde_json::from_str(
+            r#"{"action":"console","category":"error","all":true,"reset":true}"#,
+        )
+        .unwrap();
         assert!(matches!(con.action, BrowserAction::Console));
         assert_eq!(con.category.as_deref(), Some("error"));
         assert!(con.all);
@@ -7023,10 +7093,9 @@ mod tests {
         assert_eq!(idle.idle_ms, Some(300));
         assert_eq!(idle.wait_secs, Some(8));
 
-        let dlg: BrowserArgs = serde_json::from_str(
-            r#"{"action":"dialog","dialog_action":"accept","text":"hello"}"#,
-        )
-        .unwrap();
+        let dlg: BrowserArgs =
+            serde_json::from_str(r#"{"action":"dialog","dialog_action":"accept","text":"hello"}"#)
+                .unwrap();
         assert!(matches!(dlg.action, BrowserAction::Dialog));
         assert_eq!(dlg.dialog_action, Some(DialogAction::Accept));
         assert_eq!(dlg.text.as_deref(), Some("hello"));
@@ -7035,7 +7104,10 @@ mod tests {
         assert_eq!(Tool::positional_keys("events", &map), &["action"]);
         assert_eq!(Tool::positional_keys("wait_idle", &map), &["action"]);
         map.insert("action".into(), serde_json::json!("dialog"));
-        assert_eq!(Tool::positional_keys("accept", &map), &["dialog_action", "text"]);
+        assert_eq!(
+            Tool::positional_keys("accept", &map),
+            &["dialog_action", "text"]
+        );
         map.insert("action".into(), serde_json::json!("console"));
         assert_eq!(Tool::positional_keys("error", &map), &["category", "text"]);
     }
@@ -7066,9 +7138,9 @@ mod tests {
                 "targetInfo": { "targetId": "TAB_A", "type": "page", "title": "Sheets", "url": "https://docs.google.com/spreadsheets" }
             }),
         );
-        assert!(eff_a
-            .iter()
-            .any(|e| matches!(e, HubSideEffect::AttachTarget { target_id, .. } if target_id == "TAB_A")));
+        assert!(eff_a.iter().any(
+            |e| matches!(e, HubSideEffect::AttachTarget { target_id, .. } if target_id == "TAB_A")
+        ));
 
         let eff_b = st.process_event(
             None,
@@ -7077,9 +7149,9 @@ mod tests {
                 "targetInfo": { "targetId": "TAB_B", "type": "page", "title": "Reddit", "url": "https://www.reddit.com/" }
             }),
         );
-        assert!(eff_b
-            .iter()
-            .any(|e| matches!(e, HubSideEffect::AttachTarget { target_id, .. } if target_id == "TAB_B")));
+        assert!(eff_b.iter().any(
+            |e| matches!(e, HubSideEffect::AttachTarget { target_id, .. } if target_id == "TAB_B")
+        ));
 
         st.session_to_target.insert("S_A".into(), "TAB_A".into());
         st.target_to_session.insert("TAB_A".into(), "S_A".into());
@@ -7279,9 +7351,11 @@ mod tests {
             }),
         );
         assert!(st.pending_dialogs.contains_key("T1"));
-        assert!(!eff_manual
-            .iter()
-            .any(|e| matches!(e, HubSideEffect::AutoHandleDialog { .. })));
+        assert!(
+            !eff_manual
+                .iter()
+                .any(|e| matches!(e, HubSideEffect::AutoHandleDialog { .. }))
+        );
 
         st.process_event(
             Some("S1"),
@@ -7340,7 +7414,10 @@ mod tests {
         assert_eq!(dl.state, "completed");
         assert_eq!(dl.received_bytes, 2048.0);
         assert_eq!(
-            st.events.iter().filter(|e| e.category == "download").count(),
+            st.events
+                .iter()
+                .filter(|e| e.category == "download")
+                .count(),
             2
         );
     }
@@ -7387,7 +7464,9 @@ mod tests {
             .expect("BrowserEventHub::connect failed");
         assert!(hub.is_connected());
 
-        let pages = list_page_targets(port).await.expect("list_page_targets failed");
+        let pages = list_page_targets(port)
+            .await
+            .expect("list_page_targets failed");
         assert!(!pages.is_empty());
         let first_id = pages[0].id.clone();
 
@@ -7405,7 +7484,9 @@ mod tests {
 
         let console_entries = hub.query_console(Some(&first_id), None, None, 50);
         assert!(
-            console_entries.iter().any(|c| c.message.contains("hub-hello")),
+            console_entries
+                .iter()
+                .any(|c| c.message.contains("hub-hello")),
             "expected console.log in {console_entries:?}"
         );
         assert!(
@@ -7423,7 +7504,11 @@ mod tests {
 
         // wait_for_idle should settle promptly on a quiet page.
         let idle = hub
-            .wait_for_idle(&first_id, Duration::from_millis(150), Duration::from_secs(3))
+            .wait_for_idle(
+                &first_id,
+                Duration::from_millis(150),
+                Duration::from_secs(3),
+            )
             .await;
         assert!(idle.settled, "expected page to settle: {idle:?}");
         assert_eq!(idle.remaining_in_flight, 0);
@@ -7461,7 +7546,10 @@ mod tests {
             .resolve_active_target(&pages2, None)
             .await
             .expect("resolve_active_target failed");
-        assert_eq!(resolved.id, second_id, "hub should follow activated second tab");
+        assert_eq!(
+            resolved.id, second_id,
+            "hub should follow activated second tab"
+        );
 
         // Trigger a JS alert() on the second tab (non-blocking via setTimeout) and handle it via the hub.
         let session2 = CdpSession::connect_target(resolved)
@@ -7480,7 +7568,10 @@ mod tests {
             }
             sleep(Duration::from_millis(50)).await;
         }
-        assert!(saw_dialog, "hub should have detected opening JS alert dialog");
+        assert!(
+            saw_dialog,
+            "hub should have detected opening JS alert dialog"
+        );
 
         let handled = hub
             .handle_dialog(Some(&second_id), true, None)

@@ -607,11 +607,10 @@ impl CoreEngine {
         let sessions = Arc::clone(&self.sessions);
         let id = self.session.id.clone();
         let pages = self.session.pinned_pages.clone();
-        if let Err(e) =
-            tokio::task::spawn_blocking(move || sessions.save_pinned_pages(&id, &pages))
-                .await
-                .map_err(anyhow::Error::from)
-                .and_then(|r| r)
+        if let Err(e) = tokio::task::spawn_blocking(move || sessions.save_pinned_pages(&id, &pages))
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|r| r)
         {
             error!("Failed to persist pinned pages: {e}");
         }
@@ -660,37 +659,33 @@ impl CoreEngine {
         let bytes = body.len();
         let est_tokens = bytes.div_ceil(4);
 
-        let (pin_id, action_word) = if let Some(existing) = self
-            .session
-            .pinned_pages
-            .iter_mut()
-            .find(|p| p.url == url)
-        {
-            existing.title = title.clone();
-            existing.captured_kind = captured_kind.clone();
-            existing.content = body;
-            existing.pinned_at = pinned_at;
-            (existing.id.clone(), "Updated pinned page")
-        } else {
-            let next_num = self
-                .session
-                .pinned_pages
-                .iter()
-                .filter_map(|p| p.id.parse::<usize>().ok())
-                .max()
-                .unwrap_or(0)
-                + 1;
-            let id = next_num.to_string();
-            self.session.pinned_pages.push(PinnedPage {
-                id: id.clone(),
-                url: url.clone(),
-                title: title.clone(),
-                captured_kind: captured_kind.clone(),
-                content: body,
-                pinned_at,
-            });
-            (id, "Pinned page")
-        };
+        let (pin_id, action_word) =
+            if let Some(existing) = self.session.pinned_pages.iter_mut().find(|p| p.url == url) {
+                existing.title = title.clone();
+                existing.captured_kind = captured_kind.clone();
+                existing.content = body;
+                existing.pinned_at = pinned_at;
+                (existing.id.clone(), "Updated pinned page")
+            } else {
+                let next_num = self
+                    .session
+                    .pinned_pages
+                    .iter()
+                    .filter_map(|p| p.id.parse::<usize>().ok())
+                    .max()
+                    .unwrap_or(0)
+                    + 1;
+                let id = next_num.to_string();
+                self.session.pinned_pages.push(PinnedPage {
+                    id: id.clone(),
+                    url: url.clone(),
+                    title: title.clone(),
+                    captured_kind: captured_kind.clone(),
+                    content: body,
+                    pinned_at,
+                });
+                (id, "Pinned page")
+            };
 
         self.persist_pinned_pages().await;
         let _ = self.tx.send(EngineEvent::PinnedPagesUpdated(
@@ -730,7 +725,10 @@ impl CoreEngine {
                     .position(|p| p.id == key || p.url == key)
                 {
                     let removed = self.session.pinned_pages.remove(pos);
-                    format!("Unpinned [{}]: {} ({})", removed.id, removed.title, removed.url)
+                    format!(
+                        "Unpinned [{}]: {} ({})",
+                        removed.id, removed.title, removed.url
+                    )
                 } else {
                     self.emit_error(format!(
                         "No pinned page matching '{key}'. Use `/pins` to list active pins."
