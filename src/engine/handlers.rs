@@ -7,6 +7,20 @@ use crate::tools;
 use std::{collections::VecDeque, fmt::Write as _, path::PathBuf, sync::Arc};
 use tracing::{error, info, warn};
 
+/// Runs a blocking closure on the thread pool and flattens its `anyhow::Result`
+/// out of the `spawn_blocking` join result, so callers get a single
+/// `anyhow::Result<R>` instead of unwrapping a nested `Result<Result<_, _>>`.
+async fn run_blocking<R, F>(f: F) -> anyhow::Result<R>
+where
+    R: Send + 'static,
+    F: FnOnce() -> anyhow::Result<R> + Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|r| r)
+}
+
 impl CoreEngine {
     pub(super) async fn flush_save_task(&mut self) {
         if let Some(save_handle) = self.save_task.take() {
@@ -142,7 +156,7 @@ impl CoreEngine {
 
         let sessions = Arc::clone(&self.sessions);
         let staging = Arc::clone(&self.attachments);
-        let res = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let res = run_blocking(move || -> anyhow::Result<_> {
             let mut data = sessions.load(&session_id)?;
             for msg in &mut data.messages {
                 msg.images = None;
@@ -161,17 +175,12 @@ impl CoreEngine {
             let attachments = staging.list_attachments();
             Ok((data, pinned_pages, restored_paths, attachments))
         })
-        .await
-        .map_err(anyhow::Error::from)
-        .and_then(|r| r);
+        .await;
 
         match res {
             Ok((data, pinned_pages, restored_staging_paths, attachments)) => {
                 self.abort_active_state();
-                self.session.auto_approve.clear();
-                self.session.executed_skill_hooks.clear();
-                self.session.auto_plan_turns = 0;
-                self.session.turns_since_auto_compact = u32::MAX;
+                self.session.reset_transient_state();
                 self.session.tools.reset();
                 self.session.pinned_pages = pinned_pages;
                 let _ = self
@@ -256,10 +265,7 @@ impl CoreEngine {
         );
         self.flush_save_task().await;
         self.abort_active_state();
-        self.session.auto_approve.clear();
-        self.session.executed_skill_hooks.clear();
-        self.session.auto_plan_turns = 0;
-        self.session.turns_since_auto_compact = u32::MAX;
+        self.session.reset_transient_state();
 
         self.session.messages.truncate(msg_idx + 1);
         if let Some(last) = self.session.messages.last_mut() {
@@ -343,14 +349,12 @@ impl CoreEngine {
         } else {
             self.flush_save_task().await;
             let sessions = Arc::clone(&self.sessions);
-            let list_res = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            let list_res = run_blocking(move || -> anyhow::Result<_> {
                 let new_state = sessions.toggle_pinned(&target_id)?;
                 info!("Toggled pin state for session {target_id}: {new_state}");
                 Ok(sessions.list())
             })
-            .await
-            .map_err(anyhow::Error::from)
-            .and_then(|r| r);
+            .await;
             match list_res {
                 Ok(list) => {
                     let _ = self.tx.send(EngineEvent::SessionsListed(list));
@@ -574,12 +578,10 @@ impl CoreEngine {
         let mem_to_save = memory.clone();
         let history_dir = self.config.app.history_dir.clone();
         let ws_key = self.config.workspace_key();
-        let save_res = tokio::task::spawn_blocking(move || {
+        let save_res = run_blocking(move || {
             config::save_scoped_memory(scope, &history_dir, &ws_key, &mem_to_save)
         })
-        .await
-        .map_err(anyhow::Error::from)
-        .and_then(|r| r);
+        .await;
 
         match save_res {
             Ok(()) => {
@@ -607,11 +609,7 @@ impl CoreEngine {
         let sessions = Arc::clone(&self.sessions);
         let id = self.session.id.clone();
         let pages = self.session.pinned_pages.clone();
-        if let Err(e) = tokio::task::spawn_blocking(move || sessions.save_pinned_pages(&id, &pages))
-            .await
-            .map_err(anyhow::Error::from)
-            .and_then(|r| r)
-        {
+        if let Err(e) = run_blocking(move || sessions.save_pinned_pages(&id, &pages)).await {
             error!("Failed to persist pinned pages: {e}");
         }
     }
@@ -778,11 +776,7 @@ impl CoreEngine {
     }
 
     pub(super) async fn handle_switch_workspace(&mut self, target: String) {
-        if self.is_turn_active()
-            || self.inflight.pending_truncated.is_some()
-            || !self.inflight.pending_tools.is_empty()
-            || !self.inflight.queued_interjections.is_empty()
-        {
+        if self.is_busy() {
             self.emit_error(
                 "Cannot switch workspaces while a turn, tool approval, or queued message is active.",
             )

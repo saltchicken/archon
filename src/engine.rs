@@ -62,6 +62,17 @@ impl ActiveSessionState {
             tools: SessionToolState::default(),
         }
     }
+
+    /// Resets per-session transient bookkeeping (auto-approve rules, executed
+    /// hooks, the plan-loop counter, and the auto-compact cooldown) to defaults.
+    /// Used when loading or forking a session; `tools` overrides are handled
+    /// separately since forks intentionally preserve them.
+    fn reset_transient_state(&mut self) {
+        self.auto_approve.clear();
+        self.executed_skill_hooks.clear();
+        self.auto_plan_turns = 0;
+        self.turns_since_auto_compact = u32::MAX;
+    }
 }
 
 #[derive(Default)]
@@ -183,6 +194,16 @@ impl CoreEngine {
 
     fn is_turn_active(&self) -> bool {
         self.inflight.is_turn_active()
+    }
+
+    /// True when the engine is mid-turn or has pending tool approvals / queued
+    /// messages — a state-changing command (switch model/workspace, compact)
+    /// must be rejected until this settles.
+    fn is_busy(&self) -> bool {
+        self.is_turn_active()
+            || self.inflight.pending_truncated.is_some()
+            || !self.inflight.pending_tools.is_empty()
+            || !self.inflight.queued_interjections.is_empty()
     }
 
     fn spawn_with_tx<F, Fut>(&mut self, f: F)

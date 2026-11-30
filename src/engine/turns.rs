@@ -476,11 +476,7 @@ impl CoreEngine {
         num_ctx: u32,
         max_tool_output_size: usize,
     ) {
-        if self.is_turn_active()
-            || self.inflight.pending_truncated.is_some()
-            || !self.inflight.pending_tools.is_empty()
-            || !self.inflight.queued_interjections.is_empty()
-        {
+        if self.is_busy() {
             self.emit_error("Cannot switch models while a turn or tool approval is active.")
                 .await;
             return;
@@ -793,11 +789,7 @@ impl CoreEngine {
         skill: Option<String>,
         instructions: Option<String>,
     ) {
-        if self.is_turn_active()
-            || self.inflight.pending_truncated.is_some()
-            || !self.inflight.pending_tools.is_empty()
-            || !self.inflight.queued_interjections.is_empty()
-        {
+        if self.is_busy() {
             self.emit_error("Cannot compact conversation while a turn or tool approval is active.")
                 .await;
             return;
