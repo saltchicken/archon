@@ -1001,6 +1001,53 @@ pub fn ensure_workspace_config(
     }
 }
 
+/// Checks whether `workspace` is already registered in `workspaces_path`.
+/// If not, appends a default entry and returns the generated key name.
+/// Returns `Ok(None)` if the workspace was already configured.
+pub fn register_workspace_if_missing(
+    workspaces_path: &Path,
+    workspace: &Path,
+) -> Result<Option<String>> {
+    let canon = dunce::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    ensure_workspaces_file_exists(workspaces_path)?;
+
+    let raw = fs::read_to_string(workspaces_path)
+        .with_context(|| format!("Failed to read {}", workspaces_path.display()))?;
+    let entries = parse_workspaces_toml(&raw).with_context(|| {
+        format!(
+            "Cannot verify workspace configuration in {} due to a parse error",
+            workspaces_path.display()
+        )
+    })?;
+
+    if entries.iter().any(|e| e.path == canon) {
+        return Ok(None);
+    }
+
+    let key = next_workspace_entry_key(&canon, &raw, &entries);
+    let header_key = format_toml_key(&key);
+    let ws_value = toml::Value::String(canon.to_string_lossy().into_owned()).to_string();
+
+    let mut updated = raw;
+    if !updated.is_empty() {
+        if !updated.ends_with('\n') {
+            updated.push_str("\n\n");
+        } else if !updated.ends_with("\n\n") {
+            updated.push('\n');
+        }
+    }
+    updated.push_str(&format!("[{header_key}]\nworkspace = {ws_value}\n"));
+
+    fs::write(workspaces_path, updated).with_context(|| {
+        format!(
+            "Failed to write workspace entry to {}",
+            workspaces_path.display()
+        )
+    })?;
+
+    Ok(Some(key))
+}
+
 impl Config {
     pub fn set_cli_model_override(&mut self) {
         self.provenance.default_model = ConfigSource::Cli;
@@ -1577,5 +1624,82 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(file_err.contains("not a directory"), "{file_err}");
+    }
+
+    #[test]
+    fn register_workspace_if_missing_appends_and_returns_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_toml = tmp.path().join("workspaces.toml");
+        let new_dir = tmp.path().join("my-project");
+        fs::create_dir_all(&new_dir).unwrap();
+
+        // Seed with one existing entry.
+        let existing = tmp.path().join("existing");
+        fs::create_dir_all(&existing).unwrap();
+        let canon_existing = dunce::canonicalize(&existing).unwrap();
+        fs::write(
+            &ws_toml,
+            format!(
+                "[existing]\nworkspace = \"{}\"\n",
+                canon_existing.to_string_lossy()
+            ),
+        )
+        .unwrap();
+
+        let key = register_workspace_if_missing(&ws_toml, &new_dir)
+            .unwrap()
+            .expect("should be newly registered");
+        assert!(!key.is_empty());
+
+        // Verify the entry was appended.
+        let raw = fs::read_to_string(&ws_toml).unwrap();
+        assert!(
+            raw.contains(&format!("[{key}]")),
+            "missing key section: {raw}"
+        );
+        assert!(
+            raw.contains(new_dir.to_string_lossy().as_ref()),
+            "missing path: {raw}"
+        );
+    }
+
+    #[test]
+    fn register_workspace_if_missing_returns_none_when_already_registered() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_toml = tmp.path().join("workspaces.toml");
+        let dir = tmp.path().join("proj");
+        fs::create_dir_all(&dir).unwrap();
+        let canon = dunce::canonicalize(&dir).unwrap();
+
+        fs::write(
+            &ws_toml,
+            format!("[proj]\nworkspace = \"{}\"\n", canon.to_string_lossy()),
+        )
+        .unwrap();
+
+        let result = register_workspace_if_missing(&ws_toml, &dir).unwrap();
+        assert!(result.is_none(), "should not re-register: {result:?}");
+    }
+
+    #[test]
+    fn register_workspace_if_missing_is_idempotent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_toml = tmp.path().join("workspaces.toml");
+        let dir = tmp.path().join("proj");
+        fs::create_dir_all(&dir).unwrap();
+
+        // First call registers.
+        let key1 = register_workspace_if_missing(&ws_toml, &dir).unwrap();
+        assert!(key1.is_some());
+
+        // Second call is a no-op.
+        let key2 = register_workspace_if_missing(&ws_toml, &dir).unwrap();
+        assert!(key2.is_none());
+
+        // Only one entry for this path in the file.
+        let raw = fs::read_to_string(&ws_toml).unwrap();
+        let canon = dunce::canonicalize(&dir).unwrap();
+        let count = raw.matches(canon.to_string_lossy().as_ref()).count();
+        assert_eq!(count, 1, "expected exactly one entry, got {count}: {raw}");
     }
 }

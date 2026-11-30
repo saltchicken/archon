@@ -282,7 +282,7 @@ allow_hidden = true
             _ => None,
         })
         .expect("expected WorkspaceSwitched for relative path");
-    assert_eq!(rel_ws.0.workspace_name, None);
+    assert_eq!(rel_ws.0.workspace_name.as_deref(), Some("nested"));
     assert_eq!(
         rel_ws.0.workspace.as_deref(),
         Some(canon_sub_b.to_str().unwrap())

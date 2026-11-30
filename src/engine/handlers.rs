@@ -813,6 +813,17 @@ impl CoreEngine {
         };
 
         info!("Switching workspace to '{}'", target_dir.display());
+
+        let newly_registered =
+            match config::register_workspace_if_missing(&self.workspaces_path, &target_dir) {
+                Ok(Some(key)) => Some(key),
+                Ok(None) => None,
+                Err(e) => {
+                    warn!("Failed to register workspace in workspaces.toml: {e}");
+                    None
+                }
+            };
+
         self.flush_save_task().await;
 
         config::load_dotenv(target_dir.join(".env"));
@@ -926,6 +937,12 @@ impl CoreEngine {
             Some(name) => format!("Switched workspace to {name} ({display_path})"),
             None => format!("Switched workspace to {display_path}"),
         };
+        if let Some(ref reg_key) = newly_registered {
+            let _ = write!(
+                status,
+                "\nRegistered new workspace '{reg_key}' in workspaces.toml."
+            );
+        }
         if model_changed {
             let _ = write!(status, "\nModel: {}", self.model);
         }
