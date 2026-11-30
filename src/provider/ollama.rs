@@ -1,5 +1,5 @@
 use crate::{
-    config::{Config, ModelPreset},
+    config::{Config, ModelPreset, ThinkValue},
     engine::EngineEvent,
     provider::open_line_stream,
     session::{ChatMessage, ThoughtPart},
@@ -191,6 +191,12 @@ pub fn build_payload(
             "repeat_penalty": repeat_penalty
         }
     });
+    if let Some(think) = preset.and_then(|p| p.think.as_ref()) {
+        payload["think"] = match think {
+            ThinkValue::Bool(b) => json!(b),
+            ThinkValue::Level(s) => json!(s),
+        };
+    }
     if let Some(raw_tools) = tools {
         let flattened: Vec<Value> = raw_tools
             .into_iter()
@@ -388,6 +394,7 @@ mod tests {
             temperature: Some(0.7),
             repeat_penalty: Some(1.3),
             num_batch: Some(128),
+            think: None,
         };
         let payload = build_payload("m", &[], "", 4096, Some(&preset), None);
         let opts = &payload["options"];
@@ -409,6 +416,7 @@ mod tests {
             temperature: Some(99.0),
             repeat_penalty: Some(0.0),
             num_batch: Some(1),
+            think: None,
         };
         let payload = build_payload("m", &[], "", 4096, Some(&preset), None);
         let opts = &payload["options"];
@@ -433,6 +441,7 @@ mod tests {
             temperature: None,
             repeat_penalty: None,
             num_batch: None,
+            think: None,
         };
         let payload = build_payload("m", &[], "", 4096, Some(&preset), None);
         let opts = &payload["options"];
@@ -441,5 +450,48 @@ mod tests {
         assert_close(&opts["temperature"], 0.2);
         assert_close(&opts["repeat_penalty"], 1.05);
         assert_eq!(opts["num_batch"], 256);
+    }
+
+    #[test]
+    fn build_payload_emits_think_field() {
+        let base = ModelPreset {
+            name: "test".into(),
+            context: 4096,
+            max_tool_output_size: 1024,
+            base_url: None,
+            api_model: None,
+            num_predict: None,
+            temperature: None,
+            repeat_penalty: None,
+            num_batch: None,
+            think: None,
+        };
+
+        // Omitted -> no `think` field in the payload.
+        let payload = build_payload("m", &[], "", 4096, Some(&base), None);
+        assert!(payload.get("think").is_none());
+
+        // Bool on/off.
+        let preset = ModelPreset {
+            think: Some(ThinkValue::Bool(true)),
+            ..base.clone()
+        };
+        let payload = build_payload("m", &[], "", 4096, Some(&preset), None);
+        assert_eq!(payload["think"], true);
+
+        let preset = ModelPreset {
+            think: Some(ThinkValue::Bool(false)),
+            ..base.clone()
+        };
+        let payload = build_payload("m", &[], "", 4096, Some(&preset), None);
+        assert_eq!(payload["think"], false);
+
+        // Named level string.
+        let preset = ModelPreset {
+            think: Some(ThinkValue::Level("high".into())),
+            ..base
+        };
+        let payload = build_payload("m", &[], "", 4096, Some(&preset), None);
+        assert_eq!(payload["think"], "high");
     }
 }

@@ -475,6 +475,7 @@ mod tests {
             temperature: None,
             repeat_penalty: None,
             num_batch: None,
+            think: None,
         });
 
         app.handle_engine_event(EngineEvent::WorkspaceSwitched {

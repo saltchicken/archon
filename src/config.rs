@@ -311,6 +311,19 @@ impl EndpointSettings {
     }
 }
 
+/// Controls a thinking-capable model's reasoning output via Ollama's top-level
+/// `think` field on `/api/chat`. `true`/`false` toggle thinking on/off; a string
+/// selects a model-defined level (e.g. `"low"`, `"medium"`, `"high"`). Omit the
+/// field to use the model's default. Ignored by non-Ollama providers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ThinkValue {
+    /// `true` = request thinking, `false` = request no thinking.
+    Bool(bool),
+    /// A model-defined level, e.g. `"low"`, `"medium"`, `"high"`.
+    Level(String),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelPreset {
     pub name: String,
@@ -330,6 +343,11 @@ pub struct ModelPreset {
     pub repeat_penalty: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub num_batch: Option<u32>,
+    /// Ollama-only: controls the model's thinking output (top-level `think` field).
+    /// `true`/`false` for on/off, or a level string (e.g. `"high"`). Omitted = model
+    /// default. Ignored by non-Ollama providers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub think: Option<ThinkValue>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -506,6 +524,7 @@ impl Default for Config {
                     temperature: None,
                     repeat_penalty: None,
                     num_batch: None,
+                    think: None,
                 },
                 ModelPreset {
                     name: "gemini-4-hydrogen".into(),
@@ -517,6 +536,7 @@ impl Default for Config {
                     temperature: None,
                     repeat_penalty: None,
                     num_batch: None,
+                    think: None,
                 },
             ],
             system_presets: vec![
@@ -1401,6 +1421,28 @@ mod tests {
         let toml_str = "cdp_user_data_dir = \"/tmp/my-chrome-profile\"\n";
         let settings: BrowserSettings = toml::from_str(toml_str).unwrap();
         assert_eq!(settings.cdp_user_data_dir, "/tmp/my-chrome-profile");
+    }
+
+    #[test]
+    fn model_preset_think_deserializes_bool_level_and_none() {
+        let p: ModelPreset = toml::from_str(
+            "name = \"qwen3.8:27b\"\ncontext = 32768\nmax_tool_output_size = 16384\nthink = true\n",
+        )
+        .unwrap();
+        assert_eq!(p.think, Some(ThinkValue::Bool(true)));
+
+        let p: ModelPreset = toml::from_str(
+            "name = \"qwen3.8:27b\"\ncontext = 32768\nmax_tool_output_size = 16384\nthink = \"high\"\n",
+        )
+        .unwrap();
+        assert_eq!(p.think, Some(ThinkValue::Level("high".into())));
+
+        // Omitted -> None (model default).
+        let p: ModelPreset = toml::from_str(
+            "name = \"qwen3.8:27b\"\ncontext = 32768\nmax_tool_output_size = 16384\n",
+        )
+        .unwrap();
+        assert_eq!(p.think, None);
     }
 
     #[test]
