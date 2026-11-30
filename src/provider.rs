@@ -657,26 +657,37 @@ mod tests {
                     json!(["list", "add", "update", "remove", "clear"]),
                     "{provider} {tool_name} action enum"
                 );
-                assert_eq!(
-                    props["status"]["type"],
-                    json!("string"),
-                    "{provider} {tool_name} status type"
-                );
-                let expected_statuses = if tool_name == "plan" {
-                    json!(["pending", "in_progress"])
+
+                // `plan` is a status-free ordered queue; only `todo` exposes a status field.
+                if tool_name == "todo" {
+                    let expected_statuses = json!(["pending", "in_progress", "blocked"]);
+                    assert_eq!(
+                        props["status"]["type"],
+                        json!("string"),
+                        "{provider} {tool_name} status type"
+                    );
+                    assert_eq!(
+                        props["status"]["enum"], expected_statuses,
+                        "{provider} {tool_name} status enum"
+                    );
+                    assert_eq!(
+                        props["tasks"]["items"]["properties"]["status"]["enum"], expected_statuses,
+                        "{provider} {tool_name} tasks[].status enum"
+                    );
+                    if provider == "gemini" {
+                        assert_eq!(props["status"]["nullable"], json!(true));
+                    }
                 } else {
-                    json!(["pending", "in_progress", "blocked"])
-                };
-                assert_eq!(
-                    props["status"]["enum"], expected_statuses,
-                    "{provider} {tool_name} status enum"
-                );
-                assert_eq!(
-                    props["tasks"]["items"]["properties"]["status"]["enum"], expected_statuses,
-                    "{provider} {tool_name} tasks[].status enum"
-                );
-                if provider == "gemini" {
-                    assert_eq!(props["status"]["nullable"], json!(true));
+                    assert!(
+                        props.get("status").is_none(),
+                        "{provider} plan should not expose a status field"
+                    );
+                    assert!(
+                        props["tasks"]["items"]["properties"]
+                            .get("status")
+                            .is_none(),
+                        "{provider} plan tasks[] should not expose a status field"
+                    );
                 }
             }
         }

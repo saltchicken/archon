@@ -127,6 +127,7 @@ impl BlockingTool for Tool {
                 priority: args.priority,
                 notes: args.notes,
                 show_priority: true,
+                show_status: true,
                 header_label,
                 empty_message,
                 noun: "todo",

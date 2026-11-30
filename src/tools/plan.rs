@@ -13,33 +13,10 @@ use serde::Deserialize;
 
 pub struct Tool;
 
-/// Lifecycle status for session plan tasks.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum PlanStatus {
-    /// Queued / not started.
-    #[default]
-    Pending,
-    /// Actively being worked on.
-    InProgress,
-}
-
-impl From<PlanStatus> for TaskStatus {
-    fn from(status: PlanStatus) -> Self {
-        match status {
-            PlanStatus::Pending => Self::Pending,
-            PlanStatus::InProgress => Self::InProgress,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct NewPlanTask {
     /// Short, actionable step description.
     pub title: String,
-    /// Optional initial status (`pending`, `in_progress`). Defaults to `pending`.
-    #[serde(default)]
-    pub status: PlanStatus,
     /// Optional details, file paths, or acceptance notes.
     #[serde(default)]
     pub notes: String,
@@ -62,9 +39,6 @@ pub struct PlanArgs {
     /// Batch of tasks to add in a single call (for `add`).
     #[serde(default)]
     pub tasks: Vec<NewPlanTask>,
-    /// Task status (`pending`, `in_progress`) for `add`, `update`, or filtering `list`.
-    #[serde(default)]
-    pub status: Option<PlanStatus>,
     /// Optional notes for `add` or `update`.
     #[serde(default)]
     pub notes: Option<String>,
@@ -95,19 +69,13 @@ pub fn format_active_plan_for_prompt(
         } else {
             format!(" — {}", r.notes.trim())
         };
-        lines.push(format!(
-            "- #{} {} {}{}",
-            r.id,
-            r.status.label(),
-            r.title,
-            note_suffix
-        ));
+        lines.push(format!("- #{} {}{}", r.id, r.title, note_suffix));
     }
 
     let instruction = if ask_user_enabled {
-        "Active session plan (update with the `plan` tool as you make progress; valid statuses are only `pending` and `in_progress` — there is NO completed/done status, so when a task finishes remove it with `action: \"remove\"` and its `id`; if you need user input before continuing, call `ask_user`):"
+        "Active session plan (an ordered queue: the FIRST task is the current one; work on it, then remove it with `action: \"remove\"` and its `id` so the next becomes current; if you need user input before continuing, call `ask_user`):"
     } else {
-        "Active session plan (update with the `plan` tool as you make progress; valid statuses are only `pending` and `in_progress` — there is NO completed/done status, so when a task finishes remove it with `action: \"remove\"` and its `id`):"
+        "Active session plan (an ordered queue: the FIRST task is the current one; work on it, then remove it with `action: \"remove\"` and its `id` so the next becomes current):"
     };
 
     Some(format!(
@@ -138,8 +106,8 @@ pub fn clone_session_plan(
 ) -> Result<()> {
     let conn = tasks::open_tasks_db(config)?;
     conn.execute(
-        "INSERT OR REPLACE INTO tasks (kind, scope_key, id, title, status, priority, notes, created_at, updated_at)
-         SELECT 'plan', ?2, id, title, status, priority, notes, created_at, updated_at
+        "INSERT OR REPLACE INTO tasks (kind, scope_key, id, title, priority, notes, created_at, updated_at)
+         SELECT 'plan', ?2, id, title, priority, notes, created_at, updated_at
          FROM tasks
          WHERE kind = 'plan' AND scope_key = ?1",
         rusqlite::params![from_session_id, to_session_id],
@@ -159,11 +127,10 @@ pub fn delete_session_plan(config: &Config, session_id: &str) -> Result<()> {
 
 impl BlockingTool for Tool {
     const NAME: &'static str = "plan";
-    const DESCRIPTION: &'static str = "Manage a session-scoped execution plan (`list`, `add`, `update`, `remove`, `clear`) to track active multi-step work across turns and compactions. Valid statuses are only `pending` and `in_progress`. There is NO completed/done status: when a task finishes, remove it with `action: \"remove\"` and its `id`.";
+    const DESCRIPTION: &'static str = "Manage a session-scoped execution plan (`list`, `add`, `update`, `remove`, `clear`) to track active multi-step work across turns and compactions. The plan is an ordered queue: the FIRST task is the current one, and when a task finishes remove it with `action: \"remove\"` and its `id` so the next becomes current.";
     const SUBACTIONS: &'static [&'static str] = &["list", "add", "update", "remove", "clear"];
     const DEFAULT_ACTION: Option<&'static str> = Some("list");
-    const PARAM_HINT: &'static str =
-        "[list|add|update|remove|clear] [title=...] [id=...] [status=...]";
+    const PARAM_HINT: &'static str = "[list|add|update|remove|clear] [title=...] [id=...]";
     const SHORT_SUMMARY: &'static str =
         "Manage a session-scoped execution plan of tasks across turns and compactions.";
 
@@ -175,12 +142,14 @@ impl BlockingTool for Tool {
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("default");
+        // The plan is a status-free ordered queue; the shared engine still stores a
+        // status column (used by `todo`), so we pin it to the default value.
         let tasks: Vec<NewTask> = args
             .tasks
             .into_iter()
             .map(|t| NewTask {
                 title: t.title,
-                status: t.status.into(),
+                status: TaskStatus::default(),
                 priority: TaskPriority::default(),
                 notes: t.notes,
             })
@@ -195,10 +164,11 @@ impl BlockingTool for Tool {
                 id: args.id,
                 title: args.title,
                 tasks,
-                status: args.status.map(Into::into),
+                status: None,
                 priority: None,
                 notes: args.notes,
                 show_priority: false,
+                show_status: false,
                 header_label: "Session plan",
                 empty_message: "No active tasks in this session plan.",
                 noun: "task",
@@ -239,23 +209,20 @@ mod tests {
                 tasks: vec![
                     NewPlanTask {
                         title: "Implement plan tool".into(),
-                        status: PlanStatus::InProgress,
                         notes: "src/tools/plan.rs".into(),
                     },
                     NewPlanTask {
                         title: "Register in tools.rs".into(),
-                        status: PlanStatus::Pending,
                         notes: String::new(),
                     },
                 ],
-                status: None,
                 notes: None,
             },
             &ctx_a,
         )
         .unwrap();
-        assert!(added.contains("#1 [in_progress] Implement plan tool"));
-        assert!(added.contains("#2 [pending] Register in tools.rs"));
+        assert!(added.contains("#1 Implement plan tool"));
+        assert!(added.contains("#2 Register in tools.rs"));
 
         let prompt_a = format_active_plan_for_prompt(&ctx_a.config, "sess-a", true).unwrap();
         assert!(prompt_a.contains("<plan>"));
@@ -274,7 +241,6 @@ mod tests {
                 id: Some(1),
                 title: None,
                 tasks: vec![],
-                status: None,
                 notes: None,
             },
             &ctx_a,
@@ -289,7 +255,6 @@ mod tests {
                 id: None,
                 title: None,
                 tasks: vec![],
-                status: None,
                 notes: None,
             },
             &ctx_a,
@@ -303,7 +268,6 @@ mod tests {
                 id: None,
                 title: Some("Restart numbering".into()),
                 tasks: vec![],
-                status: None,
                 notes: None,
             },
             &ctx_a,
@@ -325,7 +289,6 @@ mod tests {
                 id: None,
                 title: Some("Finish refactor".into()),
                 tasks: vec![],
-                status: Some(PlanStatus::InProgress),
                 notes: None,
             },
             &ctx,
@@ -340,7 +303,6 @@ mod tests {
                 id: None,
                 title: None,
                 tasks: vec![],
-                status: None,
                 notes: None,
             },
             &ctx,
@@ -348,24 +310,5 @@ mod tests {
         .unwrap();
 
         assert!(!should_autoloop(&ctx.config, "sess-loop"));
-    }
-
-    #[test]
-    fn plan_args_reject_blocked_status() {
-        let top_level = serde_json::from_value::<PlanArgs>(serde_json::json!({
-            "action": "add",
-            "title": "Waiting on user",
-            "status": "blocked"
-        }));
-        assert!(top_level.is_err());
-
-        let nested = serde_json::from_value::<PlanArgs>(serde_json::json!({
-            "action": "add",
-            "tasks": [{
-                "title": "Waiting on user",
-                "status": "blocked"
-            }]
-        }));
-        assert!(nested.is_err());
     }
 }

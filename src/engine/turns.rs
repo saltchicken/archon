@@ -949,9 +949,9 @@ impl CoreEngine {
 
 fn plan_autoloop_prompt(ask_user_enabled: bool) -> &'static str {
     if ask_user_enabled {
-        "Continue working through `<plan>`. Move on to the next task, mark it `in_progress` while you work on it, and remove it with `plan` (`action: \"remove\"`) once finished. If you need user input before proceeding, call `ask_user`."
+        "Continue working through `<plan>`. Work on the FIRST task (the current one), then remove it with `plan` (`action: \"remove\"`) once finished so the next becomes current. If you need user input before proceeding, call `ask_user`."
     } else {
-        "Continue working through `<plan>`. Move on to the next task, mark it `in_progress` while you work on it, and remove it with `plan` (`action: \"remove\"`) once finished."
+        "Continue working through `<plan>`. Work on the FIRST task (the current one), then remove it with `plan` (`action: \"remove\"`) once finished so the next becomes current."
     }
 }
 
@@ -1378,7 +1378,6 @@ mod tests {
                 id: None,
                 title: Some("Finish refactor".into()),
                 tasks: vec![],
-                status: Some(tools::plan::PlanStatus::InProgress),
                 notes: None,
             },
             &ctx,

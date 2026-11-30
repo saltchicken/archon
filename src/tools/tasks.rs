@@ -6,8 +6,8 @@
 //!     (or the empty string for the global backlog),
 //!   * **priority** — surfaced by `todo`, ignored by `plan`, and
 //!   * **status set** — `todo` uses [`TaskStatus`] (`pending`, `in_progress`,
-//!     `blocked`), whereas `plan` restricts statuses to `pending` and
-//!     `in_progress` via [`crate::tools::plan::PlanStatus`].
+//!     `blocked`), whereas `plan` is a status-free ordered queue (it pins the
+//!     stored status to the default and never reads it back).
 //!
 //! The `plan` tool additionally drives autoloop and system-prompt injection via
 //! the helpers in [`crate::tools::plan`].
@@ -56,7 +56,7 @@ pub enum Action {
 }
 
 /// Lifecycle status stored in the `tasks` table (used directly by `todo`;
-/// `plan` exposes only `pending` and `in_progress` via `PlanStatus`).
+/// `plan` is a status-free queue and pins this to the default value).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskStatus {
@@ -166,6 +166,8 @@ pub struct ExecParams {
     pub notes: Option<String>,
     /// Whether to render the priority badge in list output.
     pub show_priority: bool,
+    /// Whether to render lifecycle status labels/counts in list output.
+    pub show_status: bool,
     /// Human-readable collection label for headers (e.g. "Session plan").
     pub header_label: &'static str,
     /// Message rendered when the list is empty.
@@ -245,28 +247,33 @@ pub fn format_task_list(
     header_label: &str,
     empty_message: &str,
     show_priority: bool,
+    show_status: bool,
 ) -> String {
     if rows.is_empty() {
         return empty_message.to_string();
     }
 
-    let in_prog = rows
-        .iter()
-        .filter(|r| r.status == TaskStatus::InProgress)
-        .count();
-    let blocked = rows
-        .iter()
-        .filter(|r| r.status == TaskStatus::Blocked)
-        .count();
-    let blocked_suffix = if blocked > 0 {
-        format!(", {blocked} blocked")
+    let mut out = if show_status {
+        let in_prog = rows
+            .iter()
+            .filter(|r| r.status == TaskStatus::InProgress)
+            .count();
+        let blocked = rows
+            .iter()
+            .filter(|r| r.status == TaskStatus::Blocked)
+            .count();
+        let blocked_suffix = if blocked > 0 {
+            format!(", {blocked} blocked")
+        } else {
+            String::new()
+        };
+        format!(
+            "{header_label} ({} total, {in_prog} in progress{blocked_suffix}):\n",
+            rows.len()
+        )
     } else {
-        String::new()
+        format!("{header_label} ({} total):\n", rows.len())
     };
-    let mut out = format!(
-        "{header_label} ({} total, {in_prog} in progress{blocked_suffix}):\n",
-        rows.len()
-    );
 
     for r in rows {
         if show_priority {
@@ -278,8 +285,10 @@ pub fn format_task_list(
                 r.priority.badge(),
                 r.title
             );
-        } else {
+        } else if show_status {
             let _ = writeln!(out, "  #{} {} {}", r.id, r.status.label(), r.title);
+        } else {
+            let _ = writeln!(out, "  #{} {}", r.id, r.title);
         }
         if !r.notes.trim().is_empty() {
             let _ = writeln!(out, "      note: {}", r.notes.trim());
@@ -302,6 +311,7 @@ pub fn execute(config: &Config, p: ExecParams) -> Result<String> {
                 p.header_label,
                 p.empty_message,
                 p.show_priority,
+                p.show_status,
             ))
         }
         Action::Add => {
@@ -357,7 +367,13 @@ pub fn execute(config: &Config, p: ExecParams) -> Result<String> {
                 .join(", ");
             Ok(format!(
                 "Added {id_list}.\n\n{}",
-                format_task_list(&rows, p.header_label, p.empty_message, p.show_priority)
+                format_task_list(
+                    &rows,
+                    p.header_label,
+                    p.empty_message,
+                    p.show_priority,
+                    p.show_status
+                )
             ))
         }
         Action::Update => {
@@ -404,7 +420,13 @@ pub fn execute(config: &Config, p: ExecParams) -> Result<String> {
             let rows = fetch_tasks(&conn, p.kind, &p.scope_key, None)?;
             Ok(format!(
                 "Updated {noun} #{id}.\n\n{}",
-                format_task_list(&rows, p.header_label, p.empty_message, p.show_priority),
+                format_task_list(
+                    &rows,
+                    p.header_label,
+                    p.empty_message,
+                    p.show_priority,
+                    p.show_status
+                ),
                 noun = p.noun
             ))
         }
@@ -420,7 +442,13 @@ pub fn execute(config: &Config, p: ExecParams) -> Result<String> {
             let rows = fetch_tasks(&conn, p.kind, &p.scope_key, None)?;
             Ok(format!(
                 "Removed {noun} #{id}.\n\n{}",
-                format_task_list(&rows, p.header_label, p.empty_message, p.show_priority),
+                format_task_list(
+                    &rows,
+                    p.header_label,
+                    p.empty_message,
+                    p.show_priority,
+                    p.show_status
+                ),
                 noun = p.noun
             ))
         }
@@ -464,6 +492,7 @@ mod tests {
                 priority: None,
                 notes: None,
                 show_priority: false,
+                show_status: false,
                 header_label: "Session plan",
                 empty_message: "No active tasks in this session plan.",
                 noun: "task",
@@ -484,6 +513,7 @@ mod tests {
                 priority: Some(TaskPriority::High),
                 notes: None,
                 show_priority: true,
+                show_status: true,
                 header_label: "Workspace todos",
                 empty_message: "No workspace todos found.",
                 noun: "todo",
