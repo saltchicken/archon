@@ -26,7 +26,8 @@ pub async fn run_preflight(model: &str, config: &Config) -> Result<()> {
     };
 
     let base = config.gemini.base_url.trim_end_matches('/');
-    let model_id = normalize_model_name(model);
+    let api_model = config.effective_api_model(model);
+    let model_id = normalize_model_name(&api_model);
     let resp = Client::builder()
         .timeout(Duration::from_secs(config.gemini.status_timeout.max(5)))
         .build()?

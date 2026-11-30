@@ -318,6 +318,10 @@ pub struct ModelPreset {
     pub max_tool_output_size: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
+    /// The actual model ID sent to the provider API. Defaults to `name` if unset.
+    /// Useful for aliasing: e.g. name="qwen3.8:27b-local", api_model="qwen3.8:27b".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub num_predict: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -497,6 +501,7 @@ impl Default for Config {
                     context: 32768,
                     max_tool_output_size: 131_072,
                     base_url: None,
+                    api_model: None,
                     num_predict: None,
                     temperature: None,
                     repeat_penalty: None,
@@ -507,6 +512,7 @@ impl Default for Config {
                     context: 1_048_576,
                     max_tool_output_size: 524_288,
                     base_url: None,
+                    api_model: None,
                     num_predict: None,
                     temperature: None,
                     repeat_penalty: None,
@@ -1189,6 +1195,17 @@ impl Config {
             .map(str::trim)
             .filter(|u| !u.is_empty())
             .unwrap_or(&self.ollama.base_url)
+    }
+
+    /// Returns the effective model ID to send to the provider API.
+    /// Uses `api_model` from the preset if set, otherwise falls back to `model`.
+    pub fn effective_api_model(&self, model: &str) -> String {
+        self.find_model(model)
+            .and_then(|m| m.api_model.as_deref())
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .unwrap_or(model)
+            .to_string()
     }
 
     pub fn startup_model(&self) -> String {

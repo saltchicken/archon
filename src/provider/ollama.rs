@@ -93,6 +93,7 @@ impl ThinkTagSplitter {
 
 pub async fn run_preflight(model: &str, config: &Config) -> Result<()> {
     let base = config.ollama_base_url(model).trim_end_matches('/');
+    let api_model = config.effective_api_model(model);
     let resp: Value = Client::builder()
         .timeout(Duration::from_secs(config.ollama.status_timeout))
         .build()?
@@ -106,20 +107,20 @@ pub async fn run_preflight(model: &str, config: &Config) -> Result<()> {
         .await
         .context("Invalid JSON from Ollama server")?;
 
-    let target = if model.contains(':') {
-        model.to_string()
+    let target = if api_model.contains(':') {
+        api_model.clone()
     } else {
-        format!("{model}:latest")
+        format!("{api_model}:latest")
     };
     let installed = resp["models"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|m| m["name"].as_str())
-        .any(|name| name == target || name == model);
+        .any(|name| name == target || name == api_model);
 
     if !installed {
-        bail!("Model '{model}' is not installed. Run: ollama pull {model}");
+        bail!("Model '{}' is not installed. Run: ollama pull {}", api_model, api_model);
     }
     Ok(())
 }
@@ -179,7 +180,7 @@ pub fn build_payload(
     let num_batch = preset.and_then(|p| p.num_batch).unwrap_or(256);
 
     let mut payload = json!({
-        "model": model,
+        "model": preset.and_then(|p| p.api_model.as_deref()).unwrap_or(model),
         "messages": api_msgs,
         "stream": true,
         "options": {
@@ -382,6 +383,7 @@ mod tests {
             context: 4096,
             max_tool_output_size: 1024,
             base_url: None,
+            api_model: None,
             num_predict: Some(512),
             temperature: Some(0.7),
             repeat_penalty: Some(1.3),
@@ -402,6 +404,7 @@ mod tests {
             context: 4096,
             max_tool_output_size: 1024,
             base_url: None,
+            api_model: None,
             num_predict: Some(1),
             temperature: Some(99.0),
             repeat_penalty: Some(0.0),
@@ -425,6 +428,7 @@ mod tests {
             context: 4096,
             max_tool_output_size: 1024,
             base_url: None,
+            api_model: None,
             num_predict: Some(2048),
             temperature: None,
             repeat_penalty: None,

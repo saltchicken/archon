@@ -333,7 +333,8 @@ impl Provider {
                     ));
                     return;
                 };
-                gemini::stream_chat(client, config.gemini.base_url, api_key, model, payload, tx)
+                let api_model = config.effective_api_model(&model);
+                gemini::stream_chat(client, config.gemini.base_url, api_key, api_model, payload, tx)
                     .await;
             }
         }

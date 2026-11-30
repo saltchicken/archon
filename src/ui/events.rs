@@ -470,6 +470,7 @@ mod tests {
             context: 65536,
             max_tool_output_size: 262_144,
             base_url: None,
+            api_model: None,
             num_predict: None,
             temperature: None,
             repeat_penalty: None,
