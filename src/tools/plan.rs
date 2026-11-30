@@ -14,6 +14,7 @@ use serde::Deserialize;
 pub struct Tool;
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct NewPlanTask {
     /// Short, actionable step description.
     pub title: String,
@@ -23,6 +24,7 @@ pub struct NewPlanTask {
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct PlanArgs {
     /// Operation to perform: `list` (default), `add`, `update`, `remove`, or `clear`.
     #[serde(default)]
@@ -310,5 +312,77 @@ mod tests {
         .unwrap();
 
         assert!(!should_autoloop(&ctx.config, "sess-loop"));
+    }
+
+    #[test]
+    fn plan_args_reject_stale_status_field() {
+        let clear_with_status = serde_json::from_value::<PlanArgs>(serde_json::json!({
+            "action": "clear",
+            "status": "in_progress"
+        }));
+        assert!(clear_with_status.is_err());
+
+        let update_with_status = serde_json::from_value::<PlanArgs>(serde_json::json!({
+            "action": "update",
+            "id": 1,
+            "status": "in_progress"
+        }));
+        assert!(update_with_status.is_err());
+
+        let nested_with_status = serde_json::from_value::<PlanArgs>(serde_json::json!({
+            "action": "add",
+            "tasks": [{
+                "title": "Step 1",
+                "status": "pending"
+            }]
+        }));
+        assert!(nested_with_status.is_err());
+    }
+
+    #[test]
+    fn legacy_plan_rows_sort_by_id_and_preserve_order_on_clone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = test_ctx(&tmp, "sess-legacy");
+
+        let conn = tasks::open_tasks_db(&ctx.config).unwrap();
+        conn.execute(
+            "INSERT INTO tasks (kind, scope_key, id, title, status, priority, notes, created_at, updated_at)
+             VALUES
+               ('plan', 'sess-legacy', 1, 'First step', 'pending', 'low', '', '2026-01-01 00:00:00', '2026-01-01 00:00:00'),
+               ('plan', 'sess-legacy', 2, 'Second step', 'in_progress', 'high', '', '2026-01-01 00:00:00', '2026-01-01 00:00:00')",
+            [],
+        )
+        .unwrap();
+
+        let listed = Tool::execute(
+            PlanArgs {
+                action: Action::List,
+                id: None,
+                title: None,
+                tasks: vec![],
+                notes: None,
+            },
+            &ctx,
+        )
+        .unwrap();
+        assert!(listed.starts_with("Session plan (2 total):\n"));
+        let idx_1 = listed.find("#1 First step").unwrap();
+        let idx_2 = listed.find("#2 Second step").unwrap();
+        assert!(idx_1 < idx_2, "expected #1 before #2 in:\n{listed}");
+
+        let prompt = format_active_plan_for_prompt(&ctx.config, "sess-legacy", false).unwrap();
+        assert!(
+            prompt.find("- #1 First step").unwrap() < prompt.find("- #2 Second step").unwrap(),
+            "expected #1 before #2 in prompt:\n{prompt}"
+        );
+
+        clone_session_plan(&ctx.config, "sess-legacy", "sess-cloned").unwrap();
+        let cloned_prompt =
+            format_active_plan_for_prompt(&ctx.config, "sess-cloned", false).unwrap();
+        assert!(
+            cloned_prompt.find("- #1 First step").unwrap()
+                < cloned_prompt.find("- #2 Second step").unwrap(),
+            "expected #1 before #2 after clone:\n{cloned_prompt}"
+        );
     }
 }

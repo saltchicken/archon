@@ -202,7 +202,10 @@ pub fn open_tasks_db(config: &Config) -> Result<Connection> {
     Ok(conn)
 }
 
-/// Fetches tasks for a `(kind, scope_key)` pair, ordered by status then priority.
+/// Fetches tasks for a `(kind, scope_key)` pair.
+///
+/// `Plan` tasks are an ordered queue sorted strictly by `id ASC`; `Todo` tasks
+/// are ordered by status, then priority, then `id ASC`.
 pub fn fetch_tasks(
     conn: &Connection,
     kind: TaskKind,
@@ -210,15 +213,21 @@ pub fn fetch_tasks(
     status_filter: Option<TaskStatus>,
 ) -> Result<Vec<TaskRow>> {
     let mut rows = Vec::new();
-    let mut stmt = conn.prepare(
+    let order_by = match kind {
+        TaskKind::Plan => "id ASC",
+        TaskKind::Todo => {
+            "CASE status WHEN 'in_progress' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END,
+             CASE priority WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END,
+             id ASC"
+        }
+    };
+    let sql = format!(
         "SELECT id, title, status, priority, notes
          FROM tasks
          WHERE kind = ?1 AND scope_key = ?2
-         ORDER BY
-             CASE status WHEN 'in_progress' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END,
-             CASE priority WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END,
-             id ASC",
-    )?;
+         ORDER BY {order_by}"
+    );
+    let mut stmt = conn.prepare(&sql)?;
 
     let iter = stmt.query_map(params![kind.as_str(), scope_key], |row| {
         Ok(TaskRow {
@@ -276,20 +285,14 @@ pub fn format_task_list(
     };
 
     for r in rows {
-        if show_priority {
-            let _ = writeln!(
-                out,
-                "  #{} {} [{}] {}",
-                r.id,
-                r.status.label(),
-                r.priority.badge(),
-                r.title
-            );
-        } else if show_status {
-            let _ = writeln!(out, "  #{} {} {}", r.id, r.status.label(), r.title);
-        } else {
-            let _ = writeln!(out, "  #{} {}", r.id, r.title);
+        let _ = write!(out, "  #{}", r.id);
+        if show_status {
+            let _ = write!(out, " {}", r.status.label());
         }
+        if show_priority {
+            let _ = write!(out, " [{}]", r.priority.badge());
+        }
+        let _ = writeln!(out, " {}", r.title);
         if !r.notes.trim().is_empty() {
             let _ = writeln!(out, "      note: {}", r.notes.trim());
         }
