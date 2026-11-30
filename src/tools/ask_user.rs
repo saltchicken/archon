@@ -2,6 +2,7 @@
 
 use super::BlockingTool;
 use super::ToolContext;
+use super::ToolMeta;
 use crate::config::Config;
 use anyhow::{Result, bail};
 use schemars::JsonSchema;
@@ -63,7 +64,7 @@ pub fn resolve_user_answer(args: &Value, approved: bool, feedback: &str) -> Stri
         .to_string()
 }
 
-impl BlockingTool for Tool {
+impl ToolMeta for Tool {
     const NAME: &'static str = "ask_user";
     const DESCRIPTION: &'static str = "Pause and ask the user a clarifying question when a decision genuinely blocks progress or has high-impact ambiguity. Provide concise options and a sensible default when possible. Do not use for trivial details.";
     const PARAM_HINT: &'static str = "<question> [options=[...]] [default=...]";
@@ -108,7 +109,9 @@ impl BlockingTool for Tool {
             "\nEnter your answer (or option number) in the feedback field and approve, or approve empty to accept the default.\n",
         );
     }
+}
 
+impl BlockingTool for Tool {
     fn execute(args: Self::Args, _ctx: &ToolContext) -> Result<String> {
         let q = args.question.trim();
         if q.is_empty() {

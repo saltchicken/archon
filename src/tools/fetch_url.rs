@@ -1,5 +1,5 @@
 use super::{
-    AsyncTool, ToolContext,
+    AsyncTool, ToolContext, ToolMeta,
     executor::utils::http::{
         SsrfPolicy, build_pinned_client, decode_entities, validate_public_url,
     },
@@ -145,7 +145,7 @@ fn html_to_text(raw_html: &str) -> String {
     lines_out.join("\n").trim().to_string()
 }
 
-impl AsyncTool for Tool {
+impl ToolMeta for Tool {
     const NAME: &'static str = "fetch_url";
     const DESCRIPTION: &'static str = "Fetches content from a public HTTP/HTTPS URL. Automatically converts HTML pages into readable text and serializes JSON as compact output unless `raw: true` is set.";
     const PARAM_HINT: &'static str = "<url> [raw=true]";
@@ -170,7 +170,9 @@ impl AsyncTool for Tool {
     fn format_result(_args: &Value, result: &str, _is_error: bool) -> String {
         result.to_string()
     }
+}
 
+impl AsyncTool for Tool {
     async fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {
         let max_output_size = ctx.max_output_size;
         let mut target_url = Url::parse(args.url.trim())

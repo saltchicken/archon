@@ -5,7 +5,7 @@
 //! plan cloning/cleanup on session fork/delete.
 
 use super::tasks::{self, Action, NewTask, TaskKind, TaskPriority, TaskStatus};
-use super::{BlockingTool, ToolContext};
+use super::{BlockingTool, ToolContext, ToolMeta};
 use crate::config::Config;
 use anyhow::Result;
 use schemars::JsonSchema;
@@ -127,7 +127,7 @@ pub fn delete_session_plan(config: &Config, session_id: &str) -> Result<()> {
     Ok(())
 }
 
-impl BlockingTool for Tool {
+impl ToolMeta for Tool {
     const NAME: &'static str = "plan";
     const DESCRIPTION: &'static str = "Manage a session-scoped execution plan (`list`, `add`, `update`, `remove`, `clear`) to track active multi-step work across turns and compactions. The plan is an ordered queue: the FIRST task is the current one, and when a task finishes remove it with `action: \"remove\"` and its `id` so the next becomes current.";
     const SUBACTIONS: &'static [&'static str] = &["list", "add", "update", "remove", "clear"];
@@ -137,7 +137,9 @@ impl BlockingTool for Tool {
         "Manage a session-scoped execution plan of tasks across turns and compactions.";
 
     type Args = PlanArgs;
+}
 
+impl BlockingTool for Tool {
     fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {
         let session_id = ctx
             .session_id

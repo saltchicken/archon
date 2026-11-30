@@ -1,4 +1,4 @@
-use super::{AsyncTool, ToolContext, executor::utils::http::SsrfPolicy};
+use super::{AsyncTool, ToolContext, ToolMeta, executor::utils::http::SsrfPolicy};
 use crate::processes::{ProcessRegistry, SpawnOptions};
 use anyhow::{Result, bail};
 use schemars::JsonSchema;
@@ -363,7 +363,7 @@ async fn wait_for_port_with_timeout(
     );
 }
 
-impl AsyncTool for Tool {
+impl ToolMeta for Tool {
     const NAME: &'static str = "cargo";
     const DESCRIPTION: &'static str = "Executes Cargo commands (check, clippy, test, fmt_check, fmt, doc, metadata, info, tree, build, run, add, update) within the workspace. `run` launches a binary as a managed background job.";
     const SUBACTIONS: &'static [&'static str] = &[
@@ -409,7 +409,9 @@ impl AsyncTool for Tool {
             Some(format!("{action} {package}"))
         }
     }
+}
 
+impl AsyncTool for Tool {
     async fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {
         if matches!(args.action, CargoAction::Run) {
             let policy = SsrfPolicy::from_config(

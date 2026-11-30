@@ -1,5 +1,5 @@
 use super::{
-    BlockingTool, ToolContext,
+    BlockingTool, ToolContext, ToolMeta,
     executor::utils::search::{SearchExecutionParams, search_candidate_files},
 };
 use anyhow::{Result, bail};
@@ -51,7 +51,7 @@ pub struct SearchArgs {
     max_results: Option<usize>,
 }
 
-impl BlockingTool for Tool {
+impl ToolMeta for Tool {
     const NAME: &'static str = "search";
     const DESCRIPTION: &'static str = "Searches file contents in the workspace using regular expressions or literal strings. Use `files_with_matches` to survey all matching files and counts across large codebases. For AST symbol definitions or call sites, prefer `repo_map` (`action: \"definition\"` or `\"references\"`). Respects .gitignore and outputs 1-based line numbers.";
     const PARAM_HINT: &'static str = "<pattern> [path] [include=...] [files_with_matches=true]";
@@ -72,7 +72,9 @@ impl BlockingTool for Tool {
             .map(|p| p.trim().to_string())
             .filter(|s| !s.is_empty())
     }
+}
 
+impl BlockingTool for Tool {
     fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {
         if args.pattern.is_empty() {
             bail!("'pattern' cannot be empty");

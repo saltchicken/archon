@@ -1,4 +1,4 @@
-use super::{AsyncTool, ToolContext};
+use super::{AsyncTool, ToolContext, ToolMeta};
 use crate::processes::{ProcessRegistry, SpawnOptions};
 use anyhow::{Context, Result, bail};
 use schemars::JsonSchema;
@@ -61,7 +61,7 @@ pub struct NotifyArgs {
 
 pub struct Tool;
 
-impl AsyncTool for Tool {
+impl ToolMeta for Tool {
     const NAME: &'static str = "notify";
     const DESCRIPTION: &'static str = "Send a desktop notification via notify-send (dunst). Supports optional action buttons (e.g. Retry, Dismiss) that block until the user clicks one; the selected action name is retrievable via the `process` tool (action=poll).";
     const PARAM_HINT: &'static str = "[low|normal|critical] <summary> [body]";
@@ -78,7 +78,9 @@ impl AsyncTool for Tool {
             &["summary", "body"]
         }
     }
+}
 
+impl AsyncTool for Tool {
     async fn execute(args: Self::Args, _ctx: &ToolContext) -> Result<String> {
         let summary = args
             .summary

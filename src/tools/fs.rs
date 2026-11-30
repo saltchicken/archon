@@ -1,5 +1,5 @@
 use super::{
-    BlockingTool, SessionToolState, ToolContext,
+    BlockingTool, SessionToolState, ToolContext, ToolMeta,
     executor::approval,
     executor::utils::{
         fs::{format_size, render_directory_listing},
@@ -267,7 +267,7 @@ fn preview_action(args: &FsArgs, ctx: &ToolContext) -> Result<(String, Option<(S
     }
 }
 
-impl BlockingTool for Tool {
+impl ToolMeta for Tool {
     const NAME: &'static str = "fs";
     const DESCRIPTION: &'static str = "Performs workspace filesystem operations: list directory contents, rename/move paths, copy files/directories, or remove files/directories.";
     const SUBACTIONS: &'static [&'static str] = &["list", "rename", "copy", "remove"];
@@ -308,7 +308,9 @@ impl BlockingTool for Tool {
             Err(e) => approval::append_warning(out, &e),
         }
     }
+}
 
+impl BlockingTool for Tool {
     fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {
         let src_str = args.path.trim();
         let dst_str = args.destination.trim();

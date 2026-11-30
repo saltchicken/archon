@@ -1,4 +1,4 @@
-use super::{BlockingTool, ToolContext};
+use super::{BlockingTool, ToolContext, ToolMeta};
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OpenFlags, types::ValueRef};
 use schemars::JsonSchema;
@@ -219,14 +219,16 @@ fn run_query(conn: &Connection, sql: &str, limit: usize) -> Result<String> {
     Ok(out.trim_end().to_string())
 }
 
-impl BlockingTool for Tool {
+impl ToolMeta for Tool {
     const NAME: &'static str = "sqlite";
     const DESCRIPTION: &'static str = "Inspect SQLite databases strictly read-only: list tables/views, view CREATE schemas, or run SELECT/PRAGMA/EXPLAIN queries formatted as Markdown tables.";
     const SUBACTIONS: &'static [&'static str] = &["tables", "schema", "query"];
     const PARAM_HINT: &'static str = "<tables|schema|query> path=<db> [table=...] [sql=...]";
     const SHORT_SUMMARY: &'static str = "Inspect SQLite databases read-only (list tables, view schema, run SELECT/PRAGMA/EXPLAIN queries).";
     type Args = SqliteArgs;
+}
 
+impl BlockingTool for Tool {
     fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {
         let db_path = ctx.resolve_readable_path(&args.path)?;
         let conn = open_readonly(&db_path)?;

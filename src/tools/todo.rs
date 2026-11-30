@@ -4,7 +4,7 @@
 //! backlog-specific behavior — `workspace`/`global` scoping and priority.
 
 use super::tasks::{self, Action, NewTask, TaskKind, TaskPriority, TaskStatus};
-use super::{BlockingTool, ToolContext};
+use super::{BlockingTool, ToolContext, ToolMeta};
 use crate::config::{Config, expand_tilde};
 use anyhow::Result;
 use schemars::JsonSchema;
@@ -88,7 +88,7 @@ fn scope_key(config: &Config, scope: TodoScope) -> String {
     }
 }
 
-impl BlockingTool for Tool {
+impl ToolMeta for Tool {
     const NAME: &'static str = "todo";
     const DESCRIPTION: &'static str = "Manage a persistent workspace or global todo backlog (`list`, `add`, `update`, `remove`, `clear`). Passive tracker — does not trigger autoloop or inject into the system prompt.";
     const SUBACTIONS: &'static [&'static str] = &["list", "add", "update", "remove", "clear"];
@@ -96,7 +96,9 @@ impl BlockingTool for Tool {
         "<list|add|update|remove|clear> [scope=workspace|global] [id=...] [title=...]";
     const SHORT_SUMMARY: &'static str = "Manage a persistent workspace or global todo backlog.";
     type Args = TodoArgs;
+}
 
+impl BlockingTool for Tool {
     fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {
         let scope_key = scope_key(&ctx.config, args.scope);
         let (header_label, empty_message) = match args.scope {

@@ -1,5 +1,5 @@
 use super::{
-    AsyncTool, ToolContext,
+    AsyncTool, ToolContext, ToolMeta,
     executor::utils::http::{SsrfPolicy, build_pinned_client, validate_public_url},
 };
 use anyhow::{Context, Result, bail};
@@ -202,7 +202,7 @@ fn maybe_pretty_json(content_type: &str, body: &str) -> String {
         .unwrap_or_else(|_| body.to_string())
 }
 
-impl AsyncTool for Tool {
+impl ToolMeta for Tool {
     const NAME: &'static str = "curl";
     const DESCRIPTION: &'static str = "General-purpose HTTP/HTTPS client (like `curl`): send a request with a custom method, headers, and a body (raw string or JSON) and return the status line, headers, and body. Only public URLs are allowed (same SSRF protections as `fetch_url`). Prefer `fetch_url` when you want an HTML page converted to readable text.";
     const PARAM_HINT: &'static str = "<url> [method] [body] [headers={...}]";
@@ -238,7 +238,9 @@ impl AsyncTool for Tool {
     fn format_result(_args: &Value, result: &str, _is_error: bool) -> String {
         result.to_string()
     }
+}
 
+impl AsyncTool for Tool {
     async fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {
         if args.body.is_some() && args.json.is_some() {
             bail!("Provide either `body` or `json`, not both.");

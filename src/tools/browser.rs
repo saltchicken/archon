@@ -1,5 +1,5 @@
 use super::{
-    AsyncTool, ToolContext,
+    AsyncTool, ToolContext, ToolMeta,
     executor::utils::http::{SsrfPolicy, build_pinned_client, validate_public_url},
 };
 use anyhow::{Context, Result, bail};
@@ -5376,7 +5376,7 @@ pub(crate) async fn capture_url_for_pin(
     Ok((final_url, title, captured_kind, body))
 }
 
-impl AsyncTool for Tool {
+impl ToolMeta for Tool {
     const NAME: &'static str = "browser";
     const DESCRIPTION: &'static str = "Controls a visible Chrome browser via CDP with a persistent browser-level Event Hub that tracks real-time active tab focus, tab lifecycle, JavaScript console logs/exceptions, network activity, page load/idle stability, downloads, and JS dialogs across all open tabs. Supports navigation, text/article/selection capture, DOM interaction (by CSS selector or `label`), hover, keyboard keys, waiting for elements or network idle (`wait_idle`), natural-language element location, DOM removal, JS evaluation, structured extraction, interactive element listing, instant pasting, binary file downloads, accessibility snapshots, screenshots, and live telemetry (`events`, `console`, `network`, `dialog`). Attaches to a running Chrome on browser.cdp_port (automatically following the active visible tab unless tab_id is specified), or spawns a visible Chrome instance if none is listening.";
     const SUBACTIONS: &'static [&'static str] = &[
@@ -5487,7 +5487,9 @@ impl AsyncTool for Tool {
     fn format_result(_args: &Value, result: &str, _is_error: bool) -> String {
         result.to_string()
     }
+}
 
+impl AsyncTool for Tool {
     async fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {
         let reg = BrowserRegistry::global();
         let wait_secs = args.wait_secs.unwrap_or(DEFAULT_WAIT_SECS).clamp(1, 60);

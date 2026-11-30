@@ -1,4 +1,4 @@
-use super::{AsyncTool, ToolContext};
+use super::{AsyncTool, ToolContext, ToolMeta};
 use crate::config::expand_tilde;
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Local, TimeZone};
@@ -778,7 +778,7 @@ async fn run_packages(args: &SystemArgs, ctx: &ToolContext) -> Result<String> {
     }
 }
 
-impl AsyncTool for Tool {
+impl ToolMeta for Tool {
     const NAME: &'static str = "system";
     const DESCRIPTION: &'static str = "Monitor and diagnose CachyOS system state: hardware/scx/PSI (`overview`), systemd logs (`journal`), units/boot (`services`), top tasks (`processes`), Fish shell history/abbreviations (`fish`), Hyprland compositor (`hyprland`), Btrfs storage (`btrfs`), and `paru`/`pacman` packages (`packages`).";
     const SUBACTIONS: &'static [&'static str] = &[
@@ -803,7 +803,9 @@ impl AsyncTool for Tool {
     ) -> &'static [&'static str] {
         &["action", "query", "target"]
     }
+}
 
+impl AsyncTool for Tool {
     async fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {
         match args.action {
             SystemAction::Overview => run_overview(ctx).await,

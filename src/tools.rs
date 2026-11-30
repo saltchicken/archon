@@ -159,7 +159,8 @@ const DEFAULT_EXCLUDE_PATTERNS: &[&str] = &[
     "**/secrets.json",
 ];
 
-pub trait BlockingTool {
+/// Shared metadata and display helpers for all tools (blocking and async).
+pub trait ToolMeta {
     const NAME: &'static str;
     const DESCRIPTION: &'static str;
     const SUBACTIONS: &'static [&'static str] = &[];
@@ -167,8 +168,6 @@ pub trait BlockingTool {
     const PARAM_HINT: &'static str = "[key=value | JSON]";
     const SHORT_SUMMARY: &'static str;
     type Args: DeserializeOwned + JsonSchema + Send + 'static;
-
-    fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String>;
 
     fn positional_keys(
         _token: &str,
@@ -209,55 +208,15 @@ pub trait BlockingTool {
     }
 }
 
-pub trait AsyncTool {
-    const NAME: &'static str;
-    const DESCRIPTION: &'static str;
-    const SUBACTIONS: &'static [&'static str] = &[];
-    const DEFAULT_ACTION: Option<&'static str> = None;
-    const PARAM_HINT: &'static str = "[key=value | JSON]";
-    const SHORT_SUMMARY: &'static str;
-    type Args: DeserializeOwned + JsonSchema + Send + 'static;
+pub trait BlockingTool: ToolMeta {
+    fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String>;
+}
 
+pub trait AsyncTool: ToolMeta {
     fn execute(
         args: Self::Args,
         ctx: &ToolContext,
     ) -> impl std::future::Future<Output = Result<String>> + Send;
-
-    fn positional_keys(
-        _token: &str,
-        _map: &serde_json::Map<String, Value>,
-    ) -> &'static [&'static str] {
-        &[]
-    }
-
-    fn apply_positional_arg(token: &str, map: &mut serde_json::Map<String, Value>) {
-        if let Some(&k) = Self::positional_keys(token, map)
-            .iter()
-            .find(|&&k| !map.contains_key(k))
-        {
-            map.insert(k.into(), Value::String(token.to_string()));
-        }
-    }
-
-    fn format_approval(
-        out: &mut String,
-        _args: &Value,
-        obj: &serde_json::Map<String, Value>,
-        _config: &Config,
-        _active_skill: Option<&str>,
-    ) {
-        executor::approval::format_generic_approval(out, obj);
-    }
-
-    /// Extra label shown after the tool name in the conversation header.
-    fn header_label(_args: &Value) -> Option<String> {
-        None
-    }
-
-    /// Format the result body for display. Default: "Parameters:" dump + result.
-    fn format_result(args: &Value, result: &str, _is_error: bool) -> String {
-        display::default_format_result(args, result)
-    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1206,16 +1165,16 @@ macro_rules! register_tools {
 
         pub fn tool_subactions(tool_name: &str) -> &'static [&'static str] {
             match tool_name {
-                LOAD_TOOLS_NAME => register_tools!(@subactions blocking, load_tools),
-                $( $mod::Tool::NAME => register_tools!(@subactions $kind, $mod), )*
+                LOAD_TOOLS_NAME => register_tools!(@subactions load_tools),
+                $( $mod::Tool::NAME => register_tools!(@subactions $mod), )*
                 _ => &[],
             }
         }
 
         pub fn tool_param_hint(tool_name: &str) -> &'static str {
             match tool_name {
-                LOAD_TOOLS_NAME => register_tools!(@param_hint blocking, load_tools),
-                $( $mod::Tool::NAME => register_tools!(@param_hint $kind, $mod), )*
+                LOAD_TOOLS_NAME => register_tools!(@param_hint load_tools),
+                $( $mod::Tool::NAME => register_tools!(@param_hint $mod), )*
                 _ => "[key=value | JSON]",
             }
         }
@@ -1223,16 +1182,16 @@ macro_rules! register_tools {
         /// Concise one-line summary for each tool, used in the `<deferred_tools>` catalog.
         pub fn tool_short_summary(tool_name: &str) -> &'static str {
             match tool_name {
-                LOAD_TOOLS_NAME => register_tools!(@short_summary blocking, load_tools),
-                $( $mod::Tool::NAME => register_tools!(@short_summary $kind, $mod), )*
+                LOAD_TOOLS_NAME => register_tools!(@short_summary load_tools),
+                $( $mod::Tool::NAME => register_tools!(@short_summary $mod), )*
                 _ => "Built-in tool.",
             }
         }
 
         pub(super) fn tool_default_action(tool_name: &str) -> Option<&'static str> {
             match tool_name {
-                LOAD_TOOLS_NAME => register_tools!(@default_action blocking, load_tools),
-                $( $mod::Tool::NAME => register_tools!(@default_action $kind, $mod), )*
+                LOAD_TOOLS_NAME => register_tools!(@default_action load_tools),
+                $( $mod::Tool::NAME => register_tools!(@default_action $mod), )*
                 _ => None,
             }
         }
@@ -1244,9 +1203,9 @@ macro_rules! register_tools {
         ) {
             match tool_name {
                 LOAD_TOOLS_NAME => {
-                    register_tools!(@apply_positional blocking, load_tools, token, map)
+                    register_tools!(@apply_positional load_tools, token, map)
                 }
-                $( $mod::Tool::NAME => register_tools!(@apply_positional $kind, $mod, token, map), )*
+                $( $mod::Tool::NAME => register_tools!(@apply_positional $mod, token, map), )*
                 _ => {}
             }
         }
@@ -1261,10 +1220,10 @@ macro_rules! register_tools {
         ) {
             match tool_name {
                 LOAD_TOOLS_NAME => register_tools!(
-                    @format_approval blocking, load_tools, out, args, obj, config, active_skill
+                    @format_approval load_tools, out, args, obj, config, active_skill
                 ),
                 $( $mod::Tool::NAME => register_tools!(
-                    @format_approval $kind, $mod, out, args, obj, config, active_skill
+                    @format_approval $mod, out, args, obj, config, active_skill
                 ), )*
                 _ => executor::approval::format_generic_approval(out, obj),
             }
@@ -1272,8 +1231,8 @@ macro_rules! register_tools {
 
         pub fn tool_header_label(tool_name: &str, args: &Value) -> Option<String> {
             match tool_name {
-                LOAD_TOOLS_NAME => register_tools!(@header_label blocking, load_tools)(args),
-                $( $mod::Tool::NAME => register_tools!(@header_label $kind, $mod)(args), )*
+                LOAD_TOOLS_NAME => register_tools!(@header_label load_tools)(args),
+                $( $mod::Tool::NAME => register_tools!(@header_label $mod)(args), )*
                 _ => None,
             }
         }
@@ -1285,16 +1244,16 @@ macro_rules! register_tools {
             is_error: bool,
         ) -> String {
             match tool_name {
-                LOAD_TOOLS_NAME => register_tools!(@format_result blocking, load_tools)(args, result, is_error),
-                $( $mod::Tool::NAME => register_tools!(@format_result $kind, $mod)(args, result, is_error), )*
+                LOAD_TOOLS_NAME => register_tools!(@format_result load_tools)(args, result, is_error),
+                $( $mod::Tool::NAME => register_tools!(@format_result $mod)(args, result, is_error), )*
                 _ => display::default_format_result(args, result),
             }
         }
 
         pub fn tool_schema_by_name(name: &str) -> Option<Value> {
             match name {
-                LOAD_TOOLS_NAME => Some(register_tools!(@schema blocking, load_tools)),
-                $( $mod::Tool::NAME => Some(register_tools!(@schema $kind, $mod)), )*
+                LOAD_TOOLS_NAME => Some(register_tools!(@schema load_tools)),
+                $( $mod::Tool::NAME => Some(register_tools!(@schema $mod)), )*
                 _ => None,
             }
         }
@@ -1309,12 +1268,12 @@ macro_rules! register_tools {
         pub fn deserialize_tool_args(name: &str, args: &Value) -> Result<()> {
             match name {
                 LOAD_TOOLS_NAME => {
-                    let _: register_tools!(@args_ty blocking, load_tools) =
+                    let _: register_tools!(@args_ty load_tools) =
                         parse_args(args, LOAD_TOOLS_NAME)?;
                     Ok(())
                 }
                 $( $mod::Tool::NAME => {
-                    let _: register_tools!(@args_ty $kind, $mod) = parse_args(args, $mod::Tool::NAME)?;
+                    let _: register_tools!(@args_ty $mod) = parse_args(args, $mod::Tool::NAME)?;
                     Ok(())
                 } )*
                 _ => bail!("Unknown tool: '{name}'"),
@@ -1356,65 +1315,35 @@ macro_rules! register_tools {
             }
         }
     };
-    (@subactions blocking, $mod:ident) => {
-        <$mod::Tool as BlockingTool>::SUBACTIONS
+    (@subactions $mod:ident) => {
+        <$mod::Tool as ToolMeta>::SUBACTIONS
     };
-    (@subactions async, $mod:ident) => {
-        <$mod::Tool as AsyncTool>::SUBACTIONS
+    (@default_action $mod:ident) => {
+        <$mod::Tool as ToolMeta>::DEFAULT_ACTION
     };
-    (@default_action blocking, $mod:ident) => {
-        <$mod::Tool as BlockingTool>::DEFAULT_ACTION
+    (@param_hint $mod:ident) => {
+        <$mod::Tool as ToolMeta>::PARAM_HINT
     };
-    (@default_action async, $mod:ident) => {
-        <$mod::Tool as AsyncTool>::DEFAULT_ACTION
+    (@short_summary $mod:ident) => {
+        <$mod::Tool as ToolMeta>::SHORT_SUMMARY
     };
-    (@param_hint blocking, $mod:ident) => {
-        <$mod::Tool as BlockingTool>::PARAM_HINT
+    (@apply_positional $mod:ident, $token:ident, $map:ident) => {
+        <$mod::Tool as ToolMeta>::apply_positional_arg($token, $map)
     };
-    (@param_hint async, $mod:ident) => {
-        <$mod::Tool as AsyncTool>::PARAM_HINT
+    (@format_approval $mod:ident, $out:ident, $args:ident, $obj:ident, $config:ident, $active_skill:ident) => {
+        <$mod::Tool as ToolMeta>::format_approval($out, $args, $obj, $config, $active_skill)
     };
-    (@short_summary blocking, $mod:ident) => {
-        <$mod::Tool as BlockingTool>::SHORT_SUMMARY
+    (@header_label $mod:ident) => {
+        <$mod::Tool as ToolMeta>::header_label
     };
-    (@short_summary async, $mod:ident) => {
-        <$mod::Tool as AsyncTool>::SHORT_SUMMARY
+    (@format_result $mod:ident) => {
+        <$mod::Tool as ToolMeta>::format_result
     };
-    (@apply_positional blocking, $mod:ident, $token:ident, $map:ident) => {
-        <$mod::Tool as BlockingTool>::apply_positional_arg($token, $map)
+    (@schema $mod:ident) => {
+        auto_schema::<<$mod::Tool as ToolMeta>::Args>($mod::Tool::NAME, $mod::Tool::DESCRIPTION)
     };
-    (@apply_positional async, $mod:ident, $token:ident, $map:ident) => {
-        <$mod::Tool as AsyncTool>::apply_positional_arg($token, $map)
-    };
-    (@format_approval blocking, $mod:ident, $out:ident, $args:ident, $obj:ident, $config:ident, $active_skill:ident) => {
-        <$mod::Tool as BlockingTool>::format_approval($out, $args, $obj, $config, $active_skill)
-    };
-    (@format_approval async, $mod:ident, $out:ident, $args:ident, $obj:ident, $config:ident, $active_skill:ident) => {
-        <$mod::Tool as AsyncTool>::format_approval($out, $args, $obj, $config, $active_skill)
-    };
-    (@header_label blocking, $mod:ident) => {
-        <$mod::Tool as BlockingTool>::header_label
-    };
-    (@header_label async, $mod:ident) => {
-        <$mod::Tool as AsyncTool>::header_label
-    };
-    (@format_result blocking, $mod:ident) => {
-        <$mod::Tool as BlockingTool>::format_result
-    };
-    (@format_result async, $mod:ident) => {
-        <$mod::Tool as AsyncTool>::format_result
-    };
-    (@schema blocking, $mod:ident) => {
-        auto_schema::<<$mod::Tool as BlockingTool>::Args>($mod::Tool::NAME, $mod::Tool::DESCRIPTION)
-    };
-    (@schema async, $mod:ident) => {
-        auto_schema::<<$mod::Tool as AsyncTool>::Args>($mod::Tool::NAME, $mod::Tool::DESCRIPTION)
-    };
-    (@args_ty blocking, $mod:ident) => {
-        <$mod::Tool as BlockingTool>::Args
-    };
-    (@args_ty async, $mod:ident) => {
-        <$mod::Tool as AsyncTool>::Args
+    (@args_ty $mod:ident) => {
+        <$mod::Tool as ToolMeta>::Args
     };
     (@run blocking, $tool:ty, $args:ident, $ctx:ident) => {
         run_blocking::<$tool>($args, $ctx).await

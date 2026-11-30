@@ -1,4 +1,4 @@
-use super::{BlockingTool, ToolContext};
+use super::{BlockingTool, ToolContext, ToolMeta};
 use crate::{cli::ScheduleCommand, schedule};
 use anyhow::{Context, Result};
 use schemars::JsonSchema;
@@ -42,7 +42,7 @@ pub struct ScheduleArgs {
     pub global: bool,
 }
 
-impl BlockingTool for Tool {
+impl ToolMeta for Tool {
     const NAME: &'static str = "schedule";
     const DESCRIPTION: &'static str = "Manage Archon's systemd user schedules: list configured timers, inspect journalctl logs, trigger a schedule immediately, sync unit files from config.toml / workspaces.toml, or clean managed units.";
     const SUBACTIONS: &'static [&'static str] = &["list", "logs", "run", "sync", "clean"];
@@ -50,7 +50,9 @@ impl BlockingTool for Tool {
     const SHORT_SUMMARY: &'static str =
         "List, inspect logs, trigger, sync, or clean Archon systemd user schedules.";
     type Args = ScheduleArgs;
+}
 
+impl BlockingTool for Tool {
     fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {
         let clean_name = args
             .name

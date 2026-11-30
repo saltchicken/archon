@@ -10,7 +10,7 @@
 //! `kill` and `clean` are gated behind approval; `list`, `output`, and `poll`
 //! are read-only / follow actions (auto-approved by default).
 
-use super::{AsyncTool, ToolContext};
+use super::{AsyncTool, ToolContext, ToolMeta};
 use crate::processes::ProcessRegistry;
 use anyhow::{Result, bail};
 use schemars::JsonSchema;
@@ -63,7 +63,7 @@ fn require_id(args: &ProcessArgs) -> Result<String> {
     Ok(id.to_string())
 }
 
-impl AsyncTool for Tool {
+impl ToolMeta for Tool {
     const NAME: &'static str = "process";
     const DESCRIPTION: &'static str = "Manage background jobs started by purpose-built tools (list, peek at output, poll for new output, kill, clean). This tool cannot start new processes.";
     const SUBACTIONS: &'static [&'static str] = &["list", "output", "poll", "kill", "clean"];
@@ -100,7 +100,9 @@ impl AsyncTool for Tool {
     fn format_result(_args: &Value, result: &str, _is_error: bool) -> String {
         result.to_string()
     }
+}
 
+impl AsyncTool for Tool {
     async fn execute(args: Self::Args, _ctx: &ToolContext) -> Result<String> {
         let reg = ProcessRegistry::global();
         match args.action {

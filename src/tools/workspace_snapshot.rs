@@ -1,5 +1,5 @@
 use super::{
-    BlockingTool, ToolContext,
+    BlockingTool, ToolContext, ToolMeta,
     executor::utils::{
         fs::{FileOutcome, read_text_file_inspected},
         path::{build_globset, has_git_dir_component, partition_negated_patterns},
@@ -192,7 +192,7 @@ fn validate_extra_file(
     ))
 }
 
-impl BlockingTool for Tool {
+impl ToolMeta for Tool {
     const NAME: &'static str = "workspace_snapshot";
     const DESCRIPTION: &'static str = "Generates a workspace directory tree and optionally dumps file contents as configured in config.toml (pass `tree_only: true` to only show the directory tree). For navigating medium-to-large codebases with code signatures, prefer `repo_map`.";
     const PARAM_HINT: &'static str = "[tree_only=true]";
@@ -205,7 +205,9 @@ impl BlockingTool for Tool {
             map.insert("tree_only".into(), serde_json::Value::Bool(true));
         }
     }
+}
 
+impl BlockingTool for Tool {
     fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {
         let settings = &ctx.config.workspace_snapshot;
         let tree_only = args.tree_only.unwrap_or(settings.tree_only);

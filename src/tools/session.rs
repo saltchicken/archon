@@ -1,4 +1,4 @@
-use super::{BlockingTool, ToolContext};
+use super::{BlockingTool, ToolContext, ToolMeta};
 use crate::session::{ChatMessage, SessionManager, truncate_str};
 use anyhow::{Context, Result, bail};
 use schemars::JsonSchema;
@@ -133,7 +133,7 @@ fn format_message_for_read(
     out
 }
 
-impl BlockingTool for Tool {
+impl ToolMeta for Tool {
     const NAME: &'static str = "session";
     const DESCRIPTION: &'static str = "Inspect and search past Archon chat sessions stored in archon.db. Supports listing, searching transcripts, reading message slices, viewing workspace stats, and renaming or pinning sessions.";
     const SUBACTIONS: &'static [&'static str] =
@@ -142,7 +142,9 @@ impl BlockingTool for Tool {
     const SHORT_SUMMARY: &'static str =
         "List, search, read slices, view stats, rename, or pin past Archon chat sessions.";
     type Args = SessionArgs;
+}
 
+impl BlockingTool for Tool {
     fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {
         let mgr =
             SessionManager::new(&ctx.config.app.history_dir, ctx.config.workspace.as_deref())?;

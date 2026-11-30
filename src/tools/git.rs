@@ -1,4 +1,4 @@
-use super::{AsyncTool, ToolContext, display};
+use super::{AsyncTool, ToolContext, ToolMeta, display};
 use anyhow::{Result, bail};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -113,7 +113,7 @@ fn push_optional_path(cmd_args: &mut Vec<String>, raw_path: &str, ctx: &ToolCont
     Ok(())
 }
 
-impl AsyncTool for Tool {
+impl ToolMeta for Tool {
     const NAME: &'static str = "git";
     const DESCRIPTION: &'static str = "Executes git operations (status, diff, log, show, blame, branch, add, unstage, commit, stash, stash_pop, switch, merge, branch_delete) within the workspace.";
     const SUBACTIONS: &'static [&'static str] = &[
@@ -190,7 +190,9 @@ impl AsyncTool for Tool {
             result.to_string()
         }
     }
+}
 
+impl AsyncTool for Tool {
     async fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {
         let mut cmd_args: Vec<String> = vec!["--no-pager".into()];
 

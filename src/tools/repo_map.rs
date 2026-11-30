@@ -1,5 +1,5 @@
 use super::{
-    BlockingTool, ToolContext,
+    BlockingTool, ToolContext, ToolMeta,
     executor::utils::{fs::read_utf8_capped, path::resolve_existing_under},
 };
 use crate::config::{WorkspaceSnapshotSettings, expand_tilde, format_tilde_path};
@@ -1638,7 +1638,7 @@ fn execute_references(
     Ok(out)
 }
 
-impl BlockingTool for Tool {
+impl ToolMeta for Tool {
     const NAME: &'static str = "repo_map";
     const DESCRIPTION: &'static str = "AST-accurate code intelligence powered by Tree-sitter across Rust, TypeScript/JavaScript, Python, Go, and Lua. Supports three actions: `map` (generates a PageRank-ranked repository map of signatures and 1-based line ranges), `definition` (reads the exact source implementation of a symbol without needing its file path or line range), and `references` (finds all AST call sites and usages of a symbol grouped by enclosing function/scope). Pass `crate_name` (or a `~/.cargo/registry/src/...` `target_path`) to inspect installed Rust crate APIs and definitions directly, or `github_repo` (e.g. `owner/repo`) to inspect a cached GitHub repository fetched with the `github_repo` tool (`action: fetch`).";
     const SUBACTIONS: &'static [&'static str] = &["map", "definition", "references"];
@@ -1693,7 +1693,9 @@ impl BlockingTool for Tool {
         }
         Some(parts.join(": "))
     }
+}
 
+impl BlockingTool for Tool {
     fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {
         let candidate_files = collect_candidate_files(&args, ctx)?;
         if candidate_files.is_empty() {

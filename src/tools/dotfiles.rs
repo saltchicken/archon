@@ -1,5 +1,5 @@
 use super::{
-    BlockingTool, ToolContext,
+    BlockingTool, ToolContext, ToolMeta,
     executor::approval,
     executor::utils::{
         edit::{EditHunk, apply_hunks_to_str},
@@ -1042,7 +1042,7 @@ fn preview_restore(args: &DotfilesArgs, config: &Config) -> Result<(usize, Strin
     Ok((changed_files.len(), diff))
 }
 
-impl BlockingTool for Tool {
+impl ToolMeta for Tool {
     const NAME: &'static str = "dotfiles";
     const DESCRIPTION: &'static str = "Manage personal user configuration files in `~/.config` (list, read, search, edit, create, validate, status, diff, restore, sync). Tracks `dotfiles.allowed_dirs` in a bare git repo (`~/.local/share/archon/dotfiles.git`).";
     const SUBACTIONS: &'static [&'static str] = &[
@@ -1105,7 +1105,9 @@ impl BlockingTool for Tool {
             }
         }
     }
+}
 
+impl BlockingTool for Tool {
     fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {
         match args.action {
             DotfilesAction::List => {

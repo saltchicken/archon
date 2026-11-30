@@ -1,7 +1,7 @@
 //! Minimal, zero-daemon local knowledge tool backed by SQLite FTS5 BM25 (`archon.db`).
 
 use super::{
-    AsyncTool, ToolContext,
+    AsyncTool, ToolContext, ToolMeta,
     browser::{CaptureMode, capture_url_for_pin},
     executor::utils::fs::{FileOutcome, read_text_file_inspected},
 };
@@ -1096,7 +1096,7 @@ async fn run_ingest(args: KnowledgeArgs, ctx: &ToolContext) -> Result<String> {
     bail!("Target path '{target}' is neither a regular file nor a directory.")
 }
 
-impl AsyncTool for Tool {
+impl ToolMeta for Tool {
     const NAME: &'static str = "knowledge";
     const DESCRIPTION: &'static str = "Query, add, ingest, list, or remove local knowledge chunks stored in archon.db using SQLite FTS5 BM25 full-text search. Supports collections, global or workspace scoping, direct note storage (`add`), and Markdown-aware indexing of local files, directories, or HTTP(S) URLs (`ingest`).";
     const SUBACTIONS: &'static [&'static str] = &["query", "add", "ingest", "list", "remove"];
@@ -1128,7 +1128,9 @@ impl AsyncTool for Tool {
             }
         }
     }
+}
 
+impl AsyncTool for Tool {
     async fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {
         let workspace_key = ctx.config.workspace_key();
 

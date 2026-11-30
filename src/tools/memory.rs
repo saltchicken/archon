@@ -1,4 +1,4 @@
-use super::{BlockingTool, SessionToolState, ToolContext, executor::approval, parse_args};
+use super::{BlockingTool, SessionToolState, ToolContext, ToolMeta, executor::approval, parse_args};
 use crate::config::{
     Config, Memory, MemoryScope, clean_memory_item, format_tilde_path, global_memory_path,
     load_scoped_memory_file, load_workspace_memory_db, save_scoped_memory,
@@ -159,7 +159,7 @@ fn preview_mutation(
     Ok((ws_key, display, original, updated, mem))
 }
 
-impl BlockingTool for Tool {
+impl ToolMeta for Tool {
     const NAME: &'static str = "memory";
     const DESCRIPTION: &'static str = "Reads or updates persistent user & workspace memory (global `MEMORY.md` and workspace memory in `archon.db`) that is automatically injected into the system prompt across sessions.";
     const SUBACTIONS: &'static [&'static str] = &[
@@ -204,7 +204,9 @@ impl BlockingTool for Tool {
             );
         }
     }
+}
 
+impl BlockingTool for Tool {
     fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {
         match args.action {
             MemoryAction::List | MemoryAction::Read => {

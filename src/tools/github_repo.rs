@@ -1,5 +1,5 @@
 use super::{
-    AsyncTool, ToolContext,
+    AsyncTool, ToolContext, ToolMeta,
     executor::utils::{
         fs::{read_file_contents, read_utf8_capped, render_directory_listing},
         path::{build_globset, has_git_dir_component, resolve_existing_under},
@@ -479,7 +479,7 @@ fn execute_search(
     )
 }
 
-impl AsyncTool for Tool {
+impl ToolMeta for Tool {
     const NAME: &'static str = "github_repo";
     const DESCRIPTION: &'static str = "Fetch, browse, read, and search external GitHub repositories in a local cache (`~/.cache/archon/repos/`) to study their architecture, integrate them into a project, or prepare contributions. Supports `fetch` (shallow-clone + orientation bundle), `list` (directory listing), `read` (file/line-range reading), and `search` (regex/literal content search). After fetching, pair with `repo_map` (`github_repo: \"owner/repo\"`) for AST maps, symbol definitions, and references.";
     const SUBACTIONS: &'static [&'static str] = &["fetch", "list", "read", "search"];
@@ -507,7 +507,9 @@ impl AsyncTool for Tool {
             }
         }
     }
+}
 
+impl AsyncTool for Tool {
     async fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {
         let (owner, name) = parse_repo_slug(&args.repo)?;
         let label = format!("{owner}/{name}");

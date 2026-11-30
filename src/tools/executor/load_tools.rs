@@ -2,7 +2,7 @@
 
 use super::groups::{format_valid_tools_and_groups, resolve_tool_group};
 use crate::config::Config;
-use crate::tools::{ALL_TOOL_NAMES, BlockingTool, SessionToolState, ToolContext};
+use crate::tools::{ALL_TOOL_NAMES, BlockingTool, SessionToolState, ToolContext, ToolMeta};
 use anyhow::{Result, bail};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -183,7 +183,7 @@ pub fn resolve_load_tools_request(
     })
 }
 
-impl BlockingTool for Tool {
+impl ToolMeta for Tool {
     const NAME: &'static str = "load_tools";
     const DESCRIPTION: &'static str = "Activate one or more deferred tools (or `@group` names) so their full JSON schemas become available on the next turn.";
     const PARAM_HINT: &'static str = "<tool|@group> [tool|@group ...]";
@@ -199,6 +199,24 @@ impl BlockingTool for Tool {
         }
     }
 
+    fn header_label(args: &Value) -> Option<String> {
+        args.get("names")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .filter(|s| !s.is_empty())
+    }
+
+    fn format_result(_args: &Value, result: &str, _is_error: bool) -> String {
+        result.to_string()
+    }
+}
+
+impl BlockingTool for Tool {
     fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {
         let res = resolve_load_tools_request(
             &args.names,
@@ -239,21 +257,5 @@ impl BlockingTool for Tool {
         } else {
             Ok(parts.join(" "))
         }
-    }
-
-    fn header_label(args: &Value) -> Option<String> {
-        args.get("names")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            })
-            .filter(|s| !s.is_empty())
-    }
-
-    fn format_result(_args: &Value, result: &str, _is_error: bool) -> String {
-        result.to_string()
     }
 }

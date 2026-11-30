@@ -1,4 +1,4 @@
-use super::{BlockingTool, ToolContext, display, executor::utils::fs::read_file_contents};
+use super::{BlockingTool, ToolContext, ToolMeta, display, executor::utils::fs::read_file_contents};
 use anyhow::Result;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -26,7 +26,7 @@ pub struct ReadFileArgs {
     end_line: Option<usize>,
 }
 
-impl BlockingTool for Tool {
+impl ToolMeta for Tool {
     const NAME: &'static str = "read_file";
     const DESCRIPTION: &'static str = "Read the contents of a file in the workspace or inside a skill directory (e.g. SKILL.md), optionally restricted to a 1-based line range [start_line, end_line].";
     const PARAM_HINT: &'static str = "<file_path> [start_line] [end_line]";
@@ -51,17 +51,6 @@ impl BlockingTool for Tool {
         }
     }
 
-    fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {
-        let target_path = ctx.resolve_readable_path(&args.file_path)?;
-        read_file_contents(
-            &target_path,
-            args.file_path.trim(),
-            args.start_line,
-            args.end_line,
-            ctx.max_output_size,
-        )
-    }
-
     fn header_label(args: &Value) -> Option<String> {
         args.get("file_path")
             .and_then(Value::as_str)
@@ -76,5 +65,18 @@ impl BlockingTool for Tool {
         let lang = display::lang_for_path(path);
         let fence = display::fence_for_content(result);
         format!("{fence}{lang}\n{result}\n{fence}")
+    }
+}
+
+impl BlockingTool for Tool {
+    fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {
+        let target_path = ctx.resolve_readable_path(&args.file_path)?;
+        read_file_contents(
+            &target_path,
+            args.file_path.trim(),
+            args.start_line,
+            args.end_line,
+            ctx.max_output_size,
+        )
     }
 }

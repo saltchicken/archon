@@ -1,5 +1,5 @@
 use super::{
-    BlockingTool, SessionToolState, ToolContext, display,
+    BlockingTool, SessionToolState, ToolContext, ToolMeta, display,
     executor::approval,
     executor::utils::{
         edit::{EditHunk, apply_hunks_to_str},
@@ -53,7 +53,7 @@ fn fallback_hunk_preview(args: &EditFileArgs) -> (String, String) {
     )
 }
 
-impl BlockingTool for Tool {
+impl ToolMeta for Tool {
     const NAME: &'static str = "edit_file";
     const DESCRIPTION: &'static str = "Modify an existing file in the workspace by applying one or more disjoint, exact, unique search/replace hunks atomically. Always use this instead of `create_file` when the file already exists.";
     const PARAM_HINT: &'static str = "{\"file_path\": \"...\", \"edits\": [...]}";
@@ -97,18 +97,6 @@ impl BlockingTool for Tool {
         }
     }
 
-    fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {
-        let (target_path, _, updated, hunk_count) = preview_edits(&args, ctx)?;
-        atomic_write_file(&target_path, updated).context("Error writing file")?;
-
-        let path = args.file_path.trim();
-        if hunk_count == 1 {
-            Ok(format!("Successfully edited {path}"))
-        } else {
-            Ok(format!("Successfully applied {hunk_count} edits to {path}"))
-        }
-    }
-
     fn header_label(args: &Value) -> Option<String> {
         args.get("file_path")
             .and_then(Value::as_str)
@@ -127,6 +115,20 @@ impl BlockingTool for Tool {
             format!("{result}\n\n{diff_block}")
         } else {
             diff_block
+        }
+    }
+}
+
+impl BlockingTool for Tool {
+    fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {
+        let (target_path, _, updated, hunk_count) = preview_edits(&args, ctx)?;
+        atomic_write_file(&target_path, updated).context("Error writing file")?;
+
+        let path = args.file_path.trim();
+        if hunk_count == 1 {
+            Ok(format!("Successfully edited {path}"))
+        } else {
+            Ok(format!("Successfully applied {hunk_count} edits to {path}"))
         }
     }
 }

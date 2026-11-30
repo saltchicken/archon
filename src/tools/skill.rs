@@ -1,5 +1,5 @@
 use super::{
-    BlockingTool, SessionToolState, ToolContext,
+    BlockingTool, SessionToolState, ToolContext, ToolMeta,
     executor::approval,
     executor::utils::{
         edit::{EditHunk, apply_hunks_to_str},
@@ -823,7 +823,7 @@ fn execute_check(args: &SkillArgs, ctx: &ToolContext) -> Result<String> {
     Ok(report.format_report(false))
 }
 
-impl BlockingTool for Tool {
+impl ToolMeta for Tool {
     const NAME: &'static str = "skill";
     const DESCRIPTION: &'static str = "List, read, create, modify, and check/validate Archon skills (`SKILL.md` definitions) in the configured skills directory.";
     const SUBACTIONS: &'static [&'static str] = &["list", "read", "create", "modify", "check"];
@@ -866,7 +866,9 @@ impl BlockingTool for Tool {
             }
         }
     }
+}
 
+impl BlockingTool for Tool {
     fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {
         match args.action {
             SkillAction::List => execute_list(&args, ctx),

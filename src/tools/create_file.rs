@@ -1,5 +1,5 @@
 use super::{
-    BlockingTool, ToolContext,
+    BlockingTool, ToolContext, ToolMeta,
     executor::utils::{fs::atomic_write_file, path::ensure_parent_dir},
 };
 use anyhow::{Context, Result};
@@ -17,7 +17,7 @@ pub struct CreateFileArgs {
     content: String,
 }
 
-impl BlockingTool for Tool {
+impl ToolMeta for Tool {
     const NAME: &'static str = "create_file";
     const DESCRIPTION: &'static str = "Create a brand-new file in the workspace. Fails if the file already exists—always use `edit_file` to modify or overwrite existing files, and check with `read_file` or `search` first if unsure whether a file exists.";
     const PARAM_HINT: &'static str = "<file_path> <content>";
@@ -32,13 +32,6 @@ impl BlockingTool for Tool {
         &["file_path", "content"]
     }
 
-    fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {
-        let target_path = ctx.resolve_new_path(&args.file_path)?;
-        ensure_parent_dir(&target_path, &ctx.root, "created path")?;
-        atomic_write_file(&target_path, &args.content).context("Error writing new file")?;
-        Ok(format!("Successfully created {}", args.file_path.trim()))
-    }
-
     fn header_label(args: &Value) -> Option<String> {
         args.get("file_path")
             .and_then(Value::as_str)
@@ -47,5 +40,14 @@ impl BlockingTool for Tool {
 
     fn format_result(_args: &Value, result: &str, _is_error: bool) -> String {
         result.to_string()
+    }
+}
+
+impl BlockingTool for Tool {
+    fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {
+        let target_path = ctx.resolve_new_path(&args.file_path)?;
+        ensure_parent_dir(&target_path, &ctx.root, "created path")?;
+        atomic_write_file(&target_path, &args.content).context("Error writing new file")?;
+        Ok(format!("Successfully created {}", args.file_path.trim()))
     }
 }
