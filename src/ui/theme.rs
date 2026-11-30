@@ -27,6 +27,7 @@ pub const BADGE_FLASH_SUCCESS: Color = Color::Green;
 
 // ─── Sidebar ─────────────────────────────────────────────────────────────────
 pub const SIDEBAR_DIR: Color = Color::Cyan;
+pub const TOOL_PATH_LABEL: Color = Color::LightBlue;
 pub const SIDEBAR_MODEL: Color = Color::Green;
 pub const SIDEBAR_EMPTY_IMAGES: Color = Color::LightGreen;
 

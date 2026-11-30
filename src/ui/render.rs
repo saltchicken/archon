@@ -225,7 +225,7 @@ impl TuiApp {
                         tools::tool_header_label(&call.function.name, &call.function.arguments)
                 {
                     let path_style = Style::default()
-                        .fg(theme::SIDEBAR_DIR)
+                        .fg(theme::TOOL_PATH_LABEL)
                         .add_modifier(Modifier::BOLD);
                     spans.push(Span::styled(sanitize_line(&label), path_style));
                     spans.push(Span::raw(" "));
