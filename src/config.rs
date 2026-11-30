@@ -225,6 +225,20 @@ pub struct AppSettings {
     /// Minimum number of model turns between automatic compactions to avoid
     /// thrashing. Default is `5`.
     pub auto_compact_cooldown_turns: u32,
+    /// When `true` (default), the most recent tool results are preserved
+    /// verbatim during auto-compaction instead of being summarized away.
+    /// This keeps large imported context (file contents, search results,
+    /// command output) intact so the model can still reference exact data.
+    pub compact_preserve_tool_results: bool,
+    /// How many of the most recent `tool`-role messages to preserve verbatim
+    /// during auto-compaction. Older tool results are summarized into the
+    /// checkpoint instead. Default is `3`.
+    pub compact_recent_tool_keep: usize,
+    /// When `true` (default), a structured state-anchor block is generated
+    /// after compaction capturing the active task, key files, decisions made,
+    /// and pending work. This gives the model its "working memory" back
+    /// after the conversation history is compressed.
+    pub compact_state_anchor: bool,
     #[serde(alias = "include_hidden")]
     pub allow_hidden: bool,
     pub enabled_tools: Vec<String>,
@@ -379,6 +393,9 @@ impl Default for AppSettings {
             auto_compact: false,
             auto_compact_threshold: 0.75,
             auto_compact_cooldown_turns: 5,
+            compact_preserve_tool_results: true,
+            compact_recent_tool_keep: 3,
+            compact_state_anchor: true,
             allow_hidden: false,
             enabled_tools: crate::tools::ALL_TOOL_NAMES
                 .iter()

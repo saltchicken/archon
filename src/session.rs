@@ -40,6 +40,10 @@ pub struct ChatMessage {
     pub is_error: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub include_in_context: bool,
+    /// When `true`, this message is preserved verbatim during auto-compaction
+    /// and excluded from the summarization transcript.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

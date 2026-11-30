@@ -425,6 +425,7 @@ impl Provider {
         Ok(condensed)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn compact_conversation(
         &self,
         client: Client,
@@ -433,8 +434,30 @@ impl Provider {
         num_ctx: u32,
         messages: &[ChatMessage],
         custom_instructions: Option<&str>,
+        generate_state_anchor: bool,
     ) -> std::result::Result<(String, u64, u64), String> {
-        let system_prompt = "You are a precise conversation context compactor for an AI coding assistant. Summarize the conversation history so far into a structured, comprehensive technical checkpoint that can replace the prior messages without losing critical context. Preserve:\n1. User goals, requirements, and preferences.\n2. Key architectural decisions, findings, and root causes.\n3. Exact file paths, function/type signatures, and modifications made or planned.\n4. Unresolved issues, current state, and immediate next steps.\nBe concise, factual, and well-structured.";
+        let anchor_instruction = if generate_state_anchor {
+            "\n\nBefore the summary, start with a `## State Anchor` section containing:\n- **Active task**: What the user is currently working on.\n- **Key files**: Exact file paths that have been read, modified, or are relevant.\n- **Decisions made**: Architectural choices, trade-offs accepted, approaches rejected (with brief rationale).\n- **Pending work**: Unfinished steps, open questions, immediate next actions."
+        } else {
+            ""
+        };
+
+        let system_prompt = format!(
+            "You are a precise conversation context compactor for an AI coding assistant. \
+             Summarize the conversation history into a dense, structured technical checkpoint \
+             that replaces the prior messages without losing critical context.\
+{anchor_instruction}\
+\nIn the summary body, preserve:\n1. User goals, requirements, and explicit preferences.\
+2. Key architectural decisions, findings, and root causes.\
+3. Exact file paths, function/type signatures, and modifications made or planned.\
+4. Tool call names and their key arguments (so the model knows what was queried).\
+5. Error messages and their resolutions.\
+6. Unresolved issues and immediate next steps.\
+\nOmit or heavily condense:\n- The model's step-by-step reasoning process.\
+- Redundant restatements of information.\
+- Exploratory turns that were superseded by later results.\
+\nBe concise, factual, and well-structured. Use markdown headings and bullet points."
+        );
 
         let mut transcript = String::new();
         for (idx, m) in sanitize_messages_for_turn(messages.to_vec())
@@ -467,7 +490,7 @@ impl Provider {
         );
 
         let (summary, prompt_tokens, eval_tokens) = self
-            .complete_oneshot(client, model, config, num_ctx, system_prompt, prompt)
+            .complete_oneshot(client, model, config, num_ctx, &system_prompt, prompt)
             .await?;
         if summary.trim().is_empty() {
             return Err("Model returned an empty summary while compacting conversation.".into());
