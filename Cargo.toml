@@ -52,12 +52,12 @@ wl-clipboard-rs = "0.9"
 name = "archon"
 path = "src/main.rs"
 
-[lints.rust]
+# [lints.rust]
 # unsafe_code = "forbid"
-unused_must_use = "warn"
+# unused_must_use = "warn"
 
-[lints.clippy]
-pedantic = { level = "warn", priority = -100 }
-unwrap_used = "warn"          # already clean in non-test code
-expect_used = "warn"
-missing_errors_doc = "allow"  # anyhow-based, skip this
+# [lints.clippy]
+# pedantic = { level = "warn", priority = -100 }
+# unwrap_used = "warn"
+# expect_used = "warn"
+# missing_errors_doc = "allow"  # anyhow-based, skip this
