@@ -317,6 +317,8 @@ pub struct ModelPreset {
     pub context: u32,
     pub max_tool_output_size: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub num_predict: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f32>,
@@ -494,6 +496,7 @@ impl Default for Config {
                     name: "qwen3.8:27b".into(),
                     context: 32768,
                     max_tool_output_size: 131_072,
+                    base_url: None,
                     num_predict: None,
                     temperature: None,
                     repeat_penalty: None,
@@ -503,6 +506,7 @@ impl Default for Config {
                     name: "gemini-4-hydrogen".into(),
                     context: 1_048_576,
                     max_tool_output_size: 524_288,
+                    base_url: None,
                     num_predict: None,
                     temperature: None,
                     repeat_penalty: None,
@@ -1137,6 +1141,14 @@ impl Config {
 
     pub fn find_model(&self, model: &str) -> Option<&ModelPreset> {
         self.models.iter().find(|m| m.name == model)
+    }
+
+    pub fn ollama_base_url(&self, model: &str) -> &str {
+        self.find_model(model)
+            .and_then(|m| m.base_url.as_deref())
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .unwrap_or(&self.ollama.base_url)
     }
 
     pub fn startup_model(&self) -> String {

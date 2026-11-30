@@ -323,7 +323,8 @@ impl Provider {
     ) {
         match self {
             Self::Ollama => {
-                ollama::stream_chat(client, config.ollama.base_url, payload, tx).await;
+                let base_url = config.ollama_base_url(&model).to_string();
+                ollama::stream_chat(client, base_url, payload, tx).await;
             }
             Self::Gemini => {
                 let Some(api_key) = config.gemini.resolve_api_key() else {

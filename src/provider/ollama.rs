@@ -92,7 +92,7 @@ impl ThinkTagSplitter {
 }
 
 pub async fn run_preflight(model: &str, config: &Config) -> Result<()> {
-    let base = config.ollama.base_url.trim_end_matches('/');
+    let base = config.ollama_base_url(model).trim_end_matches('/');
     let resp: Value = Client::builder()
         .timeout(Duration::from_secs(config.ollama.status_timeout))
         .build()?
@@ -381,6 +381,7 @@ mod tests {
             name: "test".into(),
             context: 4096,
             max_tool_output_size: 1024,
+            base_url: None,
             num_predict: Some(512),
             temperature: Some(0.7),
             repeat_penalty: Some(1.3),
@@ -400,6 +401,7 @@ mod tests {
             name: "test".into(),
             context: 4096,
             max_tool_output_size: 1024,
+            base_url: None,
             num_predict: Some(1),
             temperature: Some(99.0),
             repeat_penalty: Some(0.0),
@@ -422,6 +424,7 @@ mod tests {
             name: "test".into(),
             context: 4096,
             max_tool_output_size: 1024,
+            base_url: None,
             num_predict: Some(2048),
             temperature: None,
             repeat_penalty: None,
