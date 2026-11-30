@@ -10,7 +10,8 @@ use tracing::{error, info, warn};
 /// Runs a blocking closure on the thread pool and flattens its `anyhow::Result`
 /// out of the `spawn_blocking` join result, so callers get a single
 /// `anyhow::Result<R>` instead of unwrapping a nested `Result<Result<_, _>>`.
-async fn run_blocking<R, F>(f: F) -> anyhow::Result<R>
+/// If the closure panics, the `JoinError` is converted to an `anyhow::Error`.
+async fn spawn_and_flatten<R, F>(f: F) -> anyhow::Result<R>
 where
     R: Send + 'static,
     F: FnOnce() -> anyhow::Result<R> + Send + 'static,
@@ -156,7 +157,7 @@ impl CoreEngine {
 
         let sessions = Arc::clone(&self.sessions);
         let staging = Arc::clone(&self.attachments);
-        let res = run_blocking(move || -> anyhow::Result<_> {
+        let res = spawn_and_flatten(move || -> anyhow::Result<_> {
             let mut data = sessions.load(&session_id)?;
             for msg in &mut data.messages {
                 msg.images = None;
@@ -349,7 +350,7 @@ impl CoreEngine {
         } else {
             self.flush_save_task().await;
             let sessions = Arc::clone(&self.sessions);
-            let list_res = run_blocking(move || -> anyhow::Result<_> {
+            let list_res = spawn_and_flatten(move || -> anyhow::Result<_> {
                 let new_state = sessions.toggle_pinned(&target_id)?;
                 info!("Toggled pin state for session {target_id}: {new_state}");
                 Ok(sessions.list())
@@ -578,7 +579,7 @@ impl CoreEngine {
         let mem_to_save = memory.clone();
         let history_dir = self.config.app.history_dir.clone();
         let ws_key = self.config.workspace_key();
-        let save_res = run_blocking(move || {
+        let save_res = spawn_and_flatten(move || {
             config::save_scoped_memory(scope, &history_dir, &ws_key, &mem_to_save)
         })
         .await;
@@ -609,7 +610,7 @@ impl CoreEngine {
         let sessions = Arc::clone(&self.sessions);
         let id = self.session.id.clone();
         let pages = self.session.pinned_pages.clone();
-        if let Err(e) = run_blocking(move || sessions.save_pinned_pages(&id, &pages)).await {
+        if let Err(e) = spawn_and_flatten(move || sessions.save_pinned_pages(&id, &pages)).await {
             error!("Failed to persist pinned pages: {e}");
         }
     }
