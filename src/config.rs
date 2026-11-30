@@ -893,6 +893,37 @@ fn ensure_workspaces_file_exists(workspaces_path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Generates a unique key, formats the TOML entry, appends it to the file, and writes it.
+/// Returns the generated key name.
+fn append_workspace_entry(
+    workspaces_path: &Path,
+    canon: &Path,
+    raw: &str,
+    entries: &[WorkspaceEntry],
+) -> Result<String> {
+    let key = next_workspace_entry_key(canon, raw, entries);
+    let header_key = format_toml_key(&key);
+    let ws_value = toml::Value::String(canon.to_string_lossy().into_owned()).to_string();
+
+    let mut updated = raw.to_string();
+    if !updated.is_empty() {
+        if !updated.ends_with('\n') {
+            updated.push_str("\n\n");
+        } else if !updated.ends_with("\n\n") {
+            updated.push('\n');
+        }
+    }
+    use std::fmt::Write as _;
+    writeln!(updated, "[{header_key}]").unwrap();
+    writeln!(updated, "workspace = {ws_value}").unwrap();
+
+    fs::write(workspaces_path, updated).with_context(|| {
+        format!("Failed to write workspace entry to {}", workspaces_path.display())
+    })?;
+
+    Ok(key)
+}
+
 pub fn ensure_workspace_config_with_io<R: BufRead, W: Write>(
     workspaces_path: &Path,
     workspace: &Path,
@@ -948,26 +979,7 @@ pub fn ensure_workspace_config_with_io<R: BufRead, W: Write>(
         return Ok(WorkspaceEnsureOutcome::Declined);
     }
 
-    let key = next_workspace_entry_key(&canon, &raw, &entries);
-    let header_key = format_toml_key(&key);
-    let ws_value = toml::Value::String(canon.to_string_lossy().into_owned()).to_string();
-
-    let mut updated = raw;
-    if !updated.is_empty() {
-        if !updated.ends_with('\n') {
-            updated.push_str("\n\n");
-        } else if !updated.ends_with("\n\n") {
-            updated.push('\n');
-        }
-    }
-    updated.push_str(&format!("[{header_key}]\nworkspace = {ws_value}\n"));
-
-    fs::write(workspaces_path, updated).with_context(|| {
-        format!(
-            "Failed to write workspace entry to {}",
-            workspaces_path.display()
-        )
-    })?;
+    let key = append_workspace_entry(workspaces_path, &canon, &raw, &entries)?;
 
     writeln!(
         writer,
@@ -1024,26 +1036,7 @@ pub fn register_workspace_if_missing(
         return Ok(None);
     }
 
-    let key = next_workspace_entry_key(&canon, &raw, &entries);
-    let header_key = format_toml_key(&key);
-    let ws_value = toml::Value::String(canon.to_string_lossy().into_owned()).to_string();
-
-    let mut updated = raw;
-    if !updated.is_empty() {
-        if !updated.ends_with('\n') {
-            updated.push_str("\n\n");
-        } else if !updated.ends_with("\n\n") {
-            updated.push('\n');
-        }
-    }
-    updated.push_str(&format!("[{header_key}]\nworkspace = {ws_value}\n"));
-
-    fs::write(workspaces_path, updated).with_context(|| {
-        format!(
-            "Failed to write workspace entry to {}",
-            workspaces_path.display()
-        )
-    })?;
+    let key = append_workspace_entry(workspaces_path, &canon, &raw, &entries)?;
 
     Ok(Some(key))
 }
