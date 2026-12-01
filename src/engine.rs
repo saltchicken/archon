@@ -91,6 +91,7 @@ struct InFlightState {
     thought_stream_buffer: String,
     last_preflight_raw_tokens: Option<u64>,
     user_declined_tool_in_turn: bool,
+    loop_guard: crate::tools::loop_guard::LoopGuard,
 }
 
 impl InFlightState {

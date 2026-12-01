@@ -432,6 +432,40 @@ impl CoreEngine {
                 return;
             }
 
+            // Loop guard: detect repetitive tool call patterns.
+            let call_key = tools::loop_guard::LoopGuard::call_key(
+                &call.function.name,
+                &call.function.arguments,
+            );
+            if self.inflight.loop_guard.is_loop(&call.function.name, &call_key) {
+                let tool_name = call.function.name.clone();
+                self.inflight.pending_tools.clear();
+                warn!(
+                    "LoopGuard: blocking repetitive tool call '{tool_name}' — nudging model"
+                );
+                let nudge = format!(
+                    "⚠️ LoopGuard: You've been calling `{tool_name}` (and similar calls) repeatedly with the same parameters. \
+                     The result will be identical to what you already have in context. \
+                     Stop repeating and proceed to your next step."
+                );
+                self.session.messages.push(ChatMessage::new_tool(
+                    &tool_name,
+                    nudge,
+                    false,
+                    true,
+                ));
+                modified = true;
+                // Clear the guard so the model gets a fresh start after the nudge.
+                self.inflight.loop_guard.reset();
+                if modified {
+                    self.save_and_emit_chat(Vec::new()).await;
+                    self.emit_estimated_token_usage();
+                }
+                let turn = self.turn.clone();
+                self.spawn_model_turn(&turn).await;
+                return;
+            }
+
             let (index, total) = self.tool_batch_progress();
             let call = self.inflight.pending_tools.pop_front().unwrap();
             let sig = tools::call_signature(&call);
@@ -439,6 +473,14 @@ impl CoreEngine {
                 "Auto-approving tool call '{}' ({index}/{total}, max_tool_output_size: {})",
                 sig, self.active_max_tool_output_size
             );
+
+            // Record the call in the loop guard (or reset if mutating).
+            if tools::loop_guard::LoopGuard::is_mutating(&call.function.name) {
+                self.inflight.loop_guard.reset();
+            }
+            self.inflight
+                .loop_guard
+                .record(&call.function.name, &call_key);
 
             if modified {
                 self.save_and_emit_chat(Vec::new()).await;

@@ -12,6 +12,7 @@ pub mod fs;
 mod git;
 mod github_repo;
 mod knowledge;
+pub mod loop_guard;
 mod manual;
 mod memory;
 mod notify;
