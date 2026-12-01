@@ -15,7 +15,7 @@ impl TuiApp {
                 messages,
                 queued_messages,
                 num_ctx,
-                system_prompt,
+                ..
             } => {
                 self.on_chat_updated(
                     session_id,
@@ -24,7 +24,6 @@ impl TuiApp {
                     messages,
                     queued_messages,
                     num_ctx,
-                    &system_prompt,
                 );
             }
             EngineEvent::QueuedInterjectionsUpdated(queued) => {
@@ -194,7 +193,6 @@ impl TuiApp {
         messages: Vec<ChatMessage>,
         queued_messages: Vec<ChatMessage>,
         num_ctx: u32,
-        system_prompt: &str,
     ) {
         if self.prompt_history.is_empty() {
             for m in &messages {
@@ -258,7 +256,6 @@ impl TuiApp {
         self.streaming_text.clear();
         self.streaming_thought.clear();
         self.num_ctx = num_ctx;
-        self.sync_system_prompt(system_prompt);
         let total_slots = self.messages.len() + 1 + self.queued_messages.len();
         self.msg_states.resize(total_slots, MsgUiState::default());
 
@@ -388,7 +385,6 @@ impl TuiApp {
         num_ctx: u32,
         max_tool_output_size: usize,
     ) {
-        let current_sys = self.current_system_prompt_text();
         self.config = config;
         self.model = model;
         self.num_ctx = num_ctx;
@@ -399,9 +395,6 @@ impl TuiApp {
             .iter()
             .position(|m| m.name == self.model)
             .unwrap_or(0);
-
-        self.sys_preset_idx = 0;
-        self.sync_system_prompt(&current_sys);
 
         self.global_memory_draft = self.config.global_memory.clone();
         self.workspace_memory_draft = self.config.workspace_memory.clone();
@@ -427,20 +420,6 @@ impl TuiApp {
         self.copied_code_flash = None;
         self.fork_flash = None;
         self.preserve_flash = None;
-    }
-
-    pub(super) fn sync_system_prompt(&mut self, system_prompt: &str) {
-        if let Some(idx) = self
-            .config
-            .system_presets
-            .iter()
-            .position(|p| p.prompt == system_prompt)
-        {
-            self.sys_preset_idx = idx;
-            self.custom_system_prompt = None;
-        } else {
-            self.custom_system_prompt = (!system_prompt.is_empty()).then(|| system_prompt.into());
-        }
     }
 }
 

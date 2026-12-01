@@ -55,7 +55,6 @@ pub const TAB_INACTIVE: Color = Color::LightGreen;
 pub const STATUS_ENABLED: Color = Color::Green;
 pub const STATUS_DEFERRED: Color = Color::Cyan;
 pub const STATUS_DISABLED: Color = Color::LightRed;
-pub const PRESET_ACTIVE: Color = Color::Green;
 
 // ─── Truncated Tool Modal ────────────────────────────────────────────────────
 pub const TRUNCATED_SUMMARY: Color = Color::White;

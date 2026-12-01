@@ -10,7 +10,7 @@ use commands::SlashCommand;
 
 use crate::{
     attachments::ImageAttachment,
-    config::{Config, Memory, MemoryScope, Preset},
+    config::{Config, Memory, MemoryScope},
     engine::{EngineCommand, EngineEvent, TurnConfig},
     session::{ChatMessage, PinnedPage, SessionSummary},
     tools::SessionToolState,
@@ -66,7 +66,6 @@ pub(super) enum ActiveModal {
     ToolApproval,
     TruncatedTool,
     ModelSelect,
-    SystemPrompt,
     Memory,
 }
 
@@ -205,9 +204,6 @@ pub struct TuiApp {
     pub(super) active_tool_status: Option<String>,
 
     pub(super) model_idx: usize,
-    pub(super) sys_preset_idx: usize,
-    pub(super) custom_system_prompt: Option<String>,
-    pub(super) sys_prompt_area: TextArea<'static>,
     pub(super) memory_scope: MemoryScope,
     pub(super) memory_area: TextArea<'static>,
     pub(super) memory_enabled_draft: bool,
@@ -301,10 +297,6 @@ pub(super) fn create_text_area_with(initial: &str) -> TextArea<'static> {
     ta
 }
 
-pub(super) fn create_sys_prompt_area(initial: &str) -> TextArea<'static> {
-    create_editor_area(" Edit System Message ", initial)
-}
-
 pub(super) fn create_memory_area(scope: MemoryScope, initial: &str) -> TextArea<'static> {
     let title = match scope {
         MemoryScope::Global => " Global Persistent Facts / Environment Context (One per line) ",
@@ -322,10 +314,6 @@ pub(super) fn titled_block<'a>(title: impl Into<Line<'a>>) -> Block<'a> {
 
 pub(super) fn chat_block<'a>(title: impl Into<Line<'a>>) -> Block<'a> {
     titled_block(title).padding(Padding::symmetric(2, 1))
-}
-
-pub(super) fn preset_label(presets: &[Preset], idx: usize) -> &str {
-    presets.get(idx).map_or("None", |p| p.name.as_str())
 }
 
 impl TuiApp {
@@ -362,9 +350,6 @@ impl TuiApp {
             is_streaming: false,
             active_tool_status: None,
             model_idx,
-            sys_preset_idx: 0,
-            custom_system_prompt: None,
-            sys_prompt_area: create_sys_prompt_area(""),
             memory_scope,
             memory_area: create_memory_area(memory_scope, &memory_initial),
             memory_enabled_draft,
@@ -488,9 +473,6 @@ impl TuiApp {
                     ActiveModal::ToolApproval => self.tool_feedback.push_str(&single_line),
                     ActiveModal::TruncatedTool => {
                         self.truncated_guide_prompt.push_str(&single_line);
-                    }
-                    ActiveModal::SystemPrompt => {
-                        self.sys_prompt_area.insert_str(text.replace('\r', ""));
                     }
                     ActiveModal::Memory => {
                         self.memory_area.insert_str(text.replace('\r', ""));
@@ -627,33 +609,15 @@ impl TuiApp {
         Ok(())
     }
 
-    pub(super) fn current_system_prompt_text(&self) -> String {
-        self.custom_system_prompt.clone().unwrap_or_else(|| {
-            self.config
-                .system_presets
-                .get(self.sys_preset_idx)
-                .map(|p| p.prompt.clone())
-                .unwrap_or_default()
-        })
-    }
-
     pub(super) fn current_turn_config(&self) -> TurnConfig {
         TurnConfig {
-            system_prompt: self.current_system_prompt_text(),
+            system_prompt: String::new(),
             num_ctx: self.num_ctx,
             enable_tools: self.enable_tools,
             active_skill: None,
             skill_args: None,
             raw_skill_args: None,
             skill_inputs: BTreeMap::new(),
-        }
-    }
-
-    pub(super) fn current_system_label(&self) -> &str {
-        if self.custom_system_prompt.is_some() {
-            "Custom"
-        } else {
-            preset_label(&self.config.system_presets, self.sys_preset_idx)
         }
     }
 }

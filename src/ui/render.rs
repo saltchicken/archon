@@ -640,7 +640,6 @@ impl TuiApp {
             ActiveModal::ToolApproval => self.draw_tool_modal(f),
             ActiveModal::TruncatedTool => self.draw_truncated_tool_modal(f),
             ActiveModal::ModelSelect => self.draw_model_modal(f),
-            ActiveModal::SystemPrompt => self.draw_system_prompt_modal(f),
             ActiveModal::Memory => self.draw_memory_modal(f),
             ActiveModal::None => {}
         }
@@ -718,19 +717,6 @@ impl TuiApp {
             });
 
         let model_src_span = if self.model != self.config.startup_model() {
-            Span::styled(" [UI]", Style::default().fg(theme::MODAL_HINT))
-        } else {
-            Span::raw("")
-        };
-
-        let sys_label = self.current_system_label();
-        let sys_enabled = !self.current_system_prompt_text().trim().is_empty();
-        let sys_color = if sys_enabled {
-            theme::STATUS_ENABLED
-        } else {
-            theme::STATUS_DISABLED
-        };
-        let sys_src_span = if self.custom_system_prompt.is_some() {
             Span::styled(" [UI]", Style::default().fg(theme::MODAL_HINT))
         } else {
             Span::raw("")
@@ -855,12 +841,6 @@ impl TuiApp {
             Line::from(vec![
                 Span::raw("Compact: "),
                 Span::styled(compact_str, Style::default().fg(compact_color)),
-            ]),
-            Line::from(vec![
-                Span::raw("System:  "),
-                Span::styled(truncate_str(sys_label, 14), Style::default().fg(sys_color)),
-                sys_src_span,
-                Span::raw(" (^Y)"),
             ]),
             Line::from(vec![
                 Span::raw("Memory:  G:"),

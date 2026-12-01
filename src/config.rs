@@ -133,7 +133,6 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tool_groups: BTreeMap<String, Vec<String>>,
     pub models: Vec<ModelPreset>,
-    pub system_presets: Vec<Preset>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub schedules: Vec<ScheduleConfig>,
     #[serde(skip)]
@@ -370,12 +369,6 @@ pub struct ModelPreset {
     pub think: Option<ThinkValue>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Preset {
-    pub name: String,
-    pub prompt: String,
-}
-
 impl AppSettings {
     /// Returns `auto_compact_threshold` clamped to `[0.10, 0.98]`, falling back
     /// to `0.75` if non-finite.
@@ -510,10 +503,6 @@ impl Default for WorkspaceSnapshotSettings {
 
 impl Default for Config {
     fn default() -> Self {
-        let preset = |name: &str, prompt: &str| Preset {
-            name: name.into(),
-            prompt: prompt.into(),
-        };
         Self {
             app: AppSettings::default(),
             ui: UiSettings::default(),
@@ -561,17 +550,6 @@ impl Default for Config {
                     num_batch: None,
                     think: None,
                 },
-            ],
-            system_presets: vec![
-                preset("None", ""),
-                preset(
-                    "Helpful Assistant",
-                    "You are a highly capable and helpful AI visual assistant. Provide concise and accurate answers.",
-                ),
-                preset(
-                    "JSON Only",
-                    "You are a data extractor. Only output valid JSON. Do not include markdown or explanations.",
-                ),
             ],
             schedules: Vec::new(),
             global_schedules: Vec::new(),

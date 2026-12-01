@@ -110,7 +110,6 @@ impl TuiApp {
                     .map(|p| p.preview.clone())
                     .unwrap_or_default();
             }
-            ActiveModal::SystemPrompt => return self.sys_prompt_area.lines().join("\n"),
             ActiveModal::Memory => return self.memory_area.lines().join("\n"),
             ActiveModal::AddFile => return self.file_path_input.clone(),
             ActiveModal::Sessions => {
@@ -472,7 +471,6 @@ impl TuiApp {
             ActiveModal::ToolApproval => self.handle_tool_approval_key(key.code, ctrl, shift),
             ActiveModal::TruncatedTool => self.handle_truncated_tool_key(key.code, ctrl, shift),
             ActiveModal::ModelSelect => self.handle_model_select_key(key.code),
-            ActiveModal::SystemPrompt => self.handle_system_prompt_key(key, ctrl, shift),
             ActiveModal::Memory => self.handle_memory_key(key, ctrl, shift),
             ActiveModal::None => return self.handle_main_key(key, ctrl),
         }
@@ -688,37 +686,6 @@ impl TuiApp {
         }
     }
 
-    fn handle_system_prompt_key(&mut self, key: KeyEvent, ctrl: bool, shift: bool) {
-        match key.code {
-            KeyCode::Esc => self.modal = ActiveModal::None,
-            KeyCode::Char('p') if ctrl && !self.config.system_presets.is_empty() => {
-                self.sys_preset_idx = (self.sys_preset_idx + 1) % self.config.system_presets.len();
-                let preset_prompt = self.config.system_presets[self.sys_preset_idx]
-                    .prompt
-                    .clone();
-                self.sys_prompt_area = super::create_sys_prompt_area(&preset_prompt);
-            }
-            KeyCode::Char('x') if ctrl => {
-                self.sys_preset_idx = 0;
-                self.sys_prompt_area = super::create_sys_prompt_area("");
-            }
-            KeyCode::Enter if shift => {
-                self.sys_prompt_area.insert_newline();
-            }
-            KeyCode::Enter => {
-                let edited = self.sys_prompt_area.lines().join("\n").trim().to_string();
-                self.sync_system_prompt(&edited);
-                self.modal = ActiveModal::None;
-                let _ = self
-                    .cmd_tx
-                    .send(EngineCommand::SetTurnConfig(self.current_turn_config()));
-            }
-            _ => {
-                self.sys_prompt_area.input(key);
-            }
-        }
-    }
-
     fn handle_memory_key(&mut self, key: KeyEvent, ctrl: bool, shift: bool) {
         match key.code {
             KeyCode::Esc => self.modal = ActiveModal::None,
@@ -844,11 +811,6 @@ impl TuiApp {
             }
             KeyCode::Char('t') if ctrl => self.enable_tools = !self.enable_tools,
             KeyCode::Char('b') if ctrl => self.sidebar_expanded = !self.sidebar_expanded,
-            KeyCode::Char('y') if ctrl => {
-                let sys_text = self.current_system_prompt_text();
-                self.sys_prompt_area = super::create_sys_prompt_area(&sys_text);
-                self.modal = ActiveModal::SystemPrompt;
-            }
             KeyCode::Char('p') if ctrl => {
                 self.open_memory_modal();
             }

@@ -596,33 +596,6 @@ impl TuiApp {
         render_modal_at(f, area, widget);
     }
 
-    pub(super) fn draw_system_prompt_modal(&mut self, f: &mut Frame) {
-        self.sys_prompt_area.set_cursor_style(super::cursor_style(
-            self.term_focused && self.cursor_blink_on,
-        ));
-        let preset_name = super::preset_label(&self.config.system_presets, self.sys_preset_idx);
-        let header = Line::from(vec![
-            Span::styled(
-                "Base System Message ",
-                Style::default().fg(theme::MODAL_TITLE_ACCENT),
-            ),
-            Span::raw("(Invoked @skill context is appended per turn) │ "),
-            Span::styled(
-                format!("Preset: {preset_name}"),
-                Style::default()
-                    .fg(theme::PRESET_ACTIVE)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]);
-        draw_editor_modal(
-            f,
-            " System Message Control (^Y) ",
-            header,
-            &self.sys_prompt_area,
-            " [^P] Cycle Preset\n [^X] Clear\n [⇧⏎] Newline\n [⏎] Save & Apply\n [Esc] Cancel",
-        );
-    }
-
     pub(super) fn draw_memory_modal(&mut self, f: &mut Frame) {
         self.memory_area.set_cursor_style(super::cursor_style(
             self.term_focused && self.cursor_blink_on,
