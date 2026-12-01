@@ -672,11 +672,7 @@ impl TuiApp {
     }
 
     fn build_sidebar_config_lines(&self) -> (String, Vec<Line<'static>>) {
-        let config_title = if self.config.has_workspace_config {
-            " Config [Global + Workspace] ".to_string()
-        } else {
-            " Config [Global] ".to_string()
-        };
+        let config_title = " Config ".to_string();
 
         let pct = (self.used_tokens as f64 / f64::from(self.num_ctx.max(1))) * 100.0;
         let auto_compact_pct = self.config.app.effective_auto_compact_threshold() * 100.0;
