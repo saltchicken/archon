@@ -917,12 +917,10 @@ impl TuiApp {
                         active_skill_name,
                     );
                 let is_loaded = active_regular.iter().any(|t| t == tool_name);
-                let (glyph, name_style, state_str, state_style, tag_str, tag_style) =
+                let (glyph, name_style, tag_str, tag_style) =
                     if !sess_enabled {
                         (
                             "✗ ",
-                            Style::default().fg(theme::STATUS_DISABLED),
-                            "OFF",
                             Style::default().fg(theme::STATUS_DISABLED),
                             "",
                             Style::default(),
@@ -931,16 +929,12 @@ impl TuiApp {
                         (
                             "~ ",
                             Style::default().fg(theme::CTX_USAGE_WARN),
-                            "^T",
-                            Style::default().fg(theme::CTX_USAGE_WARN),
                             "",
                             Style::default(),
                         )
                     } else if !turn_enabled {
                         (
                             "~ ",
-                            Style::default().fg(theme::CTX_USAGE_WARN),
-                            "@OFF",
                             Style::default().fg(theme::CTX_USAGE_WARN),
                             "[-@sk]",
                             Style::default().fg(theme::CTX_USAGE_WARN),
@@ -949,18 +943,12 @@ impl TuiApp {
                         (
                             "✓ ",
                             Style::default().fg(theme::STATUS_ENABLED),
-                            "ON",
-                            Style::default()
-                                .fg(theme::STATUS_ENABLED)
-                                .add_modifier(Modifier::BOLD),
                             "",
                             Style::default(),
                         )
                     } else {
                         (
                             "○ ",
-                            Style::default().fg(theme::STATUS_DEFERRED),
-                            "DEF",
                             Style::default().fg(theme::STATUS_DEFERRED),
                             "",
                             Style::default(),
@@ -969,7 +957,6 @@ impl TuiApp {
 
                 Line::from(vec![
                     Span::styled(format!("{glyph}{tool_name:<18} "), name_style),
-                    Span::styled(format!("{state_str:<4} "), state_style),
                     Span::styled(format!("{tag_str:>8}"), tag_style),
                 ])
             })
