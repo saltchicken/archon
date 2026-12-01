@@ -432,13 +432,7 @@ impl CoreEngine {
                 .compactable
                 .iter()
                 .any(|m| m.role != "error" && !m.content.trim().is_empty());
-            if !has_meaningful_compactable {
-                info!(
-                    "Auto-compact skipped: all {} message(s) are preserved; nothing to summarize.",
-                    compacted_count
-                );
-                // Fall through to the normal model-turn path below.
-            } else {
+            if has_meaningful_compactable {
                 info!(
                     "Pre-flight context usage (~{calibrated_tokens}/{} tokens, {pct:.0}%) reached auto-compact threshold ({:.0}%); auto-compacting {} message(s) (preserving {} trailing + {} data message(s))",
                     turn.num_ctx,
@@ -465,6 +459,10 @@ impl CoreEngine {
                 );
                 return;
             }
+            info!(
+                "Auto-compact skipped: all {} message(s) are preserved; nothing to summarize.",
+                compacted_count
+            );
         }
 
         self.inflight.last_preflight_raw_tokens = Some(raw_tokens);
@@ -651,6 +649,62 @@ impl CoreEngine {
         self.emit_estimated_token_usage();
     }
 
+    /// Returns `true` if the plan autoloop continued (and already spawned the
+    /// next model turn), so the caller can early-return.
+    async fn maybe_continue_plan_autoloop(
+        &mut self,
+        prompt_tokens: u64,
+        eval_tokens: u64,
+    ) -> bool {
+        let max_turns = self.config.app.plan_autoloop_max_turns;
+        if !self.config.app.plan_autoloop
+            || self.inflight.user_declined_tool_in_turn
+            || !self.turn.enable_tools
+            || !tools::is_tool_enabled_for_turn(
+                "plan",
+                &self.config,
+                &self.session.tools,
+                self.active_turn_skill(),
+            )
+            || !self.inflight.queued_interjections.is_empty()
+            || self.session.auto_plan_turns >= max_turns
+        {
+            return false;
+        }
+
+        let cfg = self.config.clone();
+        let sid = self.session.id.clone();
+        let should_continue =
+            tokio::task::spawn_blocking(move || tools::plan::should_autoloop(&cfg, &sid))
+                .await
+                .unwrap_or(false);
+        if !should_continue {
+            return false;
+        }
+
+        self.session.auto_plan_turns += 1;
+        info!(
+            "Active plan tasks remain; auto-continuing plan loop ({}/{max_turns})",
+            self.session.auto_plan_turns
+        );
+        let reported_tokens = prompt_tokens.saturating_add(eval_tokens);
+        if reported_tokens > 0 {
+            self.emit_exact_token_usage(reported_tokens);
+        }
+        let ask_user_enabled = tools::is_tool_enabled_for_turn(
+            tools::ASK_USER_NAME,
+            &self.config,
+            &self.session.tools,
+            self.active_turn_skill(),
+        );
+        let prompt = plan_autoloop_prompt(ask_user_enabled);
+        self.session.messages.push(ChatMessage::new("user", prompt));
+        self.save_and_emit_chat(Vec::new()).await;
+        let turn = self.turn.clone();
+        self.spawn_model_turn(&turn).await;
+        true
+    }
+
     pub(super) async fn on_stream_done(
         &mut self,
         ev: EngineEvent,
@@ -695,49 +749,8 @@ impl CoreEngine {
             self.inflight.pending_tools = VecDeque::from(tool_calls);
             self.process_pending_tools().await;
         } else if has_response {
-            let max_turns = self.config.app.plan_autoloop_max_turns;
-            if self.config.app.plan_autoloop
-                && !self.inflight.user_declined_tool_in_turn
-                && self.turn.enable_tools
-                && tools::is_tool_enabled_for_turn(
-                    "plan",
-                    &self.config,
-                    &self.session.tools,
-                    self.active_turn_skill(),
-                )
-                && self.inflight.queued_interjections.is_empty()
-                && self.session.auto_plan_turns < max_turns
-            {
-                let cfg = self.config.clone();
-                let sid = self.session.id.clone();
-                let should_continue =
-                    tokio::task::spawn_blocking(move || tools::plan::should_autoloop(&cfg, &sid))
-                        .await
-                        .unwrap_or(false);
-
-                if should_continue {
-                    self.session.auto_plan_turns += 1;
-                    info!(
-                        "Active plan tasks remain; auto-continuing plan loop ({}/{max_turns})",
-                        self.session.auto_plan_turns
-                    );
-                    let reported_tokens = prompt_tokens.saturating_add(eval_tokens);
-                    if reported_tokens > 0 {
-                        self.emit_exact_token_usage(reported_tokens);
-                    }
-                    let ask_user_enabled = tools::is_tool_enabled_for_turn(
-                        tools::ASK_USER_NAME,
-                        &self.config,
-                        &self.session.tools,
-                        self.active_turn_skill(),
-                    );
-                    let prompt = plan_autoloop_prompt(ask_user_enabled);
-                    self.session.messages.push(ChatMessage::new("user", prompt));
-                    self.save_and_emit_chat(Vec::new()).await;
-                    let turn = self.turn.clone();
-                    self.spawn_model_turn(&turn).await;
-                    return;
-                }
+            if self.maybe_continue_plan_autoloop(prompt_tokens, eval_tokens).await {
+                return;
             }
             self.session.auto_plan_turns = 0;
             self.inflight.user_declined_tool_in_turn = false;

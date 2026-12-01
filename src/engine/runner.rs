@@ -199,6 +199,21 @@ impl CoreEngine {
         }
     }
 
+    async fn apply_tool_side_effects(
+        &mut self,
+        tool_name: &str,
+        arguments: &serde_json::Value,
+        output: &str,
+        is_error: bool,
+    ) {
+        if tool_name == tools::LOAD_TOOLS_NAME && !is_error {
+            self.apply_load_tools_side_effect(arguments);
+        }
+        self.maybe_attach_browser_screenshot(tool_name, arguments, output, is_error)
+            .await;
+        self.sync_tool_side_effects(tool_name);
+    }
+
     async fn complete_tool_exec(
         &mut self,
         source: ToolExecSource,
@@ -219,15 +234,11 @@ impl CoreEngine {
                 arguments,
                 ..
             } => {
-                if tool_name == tools::LOAD_TOOLS_NAME && !is_error {
-                    self.apply_load_tools_side_effect(&arguments);
-                }
-                self.maybe_attach_browser_screenshot(&tool_name, &arguments, &output, is_error)
+                self.apply_tool_side_effects(&tool_name, &arguments, &output, is_error)
                     .await;
-                self.sync_tool_side_effects(&tool_name);
-                self.session.messages.push(ChatMessage::new_tool(
-                    tool_name, output, truncated, is_error,
-                ));
+                self.session
+                    .messages
+                    .push(ChatMessage::new_tool(tool_name, output, truncated, is_error));
                 info!("Tool execution completed and recorded to chat history.");
             }
             ToolExecSource::ManualShell {
@@ -246,12 +257,8 @@ impl CoreEngine {
                 arguments,
                 include_in_context,
             } => {
-                if tool_name == tools::LOAD_TOOLS_NAME && !is_error {
-                    self.apply_load_tools_side_effect(&arguments);
-                }
-                self.maybe_attach_browser_screenshot(&tool_name, &arguments, &output, is_error)
+                self.apply_tool_side_effects(&tool_name, &arguments, &output, is_error)
                     .await;
-                self.sync_tool_side_effects(&tool_name);
                 self.session.messages.push(ChatMessage {
                     truncated,
                     include_in_context,
@@ -580,12 +587,9 @@ impl CoreEngine {
                     self.flush_queued_interjections().await;
                 }
             },
-            TruncatedToolAction::CondenseTruncated => {
-                self.spawn_tool_condensation(&pending, false, guide_opt);
-                self.inflight.pending_truncated = Some(pending);
-            }
-            TruncatedToolAction::CondenseFull => {
-                self.spawn_tool_condensation(&pending, true, guide_opt);
+            TruncatedToolAction::CondenseTruncated | TruncatedToolAction::CondenseFull => {
+                let use_full = matches!(action, TruncatedToolAction::CondenseFull);
+                self.spawn_tool_condensation(&pending, use_full, guide_opt);
                 self.inflight.pending_truncated = Some(pending);
             }
         }

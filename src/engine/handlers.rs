@@ -479,6 +479,15 @@ impl CoreEngine {
         out
     }
 
+    fn expand_tool_spec(&self, specs: &[String]) -> Result<Vec<String>, String> {
+        tools::expand_tool_spec_checked(specs, &self.config.tool_groups)
+            .map_err(|unknown| format!(
+                "Unknown tool/group(s): {}. {}",
+                unknown.join(", "),
+                tools::format_valid_tools_and_groups(&self.config.tool_groups)
+            ))
+    }
+
     pub(super) async fn handle_manage_session_tools(&mut self, action: SessionToolsAction) {
         // State-changing actions (reset, +/-) must be visible to the model so it
         // knows which tools are active vs deferred on the next turn.
@@ -505,32 +514,20 @@ impl CoreEngine {
                 }
             }
             SessionToolsAction::Update { add, remove } => {
-                let expanded_add =
-                    match tools::expand_tool_spec_checked(&add, &self.config.tool_groups) {
-                        Ok(list) => list,
-                        Err(unknown) => {
-                            self.emit_error(format!(
-                                "Unknown tool/group(s): {}. {}",
-                                unknown.join(", "),
-                                tools::format_valid_tools_and_groups(&self.config.tool_groups)
-                            ))
-                            .await;
-                            return;
-                        }
-                    };
-                let expanded_remove =
-                    match tools::expand_tool_spec_checked(&remove, &self.config.tool_groups) {
-                        Ok(list) => list,
-                        Err(unknown) => {
-                            self.emit_error(format!(
-                                "Unknown tool/group(s): {}. {}",
-                                unknown.join(", "),
-                                tools::format_valid_tools_and_groups(&self.config.tool_groups)
-                            ))
-                            .await;
-                            return;
-                        }
-                    };
+                let expanded_add = match self.expand_tool_spec(&add) {
+                    Ok(list) => list,
+                    Err(e) => {
+                        self.emit_error(e).await;
+                        return;
+                    }
+                };
+                let expanded_remove = match self.expand_tool_spec(&remove) {
+                    Ok(list) => list,
+                    Err(e) => {
+                        self.emit_error(e).await;
+                        return;
+                    }
+                };
 
                 if !expanded_add.is_empty() {
                     self.session.tools.enable_tools(&expanded_add, &self.config);
