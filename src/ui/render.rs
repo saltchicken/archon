@@ -917,28 +917,8 @@ impl TuiApp {
                         active_skill_name,
                     );
                 let is_loaded = active_regular.iter().any(|t| t == tool_name);
-                let is_force_enabled = self.session_tools.is_force_enabled(tool_name);
-                let is_session_loaded = self.session_tools.is_loaded(tool_name) || is_force_enabled;
-                let is_session_disabled = self.session_tools.is_force_disabled(tool_name);
-                let session_or_prov_tag = || {
-                    if is_force_enabled {
-                        ("[+ses]", Style::default().fg(theme::MODAL_HINT))
-                    } else {
-                        ("", Style::default())
-                    }
-                };
-
                 let (glyph, name_style, state_str, state_style, tag_str, tag_style) =
-                    if is_session_disabled {
-                        (
-                            "✗ ",
-                            Style::default().fg(theme::STATUS_DISABLED),
-                            "OFF",
-                            Style::default().fg(theme::STATUS_DISABLED),
-                            "[-ses]",
-                            Style::default().fg(theme::STATUS_DISABLED),
-                        )
-                    } else if !sess_enabled {
+                    if !sess_enabled {
                         (
                             "✗ ",
                             Style::default().fg(theme::STATUS_DISABLED),
@@ -948,14 +928,13 @@ impl TuiApp {
                             Style::default(),
                         )
                     } else if !self.enable_tools {
-                        let (tag, tstyle) = session_or_prov_tag();
                         (
                             "~ ",
                             Style::default().fg(theme::CTX_USAGE_WARN),
                             "^T",
                             Style::default().fg(theme::CTX_USAGE_WARN),
-                            tag,
-                            tstyle,
+                            "",
+                            Style::default(),
                         )
                     } else if !turn_enabled {
                         (
@@ -967,11 +946,6 @@ impl TuiApp {
                             Style::default().fg(theme::CTX_USAGE_WARN),
                         )
                     } else if is_loaded {
-                        let (tag, tstyle) = if is_session_loaded {
-                            ("[+ses]", Style::default().fg(theme::MODAL_HINT))
-                        } else {
-                            ("", Style::default())
-                        };
                         (
                             "✓ ",
                             Style::default().fg(theme::STATUS_ENABLED),
@@ -979,18 +953,17 @@ impl TuiApp {
                             Style::default()
                                 .fg(theme::STATUS_ENABLED)
                                 .add_modifier(Modifier::BOLD),
-                            tag,
-                            tstyle,
+                            "",
+                            Style::default(),
                         )
                     } else {
-                        let (tag, tstyle) = session_or_prov_tag();
                         (
                             "○ ",
                             Style::default().fg(theme::STATUS_DEFERRED),
                             "DEF",
                             Style::default().fg(theme::STATUS_DEFERRED),
-                            tag,
-                            tstyle,
+                            "",
+                            Style::default(),
                         )
                     };
 
