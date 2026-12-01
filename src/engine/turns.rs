@@ -71,31 +71,28 @@ pub(super) fn classify_for_compaction(
     preserve_tool_results: bool,
     recent_tool_keep: usize,
 ) -> CompactionClassification {
-    if !preserve_tool_results || recent_tool_keep == 0 {
-        return CompactionClassification {
-            compactable: messages.to_vec(),
-            preserved: Vec::new(),
-        };
-    }
-
-    // Collect indices of tool-result messages (role == "tool") in order.
-    let tool_indices: Vec<usize> = messages
-        .iter()
-        .enumerate()
-        .filter(|(_, m)| m.role == "tool" && !m.content.trim().is_empty())
-        .map(|(i, _)| i)
-        .collect();
-
-    // The most recent `recent_tool_keep` tool results are preserved.
-    let preserve_start = tool_indices.len().saturating_sub(recent_tool_keep);
+    // Build the set of auto-preserved tool-result indices. Only active when
+    // tool-result preservation is enabled and a keep-limit is configured.
     let preserved_set: std::collections::HashSet<usize> =
-        tool_indices[preserve_start..].iter().copied().collect();
+        if preserve_tool_results && recent_tool_keep > 0 {
+            let tool_indices: Vec<usize> = messages
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| m.role == "tool" && !m.content.trim().is_empty())
+                .map(|(i, _)| i)
+                .collect();
+            let preserve_start = tool_indices.len().saturating_sub(recent_tool_keep);
+            tool_indices[preserve_start..].iter().copied().collect()
+        } else {
+            std::collections::HashSet::new()
+        };
 
     let mut compactable = Vec::with_capacity(messages.len());
     let mut preserved = Vec::new();
 
     for (idx, msg) in messages.iter().enumerate() {
-        // preserve_on_compact messages are always preserved regardless of role.
+        // preserve_on_compact messages are always preserved regardless of role,
+        // even when automatic tool-result preservation is disabled.
         if msg.preserve_on_compact || preserved_set.contains(&idx) {
             preserved.push(msg.clone());
         } else {
@@ -150,27 +147,32 @@ pub(super) fn should_auto_compact(
 
 /// Builds the replacement message list after a successful compaction.
 ///
-/// When `preserved_data` is non-empty, those messages (typically recent tool
-/// results) are re-injected verbatim between the summary checkpoint and the
-/// trailing user prompt so the model retains access to exact data.
+/// When `preserved_data` is non-empty, those messages are re-injected as a
+/// single `user` context block between the summary checkpoint and the trailing
+/// user prompt so the model retains access to exact data without producing
+/// invalid provider payloads (orphaned tool/functionResponse turns).
 pub(super) fn build_compacted_messages(
     summary: &str,
     prev_count: usize,
     auto_compact: Option<(u64, Vec<ChatMessage>)>,
     preserved_data: &[ChatMessage],
 ) -> Vec<ChatMessage> {
+    let preserved_clause = if preserved_data.is_empty() {
+        String::new()
+    } else {
+        format!(" {} message(s) preserved verbatim.", preserved_data.len())
+    };
+
     let (header, trailing) = match auto_compact {
         Some((pre_tokens, preserved)) => (
             format!(
-                "[Context Auto-Compacted — Prior {prev_count} messages (~{pre_tokens} tokens) summarized into checkpoint below. {} tool result(s) preserved verbatim.]",
-                preserved_data.len()
+                "[Context Auto-Compacted — Prior {prev_count} messages (~{pre_tokens} tokens) summarized into checkpoint below.{preserved_clause}]"
             ),
             Some(preserved),
         ),
         None => (
             format!(
-                "[Conversation History Compacted — Prior {prev_count} messages summarized into checkpoint below. {} tool result(s) preserved verbatim.]",
-                preserved_data.len()
+                "[Conversation History Compacted — Prior {prev_count} messages summarized into checkpoint below.{preserved_clause}]"
             ),
             None,
         ),
@@ -184,26 +186,55 @@ pub(super) fn build_compacted_messages(
         ),
     ];
 
-    // Re-inject preserved tool results verbatim so the model still has
-    // access to exact file contents, search results, and command output.
+    // Re-inject preserved messages as a single user context block so the model
+    // retains access to exact file contents, search results, and command output
+    // without producing orphaned tool/functionResponse turns that break provider
+    // APIs (Gemini 400, Ollama template errors).
     if !preserved_data.is_empty() {
+        let mut blocks = Vec::with_capacity(preserved_data.len());
+        for msg in preserved_data {
+            match msg.role.as_str() {
+                "tool" => {
+                    let tool = msg.tool_name.as_deref().unwrap_or("tool");
+                    blocks.push(format!(
+                        "<preserved_tool_output tool=\"{tool}\">\n{}\n</preserved_tool_output>",
+                        msg.content
+                    ));
+                }
+                _ => {
+                    // User/assistant messages: strip orphaned tool_calls to avoid
+                    // dangling functionCall parts, keep content as-is.
+                    let body = if msg.tool_calls.as_ref().is_some_and(|t| !t.is_empty()) {
+                        format!("{}\n[tool calls omitted — see checkpoint summary]", msg.content)
+                    } else {
+                        msg.content.clone()
+                    };
+                    blocks.push(format!(
+                        "<preserved_message role=\"{}\">\n{}\n</preserved_message>",
+                        msg.role, body
+                    ));
+                }
+            }
+        }
         out.push(ChatMessage::new(
             "user",
             format!(
-                "[Preserved context from prior tool calls ({} message(s)) — reference this data directly when needed]",
-                preserved_data.len()
+                "[Preserved context ({} message(s)) — reference this data directly when needed]\n\n{}",
+                preserved_data.len(),
+                blocks.join("\n\n")
             ),
         ));
-        out.extend(preserved_data.iter().cloned());
     }
 
     if let Some(preserved) = trailing {
         if !preserved.is_empty() {
             out.extend(preserved);
-        } else if preserved_data.is_empty() {
+        } else {
+            // Always append a continuation cue when auto-compacting mid-tool-loop
+            // so the model knows to resume, regardless of preserved_data.
             out.push(ChatMessage::new(
                 "user",
-                "Context was automatically compacted. Continue answering the user's request based on the checkpoint summary above.",
+                "Context was automatically compacted. Continue answering the user's request based on the checkpoint summary and preserved context above.",
             ));
         }
     }
@@ -394,31 +425,46 @@ impl CoreEngine {
             );
             let preserved_count = classification.preserved.len();
 
-            info!(
-                "Pre-flight context usage (~{calibrated_tokens}/{} tokens, {pct:.0}%) reached auto-compact threshold ({:.0}%); auto-compacting {} message(s) (preserving {} trailing + {} data message(s))",
-                turn.num_ctx,
-                self.config.app.effective_auto_compact_threshold() * 100.0,
-                compacted_count,
-                preserved_trailing.len(),
-                preserved_count
-            );
+            // Guard: if everything was classified as preserved (e.g. all messages
+            // are preserve_on_compact), there is nothing meaningful to summarize.
+            // Skip compaction and proceed with the model turn as-is.
+            let has_meaningful_compactable = classification
+                .compactable
+                .iter()
+                .any(|m| m.role != "error" && !m.content.trim().is_empty());
+            if !has_meaningful_compactable {
+                info!(
+                    "Auto-compact skipped: all {} message(s) are preserved; nothing to summarize.",
+                    compacted_count
+                );
+                // Fall through to the normal model-turn path below.
+            } else {
+                info!(
+                    "Pre-flight context usage (~{calibrated_tokens}/{} tokens, {pct:.0}%) reached auto-compact threshold ({:.0}%); auto-compacting {} message(s) (preserving {} trailing + {} data message(s))",
+                    turn.num_ctx,
+                    self.config.app.effective_auto_compact_threshold() * 100.0,
+                    compacted_count,
+                    preserved_trailing.len(),
+                    preserved_count
+                );
 
-            let instructions = self
-                .resolve_compact_instructions(None, None, true)
-                .unwrap_or(None);
-            self.inflight.pending_auto_compact = Some(PendingAutoCompact {
-                turn: turn.clone(),
-                preserved_trailing,
-                preserved_data: classification.preserved,
-                pre_tokens: calibrated_tokens,
-                compacted_count,
-            });
-            self.spawn_compaction_task(
-                classification.compactable,
-                instructions,
-                format!("auto-compacting context (~{pct:.0}%)"),
-            );
-            return;
+                let instructions = self
+                    .resolve_compact_instructions(None, None, true)
+                    .unwrap_or(None);
+                self.inflight.pending_auto_compact = Some(PendingAutoCompact {
+                    turn: turn.clone(),
+                    preserved_trailing,
+                    preserved_data: classification.preserved,
+                    pre_tokens: calibrated_tokens,
+                    compacted_count,
+                });
+                self.spawn_compaction_task(
+                    classification.compactable,
+                    instructions,
+                    format!("auto-compacting context (~{pct:.0}%)"),
+                );
+                return;
+            }
         }
 
         self.inflight.last_preflight_raw_tokens = Some(raw_tokens);
@@ -909,12 +955,37 @@ impl CoreEngine {
             "Compacting conversation history ({} messages)",
             self.session.messages.len()
         );
-        let messages = self.session.messages.clone();
-        self.spawn_compaction_task(
-            messages,
-            instructions,
-            "compacting conversation context".into(),
-        );
+
+        // Respect preserve_on_compact flags: extract those messages so they are
+        // re-injected verbatim after the summary checkpoint.
+        let all_messages = self.session.messages.clone();
+        let preserved_data: Vec<ChatMessage> = all_messages
+            .iter()
+            .filter(|m| m.preserve_on_compact)
+            .cloned()
+            .collect();
+        let compactable: Vec<ChatMessage> = all_messages
+            .into_iter()
+            .filter(|m| !m.preserve_on_compact)
+            .collect();
+
+        if preserved_data.is_empty() {
+            self.spawn_compaction_task(
+                compactable,
+                instructions,
+                "compacting conversation context".into(),
+            );
+        } else {
+            info!("Manual compact preserving {} message(s) marked preserve_on_compact", preserved_data.len());
+            // Store preserved data in a side channel so on_chat_compacted can
+            // re-inject them after the summary.
+            self.inflight.manual_preserved_data = Some(preserved_data);
+            self.spawn_compaction_task(
+                compactable,
+                instructions,
+                "compacting conversation context".into(),
+            );
+        }
     }
 
     /// Renders a compaction-guide skill's prompt body into the compaction
@@ -974,6 +1045,7 @@ impl CoreEngine {
         self.finish_active_task();
         let _ = self.tx.send(EngineEvent::ToolCompleted);
         let pending_auto = self.inflight.pending_auto_compact.take();
+        let manual_preserved = self.inflight.manual_preserved_data.take();
 
         match res {
             Ok(summary) => {
@@ -1000,12 +1072,20 @@ impl CoreEngine {
                     }
                     None => {
                         let prev_count = self.session.messages.len();
-                        self.session.messages =
-                            build_compacted_messages(&summary, prev_count, None, &[]);
+                        let preserved_ref: &[ChatMessage] = manual_preserved
+                            .as_deref()
+                            .unwrap_or(&[]);
+                        self.session.messages = build_compacted_messages(
+                            &summary,
+                            prev_count,
+                            None,
+                            preserved_ref,
+                        );
                         self.save_and_emit_chat(Vec::new()).await;
                         let estimated_tokens = self.emit_estimated_token_usage();
                         info!(
-                            "Conversation compacted from {prev_count} messages to checkpoint (~{estimated_tokens} tokens, summary eval: {eval_tokens})."
+                            "Conversation compacted from {prev_count} messages to checkpoint (~{estimated_tokens} tokens, summary eval: {eval_tokens}, {} message(s) preserved).",
+                            preserved_ref.len()
                         );
                     }
                 }
@@ -1297,7 +1377,7 @@ mod tests {
         assert_eq!(mid_tool[2].role, "user");
         assert!(mid_tool[2].content.contains("Continue answering"));
 
-        // Preserved tool results are re-injected between summary and trailing.
+        // Preserved tool results are re-injected as a single user context block.
         let preserved = vec![ChatMessage::new_tool("read_file", "fn main() {}", false, false)];
         let with_data = build_compacted_messages(
             "Summary",
@@ -1305,13 +1385,13 @@ mod tests {
             Some((30_000, vec![ChatMessage::new("user", "next task")])),
             &preserved,
         );
-        // header + summary + preserved_header + tool_result + trailing = 5
-        assert_eq!(with_data.len(), 5);
-        assert!(with_data[0].content.contains("1 tool result(s) preserved"));
+        // header + summary + preserved_block + trailing = 4
+        assert_eq!(with_data.len(), 4);
+        assert!(with_data[0].content.contains("1 message(s) preserved"));
         assert_eq!(with_data[2].role, "user");
         assert!(with_data[2].content.contains("Preserved context"));
-        assert_eq!(with_data[3].role, "tool");
-        assert_eq!(with_data[4].content, "next task");
+        assert!(with_data[2].content.contains("preserved_tool_output"));
+        assert_eq!(with_data[3].content, "next task");
     }
 
     #[tokio::test]
@@ -1653,15 +1733,15 @@ mod tests {
             &preserved,
         );
 
-        // Layout: [header, summary, preserved_header, tool1, tool2, trailing]
-        assert_eq!(msgs.len(), 6);
-        assert!(msgs[0].content.contains("2 tool result(s) preserved"));
+        // Layout: [header, summary, preserved_block, trailing]
+        assert_eq!(msgs.len(), 4);
+        assert!(msgs[0].content.contains("2 message(s) preserved"));
         assert!(msgs[1].content.contains("State Anchor"));
         assert!(msgs[2].content.contains("Preserved context"));
-        assert_eq!(msgs[3].role, "tool");
-        assert_eq!(msgs[4].role, "tool");
-        assert_eq!(msgs[5].role, "user");
-        assert_eq!(msgs[5].content, "now refactor it");
+        assert!(msgs[2].content.contains("preserved_tool_output tool=\"read_file\""));
+        assert!(msgs[2].content.contains("preserved_tool_output tool=\"search\""));
+        assert_eq!(msgs[3].role, "user");
+        assert_eq!(msgs[3].content, "now refactor it");
     }
 
     #[test]
@@ -1670,6 +1750,46 @@ mod tests {
         // Just header + summary (no preserved data, no trailing → no continuation cue
         // because auto_compact is None which means manual compact).
         assert_eq!(msgs.len(), 2);
-        assert!(msgs[0].content.contains("0 tool result(s) preserved"));
+        // When no messages are preserved, the clause is omitted entirely.
+        assert!(!msgs[0].content.contains("preserved verbatim"));
+    }
+
+    #[test]
+    fn build_compacted_messages_mid_tool_loop_with_preserved_data_appends_continuation() {
+        let preserved = vec![ChatMessage::new_tool("read_file", "data", false, false)];
+        // auto_compact = Some with empty trailing (mid-tool-loop) + non-empty preserved_data
+        let msgs = build_compacted_messages(
+            "Summary",
+            8,
+            Some((20_000, Vec::new())),
+            &preserved,
+        );
+        // header + summary + preserved_block + continuation_cue = 4
+        assert_eq!(msgs.len(), 4);
+        assert_eq!(msgs[3].role, "user");
+        assert!(msgs[3].content.contains("Continue answering"));
+    }
+
+    #[test]
+    fn classify_preserve_on_compact_respected_when_tool_preservation_off() {
+        let msgs = vec![
+            ChatMessage::new("user", "q"),
+            ChatMessage::new_tool("read_file", "big data", false, false),
+            ChatMessage {
+                preserve_on_compact: true,
+                ..ChatMessage::new("assistant", "important decision")
+            },
+        ];
+
+        // Even with tool preservation disabled, preserve_on_compact is respected.
+        let result = classify_for_compaction(&msgs, false, 3);
+        assert_eq!(result.preserved.len(), 1);
+        assert_eq!(result.preserved[0].content, "important decision");
+        assert_eq!(result.compactable.len(), 2);
+
+        // Same with recent_tool_keep = 0.
+        let result = classify_for_compaction(&msgs, true, 0);
+        assert_eq!(result.preserved.len(), 1);
+        assert_eq!(result.preserved[0].content, "important decision");
     }
 }

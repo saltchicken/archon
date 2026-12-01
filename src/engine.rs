@@ -83,6 +83,9 @@ struct InFlightState {
     pending_tools: VecDeque<ToolCall>,
     pending_stream_done: Option<EngineEvent>,
     pending_auto_compact: Option<PendingAutoCompact>,
+    /// Messages preserved verbatim during manual `/compact` (set by
+    /// `handle_compact_chat`, consumed by `on_chat_compacted`).
+    manual_preserved_data: Option<Vec<ChatMessage>>,
     queued_interjections: Vec<QueuedInterjection>,
     stream_buffer: String,
     thought_stream_buffer: String,
@@ -105,6 +108,7 @@ impl InFlightState {
         self.pending_truncated = None;
         self.pending_stream_done = None;
         self.pending_auto_compact = None;
+        self.manual_preserved_data = None;
         self.queued_interjections.clear();
         self.pending_tools.clear();
         self.stream_buffer.clear();
@@ -468,6 +472,9 @@ impl CoreEngine {
             }
             EngineCommand::ListPinnedPages => {
                 self.handle_list_pinned_pages().await;
+            }
+            EngineCommand::TogglePreserveOnCompact(msg_idx) => {
+                self.handle_toggle_preserve_on_compact(msg_idx).await;
             }
         }
     }

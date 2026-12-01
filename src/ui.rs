@@ -121,6 +121,12 @@ pub(super) struct ForkButton {
     pub x_range: std::ops::Range<usize>,
 }
 
+pub(super) struct PreserveButton {
+    pub msg_idx: usize,
+    pub visual_y: usize,
+    pub x_range: std::ops::Range<usize>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ContextMenuAction {
     CopyToClipboard,
@@ -231,6 +237,8 @@ pub struct TuiApp {
     pub(super) copied_code_flash: Option<((usize, usize), std::time::Instant)>,
     pub(super) fork_buttons: Vec<ForkButton>,
     pub(super) fork_flash: Option<(usize, std::time::Instant)>,
+    pub(super) preserve_buttons: Vec<PreserveButton>,
+    pub(super) preserve_flash: Option<(usize, std::time::Instant)>,
     pub(super) last_mouse_pos: Option<Position>,
     pub(super) hovered_header_msg: Option<usize>,
 
@@ -383,6 +391,8 @@ impl TuiApp {
             copied_code_flash: None,
             fork_buttons: Vec::new(),
             fork_flash: None,
+            preserve_buttons: Vec::new(),
+            preserve_flash: None,
             last_mouse_pos: None,
             hovered_header_msg: None,
             sidebar_expanded: false,
@@ -450,6 +460,17 @@ impl TuiApp {
             std::time::Instant::now() + Duration::from_millis(1500),
         ));
         let _ = self.cmd_tx.send(EngineCommand::ForkSession(msg_idx));
+    }
+
+    pub(super) fn toggle_preserve_on_compact(&mut self, msg_idx: usize) {
+        if self.messages.get(msg_idx).is_none() {
+            return;
+        }
+        self.preserve_flash = Some((
+            msg_idx,
+            std::time::Instant::now() + Duration::from_millis(1500),
+        ));
+        let _ = self.cmd_tx.send(EngineCommand::TogglePreserveOnCompact(msg_idx));
     }
 
     fn handle_term_event(&mut self, event: Event) -> bool {
@@ -553,6 +574,13 @@ impl TuiApp {
                         .is_some_and(|(_, exp)| std::time::Instant::now() >= exp)
                     {
                         self.fork_flash = None;
+                        dirty = true;
+                    }
+                    if self
+                        .preserve_flash
+                        .is_some_and(|(_, exp)| std::time::Instant::now() >= exp)
+                    {
+                        self.preserve_flash = None;
                         dirty = true;
                     }
                 }

@@ -776,6 +776,39 @@ impl CoreEngine {
         self.emit_chat();
     }
 
+    pub(super) async fn handle_toggle_preserve_on_compact(&mut self, msg_idx: usize) {
+        if self.inflight.pending_auto_compact.is_some() {
+            self.emit_error("Cannot toggle preserve while auto-compaction is in progress.")
+                .await;
+            return;
+        }
+        let Some(msg) = self.session.messages.get_mut(msg_idx) else {
+            self.emit_error("Message index out of range.").await;
+            return;
+        };
+        if !msg.is_preservable() {
+            self.emit_error(
+                "Cannot preserve this message type (error/non-context messages are excluded).",
+            )
+            .await;
+            return;
+        }
+        msg.preserve_on_compact = !msg.preserve_on_compact;
+        let new_value = msg.preserve_on_compact;
+        let role = msg.role.clone();
+        info!(
+            "Toggled preserve_on_compact on message #{} ({}): {}",
+            msg_idx, role, new_value
+        );
+        self.save_session_bg(Vec::new()).await;
+        // Emit a targeted update instead of full emit_chat() to avoid resetting
+        // UI collapse/fold state or clearing an active stream.
+        let _ = self.tx.send(EngineEvent::MessagePreserveUpdated {
+            msg_idx,
+            preserve_on_compact: new_value,
+        });
+    }
+
     pub(super) async fn handle_switch_workspace(&mut self, target: String) {
         if self.is_busy() {
             self.emit_error(

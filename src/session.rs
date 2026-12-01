@@ -114,6 +114,17 @@ impl ChatMessage {
                 || (self.tool_calls.as_ref().is_none_or(Vec::is_empty)
                     && self.thoughts.as_ref().is_some_and(|t| !t.is_empty())))
     }
+
+    /// Whether this message is eligible for the `preserve_on_compact` badge.
+    /// Excludes error messages and non-context local/hook messages that would
+    /// be dropped by `sanitize_messages_for_turn` anyway.
+    pub fn is_preservable(&self) -> bool {
+        match self.role.as_str() {
+            "error" => false,
+            "local" | "hook" => self.include_in_context && !self.content.trim().is_empty(),
+            _ => true,
+        }
+    }
 }
 
 pub const FORK_TITLE_PREFIX: &str = "󰘬 ";

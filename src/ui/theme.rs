@@ -22,6 +22,8 @@ pub const BADGE_TRUNCATED: Color = Color::LightRed;
 pub const BADGE_COLLAPSED: Color = Color::Blue;
 pub const SCROLL_ELLIPSIS: Color = Color::Blue;
 pub const BADGE_FORK: Color = Color::Yellow;
+pub const BADGE_PRESERVE: Color = Color::Cyan;
+pub const BADGE_PRESERVE_ACTIVE: Color = Color::Green;
 pub const BADGE_CODE_COPY: Color = Color::Yellow;
 pub const BADGE_FLASH_SUCCESS: Color = Color::Green;
 

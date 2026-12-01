@@ -177,6 +177,11 @@ impl TuiApp {
             EngineEvent::PinnedPagesUpdated(pages) => {
                 self.pinned_pages = pages;
             }
+            EngineEvent::MessagePreserveUpdated { msg_idx, preserve_on_compact } => {
+                if let Some(msg) = self.messages.get_mut(msg_idx) {
+                    msg.preserve_on_compact = preserve_on_compact;
+                }
+            }
         }
     }
 
@@ -233,6 +238,12 @@ impl TuiApp {
                 .is_some_and(|(idx, exp)| idx >= messages.len() || std::time::Instant::now() >= exp)
             {
                 self.fork_flash = None;
+            }
+            if self
+                .preserve_flash
+                .is_some_and(|(idx, exp)| idx >= messages.len() || std::time::Instant::now() >= exp)
+            {
+                self.preserve_flash = None;
             }
             0
         } else {
@@ -415,6 +426,7 @@ impl TuiApp {
         self.msg_states.clear();
         self.copied_code_flash = None;
         self.fork_flash = None;
+        self.preserve_flash = None;
     }
 
     pub(super) fn sync_system_prompt(&mut self, system_prompt: &str) {

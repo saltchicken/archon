@@ -130,6 +130,8 @@ pub enum EngineCommand {
     },
     UnpinPage(Option<String>),
     ListPinnedPages,
+    /// Toggle `preserve_on_compact` on the message at the given index.
+    TogglePreserveOnCompact(usize),
 }
 
 #[derive(Debug, Clone)]
@@ -217,4 +219,9 @@ pub enum EngineEvent {
     },
     SessionToolsUpdated(SessionToolState),
     PinnedPagesUpdated(Vec<PinnedPage>),
+    /// Targeted update: a message's `preserve_on_compact` flag was toggled.
+    MessagePreserveUpdated {
+        msg_idx: usize,
+        preserve_on_compact: bool,
+    },
 }

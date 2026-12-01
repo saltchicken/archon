@@ -1,5 +1,5 @@
 use super::{
-    ActiveModal, CodeCopyButton, ForkButton, MsgUiState, SlashCommand, TuiApp,
+    ActiveModal, CodeCopyButton, ForkButton, MsgUiState, PreserveButton, SlashCommand, TuiApp,
     markdown::{
         extract_code_block_from, is_opening_code_fence, render_markdown, spans_display_width,
     },
@@ -365,11 +365,11 @@ impl TuiApp {
                 } else {
                     ("󰘬", theme::BADGE_FORK)
                 };
-                let badge_w = display_width(badge_glyph).max(2);
+                let badge_w = display_width(badge_glyph).max(1);
                 self.fork_buttons.push(ForkButton {
                     msg_idx: idx,
                     visual_y: start_visual,
-                    x_range: prefix_w.saturating_sub(1)..(prefix_w + badge_w + 1),
+                    x_range: prefix_w..(prefix_w + badge_w),
                 });
                 lines[start_visual].spans.push(Span::styled(
                     badge_glyph,
@@ -378,6 +378,66 @@ impl TuiApp {
                         .add_modifier(Modifier::BOLD),
                 ));
             }
+        }
+    }
+
+    fn update_preserve_badges(&mut self, lines: &mut [Line<'static>]) {
+        let hovered = self.hovered_header_msg;
+        let preserve_flash_idx = self
+            .preserve_flash
+            .filter(|&(_, exp)| std::time::Instant::now() < exp)
+            .map(|(target_idx, _)| target_idx);
+        for &(idx, start_visual, _, _) in &self.msg_visual_ranges {
+            let Some(msg) = self.messages.get(idx) else {
+                continue;
+            };
+            // Only show preserve badge on context-relevant message roles.
+            if !msg.is_preservable() {
+                continue;
+            }
+            let is_flashed = preserve_flash_idx == Some(idx);
+            // Always show the badge when the message is already preserved so
+            // users can see which messages are marked, even with hover-only mode.
+            let show = !self.config.ui.fork_icon_hover_only
+                || hovered == Some(idx)
+                || is_flashed
+                || msg.preserve_on_compact;
+            if !show {
+                continue;
+            }
+            // If a fork badge was just pushed on this line, add a space separator
+            // so the two badges don't render jammed together.
+            if !lines[start_visual]
+                .spans
+                .last()
+                .is_some_and(|s| s.content.ends_with(' '))
+            {
+                lines[start_visual].spans.push(Span::raw(" "));
+            }
+            let prefix_w = spans_display_width(&lines[start_visual].spans);
+            // Use different glyph/color based on current state:
+            //   not preserved → "⊕" cyan (click to preserve)
+            //   already preserved → "⊖" green (click to un-preserve)
+            //   flash → "✓" success green
+            let (badge_glyph, badge_color) = if is_flashed {
+                ("✓", theme::BADGE_FLASH_SUCCESS)
+            } else if msg.preserve_on_compact {
+                ("⊖", theme::BADGE_PRESERVE_ACTIVE)
+            } else {
+                ("⊕", theme::BADGE_PRESERVE)
+            };
+            let badge_w = display_width(badge_glyph).max(1);
+            self.preserve_buttons.push(PreserveButton {
+                msg_idx: idx,
+                visual_y: start_visual,
+                x_range: prefix_w..(prefix_w + badge_w),
+            });
+            lines[start_visual].spans.push(Span::styled(
+                badge_glyph,
+                Style::default()
+                    .fg(badge_color)
+                    .add_modifier(Modifier::BOLD),
+            ));
         }
     }
 
@@ -869,7 +929,7 @@ impl TuiApp {
                     Style::default().fg(theme::SIDEBAR_MODEL),
                 ),
                 model_src_span,
-                Span::raw(" (^M)"),
+                Span::raw(" (^N)"),
             ]),
             Line::from(vec![
                 Span::raw("Context: "),
@@ -1209,6 +1269,7 @@ impl TuiApp {
         self.msg_visual_ranges.clear();
         self.code_copy_buttons.clear();
         self.fork_buttons.clear();
+        self.preserve_buttons.clear();
 
         let options = textwrap::Options::new(available_width).break_words(true);
         self.rebuild_styled_messages(available_width, &options);
@@ -1272,6 +1333,7 @@ impl TuiApp {
         };
 
         self.update_fork_badges(&mut lines);
+        self.update_preserve_badges(&mut lines);
 
         let sticky_header_line = (self.chat_scroll > 0)
             .then(|| {

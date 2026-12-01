@@ -211,10 +211,12 @@ impl TuiApp {
             return None;
         };
 
-        self.messages
-            .get(target_idx)
-            .is_some_and(ChatMessage::is_forkable)
-            .then_some(target_idx)
+        // Report whichever message header is under the cursor, regardless of
+        // role. Consumers apply their own eligibility filter (fork badges check
+        // `is_forkable`, preserve badges check user/tool), so gating here to
+        // forkable messages would make non-forkable headers (user/tool) unable
+        // to ever become `hovered_header_msg` and hide the preserve icon.
+        self.messages.get(target_idx).is_some().then_some(target_idx)
     }
 
     fn execute_context_menu_action(&mut self, action: ContextMenuAction, target_text: &str) {
@@ -397,6 +399,12 @@ impl TuiApp {
                         .any(|b| b.msg_idx == sticky_idx && b.x_range.contains(&inner_x))
                     {
                         self.fork_from_message(sticky_idx);
+                    } else if self
+                        .preserve_buttons
+                        .iter()
+                        .any(|b| b.msg_idx == sticky_idx && b.x_range.contains(&inner_x))
+                    {
+                        self.toggle_preserve_on_compact(sticky_idx);
                     } else if let Some(state) = self.msg_states.get_mut(sticky_idx) {
                         state.collapsed = !state.collapsed;
                     }
@@ -407,6 +415,13 @@ impl TuiApp {
                 {
                     let target_idx = btn.msg_idx;
                     self.fork_from_message(target_idx);
+                } else if let Some(btn) = self
+                    .preserve_buttons
+                    .iter()
+                    .find(|b| b.visual_y == visual_y && b.x_range.contains(&inner_x))
+                {
+                    let target_idx = btn.msg_idx;
+                    self.toggle_preserve_on_compact(target_idx);
                 } else if let Some(btn) = self
                     .code_copy_buttons
                     .iter()
@@ -811,7 +826,7 @@ impl TuiApp {
                 let _ = self.cmd_tx.send(EngineCommand::RefreshSessions);
                 self.modal = ActiveModal::Sessions;
             }
-            KeyCode::Char('m') if ctrl => {
+            KeyCode::Char('n') if ctrl => {
                 if self.config.models.is_empty() {
                     self.push_error_message(
                         "No model presets configured in config.toml (`[[models]]`).".into(),
