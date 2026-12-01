@@ -19,7 +19,7 @@ pub(super) struct QueuedInterjection {
 pub(super) struct PendingAutoCompact {
     pub(super) turn: TurnConfig,
     pub(super) preserved_trailing: Vec<ChatMessage>,
-    /// Tool results and pinned messages preserved verbatim during compaction.
+    /// Tool results and preserve_on_compact messages preserved verbatim during compaction.
     /// Re-injected after the summary checkpoint so the model retains access
     /// to exact data (file contents, search results, command output).
     pub(super) preserved_data: Vec<ChatMessage>,
@@ -33,7 +33,7 @@ pub(super) struct CompactionClassification {
     /// (user prompts, assistant reasoning, tool call metadata).
     pub(super) compactable: Vec<ChatMessage>,
     /// Messages preserved verbatim and re-injected after the summary
-    /// (recent tool results, pinned messages).
+    /// (recent tool results, preserve_on_compact messages).
     pub(super) preserved: Vec<ChatMessage>,
 }
 
@@ -95,8 +95,8 @@ pub(super) fn classify_for_compaction(
     let mut preserved = Vec::new();
 
     for (idx, msg) in messages.iter().enumerate() {
-        // Pinned messages are always preserved regardless of role.
-        if msg.pinned || preserved_set.contains(&idx) {
+        // preserve_on_compact messages are always preserved regardless of role.
+        if msg.preserve_on_compact || preserved_set.contains(&idx) {
             preserved.push(msg.clone());
         } else {
             compactable.push(msg.clone());
@@ -386,7 +386,7 @@ impl CoreEngine {
             let compacted_count = history_vec.len();
 
             // Classify messages into tiers: preserve recent tool results and
-            // pinned messages verbatim; send the rest to the summarizer.
+            // preserve_on_compact messages verbatim; send the rest to the summarizer.
             let classification = classify_for_compaction(
                 &history_vec,
                 self.config.app.compact_preserve_tool_results,
@@ -1531,7 +1531,7 @@ mod tests {
     // ── Tiered compaction tests ────────────────────────────────────────
 
     #[test]
-    fn classify_preserves_recent_tool_results_and_pinned_messages() {
+    fn classify_preserves_recent_tool_results_and_preserve_on_compact() {
         let msgs = vec![
             ChatMessage::new("user", "read the engine code"),
             ChatMessage {
@@ -1558,16 +1558,16 @@ mod tests {
             },
             ChatMessage::new_tool("search", "src/engine.rs:420: fn handle_command...", false, false),
             ChatMessage::new("assistant", "Found it at line 420."),
-            // Pinned message — should always be preserved.
+            // preserve_on_compact message — should always be preserved.
             ChatMessage {
-                pinned: true,
+                preserve_on_compact: true,
                 ..ChatMessage::new("user", "IMPORTANT: do not change the public API")
             },
         ];
 
         let result = classify_for_compaction(&msgs, true, 2);
 
-        // Preserved: last 2 tool results (indices 2, 5) + 1 pinned message (index 7) = 3.
+        // Preserved: last 2 tool results (indices 2, 5) + 1 preserve_on_compact message (index 7) = 3.
         assert_eq!(result.preserved.len(), 3);
         let preserved_roles: Vec<&str> = result.preserved.iter().map(|m| m.role.as_str()).collect();
         assert_eq!(preserved_roles, vec!["tool", "tool", "user"]);

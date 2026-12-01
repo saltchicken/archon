@@ -43,7 +43,7 @@ pub struct ChatMessage {
     /// When `true`, this message is preserved verbatim during auto-compaction
     /// and excluded from the summarization transcript.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub pinned: bool,
+    pub preserve_on_compact: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
