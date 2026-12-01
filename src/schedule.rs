@@ -97,7 +97,7 @@ fn resolve_scope(
         .map(PathBuf::from)
         .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     let canon = dunce::canonicalize(&ws_path).unwrap_or(ws_path);
-    if require_ws_config && !config.provenance.has_workspace_config {
+    if require_ws_config && !config.has_workspace_config {
         bail!(
             "No Archon workspace configuration found for '{}' in {}. Add an entry in workspaces.toml or pass `--global`.",
             canon.display(),

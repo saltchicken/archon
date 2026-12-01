@@ -1,123 +1,9 @@
-use archon::config::{
-    Config, ConfigSource, ToolProvenance, WorkspaceEnsureOutcome, build_provenance,
-    ensure_workspace_config_with_io,
-};
+use archon::config::{Config, WorkspaceEnsureOutcome, ensure_workspace_config_with_io};
 use std::io::Cursor;
 
 #[test]
-fn provenance_tracks_global_and_workspace_overrides() {
-    let global_toml: toml::Table = toml::from_str(
-        r#"
-        [app]
-        default_model = "qwen3.8:27b"
-        enabled_tools = ["cargo", "git"]
-        auto_approve = ["cargo:check"]
-
-        [workspace_snapshot]
-        git_root = true
-        include = ["**/*"]
-        exclude = ["target/**"]
-
-        [dotfiles]
-        allowed_dirs = ["fish", "kitty"]
-        "#,
-    )
-    .unwrap();
-
-    let ws_toml: toml::Table = toml::from_str(
-        r#"
-        workspace = "/tmp/demo"
-
-        [app]
-        enabled_tools = ["cargo", "read_file"]
-
-        [workspace_snapshot]
-        git_root = true
-        include = ["**/*.rs"]
-        file = ["README.md"]
-        "#,
-    )
-    .unwrap();
-
-    let prov = build_provenance(Some(&global_toml), Some(&ws_toml));
-    assert!(prov.has_global_config);
-    assert!(prov.has_workspace_config);
-    assert_eq!(prov.default_model, ConfigSource::Global);
-    assert_eq!(prov.enabled_tools, ConfigSource::WorkspaceOverridesGlobal);
-    assert!(prov.enabled_tools.overwrote_global());
-    assert_eq!(prov.auto_approve, ConfigSource::Global);
-    assert_eq!(prov.dotfiles, ConfigSource::Global);
-    assert_eq!(
-        prov.workspace_snapshot,
-        ConfigSource::WorkspaceOverridesGlobal
-    );
-    assert_eq!(
-        prov.overwritten_keys,
-        vec![
-            "app.enabled_tools".to_string(),
-            "workspace_snapshot.include".to_string(),
-        ]
-    );
-
-    let mut cfg = Config {
-        provenance: prov,
-        ..Config::default()
-    };
-    cfg.app.enabled_tools = vec!["cargo".into(), "read_file".into()];
-
-    assert_eq!(
-        cfg.tool_provenance("cargo"),
-        ToolProvenance::GlobalAndWorkspaceEnabled
-    );
-    assert_eq!(
-        cfg.tool_provenance("read_file"),
-        ToolProvenance::WorkspaceAdded
-    );
-    assert_eq!(cfg.tool_provenance("git"), ToolProvenance::WorkspaceRemoved);
-    assert_eq!(
-        cfg.tool_provenance("dotfiles"),
-        ToolProvenance::GlobalAndWorkspaceDisabled
-    );
-
-    cfg.restrict_enabled_tools(&["cargo".to_string()]);
-    assert_eq!(cfg.provenance.enabled_tools, ConfigSource::Cli);
-    assert_eq!(
-        cfg.tool_provenance("read_file"),
-        ToolProvenance::CliDisabled
-    );
-}
-
-#[test]
 fn tool_groups_expand_in_enabled_core_provenance_and_cli() {
-    let global_toml: toml::Table = toml::from_str(
-        r#"
-        [app]
-        enabled_tools = ["@code", "@git"]
-        core_tools = ["@code"]
-        "#,
-    )
-    .unwrap();
-
-    let ws_toml: toml::Table = toml::from_str(
-        r#"
-        workspace = "/tmp/demo"
-
-        [app]
-        enabled_tools = ["@code", "@rust", "@mycustom"]
-
-        [tool_groups]
-        mycustom = ["sqlite", "@planning"]
-        cyclic_a = ["@cyclic_b", "git"]
-        cyclic_b = ["@cyclic_a", "cargo"]
-        "#,
-    )
-    .unwrap();
-
-    let prov = build_provenance(Some(&global_toml), Some(&ws_toml));
-    let mut cfg = Config {
-        provenance: prov,
-        ..Config::default()
-    };
+    let mut cfg = Config::default();
     cfg.app.enabled_tools = vec!["@code".into(), "@rust".into(), "@mycustom".into()];
     cfg.app.core_tools = vec!["@code".into()];
     // Explicitly define the groups referenced above (no compiled-in defaults).
@@ -163,22 +49,6 @@ fn tool_groups_expand_in_enabled_core_provenance_and_cli() {
     assert!(cyclic.contains(&"git".to_string()));
     assert!(cyclic.contains(&"cargo".to_string()));
 
-    // Provenance accurately resolves `@group` across global and workspace configs.
-    assert_eq!(
-        cfg.tool_provenance("read_file"),
-        ToolProvenance::GlobalAndWorkspaceEnabled
-    );
-    assert_eq!(cfg.tool_provenance("cargo"), ToolProvenance::WorkspaceAdded);
-    assert_eq!(
-        cfg.tool_provenance("sqlite"),
-        ToolProvenance::WorkspaceAdded
-    );
-    assert_eq!(cfg.tool_provenance("git"), ToolProvenance::WorkspaceRemoved);
-    assert_eq!(
-        cfg.tool_provenance("browser"),
-        ToolProvenance::GlobalAndWorkspaceDisabled
-    );
-
     // CLI `--allowed-tools` validation & restriction with `@group`.
     assert!(cfg.validate_allowed_tools(&["@mycustom".into()]).is_ok());
     assert!(
@@ -190,10 +60,6 @@ fn tool_groups_expand_in_enabled_core_provenance_and_cli() {
     assert!(archon::tools::is_tool_enabled("sqlite", &cfg));
     assert!(archon::tools::is_tool_enabled("plan", &cfg));
     assert!(!archon::tools::is_tool_enabled("read_file", &cfg));
-    assert_eq!(
-        cfg.tool_provenance("read_file"),
-        ToolProvenance::CliDisabled
-    );
 }
 
 #[test]
@@ -258,11 +124,10 @@ fn config_load_applies_workspaces_toml_overrides_and_allows_unconfigured_dirs() 
     )
     .unwrap();
 
-    // 1. Configured directory receives overrides, provenance, and workspace schedules.
+    // 1. Configured directory receives overrides and workspace schedules.
     let (cfg, err) = Config::load(&base_cfg_path, &workspaces_path, &proj_dir);
     assert!(err.is_none(), "unexpected config err: {err:?}");
-    assert!(cfg.provenance.has_global_config);
-    assert!(cfg.provenance.has_workspace_config);
+    assert!(cfg.has_workspace_config);
     assert_eq!(
         cfg.workspace.as_deref(),
         Some(canon_proj.to_string_lossy().as_ref())
@@ -277,19 +142,11 @@ fn config_load_applies_workspaces_toml_overrides_and_allows_unconfigured_dirs() 
     assert_eq!(cfg.schedules[0].name, "proj-job");
     assert_eq!(cfg.global_schedules.len(), 1);
     assert_eq!(cfg.global_schedules[0].name, "global-job");
-    assert_eq!(
-        cfg.provenance.overwritten_keys,
-        vec![
-            "app.allow_hidden".to_string(),
-            "app.enabled_tools".to_string(),
-        ]
-    );
 
     // 2. Unconfigured directory runs cleanly with global config without creating any workspace dir.
     let (other_cfg, other_err) = Config::load(&base_cfg_path, &workspaces_path, &other_dir);
     assert!(other_err.is_none(), "unexpected config err: {other_err:?}");
-    assert!(other_cfg.provenance.has_global_config);
-    assert!(!other_cfg.provenance.has_workspace_config);
+    assert!(!other_cfg.has_workspace_config);
     assert_eq!(
         other_cfg.workspace.as_deref(),
         Some(canon_other.to_string_lossy().as_ref())
@@ -320,7 +177,7 @@ fn ensure_workspace_config_defaults_to_no_and_exits_without_adding_entry() {
     let printed = String::from_utf8(out).unwrap();
     assert!(printed.contains("[y/N]:"), "{printed}");
     let (cfg, _) = Config::load(&base_cfg_path, &workspaces_path, &proj_dir);
-    assert!(!cfg.provenance.has_workspace_config);
+    assert!(!cfg.has_workspace_config);
 
     // Explicit "n"
     let mut out2 = Vec::new();
@@ -330,7 +187,7 @@ fn ensure_workspace_config_defaults_to_no_and_exits_without_adding_entry() {
             .unwrap();
     assert_eq!(outcome2, WorkspaceEnsureOutcome::Declined);
     let (cfg2, _) = Config::load(&base_cfg_path, &workspaces_path, &proj_dir);
-    assert!(!cfg2.provenance.has_workspace_config);
+    assert!(!cfg2.has_workspace_config);
 }
 
 #[test]
@@ -351,7 +208,7 @@ fn ensure_workspace_config_adds_entry_on_yes_and_skips_prompt_when_already_confi
 
     let (cfg, err) = Config::load(&base_cfg_path, &workspaces_path, &proj_dir);
     assert!(err.is_none(), "unexpected config err: {err:?}");
-    assert!(cfg.provenance.has_workspace_config);
+    assert!(cfg.has_workspace_config);
     assert_eq!(
         cfg.workspace.as_deref(),
         Some(canon_proj.to_string_lossy().as_ref())
@@ -400,7 +257,7 @@ fn ensure_workspace_config_handles_collisions_reserved_names_and_non_interactive
         WorkspaceEnsureOutcome::NoInteractiveTerminal
     );
     let (cfg_unconf, _) = Config::load(&base_cfg_path, &workspaces_path, &unconfigured);
-    assert!(!cfg_unconf.provenance.has_workspace_config);
+    assert!(!cfg_unconf.has_workspace_config);
 
     // Add work/api -> [api]
     let mut out1 = Vec::new();

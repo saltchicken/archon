@@ -6,7 +6,6 @@ use super::{
     theme, titled_block,
 };
 use crate::{
-    config::{ConfigSource, ToolProvenance},
     session::{ChatMessage, truncate_str},
     skills::{self, SkillDefinition},
     tools::{self, ToolCall},
@@ -83,85 +82,6 @@ fn image_badge(m: &ChatMessage) -> String {
     m.images
         .as_ref()
         .map_or_else(String::new, |v| format!(" [+{} img]", v.len()))
-}
-
-fn source_style(src: ConfigSource) -> Style {
-    match src {
-        ConfigSource::Default | ConfigSource::Global => {
-            Style::default().fg(theme::TAB_GLOBAL_ACTIVE)
-        }
-        ConfigSource::Workspace => Style::default().fg(theme::TAB_WORKSPACE_ACTIVE),
-        ConfigSource::WorkspaceOverridesGlobal => Style::default()
-            .fg(theme::TAB_WORKSPACE_ACTIVE)
-            .add_modifier(Modifier::BOLD),
-        ConfigSource::Env | ConfigSource::Cli => Style::default()
-            .fg(theme::MODAL_HINT)
-            .add_modifier(Modifier::BOLD),
-    }
-}
-
-fn source_badge_span(src: ConfigSource) -> Span<'static> {
-    Span::styled(format!(" [{}]", src.short_tag()), source_style(src))
-}
-
-fn tool_prov_style(prov: ToolProvenance) -> Style {
-    match prov {
-        ToolProvenance::DefaultEnabled | ToolProvenance::GlobalEnabled => {
-            Style::default().fg(theme::TAB_GLOBAL_ACTIVE)
-        }
-        ToolProvenance::WorkspaceEnabled
-        | ToolProvenance::GlobalAndWorkspaceEnabled
-        | ToolProvenance::WorkspaceAdded => Style::default().fg(theme::TAB_WORKSPACE_ACTIVE),
-        ToolProvenance::WorkspaceRemoved => Style::default()
-            .fg(theme::CTX_USAGE_WARN)
-            .add_modifier(Modifier::BOLD),
-        ToolProvenance::GlobalDisabled
-        | ToolProvenance::GlobalAndWorkspaceDisabled
-        | ToolProvenance::CliDisabled => Style::default().fg(theme::STATUS_DISABLED),
-    }
-}
-
-fn pack_overwritten_lines(keys: &[String], max_width: usize, max_lines: usize) -> Vec<String> {
-    let short_keys: Vec<String> = keys
-        .iter()
-        .map(|k| {
-            k.strip_prefix("workspace_snapshot.")
-                .map_or_else(|| k.clone(), |rest| format!("snap.{rest}"))
-        })
-        .collect();
-
-    let mut lines: Vec<String> = Vec::new();
-    let mut current = String::new();
-
-    for (idx, item) in short_keys.iter().enumerate() {
-        let is_last = idx + 1 == short_keys.len();
-        let piece = if is_last {
-            item.clone()
-        } else {
-            format!("{item},")
-        };
-
-        if current.is_empty() {
-            current = piece;
-        } else if current.len() + 1 + piece.len() <= max_width {
-            current.push(' ');
-            current.push_str(&piece);
-        } else {
-            lines.push(std::mem::replace(&mut current, piece));
-        }
-    }
-    if !current.is_empty() {
-        lines.push(current);
-    }
-
-    if lines.len() > max_lines && max_lines > 0 {
-        let extra = lines.len() - max_lines + 1;
-        lines.truncate(max_lines);
-        if let Some(last) = lines.last_mut() {
-            *last = format!("+{extra} more overrides");
-        }
-    }
-    lines
 }
 
 impl TuiApp {
@@ -753,13 +673,7 @@ impl TuiApp {
     }
 
     fn build_sidebar_config_lines(&self) -> (String, Vec<Line<'static>>) {
-        let prov = &self.config.provenance;
-        let config_title = if !prov.overwritten_keys.is_empty() {
-            format!(
-                " Config [G → WS: {} overrides] ",
-                prov.overwritten_keys.len()
-            )
-        } else if prov.has_workspace_config {
+        let config_title = if self.config.has_workspace_config {
             " Config [Global + Workspace] ".to_string()
         } else {
             " Config [Global] ".to_string()
@@ -803,12 +717,10 @@ impl TuiApp {
                     .unwrap_or_else(|_| "unknown".into())
             });
 
-        let model_src_span = if prov.default_model != ConfigSource::Cli
-            && self.model != self.config.startup_model()
-        {
+        let model_src_span = if self.model != self.config.startup_model() {
             Span::styled(" [UI]", Style::default().fg(theme::MODAL_HINT))
         } else {
-            source_badge_span(prov.default_model)
+            Span::raw("")
         };
 
         let sys_label = self.current_system_label();
@@ -821,7 +733,7 @@ impl TuiApp {
         let sys_src_span = if self.custom_system_prompt.is_some() {
             Span::styled(" [UI]", Style::default().fg(theme::MODAL_HINT))
         } else {
-            source_badge_span(prov.system_presets)
+            Span::raw("")
         };
 
         let mem_badge = |m: &crate::config::Memory| {
@@ -859,7 +771,6 @@ impl TuiApp {
                 format!("{rule_count} rules"),
                 Style::default().fg(rule_color),
             ),
-            source_badge_span(prov.auto_approve),
         ];
         if self.session_auto_approve_count > 0 {
             approve_spans.push(Span::styled(
@@ -914,7 +825,7 @@ impl TuiApp {
             Span::styled(format!("{on}/{tot}"), Style::default().fg(color))
         };
 
-        let mut lines = vec![
+        let lines = vec![
             Line::from(vec![
                 Span::raw("Dir:     "),
                 Span::styled(
@@ -940,12 +851,10 @@ impl TuiApp {
                     ),
                     Style::default().fg(ctx_color),
                 ),
-                source_badge_span(prov.models),
             ]),
             Line::from(vec![
                 Span::raw("Compact: "),
                 Span::styled(compact_str, Style::default().fg(compact_color)),
-                source_badge_span(prov.auto_compact),
             ]),
             Line::from(vec![
                 Span::raw("System:  "),
@@ -970,17 +879,14 @@ impl TuiApp {
                     theme::CTX_USAGE_WARN,
                     theme::TAB_GLOBAL_ACTIVE,
                 ),
-                source_badge_span(prov.workspace_snapshot),
             ]),
             Line::from(vec![
                 Span::raw("Hidden:  "),
                 Span::styled(hidden_str, Style::default().fg(hidden_color)),
-                source_badge_span(prov.allow_hidden),
             ]),
             Line::from(vec![
                 Span::raw("Dotfiles:"),
                 Span::styled(df_str, Style::default().fg(df_color)),
-                source_badge_span(prov.dotfiles),
             ]),
             Line::from(vec![
                 Span::raw("Sched:   G:"),
@@ -989,17 +895,6 @@ impl TuiApp {
                 sched_badge(&self.config.schedules),
             ]),
         ];
-
-        for (i, ov_line) in pack_overwritten_lines(&prov.overwritten_keys, 25, 4)
-            .into_iter()
-            .enumerate()
-        {
-            let prefix = if i == 0 { "Overrode:" } else { "         " };
-            lines.push(Line::from(vec![
-                Span::raw(prefix),
-                Span::styled(ov_line, Style::default().fg(theme::CTX_USAGE_WARN)),
-            ]));
-        }
 
         (config_title, lines)
     }
@@ -1031,9 +926,8 @@ impl TuiApp {
         let deferred_count = deferred_regular.len();
 
         let kb = self.max_tool_output_size / 1024;
-        let src_tag = self.config.provenance.enabled_tools.short_tag();
         let title = if !self.enable_tools {
-            format!(" Tools: OFF (0/{total_tools}, {kb}KB) [{src_tag}] (^T) ")
+            format!(" Tools: OFF (0/{total_tools}, {kb}KB) (^T) ")
         } else if let Some(sk) = active_skill {
             if deferred_count > 0 {
                 format!(
@@ -1047,11 +941,9 @@ impl TuiApp {
                 )
             }
         } else if deferred_count > 0 {
-            format!(
-                " Tools: {loaded_count}+{deferred_count}/{total_tools} ({kb}KB) [{src_tag}] (^T) "
-            )
+            format!(" Tools: {loaded_count}+{deferred_count}/{total_tools} ({kb}KB) (^T) ")
         } else {
-            format!(" Tools: ON ({loaded_count}/{total_tools}, {kb}KB) [{src_tag}] (^T) ")
+            format!(" Tools: ON ({loaded_count}/{total_tools}, {kb}KB) (^T) ")
         };
 
         let lines = tools::ALL_TOOL_NAMES
@@ -1070,12 +962,11 @@ impl TuiApp {
                 let is_force_enabled = self.session_tools.is_force_enabled(tool_name);
                 let is_session_loaded = self.session_tools.is_loaded(tool_name) || is_force_enabled;
                 let is_session_disabled = self.session_tools.is_force_disabled(tool_name);
-                let prov = self.config.tool_provenance(tool_name);
                 let session_or_prov_tag = || {
                     if is_force_enabled {
                         ("[+ses]", Style::default().fg(theme::MODAL_HINT))
                     } else {
-                        (prov.short_tag(), tool_prov_style(prov))
+                        ("", Style::default())
                     }
                 };
 
@@ -1095,8 +986,8 @@ impl TuiApp {
                             Style::default().fg(theme::STATUS_DISABLED),
                             "OFF",
                             Style::default().fg(theme::STATUS_DISABLED),
-                            prov.short_tag(),
-                            tool_prov_style(prov),
+                            "",
+                            Style::default(),
                         )
                     } else if !self.enable_tools {
                         let (tag, tstyle) = session_or_prov_tag();
@@ -1121,7 +1012,7 @@ impl TuiApp {
                         let (tag, tstyle) = if is_session_loaded {
                             ("[+ses]", Style::default().fg(theme::MODAL_HINT))
                         } else {
-                            (prov.short_tag(), tool_prov_style(prov))
+                            ("", Style::default())
                         };
                         (
                             "✓ ",

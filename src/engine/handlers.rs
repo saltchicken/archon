@@ -842,20 +842,14 @@ impl CoreEngine {
     }
 
     /// Resolves which model to use after a workspace switch based on
-    /// provenance rules (CLI override > workspace config > previous model).
+    /// precedence rules (CLI override > workspace config > previous model).
     fn resolve_desired_model(&self, new_config: &mut Config) -> String {
-        if self.config.provenance.default_model == config::ConfigSource::Cli {
+        if self.config.cli_model_override {
             new_config.set_cli_model_override();
             return self.model.clone();
         }
-        let prev_was_ws = matches!(
-            self.config.provenance.default_model,
-            config::ConfigSource::Workspace | config::ConfigSource::WorkspaceOverridesGlobal
-        );
-        let new_has_ws = matches!(
-            new_config.provenance.default_model,
-            config::ConfigSource::Workspace | config::ConfigSource::WorkspaceOverridesGlobal
-        );
+        let prev_was_ws = self.config.default_model_from_workspace;
+        let new_has_ws = new_config.default_model_from_workspace;
         if new_has_ws || (prev_was_ws && self.model == self.config.startup_model()) {
             new_config.startup_model()
         } else {
@@ -968,7 +962,7 @@ impl CoreEngine {
         let (mut new_config, config_err) =
             config::Config::load(&self.config_path, &self.workspaces_path, &target_dir);
 
-        if let Some(ref cli_allowed) = self.config.provenance.cli_allowed_tools {
+        if let Some(ref cli_allowed) = self.config.cli_allowed_tools {
             new_config.restrict_enabled_tools(cli_allowed);
         }
 

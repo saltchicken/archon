@@ -1,13 +1,9 @@
 mod memory;
-mod provenance;
 
 pub use memory::{
     Memory, MemoryScope, archon_config_root, clean_memory_item, global_memory_path, load_memories,
     load_scoped_memory, load_scoped_memory_file, load_workspace_memory_db, reload_memories,
     save_memory_file, save_scoped_memory, save_workspace_memory_db,
-};
-pub use provenance::{
-    ConfigProvenance, ConfigSource, ToolProvenance, build_provenance, tool_list_contains,
 };
 
 use crate::provider::Provider;
@@ -148,8 +144,18 @@ pub struct Config {
     pub workspace: Option<String>,
     #[serde(skip)]
     pub workspace_name: Option<String>,
+    /// True when the model was forced via `--model` (CLI override).
     #[serde(skip)]
-    pub provenance: ConfigProvenance,
+    pub cli_model_override: bool,
+    /// True when `app.default_model` was set by a workspace config entry.
+    #[serde(skip)]
+    pub default_model_from_workspace: bool,
+    /// Tools allowed via `--allowed-tools` (CLI), if any.
+    #[serde(skip)]
+    pub cli_allowed_tools: Option<Vec<String>>,
+    /// True when a workspace config entry exists for the current directory.
+    #[serde(skip)]
+    pub has_workspace_config: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -572,7 +578,10 @@ impl Default for Config {
             skills: Vec::new(),
             workspace: None,
             workspace_name: None,
-            provenance: ConfigProvenance::default(),
+            cli_model_override: false,
+            default_model_from_workspace: false,
+            cli_allowed_tools: None,
+            has_workspace_config: false,
         }
     }
 }
@@ -1084,41 +1093,27 @@ pub fn register_workspace_if_missing(
     Ok(Some(key))
 }
 
+/// Returns true if `tool_name` is present in `list`, honoring `"*"` and `@group` entries.
+pub fn tool_list_contains(
+    list: &[String],
+    tool_name: &str,
+    custom_groups: &BTreeMap<String, Vec<String>>,
+) -> bool {
+    list.iter().map(|s| s.trim()).any(|t| {
+        if t == "*" || t == tool_name {
+            return true;
+        }
+        if let Some(group_key) = t.strip_prefix('@') {
+            return crate::tools::resolve_tool_group(group_key, custom_groups)
+                .is_some_and(|members| members.iter().any(|m| m == tool_name));
+        }
+        false
+    })
+}
+
 impl Config {
     pub fn set_cli_model_override(&mut self) {
-        self.provenance.default_model = ConfigSource::Cli;
-    }
-
-    pub fn tool_provenance(&self, tool_name: &str) -> ToolProvenance {
-        let has_global = self.provenance.global_enabled_tools.is_some();
-        let in_global = self
-            .provenance
-            .global_enabled_tools
-            .as_ref()
-            .is_none_or(|g| tool_list_contains(g, tool_name, &self.tool_groups));
-        let in_ws = self
-            .provenance
-            .workspace_enabled_tools
-            .as_ref()
-            .map(|ws| tool_list_contains(ws, tool_name, &self.tool_groups));
-
-        if let Some(ref cli) = self.provenance.cli_allowed_tools
-            && in_ws.unwrap_or(in_global)
-            && !tool_list_contains(cli, tool_name, &self.tool_groups)
-        {
-            return ToolProvenance::CliDisabled;
-        }
-
-        match (has_global, in_global, in_ws) {
-            (true, true, Some(true)) => ToolProvenance::GlobalAndWorkspaceEnabled,
-            (false, true, Some(true)) => ToolProvenance::WorkspaceEnabled,
-            (_, false, Some(true)) => ToolProvenance::WorkspaceAdded,
-            (_, true, Some(false)) => ToolProvenance::WorkspaceRemoved,
-            (_, false, Some(false)) => ToolProvenance::GlobalAndWorkspaceDisabled,
-            (true, true, None) => ToolProvenance::GlobalEnabled,
-            (false, true, None) => ToolProvenance::DefaultEnabled,
-            (_, false, None) => ToolProvenance::GlobalDisabled,
-        }
+        self.cli_model_override = true;
     }
 
     /// Validates `--allowed-tools` entries against built-in tools and both
@@ -1153,14 +1148,13 @@ impl Config {
     }
 
     pub fn restrict_enabled_tools(&mut self, allowed: &[String]) {
-        self.provenance.cli_allowed_tools = Some(
+        self.cli_allowed_tools = Some(
             allowed
                 .iter()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .collect(),
         );
-        self.provenance.enabled_tools = ConfigSource::Cli;
         let allow_all = allowed.iter().map(|s| s.trim()).any(|t| t == "*");
         if allow_all {
             return;
@@ -1302,10 +1296,6 @@ impl Config {
             .unwrap_or_else(|_| workspace_dir.as_ref().to_path_buf());
         let canon_ws_str = canon_ws.to_string_lossy().into_owned();
 
-        let global_table = fs::read_to_string(base_path)
-            .ok()
-            .and_then(|s| toml::from_str::<toml::Table>(&s).ok());
-
         let mut ws_parse_err: Option<String> = None;
         let matched_ws = match fs::read_to_string(workspaces_path) {
             Ok(raw) => match parse_workspaces_toml(&raw) {
@@ -1340,8 +1330,6 @@ impl Config {
             }
             None => (None, None, None),
         };
-
-        let provenance = build_provenance(global_table.as_ref(), ws_table.as_ref());
 
         let base_figment =
             Figment::from(Serialized::defaults(Self::default())).merge(Toml::file(base_path));
@@ -1409,7 +1397,12 @@ impl Config {
         let (global_memory, workspace_memory) = load_memories(&cfg.app.history_dir, &ws_key);
         cfg.global_memory = global_memory;
         cfg.workspace_memory = workspace_memory;
-        cfg.provenance = provenance;
+        cfg.has_workspace_config = ws_table.is_some();
+        cfg.default_model_from_workspace = ws_table
+            .as_ref()
+            .and_then(|t| t.get("app"))
+            .and_then(|a| a.get("default_model"))
+            .is_some();
         cfg.skills =
             crate::skills::discover_skills_with_groups(&cfg.app.skills_dir, &cfg.tool_groups);
         (cfg, err)
@@ -1483,25 +1476,6 @@ mod tests {
         assert!(partial.auto_compact);
         assert!((partial.auto_compact_threshold - 0.75).abs() < 1e-9);
         assert_eq!(partial.auto_compact_cooldown_turns, 5);
-    }
-
-    #[test]
-    fn auto_compact_provenance_tracks_overrides_across_keys() {
-        let g: toml::Table = toml::from_str("[app]\nauto_compact = true\n").unwrap();
-        let ws_same: toml::Table = toml::from_str("[app]\nauto_compact_threshold = 0.8\n").unwrap();
-        let ws_override: toml::Table = toml::from_str("[app]\nauto_compact = false\n").unwrap();
-
-        let p_def = provenance::build_provenance(None, None);
-        assert_eq!(p_def.auto_compact, ConfigSource::Default);
-
-        let p_global = provenance::build_provenance(Some(&g), None);
-        assert_eq!(p_global.auto_compact, ConfigSource::Global);
-
-        let p_ws = provenance::build_provenance(Some(&g), Some(&ws_same));
-        assert_eq!(p_ws.auto_compact, ConfigSource::Workspace);
-
-        let p_ov = provenance::build_provenance(Some(&g), Some(&ws_override));
-        assert_eq!(p_ov.auto_compact, ConfigSource::WorkspaceOverridesGlobal);
     }
 
     #[test]
