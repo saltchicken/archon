@@ -1,10 +1,11 @@
 use super::{ActiveSessionState, CoreEngine, EngineEvent, SessionToolsAction, TurnConfig};
 use crate::attachments::ImageStaging;
-use crate::config::{self, Memory, MemoryScope};
+use crate::config::{self, Config, Memory, MemoryScope};
 use crate::provider::Provider;
 use crate::session::{self, ChatMessage, PinnedPage, SessionManager};
 use crate::tools;
-use std::{collections::VecDeque, fmt::Write as _, path::PathBuf, sync::Arc};
+use reqwest::Client;
+use std::{collections::VecDeque, fmt::Write as _, path::{Path, PathBuf}, sync::Arc};
 use tracing::{error, info, warn};
 
 /// Runs a blocking closure on the thread pool and flattens its `anyhow::Result`
@@ -20,6 +21,37 @@ where
         .await
         .map_err(anyhow::Error::from)
         .and_then(|r| r)
+    }
+
+/// Builds the user-facing status message after a workspace switch.
+fn build_switch_status(
+    target_dir: &Path,
+    workspace_name: Option<&str>,
+    newly_registered: Option<&str>,
+    model_changed: bool,
+    model: &str,
+    config_err: Option<&String>,
+    model_err: Option<&String>,
+) -> String {
+    let display_path = config::format_tilde_path(target_dir);
+    let mut status = match workspace_name {
+        Some(name) => format!("Switched workspace to {name} ({display_path})"),
+        None => format!("Switched workspace to {display_path}"),
+    };
+    if let Some(reg_key) = newly_registered {
+        let _ = write!(status, "\nRegistered new workspace '{reg_key}' in workspaces.toml.");
+    }
+    if model_changed {
+        let _ = write!(status, "\nModel: {model}");
+    }
+    if let Some(err) = config_err {
+        warn!("{err}");
+        let _ = write!(status, "\nWarning: {err}");
+    }
+    if let Some(err) = model_err {
+        let _ = write!(status, "\nWarning: {err}");
+    }
+    status
 }
 
 impl CoreEngine {
@@ -809,6 +841,84 @@ impl CoreEngine {
         });
     }
 
+    /// Resolves which model to use after a workspace switch based on
+    /// provenance rules (CLI override > workspace config > previous model).
+    fn resolve_desired_model(&self, new_config: &mut Config) -> String {
+        if self.config.provenance.default_model == config::ConfigSource::Cli {
+            new_config.set_cli_model_override();
+            return self.model.clone();
+        }
+        let prev_was_ws = matches!(
+            self.config.provenance.default_model,
+            config::ConfigSource::Workspace | config::ConfigSource::WorkspaceOverridesGlobal
+        );
+        let new_has_ws = matches!(
+            new_config.provenance.default_model,
+            config::ConfigSource::Workspace | config::ConfigSource::WorkspaceOverridesGlobal
+        );
+        if new_has_ws || (prev_was_ws && self.model == self.config.startup_model()) {
+            new_config.startup_model()
+        } else {
+            self.model.clone()
+        }
+    }
+
+    /// Builds an HTTP client for `desired_model`, falling back to the current
+    /// model/provider if the desired one fails. Returns a warning message when
+    /// the fallback path is taken; returns `Err` when both attempts fail.
+    async fn build_client_with_fallback(
+        &self,
+        desired_model: &str,
+        new_config: &Config,
+    ) -> Result<(String, Provider, Client, Option<String>), String> {
+        let desired_provider = Provider::from_model(desired_model);
+        match desired_provider.build_client(new_config) {
+            Ok(client) => {
+                Ok((desired_model.to_string(), desired_provider, client, None))
+            }
+            Err(e) => {
+                let msg = format!(
+                    "Failed to build HTTP client for model '{desired_model}': {e}"
+                );
+                error!("{msg}");
+                if desired_model == self.model {
+                    return Err(msg);
+                }
+                match self.provider.build_client(new_config) {
+                    Ok(fallback_client) => {
+                        Ok((self.model.clone(), self.provider, fallback_client, Some(msg)))
+                    }
+                    Err(_) => Err(msg),
+                }
+            }
+        }
+    }
+
+    /// Emits all events the UI needs after a workspace switch.
+    async fn emit_workspace_switched_events(&mut self) {
+        let _ = self.tx.send(EngineEvent::WorkspaceSwitched {
+            config: Box::new(self.config.clone()),
+            model: self.model.clone(),
+            num_ctx: self.turn.num_ctx,
+            max_tool_output_size: self.active_max_tool_output_size,
+        });
+        let _ = self.tx.send(EngineEvent::MemoryUpdated {
+            global_memory: self.config.global_memory.clone(),
+            workspace_memory: self.config.workspace_memory.clone(),
+        });
+        let _ = self
+            .tx
+            .send(EngineEvent::SkillsUpdated(self.config.skills.clone()));
+        self.emit_model_config();
+        let _ = self
+            .tx
+            .send(EngineEvent::SessionToolsUpdated(self.session.tools.clone()));
+        let _ = self.tx.send(EngineEvent::PinnedPagesUpdated(Vec::new()));
+        self.emit_sessions(None).await;
+        self.emit_chat();
+        self.emit_estimated_token_usage();
+    }
+
     pub(super) async fn handle_switch_workspace(&mut self, target: String) {
         if self.is_busy() {
             self.emit_error(
@@ -862,26 +972,7 @@ impl CoreEngine {
             new_config.restrict_enabled_tools(cli_allowed);
         }
 
-        let prev_was_cli_model = self.config.provenance.default_model == config::ConfigSource::Cli;
-        let prev_was_ws_model = matches!(
-            self.config.provenance.default_model,
-            config::ConfigSource::Workspace | config::ConfigSource::WorkspaceOverridesGlobal
-        );
-        let new_has_ws_model = matches!(
-            new_config.provenance.default_model,
-            config::ConfigSource::Workspace | config::ConfigSource::WorkspaceOverridesGlobal
-        );
-
-        let desired_model = if prev_was_cli_model {
-            new_config.set_cli_model_override();
-            self.model.clone()
-        } else if new_has_ws_model
-            || (prev_was_ws_model && self.model == self.config.startup_model())
-        {
-            new_config.startup_model()
-        } else {
-            self.model.clone()
-        };
+        let desired_model = self.resolve_desired_model(&mut new_config);
 
         let new_sessions =
             match SessionManager::new(&new_config.app.history_dir, new_config.workspace.as_deref())
@@ -898,33 +989,14 @@ impl CoreEngine {
                 }
             };
 
-        let desired_provider = Provider::from_model(&desired_model);
-        let (final_model, final_provider, new_client, model_err) = match desired_provider
-            .build_client(&new_config)
-        {
-            Ok(client) => (desired_model, desired_provider, client, None),
-            Err(e) => {
-                let msg = format!("Failed to build HTTP client for model '{desired_model}': {e}");
-                error!("{msg}");
-                if desired_model != self.model {
-                    match self.provider.build_client(&new_config) {
-                        Ok(fallback_client) => (
-                            self.model.clone(),
-                            self.provider,
-                            fallback_client,
-                            Some(msg),
-                        ),
-                        Err(_) => {
-                            self.emit_error(msg).await;
-                            return;
-                        }
-                    }
-                } else {
+        let (final_model, final_provider, new_client, model_err) =
+            match self.build_client_with_fallback(&desired_model, &new_config).await {
+                Ok(result) => result,
+                Err(msg) => {
                     self.emit_error(msg).await;
                     return;
                 }
-            }
-        };
+            };
 
         if let Err(e) = std::env::set_current_dir(&target_dir) {
             let msg = format!(
@@ -960,27 +1032,15 @@ impl CoreEngine {
         self.turn.num_ctx = self.config.context_for_model(&self.model);
         self.active_max_tool_output_size = self.config.max_tool_output_for_model(&self.model);
 
-        let display_path = config::format_tilde_path(&target_dir);
-        let mut status = match self.config.workspace_name.as_deref() {
-            Some(name) => format!("Switched workspace to {name} ({display_path})"),
-            None => format!("Switched workspace to {display_path}"),
-        };
-        if let Some(ref reg_key) = newly_registered {
-            let _ = write!(
-                status,
-                "\nRegistered new workspace '{reg_key}' in workspaces.toml."
-            );
-        }
-        if model_changed {
-            let _ = write!(status, "\nModel: {}", self.model);
-        }
-        if let Some(ref err) = config_err {
-            warn!("{err}");
-            let _ = write!(status, "\nWarning: {err}");
-        }
-        if let Some(ref err) = model_err {
-            let _ = write!(status, "\nWarning: {err}");
-        }
+        let status = build_switch_status(
+            &target_dir,
+            self.config.workspace_name.as_deref(),
+            newly_registered.as_deref(),
+            model_changed,
+            &self.model,
+            config_err.as_ref(),
+            model_err.as_ref(),
+        );
 
         self.session.messages.push(ChatMessage {
             include_in_context: false,
@@ -988,27 +1048,7 @@ impl CoreEngine {
             ..ChatMessage::new("local", status)
         });
 
-        let _ = self.tx.send(EngineEvent::WorkspaceSwitched {
-            config: Box::new(self.config.clone()),
-            model: self.model.clone(),
-            num_ctx: self.turn.num_ctx,
-            max_tool_output_size: self.active_max_tool_output_size,
-        });
-        let _ = self.tx.send(EngineEvent::MemoryUpdated {
-            global_memory: self.config.global_memory.clone(),
-            workspace_memory: self.config.workspace_memory.clone(),
-        });
-        let _ = self
-            .tx
-            .send(EngineEvent::SkillsUpdated(self.config.skills.clone()));
-        self.emit_model_config();
-        let _ = self
-            .tx
-            .send(EngineEvent::SessionToolsUpdated(self.session.tools.clone()));
-        let _ = self.tx.send(EngineEvent::PinnedPagesUpdated(Vec::new()));
-        self.emit_sessions(None).await;
-        self.emit_chat();
-        self.emit_estimated_token_usage();
+        self.emit_workspace_switched_events().await;
     }
 }
 
