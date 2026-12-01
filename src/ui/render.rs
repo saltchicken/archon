@@ -780,20 +780,6 @@ impl TuiApp {
             ("OFF (blocked)".to_string(), theme::STATUS_DISABLED)
         };
 
-        let df_tool_enabled = self.enable_tools
-            && tools::is_tool_session_enabled("dotfiles", &self.config, &self.session_tools);
-        let df_dirs = &self.config.dotfiles.allowed_dirs;
-        let df_dirs_label = if df_dirs.iter().any(|d| d.trim() == "*") {
-            "*".to_string()
-        } else {
-            format!("{} dirs", df_dirs.len())
-        };
-        let (df_str, df_color) = if df_tool_enabled {
-            (format!("ON ({df_dirs_label})"), theme::STATUS_ENABLED)
-        } else {
-            (format!("OFF ({df_dirs_label})"), theme::STATUS_DISABLED)
-        };
-
         let sched_badge = |list: &[crate::config::ScheduleConfig]| {
             let tot = list.len();
             let on = list.iter().filter(|s| s.enabled).count();
@@ -859,10 +845,6 @@ impl TuiApp {
             Line::from(vec![
                 Span::raw("Hidden:  "),
                 Span::styled(hidden_str, Style::default().fg(hidden_color)),
-            ]),
-            Line::from(vec![
-                Span::raw("Dotfiles:"),
-                Span::styled(df_str, Style::default().fg(df_color)),
             ]),
             Line::from(vec![
                 Span::raw("Sched:   G:"),
