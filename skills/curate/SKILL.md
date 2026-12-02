@@ -51,6 +51,4 @@ indexed sources. Use that inventory as your starting point.
   Bad: `"notes"`, `"auth stuff"`, `"misc"`
 - Aim for the `coder` collection to stay under ~30 sources so pre-turn
   retrieval stays fast and relevant.
-- The `coder-log` collection (if present) accumulates session logs. Prune
-  entries that don't contain unique insights already captured elsewhere.
 - Always use `scope = "workspace"` when re-adding workspace-scoped content.

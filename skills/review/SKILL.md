@@ -1,15 +1,10 @@
 +++
 command = "review"
-description = "Review code changes (a diff, commit, range, or file) and report severity-ranked findings on correctness, safety, error handling, concurrency, security, performance, and tests — without editing."
+description = "Review Rust code changes (a diff, commit, range, or file) and report severity-ranked findings on correctness, safety, error handling, concurrency, security, performance, and tests — without editing."
 name = "review"
-tools = [
-    "git",
-    "cargo",
-    "search",
-    "repo_map",
-    "workspace_snapshot",
-    "read_file",
-]
+extends = ["base-rust", "base-knowledge"]
+tools = ["git"]
+
 [[args]]
 name = "target"
 type = "string"
