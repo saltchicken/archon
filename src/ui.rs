@@ -243,7 +243,6 @@ pub struct TuiApp {
     pub(super) sidebar_scroll: usize,
     pub(super) active_turn_skill: Option<String>,
     pub(super) session_tools: SessionToolState,
-    pub(super) session_auto_approve_count: usize,
     pub(super) term_focused: bool,
     pub(super) cursor_blink_on: bool,
 
@@ -385,7 +384,6 @@ impl TuiApp {
             sidebar_scroll: 0,
             active_turn_skill: None,
             session_tools: SessionToolState::default(),
-            session_auto_approve_count: 0,
             term_focused: true,
             cursor_blink_on: true,
             modal: ActiveModal::None,

@@ -741,26 +741,6 @@ impl TuiApp {
             Span::styled(s, Style::default().fg(c))
         };
 
-        let rule_count = self.config.app.auto_approve.len();
-        let rule_color = if rule_count > 0 {
-            theme::STATUS_ENABLED
-        } else {
-            theme::STATUS_DISABLED
-        };
-        let mut approve_spans = vec![
-            Span::raw("Approve: "),
-            Span::styled(
-                format!("{rule_count} rules"),
-                Style::default().fg(rule_color),
-            ),
-        ];
-        if self.session_auto_approve_count > 0 {
-            approve_spans.push(Span::styled(
-                format!(" +{} sess", self.session_auto_approve_count),
-                Style::default().fg(theme::MODAL_HINT),
-            ));
-        }
-
         let snap = &self.config.workspace_snapshot;
         let hidden_neg_count = snap
             .exclude
@@ -831,7 +811,6 @@ impl TuiApp {
                 mem_badge(&self.config.workspace_memory),
                 Span::raw(" (^P)"),
             ]),
-            Line::from(approve_spans),
             Line::from(vec![
                 Span::raw("Snap:    git:"),
                 toggle_badge(snap.git_root, theme::STATUS_ENABLED, theme::STATUS_DISABLED),

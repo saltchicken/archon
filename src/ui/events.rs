@@ -209,9 +209,6 @@ impl TuiApp {
             }
         }
         let session_changed = self.session_id != session_id;
-        if session_changed {
-            self.session_auto_approve_count = 0;
-        }
         self.session_id = session_id;
         self.session_is_fork = is_fork;
         self.session_is_pinned = is_pinned;
@@ -407,7 +404,6 @@ impl TuiApp {
 
         self.active_turn_skill = None;
         self.session_tools = SessionToolState::default();
-        self.session_auto_approve_count = 0;
         self.pinned_pages.clear();
         self.attachments.clear();
         self.sidebar_scroll = 0;
@@ -447,7 +443,6 @@ mod tests {
             messages: 3,
             pinned: false,
         });
-        app.session_auto_approve_count = 2;
 
         let mut cfg_b = Config {
             workspace: Some("/tmp/ws-b".into()),
@@ -484,7 +479,6 @@ mod tests {
         assert_eq!(app.workspace_memory_draft.items, vec!["beta fact"]);
         assert_eq!(app.global_memory_draft.items, vec!["global fact"]);
         assert!(app.sessions.is_empty());
-        assert_eq!(app.session_auto_approve_count, 0);
         assert_eq!(app.config.models[app.model_idx].name, "custom-beta:14b");
     }
 }
