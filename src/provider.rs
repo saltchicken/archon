@@ -274,9 +274,9 @@ impl Provider {
         session_tools: &tools::SessionToolState,
         pinned_pages: &[PinnedPage],
     ) -> Value {
-        let active_skill = turn.active_skill.as_deref();
-        let skill_args = turn.skill_args.as_deref();
-        let raw_skill_args = turn.raw_skill_args.as_deref();
+        let active_skill = turn.skill.name.as_deref();
+        let skill_args = turn.skill.args.as_deref();
+        let raw_skill_args = turn.skill.raw_args.as_deref();
 
         let tools_schema = turn
             .enable_tools
@@ -288,7 +288,7 @@ impl Provider {
             active_skill,
             skill_args,
             raw_skill_args,
-            &turn.skill_inputs,
+            &turn.skill.inputs,
             session_id,
             config,
             turn.enable_tools,
@@ -509,6 +509,7 @@ impl Provider {
         session_id: Option<String>,
         session_tools: tools::SessionToolState,
         pinned_pages: Vec<PinnedPage>,
+        dump_payload: bool,
         tx: UnboundedSender<EngineEvent>,
     ) {
         let payload = self.build_turn_payload(
@@ -520,9 +521,66 @@ impl Provider {
             &session_tools,
             &pinned_pages,
         );
+
+        // Debug-only: snapshot the latest user-initiated turn's wire payload to
+        // `<history_dir>/logs/last_payload.json` (images stripped) so it can be
+        // inspected without polluting `archon.log`. Gated on `RUST_LOG=debug` so
+        // there is zero clone, serialization, or disk I/O under default levels.
+        if dump_payload && tracing::enabled!(tracing::Level::DEBUG) {
+            let history_dir = config.app.history_dir.clone();
+            let provider = *self;
+            let snapshot = strip_images_for_dump(provider, &payload);
+            let bytes = serde_json::to_vec_pretty(&snapshot).unwrap_or_default();
+            tokio::task::spawn_blocking(move || {
+                let log_dir = crate::config::expand_tilde(&history_dir).join("logs");
+                if let Err(e) = std::fs::create_dir_all(&log_dir) {
+                    tracing::warn!("Failed to create logs directory for payload dump: {e}");
+                    return;
+                }
+                let target = log_dir.join("last_payload.json");
+                if let Err(e) =
+                    crate::tools::executor::utils::fs::atomic_write_file(&target, bytes)
+                {
+                    tracing::warn!("Failed to write last_payload.json: {e}");
+                }
+            });
+        }
+
         self.stream_payload(client, model, config, payload, tx)
             .await;
     }
+}
+
+/// Returns a cloned copy of `payload` with all base64 image data removed so the
+/// on-disk debug snapshot stays human-readable. The live wire payload is never
+/// mutated — only the clone is stripped.
+///
+/// - Ollama: drops the `"images"` field from every object in `payload["messages"]`.
+/// - Gemini: retains only parts without `"inlineData"` in every `parts` array
+///   under `payload["contents"]`.
+fn strip_images_for_dump(provider: Provider, payload: &Value) -> Value {
+    let mut clone = payload.clone();
+    match provider {
+        Provider::Ollama => {
+            if let Some(msgs) = clone.get_mut("messages").and_then(Value::as_array_mut) {
+                for msg in msgs.iter_mut() {
+                    if let Some(obj) = msg.as_object_mut() {
+                        obj.remove("images");
+                    }
+                }
+            }
+        }
+        Provider::Gemini => {
+            if let Some(contents) = clone.get_mut("contents").and_then(Value::as_array_mut) {
+                for content in contents.iter_mut() {
+                    if let Some(parts) = content.get_mut("parts").and_then(Value::as_array_mut) {
+                        parts.retain(|part| part.get("inlineData").is_none());
+                    }
+                }
+            }
+        }
+    }
+    clone
 }
 
 pub fn sanitize_messages_for_turn(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
@@ -575,6 +633,58 @@ pub fn sanitize_messages_for_turn(messages: Vec<ChatMessage>) -> Vec<ChatMessage
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strip_images_for_dump_removes_ollama_image_fields() {
+        let payload = json!({
+            "model": "qwen",
+            "messages": [
+                { "role": "system", "content": "sys" },
+                { "role": "user", "content": "hi", "images": ["aGVsbG8=", "d29ybGQ="] },
+                { "role": "assistant", "content": "hello" }
+            ]
+        });
+
+        let stripped = strip_images_for_dump(Provider::Ollama, &payload);
+
+        // `images` removed from every message object.
+        for msg in stripped["messages"].as_array().unwrap() {
+            assert!(msg.get("images").is_none(), "expected images stripped: {msg:?}");
+        }
+        // Other fields untouched.
+        assert_eq!(stripped["model"], "qwen");
+        assert_eq!(stripped["messages"][1]["content"], "hi");
+
+        // The original wire payload is not mutated.
+        assert_eq!(payload["messages"][1]["images"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn strip_images_for_dump_removes_gemini_inline_data_parts() {
+        let payload = json!({
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [
+                        { "text": "describe this" },
+                        { "inlineData": { "mimeType": "image/png", "data": "aGVsbG8=" } }
+                    ]
+                },
+                { "role": "model", "parts": [{ "text": "ok" }] }
+            ]
+        });
+
+        let stripped = strip_images_for_dump(Provider::Gemini, &payload);
+
+        // inlineData parts removed; text parts retained.
+        let user_parts = stripped["contents"][0]["parts"].as_array().unwrap();
+        assert_eq!(user_parts.len(), 1);
+        assert_eq!(user_parts[0]["text"], "describe this");
+        assert!(stripped["contents"][1]["parts"][0].get("inlineData").is_none());
+
+        // The original wire payload is not mutated.
+        assert_eq!(payload["contents"][0]["parts"].as_array().unwrap().len(), 2);
+    }
 
     fn assert_schema_is_flat(tool_name: &str, provider: &str, val: &Value, path: &str) {
         match val {

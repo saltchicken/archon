@@ -43,8 +43,8 @@ impl CoreEngine {
     pub(super) fn close_unresolved_tool_calls(&mut self, message: &str) -> usize {
         let unresolved_names = self.unresolved_tool_names();
         let count = unresolved_names.len();
-        self.inflight.pending_tools.clear();
-        self.inflight.pending_truncated = None;
+        self.inflight.tools.pending_tools.clear();
+        self.inflight.tools.pending_truncated = None;
         for name in unresolved_names {
             self.session
                 .messages
@@ -100,7 +100,7 @@ impl CoreEngine {
     }
 
     pub(super) fn tool_batch_progress(&self) -> (usize, usize) {
-        let pending_len = self.inflight.pending_tools.len();
+        let pending_len = self.inflight.tools.pending_tools.len();
         let total = self
             .session
             .messages
@@ -114,7 +114,7 @@ impl CoreEngine {
     }
 
     fn prompt_next_tool(&mut self) {
-        let Some(call) = self.inflight.pending_tools.front() else {
+        let Some(call) = self.inflight.tools.pending_tools.front() else {
             return;
         };
         let (index, total) = self.tool_batch_progress();
@@ -400,14 +400,14 @@ impl CoreEngine {
 
         let mut modified = false;
 
-        while let Some(call) = self.inflight.pending_tools.front() {
+        while let Some(call) = self.inflight.tools.pending_tools.front() {
             if !tools::is_tool_enabled_for_turn(
                 &call.function.name,
                 &self.config,
                 &self.session.tools,
                 self.active_turn_skill(),
             ) {
-                let call = self.inflight.pending_tools.pop_front().unwrap();
+                let call = self.inflight.tools.pending_tools.pop_front().unwrap();
                 warn!(
                     "Rejecting disabled tool call '{}' without prompting",
                     call.function.name
@@ -437,9 +437,9 @@ impl CoreEngine {
                 &call.function.name,
                 &call.function.arguments,
             );
-            if self.inflight.loop_guard.is_loop(&call.function.name, &call_key) {
+            if self.inflight.flags.loop_guard.is_loop(&call.function.name, &call_key) {
                 let tool_name = call.function.name.clone();
-                self.inflight.pending_tools.clear();
+                self.inflight.tools.pending_tools.clear();
                 warn!(
                     "LoopGuard: blocking repetitive tool call '{tool_name}' — nudging model"
                 );
@@ -456,7 +456,7 @@ impl CoreEngine {
                 ));
                 modified = true;
                 // Clear the guard so the model gets a fresh start after the nudge.
-                self.inflight.loop_guard.reset();
+                self.inflight.flags.loop_guard.reset();
                 if modified {
                     self.save_and_emit_chat(Vec::new()).await;
                     self.emit_estimated_token_usage();
@@ -467,7 +467,7 @@ impl CoreEngine {
             }
 
             let (index, total) = self.tool_batch_progress();
-            let call = self.inflight.pending_tools.pop_front().unwrap();
+            let call = self.inflight.tools.pending_tools.pop_front().unwrap();
             let sig = tools::call_signature(&call);
             info!(
                 "Auto-approving tool call '{}' ({index}/{total}, max_tool_output_size: {})",
@@ -476,9 +476,10 @@ impl CoreEngine {
 
             // Record the call in the loop guard (or reset if mutating).
             if tools::loop_guard::LoopGuard::is_mutating(&call.function.name) {
-                self.inflight.loop_guard.reset();
+                self.inflight.flags.loop_guard.reset();
             }
             self.inflight
+                .flags
                 .loop_guard
                 .record(&call.function.name, &call_key);
 
@@ -509,7 +510,7 @@ impl CoreEngine {
     ) {
         self.update_turn_preserving_skill(turn);
         let (index, total) = self.tool_batch_progress();
-        let Some(call) = self.inflight.pending_tools.pop_front() else {
+        let Some(call) = self.inflight.tools.pending_tools.pop_front() else {
             return;
         };
 
@@ -518,7 +519,7 @@ impl CoreEngine {
 
         if call.function.name == tools::ASK_USER_NAME {
             info!("Resolving ask_user prompt. Answered/Approved: {}", approved);
-            self.inflight.user_declined_tool_in_turn = !approved;
+            self.inflight.flags.user_declined_tool_in_turn = !approved;
             let answer = tools::ask_user::resolve_user_answer(
                 &call.function.arguments,
                 approved,
@@ -557,7 +558,7 @@ impl CoreEngine {
                 (!trimmed_fb.is_empty()).then_some(trimmed_fb),
             );
         } else {
-            self.inflight.user_declined_tool_in_turn = true;
+            self.inflight.flags.user_declined_tool_in_turn = true;
             let mut internal_out = String::from("The user declined to run this command.");
             if !trimmed_fb.is_empty() {
                 internal_out.push_str(&format!(" User provided this reason/message: {trimmed_fb}"));
@@ -582,7 +583,7 @@ impl CoreEngine {
         turn: TurnConfig,
     ) {
         self.update_turn_preserving_skill(turn);
-        let Some(pending) = self.inflight.pending_truncated.take() else {
+        let Some(pending) = self.inflight.tools.pending_truncated.take() else {
             return;
         };
         let trimmed_guide = guide_prompt.trim().to_string();
@@ -632,7 +633,7 @@ impl CoreEngine {
             TruncatedToolAction::CondenseTruncated | TruncatedToolAction::CondenseFull => {
                 let use_full = matches!(action, TruncatedToolAction::CondenseFull);
                 self.spawn_tool_condensation(&pending, use_full, guide_opt);
-                self.inflight.pending_truncated = Some(pending);
+                self.inflight.tools.pending_truncated = Some(pending);
             }
         }
     }
@@ -759,7 +760,7 @@ impl CoreEngine {
 
             let preview = res.truncated_output.clone();
             let full_cap_bytes = self.context_padded_capture_limit();
-            self.inflight.pending_truncated = Some(PendingTruncatedTool {
+            self.inflight.tools.pending_truncated = Some(PendingTruncatedTool {
                 source,
                 summary: modal_summary.clone(),
                 truncated_output: res.truncated_output,
@@ -788,7 +789,7 @@ impl CoreEngine {
 
     pub(super) async fn on_tool_condensed(&mut self, res: Result<String, String>) {
         self.finish_active_task();
-        let Some(pending) = self.inflight.pending_truncated.take() else {
+        let Some(pending) = self.inflight.tools.pending_truncated.take() else {
             return;
         };
 
@@ -887,7 +888,7 @@ Coder."#,
         assert!(!engine.is_call_auto_approved(&cargo_check));
 
         // With `coder` active, skill-level `auto_approve` applies alongside global rules.
-        engine.turn.active_skill = Some("coder".to_string());
+        engine.turn.skill.name = Some("coder".to_string());
         assert!(engine.is_call_auto_approved(&read_call));
         assert!(engine.is_call_auto_approved(&edit_call));
         assert!(engine.is_call_auto_approved(&cargo_check));

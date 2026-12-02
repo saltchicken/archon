@@ -1,5 +1,5 @@
 use crate::config::Config;
-use crate::engine::{EngineCommand, EngineEvent, TruncatedToolAction, TurnConfig};
+use crate::engine::{EngineCommand, EngineEvent, SkillState, TruncatedToolAction, TurnConfig};
 use crate::skills;
 use anyhow::{Result, bail};
 use std::{
@@ -426,10 +426,7 @@ impl CliApp {
             system_prompt: self.args.system_prompt.clone().unwrap_or_default(),
             num_ctx: self.config.context_for_model(&self.model),
             enable_tools,
-            active_skill: None,
-            skill_args: None,
-            raw_skill_args: None,
-            skill_inputs: BTreeMap::new(),
+            skill: SkillState::default(),
         };
 
         // Resolve explicit `--skill` or leading `@skill` in the prompt

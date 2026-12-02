@@ -395,11 +395,11 @@ pub fn activate_skill_for_turn(
         .ok_or_else(|| format!("Skill '@{canonical_name}' not found."))?;
     let invocation = resolve_skill_inputs(skill, raw_args, explicit_overrides)?;
 
-    turn.active_skill = Some(canonical_name);
-    turn.skill_args =
+    turn.skill.name = Some(canonical_name);
+    turn.skill.args =
         (!invocation.remaining_prompt.is_empty()).then(|| invocation.remaining_prompt.clone());
-    turn.raw_skill_args = (!invocation.raw_args.is_empty()).then_some(invocation.raw_args);
-    turn.skill_inputs = invocation.inputs;
+    turn.skill.raw_args = (!invocation.raw_args.is_empty()).then_some(invocation.raw_args);
+    turn.skill.inputs = invocation.inputs;
 
     Ok(if invocation.remaining_prompt.is_empty() {
         format!("@{}", skill.trigger())
@@ -430,17 +430,17 @@ pub fn validate_turn_skill(
     turn: &mut crate::engine::TurnConfig,
     config: &Config,
 ) -> Result<(), String> {
-    let Some(skill_name) = turn.active_skill.clone() else {
+    let Some(skill_name) = turn.skill.name.clone() else {
         return Ok(());
     };
     let canonical_name =
         super::resolve::check_skill_activation(&skill_name, turn.enable_tools, config)?;
     let skill = super::parse::find_skill(config, &canonical_name)
         .ok_or_else(|| format!("Skill '@{canonical_name}' not found."))?;
-    turn.active_skill = Some(canonical_name);
+    turn.skill.name = Some(canonical_name);
 
     if skill.args.is_empty() {
-        if let Some(k) = turn.skill_inputs.keys().next() {
+        if let Some(k) = turn.skill.inputs.keys().next() {
             return Err(format!(
                 "Skill '@{}' does not declare any typed arguments (unexpected argument '{k}').",
                 skill.name
@@ -449,21 +449,22 @@ pub fn validate_turn_skill(
         return Ok(());
     }
 
-    if turn.skill_inputs.is_empty() && turn.raw_skill_args.is_none() {
-        let raw_args = turn.skill_args.as_deref().unwrap_or("");
+    if turn.skill.inputs.is_empty() && turn.skill.raw_args.is_none() {
+        let raw_args = turn.skill.args.as_deref().unwrap_or("");
         let resolved = resolve_skill_inputs(skill, raw_args, &[])?;
-        turn.skill_inputs = resolved.inputs;
-        turn.raw_skill_args = (!resolved.raw_args.is_empty()).then_some(resolved.raw_args);
-        turn.skill_args =
+        turn.skill.inputs = resolved.inputs;
+        turn.skill.raw_args = (!resolved.raw_args.is_empty()).then_some(resolved.raw_args);
+        turn.skill.args =
             (!resolved.remaining_prompt.is_empty()).then_some(resolved.remaining_prompt);
     } else {
         let overrides: Vec<(String, String)> = turn
-            .skill_inputs
+            .skill
+            .inputs
             .iter()
             .map(|(k, v)| (k.clone(), format_arg_value(v)))
             .collect();
         let resolved = resolve_skill_inputs(skill, "", &overrides)?;
-        turn.skill_inputs = resolved.inputs;
+        turn.skill.inputs = resolved.inputs;
     }
 
     Ok(())

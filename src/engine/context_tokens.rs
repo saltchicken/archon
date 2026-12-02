@@ -239,13 +239,13 @@ pub fn estimate_turn_tokens(
     session_tools: &SessionToolState,
     pinned_pages: &[PinnedPage],
 ) -> ContextTokenBreakdown {
-    let active_skill = turn.active_skill.as_deref();
+    let active_skill = turn.skill.name.as_deref();
     let effective_system_prompt = skills::compose_system_prompt_for_turn(
         &turn.system_prompt,
         active_skill,
-        turn.skill_args.as_deref(),
-        turn.raw_skill_args.as_deref(),
-        &turn.skill_inputs,
+        turn.skill.args.as_deref(),
+        turn.skill.raw_args.as_deref(),
+        &turn.skill.inputs,
         session_id,
         config,
         turn.enable_tools,
@@ -285,17 +285,13 @@ mod tests {
         tools::{ToolCall, ToolFunction},
     };
     use serde_json::json;
-    use std::collections::BTreeMap;
 
     fn sample_turn(enable_tools: bool, system_prompt: &str) -> TurnConfig {
         TurnConfig {
             system_prompt: system_prompt.into(),
             num_ctx: 32_768,
             enable_tools,
-            active_skill: None,
-            skill_args: None,
-            raw_skill_args: None,
-            skill_inputs: BTreeMap::new(),
+            skill: crate::engine::SkillState::default(),
         }
     }
 

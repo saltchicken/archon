@@ -1,11 +1,16 @@
+mod compaction;
 pub mod context_tokens;
 mod handlers;
 pub mod protocol;
+mod pinned_pages;
 mod runner;
+mod session_ops;
 mod turns;
+mod workspace;
 
 pub use protocol::{
-    EngineCommand, EngineEvent, SessionToolsAction, ToolExecSource, TruncatedToolAction, TurnConfig,
+    EngineCommand, EngineEvent, SessionToolsAction, SkillState, ToolExecSource, TruncatedToolAction,
+    TurnConfig,
 };
 
 use crate::attachments::ImageStaging;
@@ -19,7 +24,7 @@ use context_tokens::TokenCalibration;
 use reqwest::Client;
 use runner::PendingTruncatedTool;
 use std::{
-    collections::{BTreeMap, HashSet, VecDeque},
+    collections::{HashSet, VecDeque},
     path::PathBuf,
     sync::Arc,
 };
@@ -28,8 +33,27 @@ use tokio::{
     task::JoinHandle,
 };
 use tracing::info;
-use turns::{PendingAutoCompact, QueuedInterjection};
+use compaction::PendingAutoCompact;
+use turns::QueuedInterjection;
 
+/// Runs a blocking closure on the thread pool and flattens its `anyhow::Result`
+/// out of the `spawn_blocking` join result, so callers get a single
+/// `anyhow::Result<R>` instead of unwrapping a nested `Result<Result<_, _>>`.
+/// If the closure panics, the `JoinError` is converted into an `anyhow::Error`.
+pub(super) async fn spawn_and_flatten<R, F>(f: F) -> anyhow::Result<R>
+where
+    R: Send + 'static,
+    F: FnOnce() -> anyhow::Result<R> + Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|r| r)
+}
+
+/// Persistent session state that survives across turns and is serialized to disk.
+/// Contrast with `InFlightState`, which holds transient per-turn state reset on
+/// turn completion or cancellation.
 struct ActiveSessionState {
     id: String,
     is_fork: bool,
@@ -75,47 +99,90 @@ impl ActiveSessionState {
     }
 }
 
+/// The currently active background task (model stream or compaction).
 #[derive(Default)]
-struct InFlightState {
+struct TaskSlot {
     active_task: Option<JoinHandle<()>>,
     internal_rx: Option<UnboundedReceiver<EngineEvent>>,
-    pending_truncated: Option<PendingTruncatedTool>,
-    pending_tools: VecDeque<ToolCall>,
-    pending_stream_done: Option<EngineEvent>,
-    pending_auto_compact: Option<PendingAutoCompact>,
-    /// Messages preserved verbatim during manual `/compact` (set by
-    /// `handle_compact_chat`, consumed by `on_chat_compacted`).
-    manual_preserved_data: Option<Vec<ChatMessage>>,
-    queued_interjections: Vec<QueuedInterjection>,
-    stream_buffer: String,
-    thought_stream_buffer: String,
-    last_preflight_raw_tokens: Option<u64>,
-    user_declined_tool_in_turn: bool,
-    loop_guard: crate::tools::loop_guard::LoopGuard,
 }
 
-impl InFlightState {
-    fn finish_active_task(&mut self) -> bool {
+impl TaskSlot {
+    fn finish(&mut self) -> bool {
         self.internal_rx = None;
         self.active_task.take().inspect(|h| h.abort()).is_some()
     }
 
-    fn is_turn_active(&self) -> bool {
+    fn is_active(&self) -> bool {
         self.active_task.is_some()
     }
+}
 
+/// Pending tool-call pipeline state (truncated tools, queued calls, deferred stream-done).
+#[derive(Default)]
+struct ToolPipeline {
+    pending_truncated: Option<PendingTruncatedTool>,
+    pending_tools: VecDeque<ToolCall>,
+    pending_stream_done: Option<EngineEvent>,
+}
+
+/// Compaction-related in-flight state.
+#[derive(Default)]
+struct CompactState {
+    pending_auto_compact: Option<PendingAutoCompact>,
+    /// Messages preserved verbatim during manual `/compact` (set by
+    /// `handle_compact_chat`, consumed by `on_chat_compacted`).
+    manual_preserved_data: Option<Vec<ChatMessage>>,
+}
+
+/// Accumulated streaming text buffers.
+#[derive(Default)]
+struct StreamBuffers {
+    stream_buffer: String,
+    thought_stream_buffer: String,
+}
+
+/// Per-turn flags and calibration state.
+#[derive(Default)]
+struct TurnFlags {
+    last_preflight_raw_tokens: Option<u64>,
+    user_declined_tool_in_turn: bool,
+    loop_guard: crate::tools::loop_guard::LoopGuard,
+    /// Set when a user-initiated turn starts; consumed (and reset) exactly once
+    /// when that turn's payload is streamed so the debug snapshot is written for
+    /// user turns only — never for tool follow-ups, plan autoloop, compaction,
+    /// or condensation. Survives a pre-flight auto-compaction because it is only
+    /// consumed at the `stream_turn` call site (after the resumed turn resumes).
+    pending_payload_dump: bool,
+}
+
+/// Transient in-flight state for the currently active (or most recently
+/// completed) turn. All fields are reset by `abort_all()` when a turn is
+/// cancelled or completes. Contrast with `ActiveSessionState`, which persists
+/// across turns and is saved to disk.
+#[derive(Default)]
+struct InFlightState {
+    task: TaskSlot,
+    tools: ToolPipeline,
+    compact: CompactState,
+    buffers: StreamBuffers,
+    flags: TurnFlags,
+    queued_interjections: Vec<QueuedInterjection>,
+}
+
+impl InFlightState {
     fn abort_all(&mut self) {
-        self.finish_active_task();
-        self.pending_truncated = None;
-        self.pending_stream_done = None;
-        self.pending_auto_compact = None;
-        self.manual_preserved_data = None;
+        self.task.finish();
+        self.tools.pending_truncated = None;
+        self.tools.pending_stream_done = None;
+        self.compact.pending_auto_compact = None;
+        self.compact.manual_preserved_data = None;
         self.queued_interjections.clear();
-        self.pending_tools.clear();
-        self.stream_buffer.clear();
-        self.thought_stream_buffer.clear();
-        self.last_preflight_raw_tokens = None;
-        self.user_declined_tool_in_turn = false;
+        self.tools.pending_tools.clear();
+        self.buffers.stream_buffer.clear();
+        self.buffers.thought_stream_buffer.clear();
+        self.flags.last_preflight_raw_tokens = None;
+        self.flags.user_declined_tool_in_turn = false;
+        self.flags.pending_payload_dump = false;
     }
 }
 
@@ -170,10 +237,7 @@ impl CoreEngine {
                 system_prompt: String::new(),
                 num_ctx,
                 enable_tools: true,
-                active_skill: None,
-                skill_args: None,
-                raw_skill_args: None,
-                skill_inputs: BTreeMap::new(),
+                skill: SkillState::default(),
             },
             active_max_tool_output_size,
             token_calibration: TokenCalibration::new(),
@@ -194,11 +258,11 @@ impl CoreEngine {
     }
 
     fn finish_active_task(&mut self) -> bool {
-        self.inflight.finish_active_task()
+        self.inflight.task.finish()
     }
 
     fn is_turn_active(&self) -> bool {
-        self.inflight.is_turn_active()
+        self.inflight.task.is_active()
     }
 
     /// True when the engine is mid-turn or has pending tool approvals / queued
@@ -206,8 +270,8 @@ impl CoreEngine {
     /// must be rejected until this settles.
     fn is_busy(&self) -> bool {
         self.is_turn_active()
-            || self.inflight.pending_truncated.is_some()
-            || !self.inflight.pending_tools.is_empty()
+            || self.inflight.tools.pending_truncated.is_some()
+            || !self.inflight.tools.pending_tools.is_empty()
             || !self.inflight.queued_interjections.is_empty()
     }
 
@@ -217,9 +281,9 @@ impl CoreEngine {
         Fut: std::future::Future<Output = ()> + Send + 'static,
     {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        self.inflight.internal_rx = Some(rx);
+        self.inflight.task.internal_rx = Some(rx);
         let progress_tx = tx.clone();
-        self.inflight.active_task = Some(tokio::spawn(async move {
+        self.inflight.task.active_task = Some(tokio::spawn(async move {
             crate::tools::executor::progress::TOOL_PROGRESS_TX
                 .scope(progress_tx, f(tx))
                 .await;
@@ -259,38 +323,27 @@ impl CoreEngine {
     }
 
     fn update_turn_preserving_skill(&mut self, new_turn: TurnConfig) {
-        let (active_skill, skill_args, raw_skill_args, skill_inputs) = (
-            self.turn.active_skill.take(),
-            self.turn.skill_args.take(),
-            self.turn.raw_skill_args.take(),
-            std::mem::take(&mut self.turn.skill_inputs),
-        );
+        let old_skill = std::mem::take(&mut self.turn.skill);
         self.turn = new_turn;
-        if let Some(name) = active_skill {
+        if let Some(ref name) = old_skill.name {
             let tools_ok = self.turn.enable_tools
-                || (!self.inflight.pending_tools.is_empty() || self.is_turn_active());
-            if skills::check_skill_activation(&name, tools_ok, &self.config).is_ok() {
+                || (!self.inflight.tools.pending_tools.is_empty() || self.is_turn_active());
+            if skills::check_skill_activation(name, tools_ok, &self.config).is_ok() {
                 self.turn.enable_tools = tools_ok;
-                self.turn.active_skill = Some(name);
-                self.turn.skill_args = skill_args;
-                self.turn.raw_skill_args = raw_skill_args;
-                self.turn.skill_inputs = skill_inputs;
+                self.turn.skill = old_skill;
             }
         }
     }
 
     fn reset_skill_and_sync_model_limits(&mut self) {
-        self.turn.active_skill = None;
-        self.turn.skill_args = None;
-        self.turn.raw_skill_args = None;
-        self.turn.skill_inputs.clear();
+        self.turn.skill.clear();
         self.turn.num_ctx = self.config.context_for_model(&self.model);
         self.active_max_tool_output_size = self.config.max_tool_output_for_model(&self.model);
         self.emit_model_config();
     }
 
     fn active_turn_skill(&self) -> Option<&str> {
-        self.turn.active_skill.as_deref()
+        self.turn.skill.name.as_deref()
     }
 
     fn estimate_context_tokens_for(&self, turn: &TurnConfig) -> (u64, u64) {
@@ -336,7 +389,7 @@ impl CoreEngine {
                     None => break,
                 },
                 maybe_ev = async {
-                    match self.inflight.internal_rx.as_mut() {
+                    match self.inflight.task.internal_rx.as_mut() {
                         Some(rx) => rx.recv().await,
                         None => std::future::pending().await,
                     }
@@ -363,25 +416,70 @@ impl CoreEngine {
     }
 
     async fn handle_command(&mut self, cmd: EngineCommand) {
+        match &cmd {
+            // Turn & stream lifecycle
+            EngineCommand::SendPrompt { .. }
+            | EngineCommand::CancelStream
+            | EngineCommand::CompactChat { .. }
+            | EngineCommand::SwitchModel { .. }
+            | EngineCommand::SetTurnConfig(_) => self.dispatch_turn(cmd).await,
+            // Tool execution & approval
+            EngineCommand::ResolveTool { .. }
+            | EngineCommand::ResolveTruncatedTool { .. }
+            | EngineCommand::RunShellCommand { .. }
+            | EngineCommand::RunManualTool { .. }
+            | EngineCommand::ManageSessionTools(_) => self.dispatch_tool(cmd).await,
+            // Session management
+            EngineCommand::RefreshSessions
+            | EngineCommand::LoadSession(_)
+            | EngineCommand::ForkSession(_)
+            | EngineCommand::RenameSession(_)
+            | EngineCommand::TogglePinSession(_)
+            | EngineCommand::DeleteSession(_)
+            | EngineCommand::ResetChat => self.dispatch_session(cmd).await,
+            // Config & memory
+            EngineCommand::SetMemory { .. }
+            | EngineCommand::TogglePreserveOnCompact(_) => self.dispatch_config(cmd).await,
+            // UI / attachments / pinned pages
+            EngineCommand::PasteClipboard
+            | EngineCommand::ImportFile(_)
+            | EngineCommand::ClearImages
+            | EngineCommand::PinPage { .. }
+            | EngineCommand::UnpinPage(_)
+            | EngineCommand::ListPinnedPages => self.dispatch_ui(cmd).await,
+            // Workspace
+            EngineCommand::SwitchWorkspace(_) => self.dispatch_workspace(cmd).await,
+        }
+    }
+
+    async fn dispatch_turn(&mut self, cmd: EngineCommand) {
         match cmd {
-            EngineCommand::PasteClipboard => {
-                info!("Pasting image from clipboard");
-                self.update_attachments(|s| s.paste_clipboard()).await;
-            }
-            EngineCommand::ImportFile(path) => {
-                info!("Importing file: {}", path.display());
-                self.update_attachments(move |s| s.import_file(&path)).await;
-            }
-            EngineCommand::ClearImages => {
-                info!("Clearing attached images");
-                self.clear_attachments().await;
-            }
             EngineCommand::SendPrompt { prompt, turn } => {
                 self.handle_send_prompt(prompt, turn).await;
             }
             EngineCommand::CancelStream => {
                 self.handle_cancel_stream().await;
             }
+            EngineCommand::CompactChat { skill, instructions } => {
+                self.handle_compact_chat(skill, instructions).await;
+            }
+            EngineCommand::SwitchModel {
+                model,
+                num_ctx,
+                max_tool_output_size,
+            } => {
+                self.handle_switch_model(model, num_ctx, max_tool_output_size)
+                    .await;
+            }
+            EngineCommand::SetTurnConfig(new_turn) => {
+                self.handle_set_turn_config(new_turn).await;
+            }
+            _ => unreachable!("dispatch_turn called with non-turn command"),
+        }
+    }
+
+    async fn dispatch_tool(&mut self, cmd: EngineCommand) {
+        match cmd {
             EngineCommand::ResolveTool {
                 approved,
                 always_approve,
@@ -399,6 +497,28 @@ impl CoreEngine {
                 self.handle_resolve_truncated_tool(action, guide_prompt, turn)
                     .await;
             }
+            EngineCommand::RunShellCommand {
+                command,
+                include_in_context,
+            } => {
+                self.handle_run_shell_command(command, include_in_context);
+            }
+            EngineCommand::RunManualTool {
+                raw_input,
+                include_in_context,
+            } => {
+                self.handle_run_manual_tool(raw_input, include_in_context)
+                    .await;
+            }
+            EngineCommand::ManageSessionTools(action) => {
+                self.handle_manage_session_tools(action).await;
+            }
+            _ => unreachable!("dispatch_tool called with non-tool command"),
+        }
+    }
+
+    async fn dispatch_session(&mut self, cmd: EngineCommand) {
+        match cmd {
             EngineCommand::RefreshSessions => {
                 info!("Refreshing sessions list");
                 self.emit_sessions(None).await;
@@ -421,51 +541,37 @@ impl CoreEngine {
             EngineCommand::ResetChat => {
                 self.handle_reset_chat().await;
             }
-            EngineCommand::CompactChat {
-                skill,
-                instructions,
-            } => {
-                self.handle_compact_chat(skill, instructions).await;
-            }
-            EngineCommand::SwitchModel {
-                model,
-                num_ctx,
-                max_tool_output_size,
-            } => {
-                self.handle_switch_model(model, num_ctx, max_tool_output_size)
-                    .await;
-            }
-            EngineCommand::SwitchWorkspace(target) => {
-                self.handle_switch_workspace(target).await;
-            }
-            EngineCommand::SetTurnConfig(new_turn) => {
-                self.handle_set_turn_config(new_turn).await;
-            }
+            _ => unreachable!("dispatch_session called with non-session command"),
+        }
+    }
+
+    async fn dispatch_config(&mut self, cmd: EngineCommand) {
+        match cmd {
             EngineCommand::SetMemory { scope, memory } => {
                 self.handle_set_memory(scope, memory).await;
             }
-            EngineCommand::RunShellCommand {
-                command,
-                include_in_context,
-            } => {
-                self.handle_run_shell_command(command, include_in_context);
+            EngineCommand::TogglePreserveOnCompact(msg_idx) => {
+                self.handle_toggle_preserve_on_compact(msg_idx).await;
             }
-            EngineCommand::RunManualTool {
-                raw_input,
-                include_in_context,
-            } => {
-                self.handle_run_manual_tool(raw_input, include_in_context)
-                    .await;
+            _ => unreachable!("dispatch_config called with non-config command"),
+        }
+    }
+
+    async fn dispatch_ui(&mut self, cmd: EngineCommand) {
+        match cmd {
+            EngineCommand::PasteClipboard => {
+                info!("Pasting image from clipboard");
+                self.update_attachments(|s| s.paste_clipboard()).await;
             }
-            EngineCommand::ManageSessionTools(action) => {
-                self.handle_manage_session_tools(action).await;
+            EngineCommand::ImportFile(path) => {
+                info!("Importing file: {}", path.display());
+                self.update_attachments(move |s| s.import_file(&path)).await;
             }
-            EngineCommand::PinPage {
-                url,
-                tab_id,
-                mode,
-                selector,
-            } => {
+            EngineCommand::ClearImages => {
+                info!("Clearing attached images");
+                self.clear_attachments().await;
+            }
+            EngineCommand::PinPage { url, tab_id, mode, selector } => {
                 self.handle_pin_page(url, tab_id, mode, selector).await;
             }
             EngineCommand::UnpinPage(target) => {
@@ -474,20 +580,27 @@ impl CoreEngine {
             EngineCommand::ListPinnedPages => {
                 self.handle_list_pinned_pages().await;
             }
-            EngineCommand::TogglePreserveOnCompact(msg_idx) => {
-                self.handle_toggle_preserve_on_compact(msg_idx).await;
+            _ => unreachable!("dispatch_ui called with non-UI command"),
+        }
+    }
+
+    async fn dispatch_workspace(&mut self, cmd: EngineCommand) {
+        match cmd {
+            EngineCommand::SwitchWorkspace(target) => {
+                self.handle_switch_workspace(target).await;
             }
+            _ => unreachable!("dispatch_workspace called with non-workspace command"),
         }
     }
 
     async fn handle_internal_event(&mut self, ev: EngineEvent) {
         match ev {
             EngineEvent::StreamThoughtChunk(ref chunk) => {
-                self.inflight.thought_stream_buffer.push_str(chunk);
+                self.inflight.buffers.thought_stream_buffer.push_str(chunk);
                 let _ = self.tx.send(ev);
             }
             EngineEvent::StreamChunk(ref chunk) => {
-                self.inflight.stream_buffer.push_str(chunk);
+                self.inflight.buffers.stream_buffer.push_str(chunk);
                 let _ = self.tx.send(ev);
             }
             EngineEvent::StreamDone {

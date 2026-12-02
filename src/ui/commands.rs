@@ -477,8 +477,8 @@ impl TuiApp {
             match skills::apply_at_skill_to_turn(&raw_prompt, &mut turn, &self.config) {
                 Ok(p) => p,
                 Err(_) => {
-                    turn.active_skill = Some(cmd_token.to_string());
-                    turn.skill_args = (!args_str.is_empty()).then(|| args_str.to_string());
+                    turn.skill.name = Some(cmd_token.to_string());
+                    turn.skill.args = (!args_str.is_empty()).then(|| args_str.to_string());
                     let _ = self.cmd_tx.send(EngineCommand::SendPrompt {
                         prompt: raw_prompt,
                         turn,
@@ -490,7 +490,7 @@ impl TuiApp {
             raw_prompt.clone()
         };
 
-        self.active_turn_skill = turn.active_skill.clone();
+        self.active_turn_skill = turn.skill.name.clone();
         self.record_prompt_and_clear(&raw_prompt);
         self.scroll_to_bottom();
         let _ = self.cmd_tx.send(EngineCommand::SendPrompt { prompt, turn });

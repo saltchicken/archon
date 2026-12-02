@@ -50,15 +50,32 @@ impl ToolExecSource {
     }
 }
 
+/// Skill-related state for a turn. All fields are `None`/empty when no
+/// skill is active.
+#[derive(Debug, Clone, Default)]
+pub struct SkillState {
+    pub name: Option<String>,
+    pub args: Option<String>,
+    pub raw_args: Option<String>,
+    pub inputs: BTreeMap<String, serde_json::Value>,
+}
+
+impl SkillState {
+    pub fn is_active(&self) -> bool {
+        self.name.is_some()
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TurnConfig {
     pub system_prompt: String,
     pub num_ctx: u32,
     pub enable_tools: bool,
-    pub active_skill: Option<String>,
-    pub skill_args: Option<String>,
-    pub raw_skill_args: Option<String>,
-    pub skill_inputs: BTreeMap<String, serde_json::Value>,
+    pub skill: SkillState,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

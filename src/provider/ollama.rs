@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
-use tracing::{debug, error, info};
+use tracing::{error, info};
 
 #[derive(Deserialize)]
 struct StreamResponseChunk {
@@ -220,10 +220,6 @@ pub async fn stream_chat(
 ) {
     let url = format!("{}/api/chat", base_url.trim_end_matches('/'));
     info!("Initiating stream request to {url}");
-    debug!(
-        "Payload: {}",
-        serde_json::to_string(&payload).unwrap_or_default()
-    );
 
     let Some(mut lines) = open_line_stream(client.post(&url).json(&payload), &tx).await else {
         return;

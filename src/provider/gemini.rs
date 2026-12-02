@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
-use tracing::{debug, error, info};
+use tracing::{error, info};
 
 fn normalize_model_name(model: &str) -> &str {
     model.trim().trim_start_matches("models/")
@@ -311,10 +311,6 @@ pub async fn stream_chat(
         base_url.trim_end_matches('/')
     );
     info!("Initiating Gemini stream request for model {model_id}");
-    debug!(
-        "Gemini Payload: {}",
-        serde_json::to_string(&payload).unwrap_or_default()
-    );
 
     let req = client
         .post(&url)
