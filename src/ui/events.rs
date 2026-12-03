@@ -176,7 +176,10 @@ impl TuiApp {
             EngineEvent::PinnedPagesUpdated(pages) => {
                 self.pinned_pages = pages;
             }
-            EngineEvent::MessagePreserveUpdated { msg_idx, preserve_on_compact } => {
+            EngineEvent::MessagePreserveUpdated {
+                msg_idx,
+                preserve_on_compact,
+            } => {
                 if let Some(msg) = self.messages.get_mut(msg_idx) {
                     msg.preserve_on_compact = preserve_on_compact;
                 }
@@ -221,31 +224,30 @@ impl TuiApp {
                 .zip(messages.iter())
                 .any(|(old, new)| old != new);
 
-        let prev_msg_count = if is_reset_or_reload {
-            if session_changed || messages.is_empty() {
-                self.active_turn_skill = None;
-            }
-            self.msg_states.clear();
-            self.styled_messages.clear();
-            self.copied_code_flash = None;
-            if self
-                .fork_flash
-                .is_some_and(|(idx, exp)| idx >= messages.len() || std::time::Instant::now() >= exp)
-            {
-                self.fork_flash = None;
-            }
-            if self
-                .preserve_flash
-                .is_some_and(|(idx, exp)| idx >= messages.len() || std::time::Instant::now() >= exp)
-            {
-                self.preserve_flash = None;
-            }
-            0
-        } else {
-            self.msg_states.truncate(self.messages.len());
-            self.styled_messages.truncate(self.messages.len());
-            self.messages.len()
-        };
+        let prev_msg_count =
+            if is_reset_or_reload {
+                if session_changed || messages.is_empty() {
+                    self.active_turn_skill = None;
+                }
+                self.msg_states.clear();
+                self.styled_messages.clear();
+                self.copied_code_flash = None;
+                if self.fork_flash.is_some_and(|(idx, exp)| {
+                    idx >= messages.len() || std::time::Instant::now() >= exp
+                }) {
+                    self.fork_flash = None;
+                }
+                if self.preserve_flash.is_some_and(|(idx, exp)| {
+                    idx >= messages.len() || std::time::Instant::now() >= exp
+                }) {
+                    self.preserve_flash = None;
+                }
+                0
+            } else {
+                self.msg_states.truncate(self.messages.len());
+                self.styled_messages.truncate(self.messages.len());
+                self.messages.len()
+            };
 
         self.messages = messages;
         self.queued_messages = queued_messages;

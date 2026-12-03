@@ -207,5 +207,3 @@ pub struct SessionStats {
     pub total_messages: usize,
     pub models: Vec<(String, usize)>,
 }
-
-

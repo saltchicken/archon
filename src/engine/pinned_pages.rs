@@ -1,4 +1,4 @@
-use super::{spawn_and_flatten, CoreEngine, EngineEvent};
+use super::{CoreEngine, EngineEvent, spawn_and_flatten};
 use crate::session::{ChatMessage, PinnedPage};
 use crate::tools;
 use std::{fmt::Write as _, sync::Arc};

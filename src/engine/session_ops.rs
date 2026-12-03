@@ -1,4 +1,4 @@
-use super::{spawn_and_flatten, ActiveSessionState, CoreEngine, EngineEvent};
+use super::{ActiveSessionState, CoreEngine, EngineEvent, spawn_and_flatten};
 use crate::attachments::ImageStaging;
 use crate::provider::Provider;
 use crate::session::{self, ChatMessage, SessionManager};

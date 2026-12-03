@@ -22,7 +22,10 @@ fn build_switch_status(
         None => format!("Switched workspace to {display_path}"),
     };
     if let Some(reg_key) = newly_registered {
-        let _ = write!(status, "\nRegistered new workspace '{reg_key}' in workspaces.toml.");
+        let _ = write!(
+            status,
+            "\nRegistered new workspace '{reg_key}' in workspaces.toml."
+        );
     }
     if model_changed {
         let _ = write!(status, "\nModel: {model}");
@@ -64,21 +67,20 @@ impl CoreEngine {
     ) -> Result<(String, Provider, Client, Option<String>), String> {
         let desired_provider = Provider::from_model(desired_model);
         match desired_provider.build_client(new_config) {
-            Ok(client) => {
-                Ok((desired_model.to_string(), desired_provider, client, None))
-            }
+            Ok(client) => Ok((desired_model.to_string(), desired_provider, client, None)),
             Err(e) => {
-                let msg = format!(
-                    "Failed to build HTTP client for model '{desired_model}': {e}"
-                );
+                let msg = format!("Failed to build HTTP client for model '{desired_model}': {e}");
                 error!("{msg}");
                 if desired_model == self.model {
                     return Err(msg);
                 }
                 match self.provider.build_client(new_config) {
-                    Ok(fallback_client) => {
-                        Ok((self.model.clone(), self.provider, fallback_client, Some(msg)))
-                    }
+                    Ok(fallback_client) => Ok((
+                        self.model.clone(),
+                        self.provider,
+                        fallback_client,
+                        Some(msg),
+                    )),
                     Err(_) => Err(msg),
                 }
             }
@@ -180,14 +182,16 @@ impl CoreEngine {
                 }
             };
 
-        let (final_model, final_provider, new_client, model_err) =
-            match self.build_client_with_fallback(&desired_model, &new_config).await {
-                Ok(result) => result,
-                Err(msg) => {
-                    self.emit_error(msg).await;
-                    return;
-                }
-            };
+        let (final_model, final_provider, new_client, model_err) = match self
+            .build_client_with_fallback(&desired_model, &new_config)
+            .await
+        {
+            Ok(result) => result,
+            Err(msg) => {
+                self.emit_error(msg).await;
+                return;
+            }
+        };
 
         if let Err(e) = std::env::set_current_dir(&target_dir) {
             let msg = format!(

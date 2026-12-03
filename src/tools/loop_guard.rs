@@ -17,13 +17,7 @@ const WINDOW_SIZE: usize = 6;
 const MAX_UNIQUE: usize = 2;
 
 /// Tools that mutate state and should reset the loop guard.
-const MUTATING_TOOLS: &[&str] = &[
-    "edit_file",
-    "create_file",
-    "fs",
-    "git",
-    "cargo",
-];
+const MUTATING_TOOLS: &[&str] = &["edit_file", "create_file", "fs", "git", "cargo"];
 
 #[derive(Debug, Default)]
 pub struct LoopGuard {
@@ -50,14 +44,14 @@ impl LoopGuard {
             return false;
         }
 
-        let unique: std::collections::HashSet<&(String, String)> =
-            window.iter().collect();
+        let unique: std::collections::HashSet<&(String, String)> = window.iter().collect();
         unique.len() <= MAX_UNIQUE
     }
 
     /// Record a tool call in the sliding window.
     pub fn record(&mut self, name: &str, params: &str) {
-        self.recent.push_back((name.to_string(), params.to_string()));
+        self.recent
+            .push_back((name.to_string(), params.to_string()));
         if self.recent.len() > WINDOW_SIZE {
             self.recent.pop_front();
         }

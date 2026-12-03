@@ -1,4 +1,6 @@
-use super::{BlockingTool, ToolContext, ToolMeta, display, executor::utils::fs::read_file_contents};
+use super::{
+    BlockingTool, ToolContext, ToolMeta, display, executor::utils::fs::read_file_contents,
+};
 use anyhow::Result;
 use schemars::JsonSchema;
 use serde::Deserialize;

@@ -334,8 +334,15 @@ impl Provider {
                     return;
                 };
                 let api_model = config.effective_api_model(&model);
-                gemini::stream_chat(client, config.gemini.base_url, api_key, api_model, payload, tx)
-                    .await;
+                gemini::stream_chat(
+                    client,
+                    config.gemini.base_url,
+                    api_key,
+                    api_model,
+                    payload,
+                    tx,
+                )
+                .await;
             }
         }
     }
@@ -538,8 +545,7 @@ impl Provider {
                     return;
                 }
                 let target = log_dir.join("last_payload.json");
-                if let Err(e) =
-                    crate::tools::executor::utils::fs::atomic_write_file(&target, bytes)
+                if let Err(e) = crate::tools::executor::utils::fs::atomic_write_file(&target, bytes)
                 {
                     tracing::warn!("Failed to write last_payload.json: {e}");
                 }
@@ -649,14 +655,20 @@ mod tests {
 
         // `images` removed from every message object.
         for msg in stripped["messages"].as_array().unwrap() {
-            assert!(msg.get("images").is_none(), "expected images stripped: {msg:?}");
+            assert!(
+                msg.get("images").is_none(),
+                "expected images stripped: {msg:?}"
+            );
         }
         // Other fields untouched.
         assert_eq!(stripped["model"], "qwen");
         assert_eq!(stripped["messages"][1]["content"], "hi");
 
         // The original wire payload is not mutated.
-        assert_eq!(payload["messages"][1]["images"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            payload["messages"][1]["images"].as_array().unwrap().len(),
+            2
+        );
     }
 
     #[test]
@@ -680,7 +692,11 @@ mod tests {
         let user_parts = stripped["contents"][0]["parts"].as_array().unwrap();
         assert_eq!(user_parts.len(), 1);
         assert_eq!(user_parts[0]["text"], "describe this");
-        assert!(stripped["contents"][1]["parts"][0].get("inlineData").is_none());
+        assert!(
+            stripped["contents"][1]["parts"][0]
+                .get("inlineData")
+                .is_none()
+        );
 
         // The original wire payload is not mutated.
         assert_eq!(payload["contents"][0]["parts"].as_array().unwrap().len(), 2);

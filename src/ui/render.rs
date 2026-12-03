@@ -896,43 +896,42 @@ impl TuiApp {
                         active_skill_name,
                     );
                 let is_loaded = active_regular.iter().any(|t| t == tool_name);
-                let (glyph, name_style, tag_str, tag_style) =
-                    if !sess_enabled {
-                        (
-                            "✗ ",
-                            Style::default().fg(theme::STATUS_DISABLED),
-                            "",
-                            Style::default(),
-                        )
-                    } else if !self.enable_tools {
-                        (
-                            "~ ",
-                            Style::default().fg(theme::CTX_USAGE_WARN),
-                            "",
-                            Style::default(),
-                        )
-                    } else if !turn_enabled {
-                        (
-                            "~ ",
-                            Style::default().fg(theme::CTX_USAGE_WARN),
-                            "[-@sk]",
-                            Style::default().fg(theme::CTX_USAGE_WARN),
-                        )
-                    } else if is_loaded {
-                        (
-                            "✓ ",
-                            Style::default().fg(theme::STATUS_ENABLED),
-                            "",
-                            Style::default(),
-                        )
-                    } else {
-                        (
-                            "○ ",
-                            Style::default().fg(theme::STATUS_DEFERRED),
-                            "",
-                            Style::default(),
-                        )
-                    };
+                let (glyph, name_style, tag_str, tag_style) = if !sess_enabled {
+                    (
+                        "✗ ",
+                        Style::default().fg(theme::STATUS_DISABLED),
+                        "",
+                        Style::default(),
+                    )
+                } else if !self.enable_tools {
+                    (
+                        "~ ",
+                        Style::default().fg(theme::CTX_USAGE_WARN),
+                        "",
+                        Style::default(),
+                    )
+                } else if !turn_enabled {
+                    (
+                        "~ ",
+                        Style::default().fg(theme::CTX_USAGE_WARN),
+                        "[-@sk]",
+                        Style::default().fg(theme::CTX_USAGE_WARN),
+                    )
+                } else if is_loaded {
+                    (
+                        "✓ ",
+                        Style::default().fg(theme::STATUS_ENABLED),
+                        "",
+                        Style::default(),
+                    )
+                } else {
+                    (
+                        "○ ",
+                        Style::default().fg(theme::STATUS_DEFERRED),
+                        "",
+                        Style::default(),
+                    )
+                };
 
                 Line::from(vec![
                     Span::styled(format!("{glyph}{tool_name:<18} "), name_style),

@@ -1,4 +1,4 @@
-use super::{spawn_and_flatten, CoreEngine, EngineEvent, SessionToolsAction, TurnConfig};
+use super::{CoreEngine, EngineEvent, SessionToolsAction, TurnConfig, spawn_and_flatten};
 use crate::config::{self, Memory, MemoryScope};
 use crate::session::ChatMessage;
 use crate::tools;
@@ -54,12 +54,13 @@ impl CoreEngine {
     }
 
     fn expand_tool_spec(&self, specs: &[String]) -> Result<Vec<String>, String> {
-        tools::expand_tool_spec_checked(specs, &self.config.tool_groups)
-            .map_err(|unknown| format!(
+        tools::expand_tool_spec_checked(specs, &self.config.tool_groups).map_err(|unknown| {
+            format!(
                 "Unknown tool/group(s): {}. {}",
                 unknown.join(", "),
                 tools::format_valid_tools_and_groups(&self.config.tool_groups)
-            ))
+            )
+        })
     }
 
     pub(super) async fn handle_manage_session_tools(&mut self, action: SessionToolsAction) {

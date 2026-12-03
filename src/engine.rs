@@ -1,16 +1,16 @@
 mod compaction;
 pub mod context_tokens;
 mod handlers;
-pub mod protocol;
 mod pinned_pages;
+pub mod protocol;
 mod runner;
 mod session_ops;
 mod turns;
 mod workspace;
 
 pub use protocol::{
-    EngineCommand, EngineEvent, SessionToolsAction, SkillState, ToolExecSource, TruncatedToolAction,
-    TurnConfig,
+    EngineCommand, EngineEvent, SessionToolsAction, SkillState, ToolExecSource,
+    TruncatedToolAction, TurnConfig,
 };
 
 use crate::attachments::ImageStaging;
@@ -20,6 +20,7 @@ use crate::provider::Provider;
 use crate::session::{ChatMessage, PinnedPage, SessionManager};
 use crate::skills;
 use crate::tools::{SessionToolState, ToolCall};
+use compaction::PendingAutoCompact;
 use context_tokens::TokenCalibration;
 use reqwest::Client;
 use runner::PendingTruncatedTool;
@@ -33,7 +34,6 @@ use tokio::{
     task::JoinHandle,
 };
 use tracing::info;
-use compaction::PendingAutoCompact;
 use turns::QueuedInterjection;
 
 /// Runs a blocking closure on the thread pool and flattens its `anyhow::Result`
@@ -438,8 +438,9 @@ impl CoreEngine {
             | EngineCommand::DeleteSession(_)
             | EngineCommand::ResetChat => self.dispatch_session(cmd).await,
             // Config & memory
-            EngineCommand::SetMemory { .. }
-            | EngineCommand::TogglePreserveOnCompact(_) => self.dispatch_config(cmd).await,
+            EngineCommand::SetMemory { .. } | EngineCommand::TogglePreserveOnCompact(_) => {
+                self.dispatch_config(cmd).await
+            }
             // UI / attachments / pinned pages
             EngineCommand::PasteClipboard
             | EngineCommand::ImportFile(_)
@@ -460,7 +461,10 @@ impl CoreEngine {
             EngineCommand::CancelStream => {
                 self.handle_cancel_stream().await;
             }
-            EngineCommand::CompactChat { skill, instructions } => {
+            EngineCommand::CompactChat {
+                skill,
+                instructions,
+            } => {
                 self.handle_compact_chat(skill, instructions).await;
             }
             EngineCommand::SwitchModel {
@@ -571,7 +575,12 @@ impl CoreEngine {
                 info!("Clearing attached images");
                 self.clear_attachments().await;
             }
-            EngineCommand::PinPage { url, tab_id, mode, selector } => {
+            EngineCommand::PinPage {
+                url,
+                tab_id,
+                mode,
+                selector,
+            } => {
                 self.handle_pin_page(url, tab_id, mode, selector).await;
             }
             EngineCommand::UnpinPage(target) => {

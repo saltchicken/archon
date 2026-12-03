@@ -3,13 +3,13 @@ use crate::provider::Provider;
 use crate::session::{ChatMessage, ThoughtPart};
 use crate::skills;
 use crate::tools::{self, ToolCall};
-use std::{
-    collections::VecDeque,
-    sync::Arc,
-};
+use std::{collections::VecDeque, sync::Arc};
 use tracing::{debug, error, info, warn};
 
-use super::compaction::{classify_for_compaction, should_auto_compact, split_messages_for_auto_compact, PendingAutoCompact};
+use super::compaction::{
+    PendingAutoCompact, classify_for_compaction, should_auto_compact,
+    split_messages_for_auto_compact,
+};
 
 pub(super) struct QueuedInterjection {
     pub(super) msg: ChatMessage,
@@ -167,7 +167,11 @@ impl CoreEngine {
         self.spawn_model_turn_inner(turn, true).await;
     }
 
-    pub(super) async fn spawn_model_turn_inner(&mut self, turn: &TurnConfig, allow_auto_compact: bool) {
+    pub(super) async fn spawn_model_turn_inner(
+        &mut self,
+        turn: &TurnConfig,
+        allow_auto_compact: bool,
+    ) {
         self.inflight.buffers.stream_buffer.clear();
         self.inflight.buffers.thought_stream_buffer.clear();
         self.flush_save_task().await;
@@ -439,11 +443,7 @@ impl CoreEngine {
 
     /// Returns `true` if the plan autoloop continued (and already spawned the
     /// next model turn), so the caller can early-return.
-    async fn maybe_continue_plan_autoloop(
-        &mut self,
-        prompt_tokens: u64,
-        eval_tokens: u64,
-    ) -> bool {
+    async fn maybe_continue_plan_autoloop(&mut self, prompt_tokens: u64, eval_tokens: u64) -> bool {
         let max_turns = self.config.app.plan_autoloop_max_turns;
         if !self.config.app.plan_autoloop
             || self.inflight.flags.user_declined_tool_in_turn
@@ -537,7 +537,10 @@ impl CoreEngine {
             self.inflight.tools.pending_tools = VecDeque::from(tool_calls);
             self.process_pending_tools().await;
         } else if has_response {
-            if self.maybe_continue_plan_autoloop(prompt_tokens, eval_tokens).await {
+            if self
+                .maybe_continue_plan_autoloop(prompt_tokens, eval_tokens)
+                .await
+            {
                 return;
             }
             self.session.auto_plan_turns = 0;

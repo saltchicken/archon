@@ -236,9 +236,9 @@ impl CoreEngine {
             } => {
                 self.apply_tool_side_effects(&tool_name, &arguments, &output, is_error)
                     .await;
-                self.session
-                    .messages
-                    .push(ChatMessage::new_tool(tool_name, output, truncated, is_error));
+                self.session.messages.push(ChatMessage::new_tool(
+                    tool_name, output, truncated, is_error,
+                ));
                 info!("Tool execution completed and recorded to chat history.");
             }
             ToolExecSource::ManualShell {
@@ -437,23 +437,23 @@ impl CoreEngine {
                 &call.function.name,
                 &call.function.arguments,
             );
-            if self.inflight.flags.loop_guard.is_loop(&call.function.name, &call_key) {
+            if self
+                .inflight
+                .flags
+                .loop_guard
+                .is_loop(&call.function.name, &call_key)
+            {
                 let tool_name = call.function.name.clone();
                 self.inflight.tools.pending_tools.clear();
-                warn!(
-                    "LoopGuard: blocking repetitive tool call '{tool_name}' — nudging model"
-                );
+                warn!("LoopGuard: blocking repetitive tool call '{tool_name}' — nudging model");
                 let nudge = format!(
                     "⚠️ LoopGuard: You've been calling `{tool_name}` (and similar calls) repeatedly with the same parameters. \
                      The result will be identical to what you already have in context. \
                      Stop repeating and proceed to your next step."
                 );
-                self.session.messages.push(ChatMessage::new_tool(
-                    &tool_name,
-                    nudge,
-                    false,
-                    true,
-                ));
+                self.session
+                    .messages
+                    .push(ChatMessage::new_tool(&tool_name, nudge, false, true));
                 modified = true;
                 // Clear the guard so the model gets a fresh start after the nudge.
                 self.inflight.flags.loop_guard.reset();

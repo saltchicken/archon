@@ -948,7 +948,10 @@ fn append_workspace_entry(
     writeln!(updated, "workspace = {ws_value}").unwrap();
 
     fs::write(workspaces_path, updated).with_context(|| {
-        format!("Failed to write workspace entry to {}", workspaces_path.display())
+        format!(
+            "Failed to write workspace entry to {}",
+            workspaces_path.display()
+        )
     })?;
 
     Ok(key)

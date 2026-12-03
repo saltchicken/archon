@@ -1,4 +1,6 @@
-use super::{BlockingTool, SessionToolState, ToolContext, ToolMeta, executor::approval, parse_args};
+use super::{
+    BlockingTool, SessionToolState, ToolContext, ToolMeta, executor::approval, parse_args,
+};
 use crate::config::{
     Config, Memory, MemoryScope, clean_memory_item, format_tilde_path, global_memory_path,
     load_scoped_memory_file, load_workspace_memory_db, save_scoped_memory,

@@ -453,7 +453,9 @@ impl TuiApp {
             msg_idx,
             std::time::Instant::now() + Duration::from_millis(1500),
         ));
-        let _ = self.cmd_tx.send(EngineCommand::TogglePreserveOnCompact(msg_idx));
+        let _ = self
+            .cmd_tx
+            .send(EngineCommand::TogglePreserveOnCompact(msg_idx));
     }
 
     fn handle_term_event(&mut self, event: Event) -> bool {

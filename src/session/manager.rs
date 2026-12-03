@@ -5,9 +5,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::sync::Mutex;
 
 use super::{
-    ChatMessage, PinnedPage, SessionData, SessionDetails, SessionMatchSnippet, SessionSearchHit,
-    SessionStats, SessionSummary, default_title_for_messages, strip_fork_prefix, truncate_str,
-    FORK_TITLE_PREFIX,
+    ChatMessage, FORK_TITLE_PREFIX, PinnedPage, SessionData, SessionDetails, SessionMatchSnippet,
+    SessionSearchHit, SessionStats, SessionSummary, default_title_for_messages, strip_fork_prefix,
+    truncate_str,
 };
 
 pub struct SessionManager {

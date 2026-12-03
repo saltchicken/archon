@@ -89,7 +89,10 @@ pub(super) fn classify_for_compaction(
         }
     }
 
-    CompactionClassification { compactable, preserved }
+    CompactionClassification {
+        compactable,
+        preserved,
+    }
 }
 
 /// Returns `true` when pre-flight auto-compaction should run before sending
@@ -194,7 +197,10 @@ pub(super) fn build_compacted_messages(
                     // User/assistant messages: strip orphaned tool_calls to avoid
                     // dangling functionCall parts, keep content as-is.
                     let body = if msg.tool_calls.as_ref().is_some_and(|t| !t.is_empty()) {
-                        format!("{}\n[tool calls omitted — see checkpoint summary]", msg.content)
+                        format!(
+                            "{}\n[tool calls omitted — see checkpoint summary]",
+                            msg.content
+                        )
                     } else {
                         msg.content.clone()
                     };
@@ -380,7 +386,10 @@ impl CoreEngine {
                 "compacting conversation context".into(),
             );
         } else {
-            info!("Manual compact preserving {} message(s) marked preserve_on_compact", preserved_data.len());
+            info!(
+                "Manual compact preserving {} message(s) marked preserve_on_compact",
+                preserved_data.len()
+            );
             // Store preserved data in a side channel so on_chat_compacted can
             // re-inject them after the summary.
             self.inflight.compact.manual_preserved_data = Some(preserved_data);
@@ -476,15 +485,10 @@ impl CoreEngine {
                     }
                     None => {
                         let prev_count = self.session.messages.len();
-                        let preserved_ref: &[ChatMessage] = manual_preserved
-                            .as_deref()
-                            .unwrap_or(&[]);
-                        self.session.messages = build_compacted_messages(
-                            &summary,
-                            prev_count,
-                            None,
-                            preserved_ref,
-                        );
+                        let preserved_ref: &[ChatMessage] =
+                            manual_preserved.as_deref().unwrap_or(&[]);
+                        self.session.messages =
+                            build_compacted_messages(&summary, prev_count, None, preserved_ref);
                         self.save_and_emit_chat(Vec::new()).await;
                         let estimated_tokens = self.emit_estimated_token_usage();
                         info!(
@@ -757,7 +761,8 @@ mod tests {
         assert!(manual[1].content.contains("Summary body"));
 
         let trailing = vec![ChatMessage::new("user", "Please refactor foo.rs")];
-        let with_trailing = build_compacted_messages("Summary body", 8, Some((25_000, trailing)), &[]);
+        let with_trailing =
+            build_compacted_messages("Summary body", 8, Some((25_000, trailing)), &[]);
         assert_eq!(with_trailing.len(), 3);
         assert!(with_trailing[0].content.contains("Auto-Compacted"));
         assert!(with_trailing[0].content.contains("~25000 tokens"));
@@ -766,13 +771,19 @@ mod tests {
         assert_eq!(with_trailing[2].content, "Please refactor foo.rs");
 
         // Mid-tool-loop auto-compaction appends a continuation user cue.
-        let mid_tool = build_compacted_messages("Tool findings", 5, Some((28_000, Vec::new())), &[]);
+        let mid_tool =
+            build_compacted_messages("Tool findings", 5, Some((28_000, Vec::new())), &[]);
         assert_eq!(mid_tool.len(), 3);
         assert_eq!(mid_tool[2].role, "user");
         assert!(mid_tool[2].content.contains("Continue answering"));
 
         // Preserved tool results are re-injected as a single user context block.
-        let preserved = vec![ChatMessage::new_tool("read_file", "fn main() {}", false, false)];
+        let preserved = vec![ChatMessage::new_tool(
+            "read_file",
+            "fn main() {}",
+            false,
+            false,
+        )];
         let with_data = build_compacted_messages(
             "Summary",
             10,
@@ -939,7 +950,12 @@ mod tests {
                 }]),
                 ..ChatMessage::new("assistant", "")
             },
-            ChatMessage::new_tool("read_file", "pub struct CoreEngine { ... } (old)", false, false),
+            ChatMessage::new_tool(
+                "read_file",
+                "pub struct CoreEngine { ... } (old)",
+                false,
+                false,
+            ),
             ChatMessage::new("assistant", "The engine uses a state machine pattern."),
             ChatMessage {
                 tool_calls: Some(vec![ToolCall {
@@ -951,7 +967,12 @@ mod tests {
                 }]),
                 ..ChatMessage::new("assistant", "")
             },
-            ChatMessage::new_tool("search", "src/engine.rs:420: fn handle_command...", false, false),
+            ChatMessage::new_tool(
+                "search",
+                "src/engine.rs:420: fn handle_command...",
+                false,
+                false,
+            ),
             ChatMessage::new("assistant", "Found it at line 420."),
             // preserve_on_compact message — should always be preserved.
             ChatMessage {
@@ -1053,8 +1074,16 @@ mod tests {
         assert!(msgs[0].content.contains("2 message(s) preserved"));
         assert!(msgs[1].content.contains("State Anchor"));
         assert!(msgs[2].content.contains("Preserved context"));
-        assert!(msgs[2].content.contains("preserved_tool_output tool=\"read_file\""));
-        assert!(msgs[2].content.contains("preserved_tool_output tool=\"search\""));
+        assert!(
+            msgs[2]
+                .content
+                .contains("preserved_tool_output tool=\"read_file\"")
+        );
+        assert!(
+            msgs[2]
+                .content
+                .contains("preserved_tool_output tool=\"search\"")
+        );
         assert_eq!(msgs[3].role, "user");
         assert_eq!(msgs[3].content, "now refactor it");
     }
@@ -1073,12 +1102,7 @@ mod tests {
     fn build_compacted_messages_mid_tool_loop_with_preserved_data_appends_continuation() {
         let preserved = vec![ChatMessage::new_tool("read_file", "data", false, false)];
         // auto_compact = Some with empty trailing (mid-tool-loop) + non-empty preserved_data
-        let msgs = build_compacted_messages(
-            "Summary",
-            8,
-            Some((20_000, Vec::new())),
-            &preserved,
-        );
+        let msgs = build_compacted_messages("Summary", 8, Some((20_000, Vec::new())), &preserved);
         // header + summary + preserved_block + continuation_cue = 4
         assert_eq!(msgs.len(), 4);
         assert_eq!(msgs[3].role, "user");

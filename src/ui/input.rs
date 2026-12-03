@@ -215,7 +215,10 @@ impl TuiApp {
         // `is_forkable`, preserve badges check user/tool), so gating here to
         // forkable messages would make non-forkable headers (user/tool) unable
         // to ever become `hovered_header_msg` and hide the preserve icon.
-        self.messages.get(target_idx).is_some().then_some(target_idx)
+        self.messages
+            .get(target_idx)
+            .is_some()
+            .then_some(target_idx)
     }
 
     fn execute_context_menu_action(&mut self, action: ContextMenuAction, target_text: &str) {
