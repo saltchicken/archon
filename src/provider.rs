@@ -296,7 +296,12 @@ impl Provider {
             pinned_pages,
         );
 
-        let sanitized_messages = sanitize_messages_for_turn(messages);
+        let mut sanitized_messages = sanitize_messages_for_turn(messages);
+        if let Some(plan_block) =
+            active_plan_block_for_turn(config, turn, session_id, session_tools)
+        {
+            append_ephemeral_tail_block(&mut sanitized_messages, plan_block);
+        }
 
         match self {
             Self::Ollama => ollama::build_payload(
@@ -636,6 +641,46 @@ pub fn sanitize_messages_for_turn(messages: Vec<ChatMessage>) -> Vec<ChatMessage
     out
 }
 
+pub(crate) fn active_plan_block_for_turn(
+    config: &Config,
+    turn: &TurnConfig,
+    session_id: Option<&str>,
+    session_tools: &tools::SessionToolState,
+) -> Option<String> {
+    let sid = session_id?;
+    let ask_user_enabled = turn.enable_tools
+        && tools::is_tool_enabled_for_turn(
+            tools::ASK_USER_NAME,
+            config,
+            session_tools,
+            turn.skill.name.as_deref(),
+        );
+    tools::plan::format_active_plan_for_prompt(config, sid, ask_user_enabled)
+}
+
+/// Appends an ephemeral block (such as `<plan>`) to the tail of the sanitized
+/// message list without breaking provider role alternation:
+/// - If the last message is `user` or `tool`, appends to its content.
+/// - Otherwise (empty history or trailing `assistant`), pushes a `user` message.
+fn append_ephemeral_tail_block(messages: &mut Vec<ChatMessage>, block: String) {
+    if block.trim().is_empty() {
+        return;
+    }
+    if let Some(last) = messages
+        .last_mut()
+        .filter(|m| matches!(m.role.as_str(), "user" | "tool"))
+    {
+        if last.content.trim().is_empty() {
+            last.content = block;
+        } else {
+            last.content.push_str("\n\n");
+            last.content.push_str(&block);
+        }
+    } else {
+        messages.push(ChatMessage::new("user", block));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -890,5 +935,128 @@ mod tests {
                 "{provider} edit_file replace_string"
             );
         }
+    }
+
+    #[test]
+    fn plan_is_appended_to_payload_tail_and_keeps_prefix_stable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.app.history_dir = tmp.path().to_string_lossy().into_owned();
+        let session_id = "test_plan_kv_cache";
+
+        let ctx = tools::ToolContext {
+            root: tmp.path().to_path_buf(),
+            max_output_size: 4096,
+            active_skill: None,
+            session_id: Some(session_id.into()),
+            session_tools: tools::SessionToolState::default(),
+            config: cfg.clone(),
+        };
+        <tools::plan::Tool as tools::BlockingTool>::execute(
+            tools::plan::PlanArgs {
+                action: tools::tasks::Action::Add,
+                id: None,
+                title: Some("Step one".into()),
+                tasks: vec![],
+                notes: None,
+            },
+            &ctx,
+        )
+        .unwrap();
+
+        let turn = TurnConfig {
+            system_prompt: "Base system prompt.".into(),
+            num_ctx: 32_768,
+            enable_tools: true,
+            skill: crate::engine::SkillState::default(),
+        };
+        let st = tools::SessionToolState::default();
+        let history = vec![
+            ChatMessage::new("user", "Initial question"),
+            ChatMessage::new("assistant", "Initial answer"),
+            ChatMessage::new("user", "Next step"),
+        ];
+
+        // 1. Ollama: system message and prior messages stay free of `<plan>`; tail carries it.
+        let p1 = Provider::Ollama.build_turn_payload(
+            "qwen3.8:27b",
+            &cfg,
+            history.clone(),
+            &turn,
+            Some(session_id),
+            &st,
+            &[],
+        );
+        let msgs1 = p1["messages"].as_array().unwrap();
+        assert!(!msgs1[0]["content"].as_str().unwrap().contains("<plan>"));
+        assert!(!msgs1[1]["content"].as_str().unwrap().contains("<plan>"));
+        let tail1 = msgs1.last().unwrap()["content"].as_str().unwrap();
+        assert!(tail1.starts_with("Next step\n\n"));
+        assert!(tail1.contains("<plan>") && tail1.contains("Step one"));
+
+        // Mutate the plan and rebuild: prefix (system + prior messages) must be byte-identical.
+        <tools::plan::Tool as tools::BlockingTool>::execute(
+            tools::plan::PlanArgs {
+                action: tools::tasks::Action::Add,
+                id: None,
+                title: Some("Step two".into()),
+                tasks: vec![],
+                notes: None,
+            },
+            &ctx,
+        )
+        .unwrap();
+
+        let p2 = Provider::Ollama.build_turn_payload(
+            "qwen3.8:27b",
+            &cfg,
+            history.clone(),
+            &turn,
+            Some(session_id),
+            &st,
+            &[],
+        );
+        let msgs2 = p2["messages"].as_array().unwrap();
+        assert_eq!(&msgs1[..msgs1.len() - 1], &msgs2[..msgs2.len() - 1]);
+        assert!(msgs2.last().unwrap()["content"].as_str().unwrap().contains("Step two"));
+
+        // 2. Gemini mid-tool-loop: `<plan>` merges into the trailing `functionResponse` output,
+        //    preserving role alternation (`model` -> `user` with `functionResponse`).
+        let tool_history = vec![
+            ChatMessage::new("user", "Inspect Cargo.toml"),
+            ChatMessage {
+                tool_calls: Some(vec![tools::ToolCall {
+                    function: tools::ToolFunction {
+                        name: "read_file".into(),
+                        arguments: json!({ "file_path": "Cargo.toml" }),
+                    },
+                    thought_signature: None,
+                }]),
+                ..ChatMessage::new("assistant", "")
+            },
+            ChatMessage::new_tool("read_file", "[package]\nname = \"archon\"", false, false),
+        ];
+        let g = Provider::Gemini.build_turn_payload(
+            "gemini-4-hydrogen",
+            &cfg,
+            tool_history,
+            &turn,
+            Some(session_id),
+            &st,
+            &[],
+        );
+        assert!(
+            !g["systemInstruction"]["parts"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("<plan>")
+        );
+        let contents = g["contents"].as_array().unwrap();
+        assert_eq!(contents.len(), 3);
+        let fn_out = contents[2]["parts"][0]["functionResponse"]["response"]["output"]
+            .as_str()
+            .unwrap();
+        assert!(fn_out.contains("name = \"archon\""));
+        assert!(fn_out.contains("<plan>") && fn_out.contains("Step two"));
     }
 }

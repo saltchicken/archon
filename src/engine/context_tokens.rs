@@ -267,7 +267,14 @@ pub fn estimate_turn_tokens(
         0
     };
 
-    let (message_tokens, image_tokens) = estimate_messages_tokens(messages);
+    let (mut message_tokens, image_tokens) = estimate_messages_tokens(messages);
+    if let Some(plan_block) =
+        crate::provider::active_plan_block_for_turn(config, turn, session_id, session_tools)
+    {
+        // Account for the ephemeral tail-appended `<plan>` block (plus "\n\n" separator).
+        message_tokens =
+            message_tokens.saturating_add(bytes_to_tokens(plan_block.len() + 2));
+    }
 
     ContextTokenBreakdown {
         system_tokens,

@@ -94,8 +94,12 @@ pub fn format_pinned_pages_for_prompt(pages: &[PinnedPage]) -> Option<String> {
 }
 
 /// Composes the full system prompt for a turn, incorporating the base prompt,
-/// memory blocks, pinned pages, active tasks, active skill prompt, and (when
-/// applicable) the compact `<deferred_tools>` catalog.
+/// memory blocks, pinned pages, active skill prompt, and (when applicable) the
+/// compact `<deferred_tools>` catalog.
+///
+/// The active `<plan>` is intentionally excluded here and appended ephemerally
+/// to the tail of the message list in `Provider::build_turn_payload` so plan
+/// mutations do not invalidate the KV cache prefix.
 #[allow(clippy::too_many_arguments)]
 pub fn compose_system_prompt_for_turn(
     base_system_prompt: &str,
@@ -103,7 +107,7 @@ pub fn compose_system_prompt_for_turn(
     skill_args: Option<&str>,
     raw_skill_args: Option<&str>,
     skill_inputs: &BTreeMap<String, Value>,
-    session_id: Option<&str>,
+    _session_id: Option<&str>,
     config: &Config,
     enable_tools: bool,
     session_tools: &SessionToolState,
@@ -120,21 +124,6 @@ pub fn compose_system_prompt_for_turn(
 
     if let Some(pinned_block) = format_pinned_pages_for_prompt(pinned_pages) {
         sections.push(pinned_block);
-    }
-
-    if let Some(sid) = session_id {
-        let ask_user_enabled = enable_tools
-            && crate::tools::is_tool_enabled_for_turn(
-                crate::tools::ASK_USER_NAME,
-                config,
-                session_tools,
-                active_skill,
-            );
-        if let Some(plan_block) =
-            crate::tools::plan::format_active_plan_for_prompt(config, sid, ask_user_enabled)
-        {
-            sections.push(plan_block);
-        }
     }
 
     if let Some(skill_name) = active_skill
