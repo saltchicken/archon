@@ -1,7 +1,7 @@
 //! Serde helpers for tolerating LLM output where:
 //! - A `Vec<String>` field is sometimes sent as a single string (e.g. `"*.rs"`) instead of an array.
 //! - A numeric field (`u64`, `usize`, `u32`, `i64`) is sometimes sent as a numeric string (e.g. `"8"` instead of `8`).
-
+//! - An array element that should be a structured object is sometimes double-serialized as a JSON string.
 use serde::Deserialize as _;
 
 /// Deserializes a JSON value into `Vec<String>`, accepting either
@@ -102,6 +102,54 @@ where
     }
 
     deserializer.deserialize_any(OptStringListVisitor)
+}
+
+// ── Object-list deserializers (LLM tolerance) ────────────────────────────────
+// LLMs sometimes double-serialize an array element as a JSON string instead of
+// embedding the object directly (e.g. `"[{\"op\": ...}]"` instead of `{"op": ...}`).
+// This helper auto-coerces such elements and gives targeted error messages.
+
+/// Deserializes a JSON value into `Vec<T>`, tolerating elements that were
+/// accidentally double-serialized as JSON strings (e.g. `"{\"name\": \"a\"}"` instead
+/// of `{"name": "a"}`). This handles the common LLM mistake of stringifying an
+/// array element that should be a structured object.
+///
+/// If a string element cannot be parsed into `T`, the error message includes
+/// the 0-based index of the offending element to aid diagnosis.
+pub fn deserialize_json_object_list<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let values = Vec::<serde_json::Value>::deserialize(deserializer)?;
+    let mut result = Vec::with_capacity(values.len());
+    for (i, v) in values.into_iter().enumerate() {
+        match v {
+            serde_json::Value::String(s) => {
+                // Element was serialized as a string — try to parse it as JSON.
+                match serde_json::from_str::<T>(&s) {
+                    Ok(parsed) => result.push(parsed),
+                    Err(e) => {
+                        return Err(serde::de::Error::custom(format!(
+                            "element [{}]: expected a JSON object, got a string. \
+                             If this was meant to be a structured object, make sure it is \
+                             not double-serialized as a JSON-encoded string (use an object \
+                             literal instead). Parse error: {e}",
+                            i
+                        )))
+                    }
+                }
+            }
+            other => {
+                let parsed = serde_json::from_value::<T>(other).map_err(|e| {
+                    serde::de::Error::custom(format!("element [{}]: {e}", i))
+                })?;
+                result.push(parsed);
+            }
+        }
+    }
+
+    Ok(result)
 }
 
 // ── Numeric deserializers (LLM tolerance) ─────────────────────────────────────
@@ -260,5 +308,60 @@ mod tests {
         let result: Result<TestArgs, _> =
             serde_json::from_value(serde_json::json!({ "include": 42 }));
         assert!(result.is_err());
+    }
+
+    // ── JSON object list deserializer tests ───────────────────────────────────────
+
+    #[derive(serde::Deserialize, PartialEq, Debug)]
+    struct ObjItem {
+        name: String,
+    }
+
+    #[derive(serde::Deserialize, Debug)]
+    struct ObjListArgs {
+        #[serde(deserialize_with = "deserialize_json_object_list")]
+        items: Vec<ObjItem>,
+    }
+
+    #[test]
+    fn json_object_list_accepts_proper_objects() {
+        let args: ObjListArgs = serde_json::from_value(serde_json::json!({
+            "items": [{"name": "a"}, {"name": "b"}]
+        }))
+        .unwrap();
+        assert_eq!(args.items.len(), 2);
+        assert_eq!(args.items[0].name, "a");
+        assert_eq!(args.items[1].name, "b");
+    }
+
+    #[test]
+    fn json_object_list_coerces_stringified_objects() {
+        let args: ObjListArgs = serde_json::from_value(serde_json::json!({
+            "items": [{"name": "a"}, "{\"name\": \"b\"}"]
+        }))
+        .unwrap();
+        assert_eq!(args.items.len(), 2);
+        assert_eq!(args.items[0].name, "a");
+        assert_eq!(args.items[1].name, "b");
+    }
+
+    #[test]
+    fn json_object_list_rejects_unparseable_string() {
+        let result: Result<ObjListArgs, _> = serde_json::from_value(serde_json::json!({
+            "items": [{"name": "a"}, "not valid json"]
+        }));
+        assert!(result.is_err());
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("element [1]"), "error should mention index: {err}");
+    }
+
+    #[test]
+    fn json_object_list_rejects_wrong_shape() {
+        let result: Result<ObjListArgs, _> = serde_json::from_value(serde_json::json!({
+            "items": [{"name": "a"}, {"wrong_field": true}]
+        }));
+        assert!(result.is_err());
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("element [1]"), "error should mention index: {err}");
     }
 }

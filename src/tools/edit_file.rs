@@ -21,6 +21,7 @@ pub struct EditFileArgs {
     /// Relative path to the file in the workspace.
     file_path: String,
     /// Disjoint hash-anchored edits (see `HashEdit`) to apply atomically in a single pass.
+    #[serde(deserialize_with = "super::executor::utils::serde_helpers::deserialize_json_object_list")]
     edits: Vec<HashEdit>,
 }
 
