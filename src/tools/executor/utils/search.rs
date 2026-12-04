@@ -1,4 +1,5 @@
 use super::fs::read_utf8_capped;
+use super::hashline;
 use anyhow::{Context, Result, bail};
 use regex::RegexBuilder;
 use std::{fmt::Write as _, path::PathBuf};
@@ -19,6 +20,9 @@ pub struct SearchExecutionParams<'a> {
     pub max_results: Option<usize>,
     pub max_file_size: u64,
     pub max_output_size: usize,
+    /// When true, tag every shown line (matches and context) with `LINE#HASH:`
+    /// so the model can anchor `edit_file` calls from search results.
+    pub hash_lines: bool,
 }
 
 pub fn search_candidate_files(
@@ -120,6 +124,11 @@ pub fn search_candidate_files(
             continue;
         };
         let lines: Vec<&str> = content.lines().collect();
+        let hashes = if params.hash_lines {
+            Some(hashline::compute_line_hashes(&content))
+        } else {
+            None
+        };
         let mut match_indices = Vec::new();
 
         for (idx, line) in lines.iter().enumerate() {
@@ -158,13 +167,24 @@ pub fn search_candidate_files(
             if context_radius > 0 && r_idx > 0 {
                 let _ = writeln!(out, "  --");
             }
-            for (idx, &line) in lines.iter().enumerate().take(end + 1).skip(start) {
-                let sep = if match_indices.binary_search(&idx).is_ok() {
-                    ':'
+            for idx in start..=end {
+                let line = lines[idx];
+                if let Some(hashes) = &hashes {
+                    // Hashline mode: uniform `LINE#HASH:` anchors (identical to
+                    // read_file/edit_file) so they can be copied straight into edit_file.
+                    let _ = writeln!(
+                        out,
+                        "{}",
+                        hashline::format_line(idx + 1, &hashes[idx], &truncate_long_line(line, 300))
+                    );
                 } else {
-                    '-'
-                };
-                let _ = writeln!(out, "{:>4}{sep} {}", idx + 1, truncate_long_line(line, 300));
+                    let sep = if match_indices.binary_search(&idx).is_ok() {
+                        ':'
+                    } else {
+                        '-'
+                    };
+                    let _ = writeln!(out, "{:>4}{sep} {}", idx + 1, truncate_long_line(line, 300));
+                }
             }
             if out.len() > max_output_size {
                 hit_limit = true;

@@ -86,6 +86,16 @@ impl BlockingTool for Tool {
         let candidate_files =
             ctx.walk_workspace_files(&base_root, &scan_root, &args.include, &args.exclude)?;
 
+        // Tag lines with `LINE#HASH:` anchors only when `edit_file` is usable this
+        // turn (and we are actually showing lines), so anchors match read_file/edit_file.
+        let hash_lines = !args.files_with_matches
+            && super::is_tool_enabled_for_turn(
+                "edit_file",
+                &ctx.config,
+                &ctx.session_tools,
+                ctx.active_skill.as_deref(),
+            );
+
         search_candidate_files(
             candidate_files,
             &SearchExecutionParams {
@@ -97,6 +107,7 @@ impl BlockingTool for Tool {
                 max_results: args.max_results,
                 max_file_size: ctx.config.workspace_snapshot.max_size,
                 max_output_size: ctx.max_output_size,
+                hash_lines,
             },
         )
     }

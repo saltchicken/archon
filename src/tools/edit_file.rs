@@ -2,7 +2,7 @@ use super::{
     BlockingTool, SessionToolState, ToolContext, ToolMeta, display,
     executor::approval,
     executor::utils::{
-        edit::{EditHunk, apply_hunks_to_str},
+        edit::{HashEdit, apply_hash_edits},
         fs::atomic_write_file,
     },
     parse_args,
@@ -20,45 +20,28 @@ pub struct Tool;
 pub struct EditFileArgs {
     /// Relative path to the file in the workspace.
     file_path: String,
-    /// Disjoint search/replace hunks to apply atomically to the file in a single pass.
-    edits: Vec<EditHunk>,
+    /// Disjoint hash-anchored edits (see `HashEdit`) to apply atomically in a single pass.
+    edits: Vec<HashEdit>,
 }
 
-fn preview_edits(
-    args: &EditFileArgs,
-    ctx: &ToolContext,
-) -> Result<(PathBuf, String, String, usize)> {
+fn preview_edits(args: &EditFileArgs, ctx: &ToolContext) -> Result<(PathBuf, String, String)> {
     if args.edits.is_empty() {
         bail!("'edits' array cannot be empty");
     }
 
     let target_path = ctx.resolve_existing_path(&args.file_path)?;
     let original = fs::read_to_string(&target_path).context("Error reading file")?;
-    let updated = apply_hunks_to_str(&original, args.file_path.trim(), &args.edits)?;
+    let updated = apply_hash_edits(&original, args.file_path.trim(), &args.edits)?;
 
-    Ok((target_path, original, updated, args.edits.len()))
-}
-
-fn fallback_hunk_preview(args: &EditFileArgs) -> (String, String) {
-    let join_field = |f: fn(&EditHunk) -> &str| {
-        args.edits
-            .iter()
-            .map(f)
-            .collect::<Vec<_>>()
-            .join("\n// ---\n")
-    };
-    (
-        join_field(|h| &h.search_string),
-        join_field(|h| &h.replace_string),
-    )
+    Ok((target_path, original, updated))
 }
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "edit_file";
-    const DESCRIPTION: &'static str = "Modify an existing file in the workspace by applying one or more disjoint, exact, unique search/replace hunks atomically. Always use this instead of `create_file` when the file already exists.";
-    const PARAM_HINT: &'static str = "{\"file_path\": \"...\", \"edits\": [...]}";
+    const DESCRIPTION: &'static str = "Modify an existing file in the workspace by applying one or more disjoint, hash-anchored edits atomically. Each edit targets a line (or line range) by its `LINE#HASH` anchor exactly as printed by `read_file`/`search`, so edits are robust to whitespace drift and unambiguous even when the same text repeats. Always use this instead of `create_file` when the file already exists.";
+    const PARAM_HINT: &'static str = "{\"file_path\": \"...\", \"edits\": [{\"op\": \"replace\", \"pos\": \"42#a3\", \"lines\": [\"...\"]}]}";
     const SHORT_SUMMARY: &'static str =
-        "Apply exact search/replace edits to an existing workspace file.";
+        "Apply hash-anchored (LINE#HASH) edits to an existing workspace file.";
     type Args = EditFileArgs;
 
     fn format_approval(
@@ -83,16 +66,17 @@ impl ToolMeta for Tool {
         });
 
         match preview {
-            Ok((_, original, updated, hunk_count)) => {
-                let _ = writeln!(out, "  hunks: {hunk_count}");
+            Ok((_, original, updated)) => {
+                let edit_count = args
+                    .get("edits")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|e| e.len())
+                    .unwrap_or(0);
+                let _ = writeln!(out, "  edits: {edit_count}");
                 approval::append_unified_diff(out, file_path, &original, &updated);
             }
             Err(e) => {
                 approval::append_warning(out, &e);
-                let (raw_search, raw_replace) = parse_args::<EditFileArgs>(args, Self::NAME)
-                    .map(|parsed| fallback_hunk_preview(&parsed))
-                    .unwrap_or_default();
-                approval::append_unified_diff(out, file_path, &raw_search, &raw_replace);
             }
         }
     }
@@ -108,27 +92,25 @@ impl ToolMeta for Tool {
         let Some(edits) = edits.filter(|e| !e.is_empty()) else {
             return result.to_string();
         };
-        let diff_body = display::format_edit_hunks_diff(edits);
-        let fence = display::fence_for_content(&diff_body);
-        let diff_block = format!("{fence}diff\n{diff_body}\n{fence}");
+        let summary = display::format_hash_edits(edits);
         if is_error && !result.trim().is_empty() {
-            format!("{result}\n\n{diff_block}")
+            format!("{result}\n\n{summary}")
         } else {
-            diff_block
+            format!("{summary}{result}")
         }
     }
 }
 
 impl BlockingTool for Tool {
     fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {
-        let (target_path, _, updated, hunk_count) = preview_edits(&args, ctx)?;
+        let (target_path, _, updated) = preview_edits(&args, ctx)?;
         atomic_write_file(&target_path, updated).context("Error writing file")?;
 
         let path = args.file_path.trim();
-        if hunk_count == 1 {
+        if args.edits.len() == 1 {
             Ok(format!("Successfully edited {path}"))
         } else {
-            Ok(format!("Successfully applied {hunk_count} edits to {path}"))
+            Ok(format!("Successfully applied {} edits to {path}", args.edits.len()))
         }
     }
 }

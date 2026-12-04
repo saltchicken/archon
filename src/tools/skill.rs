@@ -802,6 +802,7 @@ fn execute_read(args: &SkillArgs, ctx: &ToolContext) -> Result<String> {
         args.start_line,
         args.end_line,
         ctx.max_output_size,
+        false,
     )?;
 
     let trigger_label = if resolved.definition.is_abstract {

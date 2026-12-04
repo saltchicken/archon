@@ -73,12 +73,21 @@ impl ToolMeta for Tool {
 impl BlockingTool for Tool {
     fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {
         let target_path = ctx.resolve_readable_path(&args.file_path)?;
+        // Tag lines with `LINE#HASH:` anchors only when `edit_file` is usable this
+        // turn; otherwise keep the plain (unhashed) output for read-only contexts.
+        let hash_mode = super::is_tool_enabled_for_turn(
+            "edit_file",
+            &ctx.config,
+            &ctx.session_tools,
+            ctx.active_skill.as_deref(),
+        );
         read_file_contents(
             &target_path,
             args.file_path.trim(),
             args.start_line,
             args.end_line,
             ctx.max_output_size,
+            hash_mode,
         )
     }
 }

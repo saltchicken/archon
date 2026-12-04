@@ -406,7 +406,7 @@ fn execute_read(
     }
     let target = resolve_repo_path(repo_dir, trimmed)?;
     let display = format!("{label}/{trimmed}");
-    read_file_contents(&target, &display, start_line, end_line, max_output_size)
+    read_file_contents(&target, &display, start_line, end_line, max_output_size, false)
 }
 
 fn execute_search(
@@ -475,6 +475,7 @@ fn execute_search(
             max_results: args.max_results,
             max_file_size,
             max_output_size,
+            hash_lines: false,
         },
     )
 }

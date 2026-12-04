@@ -578,6 +578,17 @@ impl ToolContext {
         Ok(resolved)
     }
 
+    /// Resolves a path for writing without requiring (or forbidding) existence,
+    /// so `create_file` can either create a new file or overwrite an existing one.
+    pub fn resolve_writable_path(&self, raw: &str) -> Result<PathBuf> {
+        let trimmed = raw.trim();
+        let target = self.root.join(validate_relative_path(trimmed)?);
+        let resolved = self.ensure_path_or_ancestor_within_workspace(&target, trimmed)?;
+        self.ensure_not_excluded(&target)?;
+        self.ensure_not_excluded(&resolved)?;
+        Ok(resolved)
+    }
+
     pub fn resolve_scan_roots(
         &self,
         target_path: &str,

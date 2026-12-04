@@ -1137,6 +1137,7 @@ impl BlockingTool for Tool {
                     args.start_line,
                     args.end_line,
                     ctx.max_output_size,
+                    false,
                 )
             }
             DotfilesAction::Search => {
@@ -1201,6 +1202,7 @@ impl BlockingTool for Tool {
                         max_results: args.max_results,
                         max_file_size: ctx.config.workspace_snapshot.max_size,
                         max_output_size: ctx.max_output_size,
+                        hash_lines: false,
                     },
                 )
             }

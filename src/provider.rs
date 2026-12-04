@@ -922,16 +922,36 @@ mod tests {
             ("ollama", find_ollama("edit_file")),
             ("gemini", find_gemini("edit_file")),
         ] {
-            let hunk_props = &params["properties"]["edits"]["items"]["properties"];
+            let edit_props = &params["properties"]["edits"]["items"]["properties"];
             assert_eq!(
-                hunk_props["search_string"]["type"],
+                edit_props["op"]["type"],
                 json!("string"),
-                "{provider} edit_file search_string"
+                "{provider} edit_file op type"
             );
             assert_eq!(
-                hunk_props["replace_string"]["type"],
+                edit_props["op"]["enum"],
+                json!(["replace", "insert_after", "insert_before", "delete"]),
+                "{provider} edit_file op enum"
+            );
+            assert_eq!(
+                edit_props["pos"]["type"],
                 json!("string"),
-                "{provider} edit_file replace_string"
+                "{provider} edit_file pos type"
+            );
+            assert_eq!(
+                edit_props["end"]["type"],
+                json!("string"),
+                "{provider} edit_file end type"
+            );
+            assert_eq!(
+                edit_props["lines"]["type"],
+                json!("array"),
+                "{provider} edit_file lines type"
+            );
+            assert_eq!(
+                edit_props["lines"]["items"]["type"],
+                json!("string"),
+                "{provider} edit_file lines items type"
             );
         }
     }

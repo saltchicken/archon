@@ -2,7 +2,6 @@
 //! Used by both trait `format_result` overrides and the UI render layer.
 
 use serde_json::Value;
-use similar::{ChangeTag, TextDiff};
 use std::path::Path;
 
 /// Truncate a string to `max_chars` characters, appending "..." if truncated.
@@ -88,34 +87,38 @@ pub fn lang_for_path(path: &str) -> &'static str {
     }
 }
 
-/// Render edit hunks as a unified-diff-style string.
-pub fn format_edit_hunks_diff(edits: &[Value]) -> String {
-    let mut sections = Vec::with_capacity(edits.len());
-    for (idx, hunk) in edits.iter().enumerate() {
-        let search = hunk
-            .get("search_string")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let replace = hunk
-            .get("replace_string")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-
-        let mut hunk_lines = Vec::new();
-        if edits.len() > 1 {
-            hunk_lines.push(format!("@@ edit {}/{} @@", idx + 1, edits.len()));
+/// Render a compact, ordered summary of hash-anchored (`HashEdit`) operations
+/// for the `edit_file` result/approval display.
+pub fn format_hash_edits(edits: &[Value]) -> String {
+    let mut out = String::new();
+    for (idx, edit) in edits.iter().enumerate() {
+        let op = edit.get("op").and_then(Value::as_str).unwrap_or("?");
+        let pos = edit.get("pos").and_then(Value::as_str).unwrap_or("");
+        let end = edit.get("end").and_then(Value::as_str);
+        let line_count = edit
+            .get("lines")
+            .and_then(Value::as_array)
+            .map(|l| l.len())
+            .unwrap_or(0);
+        match op {
+            "replace" => match end {
+                Some(e) => out.push_str(&format!("  {}. replace {}..{} ({} line(s))\n", idx + 1, pos, e, line_count)),
+                None => out.push_str(&format!("  {}. replace {} ({} line(s))\n", idx + 1, pos, line_count)),
+            },
+            "delete" => match end {
+                Some(e) => out.push_str(&format!("  {}. delete {}..{}\n", idx + 1, pos, e)),
+                None => out.push_str(&format!("  {}. delete {}\n", idx + 1, pos)),
+            },
+            "insert_after" => {
+                let target = if pos.is_empty() { "EOF" } else { pos };
+                out.push_str(&format!("  {}. insert_after {} ({} line(s))\n", idx + 1, target, line_count));
+            }
+            "insert_before" => {
+                let target = if pos.is_empty() { "BOF" } else { pos };
+                out.push_str(&format!("  {}. insert_before {} ({} line(s))\n", idx + 1, target, line_count));
+            }
+            _ => out.push_str(&format!("  {}. {op}\n", idx + 1)),
         }
-        let diff = TextDiff::from_lines(search, replace);
-        for change in diff.iter_all_changes() {
-            let prefix = match change.tag() {
-                ChangeTag::Delete => "-",
-                ChangeTag::Insert => "+",
-                ChangeTag::Equal => " ",
-            };
-            let line = change.value().trim_end_matches(['\r', '\n']);
-            hunk_lines.push(format!("{prefix}{line}"));
-        }
-        sections.push(hunk_lines.join("\n"));
     }
-    sections.join("\n")
+    out
 }
