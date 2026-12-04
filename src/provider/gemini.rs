@@ -269,6 +269,10 @@ struct GeminiUsage {
     candidates_token_count: Option<u64>,
     #[serde(rename = "thoughtsTokenCount")]
     thoughts_token_count: Option<u64>,
+    /// Prompt tokens served from the provider's cache (implicit/explicit context
+    /// caching). Divided by `promptTokenCount` this is the prefix-reuse ratio.
+    #[serde(rename = "cachedContentTokenCount")]
+    cached_content_token_count: Option<u64>,
 }
 
 fn push_thought_part(collected: &mut Vec<ThoughtPart>, text: Option<String>, sig: Option<String>) {
@@ -323,6 +327,7 @@ pub async fn stream_chat(
     let mut collected_tools = Vec::new();
     let mut collected_thoughts = Vec::new();
     let mut prompt_tokens = 0u64;
+    let mut cached_tokens = 0u64;
     let mut eval_tokens = 0u64;
     let mut done_reason = None;
     let mut raw_finish_reason = None;
@@ -379,6 +384,7 @@ pub async fn stream_chat(
 
         if let Some(usage) = chunk.usage_metadata {
             prompt_tokens = usage.prompt_token_count.unwrap_or(prompt_tokens);
+            cached_tokens = usage.cached_content_token_count.unwrap_or(cached_tokens);
             let total_eval =
                 usage.candidates_token_count.unwrap_or(0) + usage.thoughts_token_count.unwrap_or(0);
             if total_eval > 0 {
@@ -449,8 +455,13 @@ pub async fn stream_chat(
         return;
     }
 
+    let reuse_pct = if prompt_tokens > 0 {
+        cached_tokens as f64 / prompt_tokens as f64 * 100.0
+    } else {
+        0.0
+    };
     info!(
-        "Gemini stream completed. Prompt: {prompt_tokens}, Eval: {eval_tokens}, Reason: {done_reason:?}, Tools: {}, Thoughts: {}",
+        "Gemini stream completed. Prompt: {prompt_tokens}, Cached: {cached_tokens} ({reuse_pct:.0}% prefix reuse), Eval: {eval_tokens}, Reason: {done_reason:?}, Tools: {}, Thoughts: {}",
         collected_tools.len(),
         collected_thoughts.len()
     );

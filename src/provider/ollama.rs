@@ -23,6 +23,10 @@ struct StreamResponseChunk {
     done_reason: Option<String>,
     prompt_eval_count: Option<i64>,
     eval_count: Option<i64>,
+    /// Prompt-evaluation time in nanoseconds. Ollama reports no explicit cache-hit
+    /// count; a warm KV cache shows up as a large `prompt_eval_count` with a small
+    /// duration (high tokens/sec).
+    prompt_eval_duration: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -234,6 +238,7 @@ pub async fn stream_chat(
     let mut splitter = ThinkTagSplitter::new();
     let mut prompt_tokens = 0u64;
     let mut eval_tokens = 0u64;
+    let mut prompt_eval_ns = 0i64;
     let mut done_reason = None;
 
     let mut emit = |is_thought: bool, piece: String| {
@@ -286,6 +291,7 @@ pub async fn stream_chat(
         if chunk.done {
             prompt_tokens = chunk.prompt_eval_count.unwrap_or(0).max(0) as u64;
             eval_tokens = chunk.eval_count.unwrap_or(0).max(0) as u64;
+            prompt_eval_ns = chunk.prompt_eval_duration.unwrap_or(0).max(0);
             done_reason = chunk.done_reason;
         }
     }
@@ -303,8 +309,15 @@ pub async fn stream_chat(
         }]
     };
 
+    // Ollama reports no explicit cache-hit count; prompt-eval throughput is the
+    // proxy — a warm KV cache evaluates the prompt far faster (higher tok/s).
+    let prompt_tps = if prompt_eval_ns > 0 && prompt_tokens > 0 {
+        prompt_tokens as f64 / (prompt_eval_ns as f64 / 1e9)
+    } else {
+        0.0
+    };
     info!(
-        "Stream completed. Prompt: {prompt_tokens}, Eval: {eval_tokens}, Reason: {done_reason:?}, Tools: {}, Thoughts: {}",
+        "Stream completed. Prompt: {prompt_tokens}, Eval: {eval_tokens}, PromptEval: {prompt_tps:.0} tok/s (cache proxy), Reason: {done_reason:?}, Tools: {}, Thoughts: {}",
         collected_tools.len(),
         thoughts.len()
     );

@@ -114,17 +114,27 @@ impl Memory {
         out
     }
 
-    pub fn format_for_prompt(&self) -> Option<String> {
+    /// Formats the `<memory>` system-prompt block using an explicit "current date"
+    /// line. Splitting the date out from the clock is a seam: production calls
+    /// [`Memory::format_for_prompt`] (which supplies `Local::now()`), while tests can
+    /// pin the date so the composed system prompt — and therefore the KV-cache
+    /// prefix — is deterministic instead of silently changing at midnight.
+    pub fn format_for_prompt_with_date(&self, today: &str) -> Option<String> {
         if !self.enabled {
             return None;
         }
-        let today = chrono::Local::now().format("%A, %B %-d, %Y");
         let mut bullets = vec![format!("- Current date: {today}")];
         bullets.extend(self.items.iter().map(|s| format!("- {s}")));
         Some(format!(
             "<memory>\nPersistent user context and environment facts (always apply):\n{}\n</memory>",
             bullets.join("\n")
         ))
+    }
+
+    /// Formats the `<memory>` block using the real current date.
+    pub fn format_for_prompt(&self) -> Option<String> {
+        let today = chrono::Local::now().format("%A, %B %-d, %Y").to_string();
+        self.format_for_prompt_with_date(&today)
     }
 }
 
@@ -312,5 +322,38 @@ mod tests {
         let cleared_b = load_workspace_memory_db(&history_dir, "/tmp/ws-b").unwrap();
         assert!(!cleared_b.enabled);
         assert!(cleared_b.items.is_empty());
+    }
+
+    #[test]
+    fn format_for_prompt_with_date_is_deterministic() {
+        let mem = Memory::new(vec!["User prefers concise answers".into()], true);
+        let date = "Thursday, December 3, 2026";
+        // Same pinned date -> byte-identical output across calls (no hidden clock).
+        assert_eq!(
+            mem.format_for_prompt_with_date(date),
+            mem.format_for_prompt_with_date(date)
+        );
+        let block = mem.format_for_prompt_with_date(date).unwrap();
+        assert!(block.contains(&format!("- Current date: {date}")));
+        assert!(block.contains("- User prefers concise answers"));
+    }
+
+    #[test]
+    fn format_for_prompt_reflects_the_date() {
+        let mem = Memory::new(vec!["Fact".into()], true);
+        // A different date yields a different system-prompt block, i.e. a midnight
+        // rollover legitimately rewrites the prefix (a one-time, accepted bust).
+        assert_ne!(
+            mem.format_for_prompt_with_date("Thursday, December 3, 2026"),
+            mem.format_for_prompt_with_date("Friday, December 4, 2026")
+        );
+    }
+
+    #[test]
+    fn format_for_prompt_returns_none_when_disabled() {
+        let mem = Memory::new(vec!["Fact".into()], false);
+        assert!(mem
+            .format_for_prompt_with_date("Thursday, December 3, 2026")
+            .is_none());
     }
 }

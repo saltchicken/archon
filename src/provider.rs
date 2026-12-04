@@ -1058,4 +1058,292 @@ mod tests {
         assert!(fn_out.contains("name = \"archon\""));
         assert!(fn_out.contains("<plan>") && fn_out.contains("Step two"));
     }
+
+    // ---------------------------------------------------------------------------
+    // KV-cache prefix-stability harness (Tier 1)
+    //
+    // Invariant under test: the tokenized prefix a provider caches — the system
+    // prompt plus all history except the newest message — must be byte-identical
+    // across consecutive turns. Any volatile state composed into that prefix (the
+    // original `<plan>` bug) silently forces a full re-tokenize of the prompt.
+    // Ephemeral, per-turn blocks are only allowed to live in the final message.
+    // ---------------------------------------------------------------------------
+
+    /// Extracts the KV-cache-relevant prefix from a built payload in a
+    /// provider-agnostic shape so Ollama and Gemini results can be compared:
+    /// - Ollama: `messages[0..len-1]` (index 0 is the `system` message).
+    /// - Gemini: `systemInstruction` + `contents[0..len-1]`.
+    ///
+    /// The final message/content entry is deliberately excluded — that is where
+    /// ephemeral per-turn blocks (e.g. `<plan>`) are allowed to live without
+    /// invalidating the cached prefix.
+    fn canonical_prefix(payload: &Value) -> Value {
+        if let Some(messages) = payload.get("messages").and_then(Value::as_array) {
+            let keep = messages.len().saturating_sub(1);
+            let prefix: Vec<Value> = messages.iter().take(keep).cloned().collect();
+            return json!({ "provider": "ollama", "prefix": prefix });
+        }
+        if payload.get("contents").is_some() || payload.get("systemInstruction").is_some() {
+            let system = payload
+                .get("systemInstruction")
+                .cloned()
+                .unwrap_or(Value::Null);
+            let contents = payload
+                .get("contents")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let keep = contents.len().saturating_sub(1);
+            let prefix: Vec<Value> = contents.into_iter().take(keep).collect();
+            return json!({ "provider": "gemini", "system": system, "prefix": prefix });
+        }
+        panic!("canonical_prefix: unrecognized payload shape (expected `messages[]` or `contents[]`)");
+    }
+
+    fn short_json(v: &Value) -> String {
+        let s = v.to_string();
+        if s.chars().count() <= 240 {
+            s
+        } else {
+            format!("{}…", s.chars().take(240).collect::<String>())
+        }
+    }
+
+    /// Human-readable description of the first difference between two canonical
+    /// prefixes, used to point at the offending section on a failed assertion.
+    fn prefix_diff(base: &Value, mutated: &Value) -> String {
+        let mut out = String::new();
+        if base.get("system").is_some() || mutated.get("system").is_some() {
+            let bs = base.get("system").cloned().unwrap_or(Value::Null);
+            let ms = mutated.get("system").cloned().unwrap_or(Value::Null);
+            if bs != ms {
+                out.push_str(&format!(
+                    "  systemInstruction changed:\n    base:    {}\n    mutated: {}\n",
+                    short_json(&bs),
+                    short_json(&ms)
+                ));
+            }
+        }
+        let bp = base
+            .get("prefix")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mp = mutated
+            .get("prefix")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if bp.len() != mp.len() {
+            out.push_str(&format!("  prefix length changed: {} -> {}\n", bp.len(), mp.len()));
+        }
+        for (i, (a, c)) in bp.iter().zip(mp.iter()).enumerate() {
+            if a != c {
+                out.push_str(&format!(
+                    "  part[{}] changed:\n    base:    {}\n    mutated: {}\n",
+                    i,
+                    short_json(a),
+                    short_json(c)
+                ));
+                break;
+            }
+        }
+        if out.is_empty() {
+            out.push_str("  (no single-part difference located; structures diverge)\n");
+        }
+        out
+    }
+
+    /// Asserts two payloads share a byte-identical KV-cache prefix.
+    fn assert_prefix_stable(label: &str, base: &Value, mutated: &Value) {
+        let b = canonical_prefix(base);
+        let m = canonical_prefix(mutated);
+        if b == m {
+            return;
+        }
+        panic!(
+            "KV-cache prefix changed after: {label}\n\
+             The cached prefix (system + history minus the last message) is no longer \
+             byte-identical, so this turn re-tokenizes the whole prompt.\n{}",
+            prefix_diff(&b, &m)
+        );
+    }
+
+    /// Builds both provider payloads for the same inputs, returning (Ollama, Gemini).
+    fn build_both(
+        cfg: &Config,
+        turn: &TurnConfig,
+        history: &[ChatMessage],
+        session_id: Option<&str>,
+        st: &tools::SessionToolState,
+    ) -> (Value, Value) {
+        let ollama = Provider::Ollama.build_turn_payload(
+            "qwen3.8:27b",
+            cfg,
+            history.to_vec(),
+            turn,
+            session_id,
+            st,
+            &[],
+        );
+        let gemini = Provider::Gemini.build_turn_payload(
+            "gemini-4-hydrogen",
+            cfg,
+            history.to_vec(),
+            turn,
+            session_id,
+            st,
+            &[],
+        );
+        (ollama, gemini)
+    }
+
+    /// Shared fixture: a temp config, an active plan ("Step one"), and a 3-message
+    /// history ending in a user message (so the ephemeral `<plan>` tail appends to it).
+    struct PrefixFixture {
+        /// Kept alive so the on-disk plan survives until the owning test ends.
+        #[allow(dead_code)]
+        tmp: tempfile::TempDir,
+        cfg: Config,
+        session_id: String,
+        turn: TurnConfig,
+        history: Vec<ChatMessage>,
+    }
+
+    fn prefix_fixture() -> PrefixFixture {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.app.history_dir = tmp.path().to_string_lossy().into_owned();
+        let session_id = "kv_prefix_stability";
+
+        let ctx = tools::ToolContext {
+            root: tmp.path().to_path_buf(),
+            max_output_size: 4096,
+            active_skill: None,
+            session_id: Some(session_id.into()),
+            session_tools: tools::SessionToolState::default(),
+            config: cfg.clone(),
+        };
+        <tools::plan::Tool as tools::BlockingTool>::execute(
+            tools::plan::PlanArgs {
+                action: tools::tasks::Action::Add,
+                id: None,
+                title: Some("Step one".into()),
+                tasks: vec![],
+                notes: None,
+            },
+            &ctx,
+        )
+        .unwrap();
+
+        let turn = TurnConfig {
+            system_prompt: "Base system prompt.".into(),
+            num_ctx: 32_768,
+            enable_tools: true,
+            skill: crate::engine::SkillState::default(),
+        };
+        let history = vec![
+            ChatMessage::new("user", "Initial question"),
+            ChatMessage::new("assistant", "Initial answer"),
+            ChatMessage::new("user", "Next step"),
+        ];
+
+        PrefixFixture {
+            tmp,
+            cfg,
+            session_id: session_id.to_string(),
+            turn,
+            history,
+        }
+    }
+
+    /// The original bug class: mutating the plan must NOT touch the cached prefix,
+    /// because `<plan>` is ephemeral and tail-appended.
+    #[test]
+    fn kv_prefix_is_stable_across_plan_mutation() {
+        let fx = prefix_fixture();
+        let st = tools::SessionToolState::default();
+
+        let (o_base, g_base) =
+            build_both(&fx.cfg, &fx.turn, &fx.history, Some(&fx.session_id), &st);
+
+        // Add another plan task; the `<plan>` block changes but lives in the tail.
+        let ctx = tools::ToolContext {
+            root: fx.tmp.path().to_path_buf(),
+            max_output_size: 4096,
+            active_skill: None,
+            session_id: Some(fx.session_id.clone()),
+            session_tools: st.clone(),
+            config: fx.cfg.clone(),
+        };
+        <tools::plan::Tool as tools::BlockingTool>::execute(
+            tools::plan::PlanArgs {
+                action: tools::tasks::Action::Add,
+                id: None,
+                title: Some("Step two".into()),
+                tasks: vec![],
+                notes: None,
+            },
+            &ctx,
+        )
+        .unwrap();
+
+        let (o_mut, g_mut) = build_both(&fx.cfg, &fx.turn, &fx.history, Some(&fx.session_id), &st);
+
+        assert_prefix_stable("plan task added (Ollama)", &o_base, &o_mut);
+        assert_prefix_stable("plan task added (Gemini)", &g_base, &g_mut);
+    }
+
+    /// Loading a deferred tool mid-session must NOT touch the cached prefix: the
+    /// `<deferred_tools>` catalog is intentionally independent of `session_tools.loaded`,
+    /// and tool schemas live in a separate payload field. This pins that design
+    /// decision so a future refactor that couples them to `loaded` is caught here.
+    #[test]
+    fn kv_prefix_is_stable_across_tool_load() {
+        let fx = prefix_fixture();
+        let st_base = tools::SessionToolState::default();
+
+        // Load an enabled, non-core (deferred) tool for this session.
+        let mut st_loaded = st_base.clone();
+        st_loaded.loaded.push("git".to_string());
+
+        let (o_base, g_base) =
+            build_both(&fx.cfg, &fx.turn, &fx.history, Some(&fx.session_id), &st_base);
+        let (o_mut, g_mut) =
+            build_both(&fx.cfg, &fx.turn, &fx.history, Some(&fx.session_id), &st_loaded);
+
+        assert_prefix_stable("tool loaded (Ollama)", &o_base, &o_mut);
+        assert_prefix_stable("tool loaded (Gemini)", &g_base, &g_mut);
+    }
+
+    /// Documents a *known, accepted* cache-buster: editing memory rewrites the system
+    /// prompt, so the prefix legitimately changes. This is rare and user-initiated,
+    /// so it is not treated as a bug — but pinning it here means any future change
+    /// (e.g. moving memory to an ephemeral tail) is a conscious decision that must
+    /// update this test.
+    #[test]
+    fn kv_prefix_memory_edit_is_a_known_buster() {
+        let mut fx = prefix_fixture();
+        let st = tools::SessionToolState::default();
+
+        let (o_base, g_base) =
+            build_both(&fx.cfg, &fx.turn, &fx.history, Some(&fx.session_id), &st);
+
+        // Add a memory fact; the `<memory>` block lives in the system prompt.
+        fx.cfg.global_memory.items.push("User prefers concise answers".to_string());
+
+        let (o_mut, g_mut) = build_both(&fx.cfg, &fx.turn, &fx.history, Some(&fx.session_id), &st);
+
+        // The memory block is in the prefix, so this MUST bust it.
+        assert_ne!(
+            canonical_prefix(&o_base),
+            canonical_prefix(&o_mut),
+            "memory edit unexpectedly left the Ollama KV prefix unchanged"
+        );
+        assert_ne!(
+            canonical_prefix(&g_base),
+            canonical_prefix(&g_mut),
+            "memory edit unexpectedly left the Gemini KV prefix unchanged"
+        );
+    }
 }
