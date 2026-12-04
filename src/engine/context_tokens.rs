@@ -246,7 +246,6 @@ pub fn estimate_turn_tokens(
         turn.skill.args.as_deref(),
         turn.skill.raw_args.as_deref(),
         &turn.skill.inputs,
-        session_id,
         config,
         turn.enable_tools,
         session_tools,

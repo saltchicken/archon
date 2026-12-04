@@ -289,7 +289,6 @@ impl Provider {
             skill_args,
             raw_skill_args,
             &turn.skill.inputs,
-            session_id,
             config,
             turn.enable_tools,
             session_tools,

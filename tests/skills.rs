@@ -9,10 +9,11 @@ use archon::config::Config;
 use archon::session::ChatMessage;
 use archon::skills::{
     HookTrigger, TemplateContext, check_skill_activation, collect_after_turn_hooks,
-    collect_due_hooks, compose_system_prompt, discover_skills_with_groups, inspect_template,
-    parse_skill_markdown, render_template, replace_super_placeholder, resolve_skill_inputs,
-    resolve_skills,
+    collect_due_hooks, compose_system_prompt_for_turn, discover_skills_with_groups,
+    inspect_template, parse_skill_markdown, render_template, replace_super_placeholder,
+    resolve_skill_inputs, resolve_skills,
 };
+use archon::tools::SessionToolState;
 
 #[test]
 fn discover_skills_with_groups_loads_skills_from_dir() {
@@ -143,14 +144,16 @@ Inspect `{{target}}` (min severity: {{severity}}).
         skills: vec![skill],
         ..Config::default()
     };
-    let sys = compose_system_prompt(
+    let sys = compose_system_prompt_for_turn(
         "",
         Some("audit"),
         Some(&inv.remaining_prompt),
         Some(&inv.raw_args),
         &inv.inputs,
-        None,
         &cfg,
+        true,
+        &SessionToolState::default(),
+        &[],
     );
     assert!(sys.contains("Inspect `src/core` (min severity: high)."));
     assert!(sys.contains("Strict mode enabled."));
@@ -292,14 +295,16 @@ Raw={{raw_args}} | Args={{args}} | Focus={{focus}}"#;
     assert!(!hook_obj.contains_key("max_tokens"));
 
     // `{{raw_args}}` retains un-excised raw arguments while `{{args}}` has remaining prompt.
-    let sys = compose_system_prompt(
+    let sys = compose_system_prompt_for_turn(
         "",
         Some("review"),
         Some(&inv2.remaining_prompt),
         Some(&inv2.raw_args),
         &inv2.inputs,
-        None,
         &cfg,
+        true,
+        &SessionToolState::default(),
+        &[],
     );
     assert!(sys.contains(
         "Raw=focus=performance Compare focus=all vs focus=security | Args=Compare focus=all vs focus=security | Focus=performance"

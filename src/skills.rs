@@ -107,7 +107,6 @@ pub fn compose_system_prompt_for_turn(
     skill_args: Option<&str>,
     raw_skill_args: Option<&str>,
     skill_inputs: &BTreeMap<String, Value>,
-    _session_id: Option<&str>,
     config: &Config,
     enable_tools: bool,
     session_tools: &SessionToolState,
@@ -181,29 +180,4 @@ pub fn compose_system_prompt_for_turn(
     }
 
     sections.join("\n\n")
-}
-
-/// Composes the full system prompt using default (empty) session tool state
-/// with tools enabled.
-pub fn compose_system_prompt(
-    base_system_prompt: &str,
-    active_skill: Option<&str>,
-    skill_args: Option<&str>,
-    raw_skill_args: Option<&str>,
-    skill_inputs: &BTreeMap<String, Value>,
-    session_id: Option<&str>,
-    config: &Config,
-) -> String {
-    compose_system_prompt_for_turn(
-        base_system_prompt,
-        active_skill,
-        skill_args,
-        raw_skill_args,
-        skill_inputs,
-        session_id,
-        config,
-        true,
-        &SessionToolState::default(),
-        &[],
-    )
 }
