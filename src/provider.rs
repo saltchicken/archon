@@ -1017,12 +1017,11 @@ mod tests {
         );
         let msgs2 = p2["messages"].as_array().unwrap();
         assert_eq!(&msgs1[..msgs1.len() - 1], &msgs2[..msgs2.len() - 1]);
-        assert!(
-            msgs2.last().unwrap()["content"]
-                .as_str()
-                .unwrap()
-                .contains("Step two")
-        );
+        let tail2 = msgs2.last().unwrap()["content"].as_str().unwrap();
+        // Only the current (first) task is rendered; "Step two" is queued behind it.
+        assert!(tail2.contains("Step one"), "expected current task in tail: {tail2}");
+        assert!(!tail2.contains("Step two"), "should not show non-current tasks: {tail2}");
+        assert!(tail2.contains("task 1 of 2"), "expected remaining count hint: {tail2}");
 
         // 2. Gemini mid-tool-loop: `<plan>` merges into the trailing `functionResponse` output,
         //    preserving role alternation (`model` -> `user` with `functionResponse`).
@@ -1061,7 +1060,7 @@ mod tests {
             .as_str()
             .unwrap();
         assert!(fn_out.contains("name = \"archon\""));
-        assert!(fn_out.contains("<plan>") && fn_out.contains("Step two"));
+        assert!(fn_out.contains("<plan>") && fn_out.contains("Step one"));
     }
 
     // ---------------------------------------------------------------------------

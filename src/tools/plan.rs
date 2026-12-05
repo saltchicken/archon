@@ -46,10 +46,12 @@ pub struct PlanArgs {
     pub notes: Option<String>,
 }
 
-/// Formats active session plan tasks for injection into the system prompt each
-/// turn. Plans are backed by SQLite (see [`super::tasks`]), so they persist
-/// across `/compact` and session reloads; this function simply reads the current
-/// state and renders it for the model.
+/// Formats the current session plan task for injection into the system prompt each
+/// turn. Only the FIRST (current) task is rendered to keep context lean; a
+/// remaining-count hint tells the model there is more work queued behind it.
+/// Plans are backed by SQLite (see [`super::tasks`]), so they persist across
+/// `/compact` and session reloads; this function simply reads the current state
+/// and renders it for the model.
 pub fn format_active_plan_for_prompt(
     config: &Config,
     session_id: &str,
@@ -64,25 +66,33 @@ pub fn format_active_plan_for_prompt(
         return None;
     }
 
-    let mut lines = Vec::with_capacity(active.len());
-    for r in &active {
-        let note_suffix = if r.notes.trim().is_empty() {
-            String::new()
-        } else {
-            format!(" — {}", r.notes.trim())
-        };
-        lines.push(format!("- #{} {}{}", r.id, r.title, note_suffix));
-    }
+    let current = &active[0];
+    let note_suffix = if current.notes.trim().is_empty() {
+        String::new()
+    } else {
+        format!(" — {}", current.notes.trim())
+    };
+    let task_line = format!("- #{} {}{}", current.id, current.title, note_suffix);
+
+    let total = active.len();
+    let position_hint = if total > 1 {
+        format!(" (task 1 of {total}; more remain after this one)")
+    } else {
+        String::new()
+    };
 
     let instruction = if ask_user_enabled {
-        "Active session plan (an ordered queue: the FIRST task is the current one; work on it, then remove it with `action: \"remove\"` and its `id` so the next becomes current; if you need user input before continuing, call `ask_user`):"
+        format!(
+            "Active session plan{position_hint}: work on the current task, then remove it with `action: \"remove\"` and its `id`; if you need user input before continuing, call `ask_user`."
+        )
     } else {
-        "Active session plan (an ordered queue: the FIRST task is the current one; work on it, then remove it with `action: \"remove\"` and its `id` so the next becomes current):"
+        format!(
+            "Active session plan{position_hint}: work on the current task, then remove it with `action: \"remove\"` and its `id`."
+        )
     };
 
     Some(format!(
-        "<plan>\n{instruction}\n{}\n</plan>",
-        lines.join("\n")
+        "<plan>\n{instruction}\n{task_line}\n</plan>"
     ))
 }
 
@@ -232,6 +242,7 @@ mod tests {
         assert!(prompt_a.contains("<plan>"));
         assert!(prompt_a.contains("Implement plan tool"));
         assert!(prompt_a.contains("call `ask_user`"));
+        assert!(prompt_a.contains("task 1 of 2"));
         let prompt_no_ask = format_active_plan_for_prompt(&ctx_a.config, "sess-a", false).unwrap();
         assert!(!prompt_no_ask.contains("ask_user"));
         assert!(format_active_plan_for_prompt(&ctx_b.config, "sess-b", true).is_none());
@@ -373,18 +384,14 @@ mod tests {
         assert!(idx_1 < idx_2, "expected #1 before #2 in:\n{listed}");
 
         let prompt = format_active_plan_for_prompt(&ctx.config, "sess-legacy", false).unwrap();
-        assert!(
-            prompt.find("- #1 First step").unwrap() < prompt.find("- #2 Second step").unwrap(),
-            "expected #1 before #2 in prompt:\n{prompt}"
-        );
+        assert!(prompt.contains("#1 First step"), "expected #1 in prompt:\n{prompt}");
+        assert!(!prompt.contains("#2 Second step"), "should only show current task:\n{prompt}");
+        assert!(prompt.contains("task 1 of 2"), "expected remaining count hint:\n{prompt}");
 
         clone_session_plan(&ctx.config, "sess-legacy", "sess-cloned").unwrap();
         let cloned_prompt =
             format_active_plan_for_prompt(&ctx.config, "sess-cloned", false).unwrap();
-        assert!(
-            cloned_prompt.find("- #1 First step").unwrap()
-                < cloned_prompt.find("- #2 Second step").unwrap(),
-            "expected #1 before #2 after clone:\n{cloned_prompt}"
-        );
+        assert!(cloned_prompt.contains("#1 First step"), "expected #1 after clone:\n{cloned_prompt}");
+        assert!(!cloned_prompt.contains("#2 Second step"), "should only show current task after clone:\n{cloned_prompt}");
     }
 }
