@@ -1,5 +1,5 @@
 use super::{
-    BlockingTool, ToolContext, ToolMeta,
+    BlockingTool, ToolContext, ToolMeta, display,
     executor::approval,
     executor::utils::{
         edit::{EditHunk, apply_hunks_to_str},
@@ -22,6 +22,7 @@ use pathdiff::diff_paths;
 use reqwest::Client;
 use schemars::JsonSchema;
 use serde::Deserialize;
+use serde_json::Value;
 use std::{
     fmt::Write as _,
     fs,
@@ -164,6 +165,15 @@ pub struct DotfilesArgs {
         deserialize_with = "super::executor::utils::serde_helpers::opt_usize"
     )]
     pub max_depth: Option<usize>,
+    /// If true during `create`, overwrites the file if it already exists. Defaults to false (prefer `edit` for targeted changes; use `overwrite: true` only for full-file rewrites).
+    #[serde(default)]
+    pub overwrite: bool,
+    /// Flat search string for a single-hunk edit (alternative to `edits` array when `action` is `edit`).
+    #[serde(default)]
+    pub search_string: Option<String>,
+    /// Flat replacement string for a single-hunk edit (used with `search_string` when `action` is `edit`).
+    #[serde(default)]
+    pub replace_string: Option<String>,
 }
 
 fn config_root() -> Result<PathBuf> {
@@ -299,7 +309,11 @@ fn resolve_existing_config_path(
     Ok((root, canon, display))
 }
 
-fn resolve_new_config_path(raw: &str, config: &Config) -> Result<(PathBuf, PathBuf, String)> {
+fn resolve_new_config_path(
+    raw: &str,
+    config: &Config,
+    overwrite: bool,
+) -> Result<(PathBuf, PathBuf, String, bool)> {
     let root = config_root()?;
     let rel = normalize_config_subpath(raw, &root)?;
     if rel.as_os_str().is_empty() {
@@ -310,11 +324,17 @@ fn resolve_new_config_path(raw: &str, config: &Config) -> Result<(PathBuf, PathB
 
     let target = root.join(&rel);
     let display = format!("~/.config/{}", rel.display());
-    if target.exists() || target.symlink_metadata().is_ok() {
-        bail!("File already exists: {display}. Use action: \"edit\" instead.");
+    if target.is_dir() {
+        bail!("Target path is a directory, not a file: {display}");
+    }
+    let exists = target.exists() || target.symlink_metadata().is_ok();
+    if exists && !overwrite {
+        bail!(
+            "File already exists: {display}. Use action: \"edit\" for targeted changes, or pass `overwrite: true` to replace the entire file."
+        );
     }
     ensure_ancestor_within_root(&target, &root, &display)?;
-    Ok((root, target, display))
+    Ok((root, target, display, exists))
 }
 
 fn validate_written_file(path: &Path) -> Option<String> {
@@ -1004,18 +1024,29 @@ fn preview_edit(
     args: &DotfilesArgs,
     config: &Config,
 ) -> Result<(PathBuf, String, String, String, usize)> {
-    if args.edits.is_empty() {
-        bail!("'edits' array cannot be empty for dotfiles edit");
+    let effective_edits = if args.edits.is_empty() && args.search_string.is_some() {
+        vec![EditHunk {
+            search_string: args.search_string.clone().unwrap(),
+            replace_string: args.replace_string.clone().unwrap_or_default(),
+            start_line: args.start_line,
+        }]
+    } else {
+        args.edits.clone()
+    };
+
+    if effective_edits.is_empty() {
+        bail!("'edits' array cannot be empty for dotfiles edit (or provide search_string/replace_string)");
     }
     let (_, target_path, display) = resolve_existing_config_path(&args.path, false, config)?;
     let original = fs::read_to_string(&target_path).context("Error reading config file")?;
-    let updated = apply_hunks_to_str(&original, &display, &args.edits)?;
-    Ok((target_path, display, original, updated, args.edits.len()))
+    let updated = apply_hunks_to_str(&original, &display, &effective_edits)?;
+    Ok((target_path, display, original, updated, effective_edits.len()))
 }
 
-fn preview_create(args: &DotfilesArgs, config: &Config) -> Result<(PathBuf, String)> {
-    let (_, target_path, display) = resolve_new_config_path(&args.path, config)?;
-    Ok((target_path, display))
+fn preview_create(args: &DotfilesArgs, config: &Config) -> Result<(PathBuf, String, bool)> {
+    let (_, target_path, display, existed) =
+        resolve_new_config_path(&args.path, config, args.overwrite)?;
+    Ok((target_path, display, existed))
 }
 
 fn preview_restore(args: &DotfilesArgs, config: &Config) -> Result<(usize, String)> {
@@ -1076,7 +1107,7 @@ impl ToolMeta for Tool {
         config: &Config,
         _active_skill: Option<&str>,
     ) {
-        approval::append_filtered_kvs(out, obj, &["edits", "content"]);
+        approval::append_filtered_kvs(out, obj, &["edits", "content", "search_string", "replace_string", "overwrite"]);
 
         if let Ok(parsed) = parse_args::<DotfilesArgs>(args, Self::NAME) {
             match parsed.action {
@@ -1084,11 +1115,32 @@ impl ToolMeta for Tool {
                     out,
                     preview_edit(&parsed, config).map(|(_, d, o, u, n)| (d, o, u, Some(n.max(1)))),
                 ),
-                DotfilesAction::Create => approval::append_diff_result(
-                    out,
-                    preview_create(&parsed, config)
-                        .map(|(_, d)| (d, String::new(), parsed.content, None)),
-                ),
+                DotfilesAction::Create => {
+                    match preview_create(&parsed, config) {
+                        Ok((target_path, display, true)) => {
+                            let _ = writeln!(out, "  path: {display}");
+                            let _ = writeln!(out, "  overwrite: true");
+                            match fs::read_to_string(&target_path) {
+                                Ok(original) => {
+                                    approval::append_unified_diff(out, &display, &original, &parsed.content);
+                                }
+                                Err(_) => {
+                                    let _ = write!(out, "\n--- CONTENT ---\n{}\n", parsed.content);
+                                }
+                            }
+                        }
+                        Ok((_, display, false)) => {
+                            approval::append_diff_result(
+                                out,
+                                Ok((display, String::new(), parsed.content.clone(), None)),
+                            );
+                        }
+                        Err(e) => {
+                            let _ = writeln!(out, "  path: {}", parsed.path.trim());
+                            approval::append_warning(out, &e);
+                        }
+                    }
+                }
                 DotfilesAction::Restore => match preview_restore(&parsed, config) {
                     Ok((file_count, diff)) => {
                         let _ = writeln!(out, "  files: {file_count}");
@@ -1107,6 +1159,46 @@ impl ToolMeta for Tool {
                 _ => {}
             }
         }
+    }
+
+    fn format_result(args: &Value, result: &str, is_error: bool) -> String {
+        if is_error {
+            return result.to_string();
+        }
+        let Ok(parsed) = parse_args::<DotfilesArgs>(args, Self::NAME) else {
+            return result.to_string();
+        };
+        if parsed.action != DotfilesAction::Edit {
+            return result.to_string();
+        }
+
+        let effective_edits = if parsed.edits.is_empty()
+            && let Some(search_string) = parsed.search_string
+        {
+            vec![EditHunk {
+                search_string,
+                replace_string: parsed.replace_string.unwrap_or_default(),
+                start_line: parsed.start_line,
+            }]
+        } else {
+            parsed.edits
+        };
+
+        if effective_edits.is_empty() {
+            return result.to_string();
+        }
+        let diff_body = display::format_edit_hunks_diff(&effective_edits);
+        let fence = display::fence_for_content(&diff_body);
+        let mut out = format!("{fence}diff\n{diff_body}\n{fence}");
+        // Preserve validation feedback (e.g. `fish -n` / Hyprland syntax warnings)
+        // that the execute branch appends to the result; drop only the redundant
+        // "Successfully …" confirmation line already implied by the diff.
+        for line in result.lines() {
+            if !line.starts_with("Successfully") {
+                let _ = writeln!(out, "{line}");
+            }
+        }
+        out
     }
 }
 
@@ -1223,12 +1315,34 @@ impl BlockingTool for Tool {
                 Ok(msg)
             }
             DotfilesAction::Create => {
-                let (root, target_path, display) =
-                    resolve_new_config_path(&args.path, &ctx.config)?;
+                let (root, target_path, display, existed) =
+                    resolve_new_config_path(&args.path, &ctx.config, args.overwrite)?;
+                let old_content = existed
+                    .then(|| fs::read_to_string(&target_path).ok())
+                    .flatten();
                 ensure_parent_dir(&target_path, &root, "created parent directory")?;
                 atomic_write_file(&target_path, &args.content)
-                    .context("Error writing new config file")?;
-                let mut msg = format!("Successfully created {display}");
+                    .context("Error writing config file")?;
+
+                let mut msg = if existed {
+                    if let Some(old) = old_content {
+                        let diff = similar::TextDiff::from_lines(&old, &args.content);
+                        let (mut added, mut removed) = (0usize, 0usize);
+                        for change in diff.iter_all_changes() {
+                            match change.tag() {
+                                similar::ChangeTag::Insert => added += 1,
+                                similar::ChangeTag::Delete => removed += 1,
+                                similar::ChangeTag::Equal => {}
+                            }
+                        }
+                        format!("Successfully overwrote {display} (+{added} -{removed} lines)")
+                    } else {
+                        format!("Successfully overwrote {display}")
+                    }
+                } else {
+                    format!("Successfully created {display}")
+                };
+
                 if let Some(check) = validate_written_file(&target_path) {
                     let _ = write!(msg, "\n{check}");
                 }
@@ -1240,5 +1354,130 @@ impl BlockingTool for Tool {
             DotfilesAction::Restore => run_git_restore(&args.path, &ctx.config),
             DotfilesAction::Sync => run_git_sync(&args.content, &ctx.config),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn deserializes_flat_edit_form() {
+        let args: DotfilesArgs = serde_json::from_value(json!({
+            "action": "edit",
+            "path": "fish/config.fish",
+            "search_string": "set fish_greeting hello",
+            "replace_string": "set fish_greeting world",
+            "start_line": "12"
+        }))
+        .unwrap();
+        assert_eq!(args.action, DotfilesAction::Edit);
+        assert_eq!(args.search_string.as_deref(), Some("set fish_greeting hello"));
+        assert_eq!(args.replace_string.as_deref(), Some("set fish_greeting world"));
+        assert_eq!(args.start_line, Some(12));
+        assert!(args.edits.is_empty());
+    }
+
+    #[test]
+    fn deserializes_structured_edits_form() {
+        let args: DotfilesArgs = serde_json::from_value(json!({
+            "action": "edit",
+            "path": "hypr/hyprland.conf",
+            "edits": [{"search_string": "old", "replace_string": "new"}]
+        }))
+        .unwrap();
+        assert_eq!(args.edits.len(), 1);
+        assert_eq!(args.edits[0].search_string, "old");
+        assert!(args.search_string.is_none());
+    }
+
+    #[test]
+    fn deserializes_overwrite_flag() {
+        let args: DotfilesArgs = serde_json::from_value(json!({
+            "action": "create",
+            "path": "fish/config.fish",
+            "content": "# new config",
+            "overwrite": true
+        }))
+        .unwrap();
+        assert!(args.overwrite);
+
+        // Defaults to false when omitted.
+        let args2: DotfilesArgs = serde_json::from_value(json!({
+            "action": "create",
+            "path": "fish/config.fish",
+            "content": "# new config"
+        }))
+        .unwrap();
+        assert!(!args2.overwrite);
+    }
+
+    #[test]
+    fn format_result_renders_diff_on_edit_success() {
+        let args = json!({
+            "action": "edit",
+            "path": "fish/config.fish",
+            "edits": [{"search_string": "set a 1", "replace_string": "set a 2"}]
+        });
+        let out = Tool::format_result(&args, "Successfully edited ~/.config/fish/config.fish", false);
+        assert!(out.contains("-set a 1"), "{out}");
+        assert!(out.contains("+set a 2"), "{out}");
+    }
+
+    #[test]
+    fn format_result_renders_flat_edit_diff() {
+        let args = json!({
+            "action": "edit",
+            "path": "fish/config.fish",
+            "search_string": "old line",
+            "replace_string": "new line"
+        });
+        let out = Tool::format_result(&args, "Successfully edited ~/.config/fish/config.fish", false);
+        assert!(out.contains("-old line"), "{out}");
+        assert!(out.contains("+new line"), "{out}");
+    }
+
+    #[test]
+    fn format_result_preserves_validation_warning_on_edit_success() {
+        let args = json!({
+            "action": "edit",
+            "path": "fish/config.fish",
+            "edits": [{"search_string": "set a 1", "replace_string": "set a 2"}]
+        });
+        let result = "Successfully edited ~/.config/fish/config.fish\n\
+                       [WARNING: `fish -n` reported syntax errors:\n\
+                       line 3: unexpected token]";
+        let out = Tool::format_result(&args, result, false);
+        assert!(out.contains("-set a 1"), "{out}");
+        assert!(out.contains("+set a 2"), "{out}");
+        assert!(
+            out.contains("[WARNING: `fish -n` reported syntax errors:"),
+            "validation warning must be preserved: {out}"
+        );
+        // The redundant success line is not duplicated into the output.
+        assert_eq!(out.matches("Successfully edited").count(), 0, "{out}");
+    }
+
+    #[test]
+    fn format_result_passes_error_through_verbatim() {
+        let args = json!({
+            "action": "edit",
+            "path": "fish/config.fish",
+            "edits": [{"search_string": "x", "replace_string": "y"}]
+        });
+        let err_msg = "Error: search_string not found in ~/.config/fish/config.fish";
+        assert_eq!(Tool::format_result(&args, err_msg, true), err_msg);
+    }
+
+    #[test]
+    fn format_result_non_edit_action_passes_through() {
+        let args = json!({
+            "action": "create",
+            "path": "fish/config.fish",
+            "content": "hello"
+        });
+        let msg = "Successfully created ~/.config/fish/config.fish";
+        assert_eq!(Tool::format_result(&args, msg, false), msg);
     }
 }
