@@ -234,6 +234,10 @@ impl CoreEngine {
                 arguments,
                 ..
             } => {
+                self.inflight
+                    .flags
+                    .loop_guard
+                    .record_outcome(&tool_name, &arguments, is_error);
                 self.apply_tool_side_effects(&tool_name, &arguments, &output, is_error)
                     .await;
                 self.session.messages.push(ChatMessage::new_tool(
@@ -423,46 +427,42 @@ impl CoreEngine {
                 continue;
             }
 
+            // Loop guard: intercept repetitive call patterns or consecutive
+            // target-specific failure streaks before prompting or executing.
+            if let Some(nudge) = self
+                .inflight
+                .flags
+                .loop_guard
+                .check_call(&call.function.name, &call.function.arguments)
+            {
+                let tool_name = call.function.name.clone();
+                let tool_args = call.function.arguments.clone();
+                warn!(
+                    "LoopGuard: blocking repetitive/failing tool call '{tool_name}' — nudging model"
+                );
+                self.session
+                    .messages
+                    .push(ChatMessage::new_tool(&tool_name, nudge, false, true));
+                self.close_unresolved_tool_calls(
+                    "Skipped remaining tool call after LoopGuard intervention.",
+                );
+                self.inflight
+                    .flags
+                    .loop_guard
+                    .clear_after_nudge(&tool_name, &tool_args);
+                self.save_and_emit_chat(Vec::new()).await;
+                self.emit_estimated_token_usage();
+                let turn = self.turn.clone();
+                self.spawn_model_turn(&turn).await;
+                return;
+            }
+
             if !self.is_call_auto_approved(call) {
                 if modified {
                     self.save_and_emit_chat(Vec::new()).await;
                     self.emit_estimated_token_usage();
                 }
                 self.prompt_next_tool();
-                return;
-            }
-
-            // Loop guard: detect repetitive tool call patterns.
-            let call_key = tools::loop_guard::LoopGuard::call_key(
-                &call.function.name,
-                &call.function.arguments,
-            );
-            if self
-                .inflight
-                .flags
-                .loop_guard
-                .is_loop(&call.function.name, &call_key)
-            {
-                let tool_name = call.function.name.clone();
-                self.inflight.tools.pending_tools.clear();
-                warn!("LoopGuard: blocking repetitive tool call '{tool_name}' — nudging model");
-                let nudge = format!(
-                    "⚠️ LoopGuard: You've been calling `{tool_name}` (and similar calls) repeatedly with the same parameters. \
-                     The result will be identical to what you already have in context. \
-                     Stop repeating and proceed to your next step."
-                );
-                self.session
-                    .messages
-                    .push(ChatMessage::new_tool(&tool_name, nudge, false, true));
-                modified = true;
-                // Clear the guard so the model gets a fresh start after the nudge.
-                self.inflight.flags.loop_guard.reset();
-                if modified {
-                    self.save_and_emit_chat(Vec::new()).await;
-                    self.emit_estimated_token_usage();
-                }
-                let turn = self.turn.clone();
-                self.spawn_model_turn(&turn).await;
                 return;
             }
 
@@ -474,10 +474,10 @@ impl CoreEngine {
                 sig, self.active_max_tool_output_size
             );
 
-            // Record the call in the loop guard (or reset if mutating).
-            if tools::loop_guard::LoopGuard::is_mutating(&call.function.name) {
-                self.inflight.flags.loop_guard.reset();
-            }
+            let call_key = tools::loop_guard::LoopGuard::call_key(
+                &call.function.name,
+                &call.function.arguments,
+            );
             self.inflight
                 .flags
                 .loop_guard
@@ -548,6 +548,14 @@ impl CoreEngine {
         );
 
         if approved {
+            let call_key = tools::loop_guard::LoopGuard::call_key(
+                &call.function.name,
+                &call.function.arguments,
+            );
+            self.inflight
+                .flags
+                .loop_guard
+                .record(&call.function.name, &call_key);
             // Flush any pending background session save to release the WAL
             // write lock before the next tool opens its own connection.
             self.flush_save_task().await;

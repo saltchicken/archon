@@ -1017,7 +1017,12 @@ mod tests {
         );
         let msgs2 = p2["messages"].as_array().unwrap();
         assert_eq!(&msgs1[..msgs1.len() - 1], &msgs2[..msgs2.len() - 1]);
-        assert!(msgs2.last().unwrap()["content"].as_str().unwrap().contains("Step two"));
+        assert!(
+            msgs2.last().unwrap()["content"]
+                .as_str()
+                .unwrap()
+                .contains("Step two")
+        );
 
         // 2. Gemini mid-tool-loop: `<plan>` merges into the trailing `functionResponse` output,
         //    preserving role alternation (`model` -> `user` with `functionResponse`).
@@ -1097,7 +1102,9 @@ mod tests {
             let prefix: Vec<Value> = contents.into_iter().take(keep).collect();
             return json!({ "provider": "gemini", "system": system, "prefix": prefix });
         }
-        panic!("canonical_prefix: unrecognized payload shape (expected `messages[]` or `contents[]`)");
+        panic!(
+            "canonical_prefix: unrecognized payload shape (expected `messages[]` or `contents[]`)"
+        );
     }
 
     fn short_json(v: &Value) -> String {
@@ -1135,7 +1142,11 @@ mod tests {
             .cloned()
             .unwrap_or_default();
         if bp.len() != mp.len() {
-            out.push_str(&format!("  prefix length changed: {} -> {}\n", bp.len(), mp.len()));
+            out.push_str(&format!(
+                "  prefix length changed: {} -> {}\n",
+                bp.len(),
+                mp.len()
+            ));
         }
         for (i, (a, c)) in bp.iter().zip(mp.iter()).enumerate() {
             if a != c {
@@ -1307,10 +1318,20 @@ mod tests {
         let mut st_loaded = st_base.clone();
         st_loaded.loaded.push("git".to_string());
 
-        let (o_base, g_base) =
-            build_both(&fx.cfg, &fx.turn, &fx.history, Some(&fx.session_id), &st_base);
-        let (o_mut, g_mut) =
-            build_both(&fx.cfg, &fx.turn, &fx.history, Some(&fx.session_id), &st_loaded);
+        let (o_base, g_base) = build_both(
+            &fx.cfg,
+            &fx.turn,
+            &fx.history,
+            Some(&fx.session_id),
+            &st_base,
+        );
+        let (o_mut, g_mut) = build_both(
+            &fx.cfg,
+            &fx.turn,
+            &fx.history,
+            Some(&fx.session_id),
+            &st_loaded,
+        );
 
         assert_prefix_stable("tool loaded (Ollama)", &o_base, &o_mut);
         assert_prefix_stable("tool loaded (Gemini)", &g_base, &g_mut);
@@ -1330,7 +1351,10 @@ mod tests {
             build_both(&fx.cfg, &fx.turn, &fx.history, Some(&fx.session_id), &st);
 
         // Add a memory fact; the `<memory>` block lives in the system prompt.
-        fx.cfg.global_memory.items.push("User prefers concise answers".to_string());
+        fx.cfg
+            .global_memory
+            .items
+            .push("User prefers concise answers".to_string());
 
         let (o_mut, g_mut) = build_both(&fx.cfg, &fx.turn, &fx.history, Some(&fx.session_id), &st);
 

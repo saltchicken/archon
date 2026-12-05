@@ -567,15 +567,31 @@ impl ToolContext {
     }
 
     pub fn resolve_new_path(&self, raw: &str) -> Result<PathBuf> {
+        let (resolved, _) = self.resolve_writable_path(raw, false)?;
+        Ok(resolved)
+    }
+
+    pub fn resolve_writable_path(&self, raw: &str, overwrite: bool) -> Result<(PathBuf, bool)> {
         let trimmed = raw.trim();
         let target = self.root.join(validate_relative_path(trimmed)?);
-        if target.exists() || target.symlink_metadata().is_ok() {
-            bail!("File already exists: {trimmed}. Use edit_file instead.");
+        let exists = target.exists() || target.symlink_metadata().is_ok();
+        if exists {
+            if target.is_dir() {
+                bail!("Target path is a directory, not a file: {trimmed}");
+            }
+            if !overwrite {
+                bail!(
+                    "File already exists: {trimmed}. Use edit_file for targeted changes, or pass `overwrite: true` to replace the entire file."
+                );
+            }
         }
         let resolved = self.ensure_path_or_ancestor_within_workspace(&target, trimmed)?;
+        if resolved.is_dir() {
+            bail!("Target path is a directory, not a file: {trimmed}");
+        }
         self.ensure_not_excluded(&target)?;
         self.ensure_not_excluded(&resolved)?;
-        Ok(resolved)
+        Ok((resolved, exists))
     }
 
     pub fn resolve_scan_roots(
@@ -1478,6 +1494,14 @@ async fn execute_with_filter(
     let name = &call.function.name;
     let args = &call.function.arguments;
     let capture_limit = full_cap.max(max_size);
+    // Structured code-inspection tools (`read_file`, `search`, `repo_map`)
+    // paginate cleanly on line/symbol boundaries within `max_size` so they
+    // never get sliced mid-line or summarized into prose that breaks `edit_file`.
+    let tool_output_budget = if matches!(name.as_str(), "read_file" | "search" | "repo_map") {
+        max_size
+    } else {
+        capture_limit
+    };
     info!("Executing tool: {name}");
     debug!("Tool arguments: {args}");
 
@@ -1488,7 +1512,7 @@ async fn execute_with_filter(
         active_skill,
         session_id,
         session_tools,
-        capture_limit,
+        tool_output_budget,
         filter,
     )
     .await

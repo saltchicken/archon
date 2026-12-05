@@ -120,7 +120,10 @@ pub struct DotfilesArgs {
     )]
     pub end_line: Option<usize>,
     /// Disjoint search/replace hunks when `action` is `edit`.
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::executor::utils::serde_helpers::deserialize_object_or_list"
+    )]
     pub edits: Vec<EditHunk>,
     /// Full file contents when `action` is `create`, or optional commit message when `action` is `sync`.
     #[serde(default)]
@@ -1199,6 +1202,7 @@ impl BlockingTool for Tool {
                         case_sensitive: args.case_sensitive,
                         context_lines: args.context_lines,
                         max_results: args.max_results,
+                        max_matches_per_file: None,
                         max_file_size: ctx.config.workspace_snapshot.max_size,
                         max_output_size: ctx.max_output_size,
                     },

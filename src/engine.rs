@@ -182,6 +182,7 @@ impl InFlightState {
         self.buffers.thought_stream_buffer.clear();
         self.flags.last_preflight_raw_tokens = None;
         self.flags.user_declined_tool_in_turn = false;
+        self.flags.loop_guard.reset();
         self.flags.pending_payload_dump = false;
     }
 }

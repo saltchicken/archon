@@ -16,12 +16,58 @@ use std::{fmt::Write as _, fs, path::PathBuf};
 
 pub struct Tool;
 
-#[derive(Deserialize, JsonSchema)]
+#[derive(Deserialize)]
+struct RawEditFileArgs {
+    file_path: String,
+    #[serde(
+        default,
+        deserialize_with = "super::executor::utils::serde_helpers::deserialize_object_or_list"
+    )]
+    edits: Vec<EditHunk>,
+    #[serde(default)]
+    search_string: Option<String>,
+    #[serde(default)]
+    replace_string: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::executor::utils::serde_helpers::opt_usize"
+    )]
+    start_line: Option<usize>,
+}
+
+impl From<RawEditFileArgs> for EditFileArgs {
+    fn from(mut raw: RawEditFileArgs) -> Self {
+        if raw.edits.is_empty()
+            && let Some(search_string) = raw.search_string
+        {
+            raw.edits.push(EditHunk {
+                search_string,
+                replace_string: raw.replace_string.unwrap_or_default(),
+                start_line: raw.start_line,
+            });
+        }
+        Self {
+            file_path: raw.file_path,
+            edits: raw.edits,
+        }
+    }
+}
+
+#[derive(JsonSchema)]
 pub struct EditFileArgs {
     /// Relative path to the file in the workspace.
     file_path: String,
     /// Disjoint search/replace hunks to apply atomically to the file in a single pass.
     edits: Vec<EditHunk>,
+}
+
+impl<'de> Deserialize<'de> for EditFileArgs {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        RawEditFileArgs::deserialize(deserializer).map(Into::into)
+    }
 }
 
 fn preview_edits(
@@ -55,7 +101,7 @@ fn fallback_hunk_preview(args: &EditFileArgs) -> (String, String) {
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "edit_file";
-    const DESCRIPTION: &'static str = "Modify an existing file in the workspace by applying one or more disjoint, exact, unique search/replace hunks atomically. Always use this instead of `create_file` when the file already exists.";
+    const DESCRIPTION: &'static str = "Modify an existing file in the workspace by applying one or more disjoint search/replace hunks atomically. Prefer focused, unique hunks (or pass `start_line` on a hunk to disambiguate duplicates); for rewriting an entire file from scratch, use `create_file` with `overwrite: true`.";
     const PARAM_HINT: &'static str = "{\"file_path\": \"...\", \"edits\": [...]}";
     const SHORT_SUMMARY: &'static str =
         "Apply exact search/replace edits to an existing workspace file.";
@@ -73,7 +119,17 @@ impl ToolMeta for Tool {
             .and_then(serde_json::Value::as_str)
             .unwrap_or("");
         let _ = writeln!(out, "  file_path: {file_path}");
-        approval::append_filtered_kvs(out, obj, &["file_path", "edits"]);
+        approval::append_filtered_kvs(
+            out,
+            obj,
+            &[
+                "file_path",
+                "edits",
+                "search_string",
+                "replace_string",
+                "start_line",
+            ],
+        );
 
         let preview = parse_args::<EditFileArgs>(args, Self::NAME).and_then(|parsed| {
             preview_edits(
@@ -104,18 +160,18 @@ impl ToolMeta for Tool {
     }
 
     fn format_result(args: &Value, result: &str, is_error: bool) -> String {
-        let edits = args.get("edits").and_then(Value::as_array);
-        let Some(edits) = edits.filter(|e| !e.is_empty()) else {
+        if is_error {
+            return result.to_string();
+        }
+        let Ok(parsed) = parse_args::<EditFileArgs>(args, Self::NAME) else {
             return result.to_string();
         };
-        let diff_body = display::format_edit_hunks_diff(edits);
-        let fence = display::fence_for_content(&diff_body);
-        let diff_block = format!("{fence}diff\n{diff_body}\n{fence}");
-        if is_error && !result.trim().is_empty() {
-            format!("{result}\n\n{diff_block}")
-        } else {
-            diff_block
+        if parsed.edits.is_empty() {
+            return result.to_string();
         }
+        let diff_body = display::format_edit_hunks_diff(&parsed.edits);
+        let fence = display::fence_for_content(&diff_body);
+        format!("{fence}diff\n{diff_body}\n{fence}")
     }
 }
 
@@ -130,5 +186,48 @@ impl BlockingTool for Tool {
         } else {
             Ok(format!("Successfully applied {hunk_count} edits to {path}"))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn deserializes_flat_and_double_serialized_edits() {
+        let flat: EditFileArgs = serde_json::from_value(json!({
+            "file_path": "src/a.rs",
+            "search_string": "old",
+            "replace_string": "new",
+            "start_line": "12"
+        }))
+        .unwrap();
+        assert_eq!(flat.edits.len(), 1);
+        assert_eq!(flat.edits[0].search_string, "old");
+        assert_eq!(flat.edits[0].replace_string, "new");
+        assert_eq!(flat.edits[0].start_line, Some(12));
+
+        let stringified: EditFileArgs = serde_json::from_value(json!({
+            "file_path": "src/a.rs",
+            "edits": "[{\"search_string\": \"a\", \"replace_string\": \"b\"}]"
+        }))
+        .unwrap();
+        assert_eq!(stringified.edits.len(), 1);
+        assert_eq!(stringified.edits[0].replace_string, "b");
+    }
+
+    #[test]
+    fn format_result_omits_fake_diff_on_error_and_renders_coerced_diff_on_success() {
+        let args = json!({
+            "file_path": "src/a.rs",
+            "edits": "[{\"search_string\": \"let a = 1;\", \"replace_string\": \"let a = 2;\"}]"
+        });
+        let err_out = Tool::format_result(&args, "Error: search_string not found", true);
+        assert_eq!(err_out, "Error: search_string not found");
+
+        let ok_out = Tool::format_result(&args, "Successfully edited src/a.rs", false);
+        assert!(ok_out.contains("-let a = 1;"), "{ok_out}");
+        assert!(ok_out.contains("+let a = 2;"), "{ok_out}");
     }
 }

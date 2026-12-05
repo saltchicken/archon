@@ -143,6 +143,7 @@ impl CoreEngine {
 
     pub(super) async fn start_user_turn(&mut self, turn: &TurnConfig) {
         self.inflight.flags.user_declined_tool_in_turn = false;
+        self.inflight.flags.loop_guard.reset();
         // Mark this as a user-initiated turn so its payload is dumped to
         // `last_payload.json` (debug-only). Consumed once when the turn streams.
         self.inflight.flags.pending_payload_dump = true;

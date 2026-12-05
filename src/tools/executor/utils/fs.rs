@@ -254,17 +254,34 @@ pub fn read_file_contents(
     }
 
     let file = File::open(target_path).context("Error opening file")?;
+    // Reserve headroom for the pagination footer so output stays <= max_output_size
+    // and never triggers mid-line byte truncation or destructive prose condensation.
+    let footer_reserve = 160usize;
+    let byte_budget = max_output_size.saturating_sub(footer_reserve).max(256);
 
-    // Fast path: full raw file read when no line range is requested
+    // Fast path: full raw file read when no line range is requested AND the
+    // entire file fits comfortably inside `byte_budget`.
     if start_line.is_none() && end_line.is_none() {
-        let cap = (max_output_size as u64).saturating_add(1);
-        let mut buf = Vec::new();
-        file.take(cap)
-            .read_to_end(&mut buf)
-            .context("Error reading file")?;
-        return Ok(String::from_utf8_lossy(&buf).into_owned());
+        let file_len = file.metadata().map(|m| m.len()).unwrap_or(u64::MAX);
+        if file_len == 0 {
+            return Ok(String::new());
+        }
+        if file_len <= byte_budget as u64 {
+            let mut buf = Vec::with_capacity(file_len as usize);
+            file.take((byte_budget as u64).saturating_add(1))
+                .read_to_end(&mut buf)
+                .context("Error reading file")?;
+            if buf.is_empty() {
+                return Ok(String::new());
+            }
+            if buf.len() <= byte_budget {
+                return Ok(String::from_utf8_lossy(&buf).into_owned());
+            }
+        }
     }
 
+    let file = File::open(target_path).context("Error opening file")?;
+    let unranged = start_line.is_none() && end_line.is_none();
     let start = start_line.unwrap_or(1).max(1);
     let end = end_line.unwrap_or(usize::MAX);
     if start > end {
@@ -292,13 +309,32 @@ pub fn read_file_contents(
         if line_no >= start && line_no <= end && !hit_cap {
             let text = String::from_utf8_lossy(&raw_line);
             let trimmed = text.trim_end_matches(['\r', '\n']);
-            let _ = writeln!(out, "{line_no:>4}: {trimmed}");
+            let formatted = if unranged {
+                format!("{trimmed}\n")
+            } else {
+                format!("{line_no:>4}: {trimmed}\n")
+            };
+
+            if shown_start.is_some() && out.len() + formatted.len() > byte_budget {
+                hit_cap = true;
+                continue;
+            }
+
+            if formatted.len() > byte_budget {
+                // Single huge line (e.g. minified JS/JSON): truncate cleanly at a char boundary.
+                let keep = byte_budget.saturating_sub(32).max(64);
+                let cut = formatted.floor_char_boundary(keep.min(formatted.len()));
+                out.push_str(&formatted[..cut]);
+                out.push_str("... [line truncated]\n");
+                shown_start.get_or_insert(line_no);
+                shown_end = line_no;
+                hit_cap = true;
+                continue;
+            }
+
+            out.push_str(&formatted);
             shown_start.get_or_insert(line_no);
             shown_end = line_no;
-
-            if out.len() > max_output_size {
-                hit_cap = true;
-            }
         }
     }
 
@@ -307,10 +343,69 @@ pub fn read_file_contents(
     }
 
     if let Some(first) = shown_start {
-        let _ = write!(out, "\n[Showing lines {first}..{shown_end} of {line_no}]");
+        if hit_cap && shown_end < line_no {
+            let next_start = shown_end + 1;
+            let _ = write!(
+                out,
+                "\n[Showing lines {first}..{shown_end} of {line_no} — output capped at line boundary; pass start_line={next_start} to read further]"
+            );
+        } else {
+            let _ = write!(out, "\n[Showing lines {first}..{shown_end} of {line_no}]");
+        }
     } else {
         bail!("Requested start_line ({start}) exceeds total lines in file ({line_no})");
     }
 
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn unranged_large_file_paginates_on_line_boundary_within_budget() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("big.rs");
+        let content: String = (1..=100)
+            .map(|i| format!("pub fn helper_{i:03}() -> usize {{ {i} }}\n"))
+            .collect();
+        fs::write(&path, &content).unwrap();
+
+        let max_out = 600;
+        let out = read_file_contents(&path, "big.rs", None, None, max_out).unwrap();
+        assert!(
+            out.len() <= max_out,
+            "output ({}) exceeded max_output_size ({max_out})",
+            out.len()
+        );
+        assert!(out.contains("pub fn helper_001()"));
+        assert!(
+            out.contains("[Showing lines 1.."),
+            "missing pagination footer: {out}"
+        );
+        assert!(
+            out.contains("of 100 — output capped at line boundary; pass start_line="),
+            "missing next start_line hint: {out}"
+        );
+    }
+
+    #[test]
+    fn unranged_small_file_returns_verbatim_and_empty_returns_empty() {
+        let dir = TempDir::new().unwrap();
+        let empty = dir.path().join("empty.txt");
+        fs::write(&empty, "").unwrap();
+        assert_eq!(
+            read_file_contents(&empty, "empty.txt", None, None, 4096).unwrap(),
+            ""
+        );
+
+        let small = dir.path().join("small.rs");
+        fs::write(&small, "fn main() {}\n").unwrap();
+        assert_eq!(
+            read_file_contents(&small, "small.rs", None, None, 4096).unwrap(),
+            "fn main() {}\n"
+        );
+    }
 }

@@ -73,7 +73,9 @@ pub fn ensure_ancestor_within_root(target: &Path, root: &Path, label: &str) -> R
         .find(|p| p.exists() || p.symlink_metadata().is_ok())
     {
         let canon_anc = ensure_within_root(existing, root, label)?;
-        if let Ok(rem) = target.strip_prefix(existing) {
+        if let Ok(rem) = target.strip_prefix(existing)
+            && !rem.as_os_str().is_empty()
+        {
             return Ok(canon_anc.join(rem));
         }
         return Ok(canon_anc);
@@ -230,5 +232,22 @@ mod tests {
             ..Config::default()
         };
         assert_eq!(workspace_root_from_config(&blank_cfg).unwrap(), expected);
+    }
+
+    #[test]
+    fn ensure_ancestor_within_root_handles_existing_file_without_trailing_slash() {
+        let dir = TempDir::new().unwrap();
+        let canon_root = dunce::canonicalize(dir.path()).unwrap();
+        let existing_file = canon_root.join("hello.rs");
+        fs::write(&existing_file, "fn main() {}\n").unwrap();
+
+        let resolved =
+            ensure_ancestor_within_root(&existing_file, &canon_root, "hello.rs").unwrap();
+        assert_eq!(resolved, existing_file);
+        assert!(
+            !resolved.as_os_str().to_string_lossy().ends_with('/'),
+            "resolved existing file must not end with '/': {}",
+            resolved.display()
+        );
     }
 }

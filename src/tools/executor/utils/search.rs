@@ -17,6 +17,7 @@ pub struct SearchExecutionParams<'a> {
     pub case_sensitive: Option<bool>,
     pub context_lines: Option<usize>,
     pub max_results: Option<usize>,
+    pub max_matches_per_file: Option<usize>,
     pub max_file_size: u64,
     pub max_output_size: usize,
 }
@@ -43,10 +44,22 @@ pub fn search_candidate_files(
         .build()
         .with_context(|| format!("Invalid regex pattern: '{}'", params.pattern))?;
 
-    let context_radius = params.context_lines.unwrap_or(0).min(5);
+    let context_radius = params.context_lines.unwrap_or(0).min(10);
     let max_results = params.max_results.unwrap_or(100).clamp(1, 500);
+    let single_file_scope = candidate_files.len() == 1;
+    let per_file_cap = if single_file_scope {
+        params
+            .max_matches_per_file
+            .unwrap_or(max_results)
+            .clamp(1, max_results)
+    } else {
+        params
+            .max_matches_per_file
+            .unwrap_or(20)
+            .clamp(1, max_results)
+    };
     let max_file_size = params.max_file_size;
-    let max_output_size = params.max_output_size;
+    let byte_budget = params.max_output_size.saturating_sub(160).max(256);
 
     if params.files_with_matches {
         let mut file_hits: Vec<(String, usize, usize)> = Vec::new();
@@ -81,22 +94,21 @@ pub fn search_candidate_files(
 
         file_hits.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         let total_matched_files = file_hits.len();
-        let hit_limit = total_matched_files > max_results;
+        let mut shown_files = 0usize;
         let mut out = String::new();
 
         for (display_path, count, first_line) in file_hits.into_iter().take(max_results) {
             let plural = if count == 1 { "match" } else { "matches" };
-            let _ = writeln!(
-                out,
-                "{display_path} ({count} {plural}, first at L{first_line})"
-            );
-            if out.len() > max_output_size {
+            let entry = format!("{display_path} ({count} {plural}, first at L{first_line})\n");
+            if shown_files > 0 && out.len() + entry.len() > byte_budget {
                 break;
             }
+            out.push_str(&entry);
+            shown_files += 1;
         }
 
-        let suffix = if hit_limit {
-            format!(" — showing top {max_results} files")
+        let suffix = if shown_files < total_matched_files {
+            format!(" — showing top {shown_files} files")
         } else {
             String::new()
         };
@@ -108,43 +120,62 @@ pub fn search_candidate_files(
     }
 
     let mut out = String::new();
-    let mut total_matches = 0usize;
-    let mut matched_files = 0usize;
+    let mut overall_matches = 0usize;
+    let mut overall_files = 0usize;
+    let mut shown_matches = 0usize;
+    let mut shown_files = 0usize;
     let mut hit_limit = false;
 
     for (abs_path, display_path) in candidate_files {
-        if hit_limit {
-            break;
-        }
         let Some(content) = read_utf8_capped(&abs_path, max_file_size) else {
             continue;
         };
-        let lines: Vec<&str> = content.lines().collect();
-        let mut match_indices = Vec::new();
 
-        for (idx, line) in lines.iter().enumerate() {
-            if matcher.is_match(line) {
-                match_indices.push(idx);
-                total_matches += 1;
-                if total_matches >= max_results {
-                    hit_limit = true;
-                    break;
-                }
+        if hit_limit {
+            let file_count = content.lines().filter(|l| matcher.is_match(l)).count();
+            if file_count > 0 {
+                overall_matches += file_count;
+                overall_files += 1;
             }
-        }
-
-        if match_indices.is_empty() {
             continue;
         }
 
-        matched_files += 1;
-        if !out.is_empty() {
-            out.push('\n');
+        let lines: Vec<&str> = content.lines().collect();
+        let mut all_file_matches = Vec::new();
+        for (idx, line) in lines.iter().enumerate() {
+            if matcher.is_match(line) {
+                all_file_matches.push(idx);
+            }
         }
-        let _ = writeln!(out, "=== {display_path} ===");
+
+        if all_file_matches.is_empty() {
+            continue;
+        }
+
+        overall_files += 1;
+        overall_matches += all_file_matches.len();
+
+        let remaining_global = max_results.saturating_sub(shown_matches);
+        if remaining_global == 0 {
+            hit_limit = true;
+            continue;
+        }
+
+        let take_in_file = all_file_matches
+            .len()
+            .min(per_file_cap)
+            .min(remaining_global);
+        let match_indices = &all_file_matches[..take_in_file];
+        let omitted_in_file = all_file_matches.len() - take_in_file;
+
+        let mut file_block = String::new();
+        if !out.is_empty() {
+            file_block.push('\n');
+        }
+        let _ = writeln!(file_block, "=== {display_path} ===");
 
         let mut ranges: Vec<(usize, usize)> = Vec::new();
-        for &idx in &match_indices {
+        for &idx in match_indices {
             let start = idx.saturating_sub(context_radius);
             let end = (idx + context_radius).min(lines.len().saturating_sub(1));
             if let Some(last) = ranges.last_mut().filter(|l| start <= l.1 + 1) {
@@ -154,40 +185,130 @@ pub fn search_candidate_files(
             }
         }
 
+        let mut emitted_in_file = 0usize;
+        let mut stopped_for_bytes = false;
         for (r_idx, (start, end)) in ranges.into_iter().enumerate() {
+            let mut range_block = String::new();
             if context_radius > 0 && r_idx > 0 {
-                let _ = writeln!(out, "  --");
+                let _ = writeln!(range_block, "  --");
             }
+            let mut range_matches = 0usize;
             for (idx, &line) in lines.iter().enumerate().take(end + 1).skip(start) {
-                let sep = if match_indices.binary_search(&idx).is_ok() {
-                    ':'
-                } else {
-                    '-'
-                };
-                let _ = writeln!(out, "{:>4}{sep} {}", idx + 1, truncate_long_line(line, 300));
+                let is_hit = match_indices.binary_search(&idx).is_ok();
+                if is_hit {
+                    range_matches += 1;
+                }
+                let sep = if is_hit { ':' } else { '-' };
+                let _ = writeln!(
+                    range_block,
+                    "{:>4}{sep} {}",
+                    idx + 1,
+                    truncate_long_line(line, 300)
+                );
             }
-            if out.len() > max_output_size {
+
+            if (shown_files > 0 || emitted_in_file > 0)
+                && out.len() + file_block.len() + range_block.len() > byte_budget
+            {
+                stopped_for_bytes = true;
                 hit_limit = true;
                 break;
             }
+            file_block.push_str(&range_block);
+            emitted_in_file += range_matches;
+        }
+
+        if emitted_in_file == 0 {
+            hit_limit = true;
+            continue;
+        }
+
+        let total_omitted = all_file_matches.len() - emitted_in_file;
+        if total_omitted > 0 && !stopped_for_bytes {
+            let _ = writeln!(
+                file_block,
+                "    ... ({total_omitted} more match(es) in {display_path}; pass path=\"{display_path}\" to inspect all)"
+            );
+        } else if total_omitted > 0 && omitted_in_file > 0 {
+            let _ = writeln!(
+                file_block,
+                "    ... ({total_omitted} more match(es) omitted)"
+            );
+        }
+
+        out.push_str(&file_block);
+        shown_files += 1;
+        shown_matches += emitted_in_file;
+        if shown_matches >= max_results {
+            hit_limit = true;
         }
     }
 
-    if total_matches == 0 {
+    if overall_matches == 0 {
         return Ok(format!(
             "No matches found for pattern '{}'.",
             params.pattern
         ));
     }
 
-    let suffix = if hit_limit {
-        format!(" — stopped at limit ({max_results})")
+    let suffix = if shown_matches < overall_matches || shown_files < overall_files {
+        format!(" — showing {shown_matches} match(es) across {shown_files} file(s)")
     } else {
         String::new()
     };
     let _ = write!(
         out,
-        "\n[Found {total_matches} match(es) across {matched_files} file(s){suffix}]"
+        "\n[Found {overall_matches} match(es) across {overall_files} file(s){suffix}]"
     );
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    #[test]
+    fn per_file_cap_prevents_noisy_file_from_starving_other_files() {
+        let dir = TempDir::new().unwrap();
+        let noisy = dir.path().join("a_noisy.rs");
+        let quiet = dir.path().join("b_target.rs");
+
+        let noisy_body: String = (1..=60).map(|i| format!("let hit = {i};\n")).collect();
+        fs::write(&noisy, noisy_body).unwrap();
+        fs::write(&quiet, "let hit = 999;\n").unwrap();
+
+        let out = search_candidate_files(
+            vec![(noisy, "a_noisy.rs".into()), (quiet, "b_target.rs".into())],
+            &SearchExecutionParams {
+                pattern: "let hit",
+                fixed_strings: true,
+                files_with_matches: false,
+                case_sensitive: None,
+                context_lines: Some(0),
+                max_results: Some(25),
+                max_matches_per_file: Some(5),
+                max_file_size: 1024 * 1024,
+                max_output_size: 16_384,
+            },
+        )
+        .unwrap();
+
+        assert!(out.contains("=== a_noisy.rs ==="), "{out}");
+        assert!(
+            out.contains("55 more match(es) in a_noisy.rs"),
+            "should report omitted per-file count: {out}"
+        );
+        assert!(
+            out.contains("=== b_target.rs ==="),
+            "second file must not be starved: {out}"
+        );
+        assert!(
+            out.contains(
+                "[Found 61 match(es) across 2 file(s) — showing 6 match(es) across 2 file(s)]"
+            ),
+            "{out}"
+        );
+    }
 }

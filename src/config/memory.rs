@@ -352,8 +352,9 @@ mod tests {
     #[test]
     fn format_for_prompt_returns_none_when_disabled() {
         let mem = Memory::new(vec!["Fact".into()], false);
-        assert!(mem
-            .format_for_prompt_with_date("Thursday, December 3, 2026")
-            .is_none());
+        assert!(
+            mem.format_for_prompt_with_date("Thursday, December 3, 2026")
+                .is_none()
+        );
     }
 }

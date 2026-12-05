@@ -90,7 +90,10 @@ pub struct SkillArgs {
     #[serde(default)]
     pub content: Option<String>,
     /// Disjoint search/replace hunks when `action` is `modify` (applied to `SKILL.md`).
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::executor::utils::serde_helpers::deserialize_object_or_list"
+    )]
     pub edits: Vec<EditHunk>,
     /// Optional 1-based starting line number (inclusive) when `action` is `read`.
     #[serde(

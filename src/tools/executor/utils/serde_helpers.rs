@@ -1,6 +1,7 @@
 //! Serde helpers for tolerating LLM output where:
 //! - A `Vec<String>` field is sometimes sent as a single string (e.g. `"*.rs"`) instead of an array.
 //! - A numeric field (`u64`, `usize`, `u32`, `i64`) is sometimes sent as a numeric string (e.g. `"8"` instead of `8`).
+//! - A `Vec<T>` object-list field is sometimes sent as a single object, a JSON-encoded string of an array/object, or an array containing JSON-encoded object strings.
 
 use serde::Deserialize as _;
 
@@ -102,6 +103,68 @@ where
     }
 
     deserializer.deserialize_any(OptStringListVisitor)
+}
+
+// ── Object-list deserializers (LLM tolerance) ────────────────────────────────
+
+fn parse_object_or_list_value<T>(
+    value: serde_json::Value,
+    idx_ctx: Option<usize>,
+) -> Result<Vec<T>, String>
+where
+    T: serde::de::DeserializeOwned,
+{
+    let prefix = match idx_ctx {
+        Some(i) => format!("element [{i}]: "),
+        None => String::new(),
+    };
+
+    match value {
+        serde_json::Value::Null => Ok(Vec::new()),
+        serde_json::Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for (i, item) in items.into_iter().enumerate() {
+                let mut parsed = parse_object_or_list_value::<T>(item, Some(idx_ctx.unwrap_or(i)))?;
+                out.append(&mut parsed);
+            }
+            Ok(out)
+        }
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.starts_with('[')
+                && let Ok(arr) = serde_json::from_str::<serde_json::Value>(trimmed)
+                && arr.is_array()
+            {
+                return parse_object_or_list_value::<T>(arr, idx_ctx);
+            }
+            serde_json::from_str::<T>(trimmed)
+                .map(|item| vec![item])
+                .map_err(|e| {
+                    format!(
+                        "{prefix}expected a JSON object (not a stringified blob), and failed to parse string as JSON object: {e}"
+                    )
+                })
+        }
+        other => serde_json::from_value::<T>(other)
+            .map(|item| vec![item])
+            .map_err(|e| format!("{prefix}{e}")),
+    }
+}
+
+/// Deserializes a JSON value into `Vec<T>`, tolerating common LLM serialization
+/// quirks:
+/// - `[ {...}, {...} ]` (standard array of objects)
+/// - `"[ {...}, {...} ]"` (entire array double-serialized as a JSON string)
+/// - `[ {...}, "{...}" ]` or `[ {...}, "[{...}]" ]` (individual elements double-serialized)
+/// - `{...}` or `"{...}"` (single object passed without a surrounding array)
+/// - `null` (treated as an empty `Vec`)
+pub fn deserialize_object_or_list<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    parse_object_or_list_value::<T>(raw, None).map_err(serde::de::Error::custom)
 }
 
 // ── Numeric deserializers (LLM tolerance) ─────────────────────────────────────
@@ -260,5 +323,44 @@ mod tests {
         let result: Result<TestArgs, _> =
             serde_json::from_value(serde_json::json!({ "include": 42 }));
         assert!(result.is_err());
+    }
+
+    #[derive(serde::Deserialize, Debug, PartialEq)]
+    struct DummyHunk {
+        s: String,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct DummyEdits {
+        #[serde(default, deserialize_with = "deserialize_object_or_list")]
+        edits: Vec<DummyHunk>,
+    }
+
+    #[test]
+    fn object_or_list_handles_stringified_array_elements_and_single_object() {
+        // Whole array stringified
+        let a: DummyEdits = serde_json::from_value(serde_json::json!({
+            "edits": "[{\"s\": \"one\"}, {\"s\": \"two\"}]"
+        }))
+        .unwrap();
+        assert_eq!(
+            a.edits,
+            vec![DummyHunk { s: "one".into() }, DummyHunk { s: "two".into() }]
+        );
+
+        // Element stringified + nested array stringified
+        let b: DummyEdits = serde_json::from_value(serde_json::json!({
+            "edits": [{"s": "one"}, "{\"s\": \"two\"}", "[{\"s\": \"three\"}]"]
+        }))
+        .unwrap();
+        assert_eq!(b.edits.len(), 3);
+        assert_eq!(b.edits[2].s, "three");
+
+        // Single bare object
+        let c: DummyEdits = serde_json::from_value(serde_json::json!({
+            "edits": {"s": "solo"}
+        }))
+        .unwrap();
+        assert_eq!(c.edits, vec![DummyHunk { s: "solo".into() }]);
     }
 }

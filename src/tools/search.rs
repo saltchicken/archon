@@ -37,7 +37,7 @@ pub struct SearchArgs {
     /// Optional case sensitivity override. Defaults to smart-case (case-insensitive unless `pattern` contains uppercase characters).
     #[serde(default)]
     case_sensitive: Option<bool>,
-    /// Number of surrounding context lines to show before and after each match (0 to 5, default: 0). Ignored when `files_with_matches: true`.
+    /// Number of surrounding context lines to show before and after each match (0 to 10, default: 0). Pass 2-3 when searching right before `edit_file` to capture unique surrounding context in one step. Ignored when `files_with_matches: true`.
     #[serde(
         default,
         deserialize_with = "super::executor::utils::serde_helpers::opt_usize"
@@ -49,6 +49,12 @@ pub struct SearchArgs {
         deserialize_with = "super::executor::utils::serde_helpers::opt_usize"
     )]
     max_results: Option<usize>,
+    /// Maximum matches shown per file during multi-file searches so one noisy file does not starve other files (default: 20 on directory searches, unlimited when `path` is a single file).
+    #[serde(
+        default,
+        deserialize_with = "super::executor::utils::serde_helpers::opt_usize"
+    )]
+    max_matches_per_file: Option<usize>,
 }
 
 impl ToolMeta for Tool {
@@ -95,6 +101,7 @@ impl BlockingTool for Tool {
                 case_sensitive: args.case_sensitive,
                 context_lines: args.context_lines,
                 max_results: args.max_results,
+                max_matches_per_file: args.max_matches_per_file,
                 max_file_size: ctx.config.workspace_snapshot.max_size,
                 max_output_size: ctx.max_output_size,
             },

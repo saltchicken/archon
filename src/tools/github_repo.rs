@@ -473,6 +473,7 @@ fn execute_search(
             case_sensitive: args.case_sensitive,
             context_lines: args.context_lines,
             max_results: args.max_results,
+            max_matches_per_file: None,
             max_file_size,
             max_output_size,
         },

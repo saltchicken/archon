@@ -271,8 +271,7 @@ pub fn estimate_turn_tokens(
         crate::provider::active_plan_block_for_turn(config, turn, session_id, session_tools)
     {
         // Account for the ephemeral tail-appended `<plan>` block (plus "\n\n" separator).
-        message_tokens =
-            message_tokens.saturating_add(bytes_to_tokens(plan_block.len() + 2));
+        message_tokens = message_tokens.saturating_add(bytes_to_tokens(plan_block.len() + 2));
     }
 
     ContextTokenBreakdown {
