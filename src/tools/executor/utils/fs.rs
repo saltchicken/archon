@@ -177,7 +177,15 @@ pub fn atomic_write_file(target_path: &Path, content: impl AsRef<[u8]>) -> Resul
                 .context("Error preserving file permissions on temporary file")?;
         }
 
-        fs::rename(&tmp_path, target_path).context("Error committing atomic file write")?;
+        // Try atomic rename first; fall back to copy+remove if it fails for
+        // any reason (ENOTDIR from path-resolution mismatches on btrfs subvolumes,
+        // EXDEV cross-device, symlinked directories, etc.).
+        if let Err(e) = fs::rename(&tmp_path, target_path) {
+            fs::copy(&tmp_path, target_path)
+                .with_context(|| format!("Error copying file into place (rename failed: {e})"))?;
+            fs::remove_file(&tmp_path)
+                .context("Error removing temp file after copy fallback")?;
+        }
         Ok(())
     })();
 

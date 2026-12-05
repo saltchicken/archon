@@ -72,6 +72,33 @@ pub fn ensure_ancestor_within_root(target: &Path, root: &Path, label: &str) -> R
         .ancestors()
         .find(|p| p.exists() || p.symlink_metadata().is_ok())
     {
+        // Always canonicalize a directory, never a file. On some filesystems
+        // (btrfs subvolumes, overlay mounts), canonicalizing a file path can
+        // produce a different result than canonicalizing its parent + filename.
+        // When the first existing ancestor IS the target file, step up to its
+        // parent for canonicalization to stay consistent with the non-existing case.
+        if existing == target && target.is_file()
+            && let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty())
+        {
+            let canon_parent = ensure_within_root(parent, root, label)?;
+            let file_name = target.file_name().ok_or_else(|| {
+                anyhow::anyhow!("Cannot determine file name from path: {}", target.display())
+            })?;
+            let joined = canon_parent.join(file_name);
+            // The parent (never the file) was canonicalized for btrfs/overlay
+            // consistency, so a top-level symlink at the final component is not
+            // resolved by that step. Resolve it explicitly to preserve the
+            // security boundary: a symlink pointing outside `root` must still be
+            // rejected, and one pointing inside resolves to its real location.
+            if joined
+                .symlink_metadata()
+                .is_ok_and(|m| m.file_type().is_symlink())
+            {
+                return ensure_within_root(&joined, root, label);
+            }
+            return Ok(joined);
+        }
+
         let canon_anc = ensure_within_root(existing, root, label)?;
         if let Ok(rem) = target.strip_prefix(existing) {
             return Ok(canon_anc.join(rem));
@@ -230,5 +257,60 @@ mod tests {
             ..Config::default()
         };
         assert_eq!(workspace_root_from_config(&blank_cfg).unwrap(), expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_ancestor_within_root_rejects_final_component_symlink_escape() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+
+        // A secret file that lives OUTSIDE the workspace root.
+        let outside = TempDir::new().unwrap();
+        let secret = outside.path().join("secret.txt");
+        fs::write(&secret, "top secret").unwrap();
+
+        // A symlink INSIDE the root pointing at that outside file. The final
+        // component is a symlink, so it must be resolved and rejected even
+        // though its parent directory is within the root.
+        let link = root.join("link-to-secret");
+        symlink(&secret, &link).unwrap();
+
+        let err = ensure_ancestor_within_root(&link, &root, "link").unwrap_err();
+        assert!(err.to_string().contains("escapes workspace"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_ancestor_within_root_allows_regular_and_internal_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+
+        // Regular file in the root: must resolve within the root.
+        let regular = root.join("regular.txt");
+        fs::write(&regular, "hello").unwrap();
+        let resolved = ensure_ancestor_within_root(&regular, &root, "regular").unwrap();
+        assert!(
+            resolved.starts_with(&root),
+            "resolved {} escapes root {}",
+            resolved.display(),
+            root.display()
+        );
+
+        // Symlink in the root pointing at another file in the root: allowed,
+        // and resolves to its real in-root location.
+        let link = root.join("internal-link");
+        symlink(&regular, &link).unwrap();
+        let resolved = ensure_ancestor_within_root(&link, &root, "link").unwrap();
+        assert!(
+            resolved.starts_with(&root),
+            "resolved {} escapes root {}",
+            resolved.display(),
+            root.display()
+        );
     }
 }
