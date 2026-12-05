@@ -287,6 +287,10 @@ pub struct AppSettings {
     /// Default is `25`.
     #[serde(alias = "task_autoloop_max_turns")]
     pub plan_autoloop_max_turns: usize,
+    /// When `true`, the system-prompt plan injection shows ALL queued tasks
+    /// instead of only the current one. Default is `false` (current task only).
+    #[serde(default)]
+    pub plan_show_all: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -475,6 +479,7 @@ impl Default for AppSettings {
             http_allowed_cidrs: Vec::new(),
             plan_autoloop: false,
             plan_autoloop_max_turns: 25,
+            plan_show_all: false,
         }
     }
 }

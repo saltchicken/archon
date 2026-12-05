@@ -46,9 +46,10 @@ pub struct PlanArgs {
     pub notes: Option<String>,
 }
 
-/// Formats the current session plan task for injection into the system prompt each
-/// turn. Only the FIRST (current) task is rendered to keep context lean; a
-/// remaining-count hint tells the model there is more work queued behind it.
+/// Formats the session plan for injection into the system prompt each turn.
+/// By default only the FIRST (current) task is rendered to keep context lean;
+/// a remaining-count hint tells the model there is more work queued behind it.
+/// When `config.app.plan_show_all` is `true`, all tasks are shown instead.
 /// Plans are backed by SQLite (see [`super::tasks`]), so they persist across
 /// `/compact` and session reloads; this function simply reads the current state
 /// and renders it for the model.
@@ -66,16 +67,26 @@ pub fn format_active_plan_for_prompt(
         return None;
     }
 
-    let current = &active[0];
-    let note_suffix = if current.notes.trim().is_empty() {
-        String::new()
-    } else {
-        format!(" — {}", current.notes.trim())
-    };
-    let task_line = format!("- #{} {}{}", current.id, current.title, note_suffix);
-
     let total = active.len();
-    let position_hint = if total > 1 {
+    let show_all = config.app.plan_show_all;
+
+    // Render task lines (all or just the first).
+    let visible: &[super::tasks::TaskRow] = if show_all {
+        &active
+    } else {
+        &active[..1]
+    };
+    let mut lines = Vec::with_capacity(visible.len());
+    for r in visible {
+        let note_suffix = if r.notes.trim().is_empty() {
+            String::new()
+        } else {
+            format!(" — {}", r.notes.trim())
+        };
+        lines.push(format!("- #{} {}{}", r.id, r.title, note_suffix));
+    }
+
+    let position_hint = if !show_all && total > 1 {
         format!(" (task 1 of {total}; more remain after this one)")
     } else {
         String::new()
@@ -92,7 +103,8 @@ pub fn format_active_plan_for_prompt(
     };
 
     Some(format!(
-        "<plan>\n{instruction}\n{task_line}\n</plan>"
+        "<plan>\n{instruction}\n{}\n</plan>",
+        lines.join("\n")
     ))
 }
 
