@@ -82,6 +82,11 @@ impl CoreEngine {
         if call.function.name == tools::ASK_USER_NAME {
             return false;
         }
+        // Persistent "trust mode": when enabled in config, auto-approve every
+        // tool except the interactive `ask_user` prompt (handled above).
+        if self.config.app.auto_approve_all {
+            return true;
+        }
         let global_or_session = tools::is_auto_approved(
             call,
             self.config
@@ -901,6 +906,43 @@ Coder."#,
         assert!(engine.is_call_auto_approved(&edit_call));
         assert!(engine.is_call_auto_approved(&cargo_check));
         assert!(!engine.is_call_auto_approved(&cargo_fmt));
+    }
+
+    #[test]
+    fn auto_approve_all_toggle_defaults_off_and_overrides_rules() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = config::Config::default();
+        cfg.app.history_dir = tmp.path().to_string_lossy().into_owned();
+        // Start with an empty whitelist so only the toggle can auto-approve.
+        cfg.app.auto_approve.clear();
+
+        let (tx, _rx) = unbounded_channel();
+        let mut engine = CoreEngine::new("test-model".to_string(), cfg, tx).unwrap();
+
+        let edit_call = ToolCall {
+            function: ToolFunction {
+                name: "edit_file".to_string(),
+                arguments: json!({}),
+            },
+            thought_signature: None,
+        };
+        let ask_call = ToolCall {
+            function: ToolFunction {
+                name: tools::ASK_USER_NAME.to_string(),
+                arguments: json!({ "question": "ok?" }),
+            },
+            thought_signature: None,
+        };
+
+        // Default is off: nothing auto-approved (except load_tools), ask_user never.
+        assert!(!engine.config.app.auto_approve_all);
+        assert!(!engine.is_call_auto_approved(&edit_call));
+        assert!(!engine.is_call_auto_approved(&ask_call));
+
+        // Toggle on: every non-interactive tool is auto-approved, but ask_user still prompts.
+        engine.config.app.auto_approve_all = true;
+        assert!(engine.is_call_auto_approved(&edit_call));
+        assert!(!engine.is_call_auto_approved(&ask_call));
     }
 
     #[tokio::test]

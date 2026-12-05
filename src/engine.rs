@@ -439,9 +439,9 @@ impl CoreEngine {
             | EngineCommand::DeleteSession(_)
             | EngineCommand::ResetChat => self.dispatch_session(cmd).await,
             // Config & memory
-            EngineCommand::SetMemory { .. } | EngineCommand::TogglePreserveOnCompact(_) => {
-                self.dispatch_config(cmd).await
-            }
+            EngineCommand::SetMemory { .. }
+            | EngineCommand::TogglePreserveOnCompact(_)
+            | EngineCommand::SetAutoApproveAll(_) => self.dispatch_config(cmd).await,
             // UI / attachments / pinned pages
             EngineCommand::PasteClipboard
             | EngineCommand::ImportFile(_)
@@ -557,6 +557,9 @@ impl CoreEngine {
             }
             EngineCommand::TogglePreserveOnCompact(msg_idx) => {
                 self.handle_toggle_preserve_on_compact(msg_idx).await;
+            }
+            EngineCommand::SetAutoApproveAll(enabled) => {
+                self.handle_set_auto_approve_all(enabled).await;
             }
             _ => unreachable!("dispatch_config called with non-config command"),
         }

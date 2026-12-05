@@ -805,6 +805,15 @@ impl TuiApp {
                 Span::styled(compact_str, Style::default().fg(compact_color)),
             ]),
             Line::from(vec![
+                Span::raw("Approve: "),
+                toggle_badge(
+                    self.config.app.auto_approve_all,
+                    theme::STATUS_ENABLED,
+                    theme::STATUS_DISABLED,
+                ),
+                Span::raw(" (/auto_approve_all)"),
+            ]),
+            Line::from(vec![
                 Span::raw("Memory:  G:"),
                 mem_badge(&self.config.global_memory),
                 Span::raw(" WS:"),

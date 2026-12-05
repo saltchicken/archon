@@ -9,6 +9,7 @@ use crate::{
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub(super) enum SlashCommand {
+    AutoApproveAll,
     Compact,
     Exit,
     Fork,
@@ -25,6 +26,7 @@ pub(super) enum SlashCommand {
 
 impl SlashCommand {
     pub const ALL: &[(&str, Self)] = &[
+        ("auto_approve_all", Self::AutoApproveAll),
         ("cd", Self::Workspace),
         ("compact", Self::Compact),
         ("exit", Self::Exit),
@@ -292,6 +294,33 @@ impl TuiApp {
         let _ = self.cmd_tx.send(EngineCommand::ManageSessionTools(action));
     }
 
+    fn handle_auto_approve_slash_command(&mut self, raw_prompt: &str, args: &str) {
+        self.record_prompt_and_clear(raw_prompt);
+        self.scroll_to_bottom();
+
+        let trimmed = args.trim();
+        let new_val = if trimmed.is_empty() {
+            // No argument: toggle the current value (mirrors the old ^A hotkey).
+            !self.config.app.auto_approve_all
+        } else {
+            match trimmed.to_ascii_lowercase().as_str() {
+                "on" | "enable" | "enabled" | "true" | "yes" => true,
+                "off" | "disable" | "disabled" | "false" | "no" => false,
+                _ => {
+                    self.push_error_message(
+                        "Usage: /auto_approve_all [on|off]  (no argument toggles)".into(),
+                    );
+                    return;
+                }
+            }
+        };
+
+        self.config.app.auto_approve_all = new_val;
+        let _ = self.cmd_tx.send(EngineCommand::SetAutoApproveAll(new_val));
+        let state = if new_val { "ON" } else { "OFF" };
+        self.push_local_message("/auto_approve_all", format!("Auto-approve-all: {state}"));
+    }
+
     fn handle_pin_slash_command(&mut self, raw_prompt: &str, args: &str) {
         self.record_prompt_and_clear(raw_prompt);
         self.scroll_to_bottom();
@@ -358,6 +387,10 @@ impl TuiApp {
             }
             Some(SlashCommand::Tools) => {
                 self.handle_tools_slash_command(raw_prompt, args);
+                false
+            }
+            Some(SlashCommand::AutoApproveAll) => {
+                self.handle_auto_approve_slash_command(raw_prompt, args);
                 false
             }
             Some(SlashCommand::Run) => {

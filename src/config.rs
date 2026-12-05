@@ -256,6 +256,11 @@ pub struct AppSettings {
     /// `0` to disable eviction. Default is `16`.
     pub max_loaded_tools: usize,
     pub auto_approve: Vec<String>,
+    /// When `true`, every tool call is auto-approved without a prompt (the
+    /// interactive `ask_user` tool still prompts). This is the persistent
+    /// equivalent of the CLI `-y`/`--auto-approve` flag and applies to both the
+    /// TUI and headless/CLI modes. Default is `false`.
+    pub auto_approve_all: bool,
     /// When `true`, the `curl` and `fetch_url` tools may access private,
     /// loopback, and otherwise reserved IP addresses (e.g. `127.0.0.1`,
     /// `10.x.x.x`, `192.168.x.x`). Default is `false` (SSRF protection on).
@@ -464,6 +469,7 @@ impl Default for AppSettings {
             ]
             .map(String::from)
             .into(),
+            auto_approve_all: false,
             http_allow_private: false,
             read_roots: Vec::new(),
             http_allowed_cidrs: Vec::new(),

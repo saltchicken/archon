@@ -130,6 +130,9 @@ pub enum EngineCommand {
         scope: MemoryScope,
         memory: Memory,
     },
+    /// Toggle blanket auto-approval of all tool calls (except interactive
+    /// `ask_user`) for the current session. Runtime-only; not persisted to disk.
+    SetAutoApproveAll(bool),
     RunShellCommand {
         command: String,
         include_in_context: bool,

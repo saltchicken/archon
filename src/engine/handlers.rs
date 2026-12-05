@@ -173,6 +173,11 @@ impl CoreEngine {
         self.emit_estimated_token_usage();
     }
 
+    pub(super) async fn handle_set_auto_approve_all(&mut self, enabled: bool) {
+        info!("Setting auto-approve-all to {enabled}");
+        self.config.app.auto_approve_all = enabled;
+    }
+
     pub(super) async fn handle_set_memory(&mut self, scope: MemoryScope, memory: Memory) {
         info!(
             "Updating {:?} Memory (enabled: {}, items: {})",

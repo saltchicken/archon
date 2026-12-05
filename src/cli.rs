@@ -545,7 +545,7 @@ impl CliApp {
                     close_thoughts(&mut stderr, &mut printed_thoughts);
 
                     let is_ask_user = formatted_preview.starts_with("Tool: ask_user");
-                    if self.args.auto_approve_all {
+                    if self.args.auto_approve_all || self.config.app.auto_approve_all {
                         if is_ask_user {
                             let _ = writeln!(
                                 stderr,
