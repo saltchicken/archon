@@ -291,6 +291,9 @@ pub struct AppSettings {
     /// instead of only the current one. Default is `false` (current task only).
     #[serde(default)]
     pub plan_show_all: bool,
+    /// When `true` (default), the `<memory>` block includes a "Current date" line.
+    /// Set to `false` to omit the date from the system prompt.
+    pub memory_include_date: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -480,6 +483,7 @@ impl Default for AppSettings {
             plan_autoloop: false,
             plan_autoloop_max_turns: 25,
             plan_show_all: false,
+            memory_include_date: true,
         }
     }
 }
