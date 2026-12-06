@@ -451,6 +451,8 @@ impl CoreEngine {
             | EngineCommand::ListPinnedPages => self.dispatch_ui(cmd).await,
             // Workspace
             EngineCommand::SwitchWorkspace(_) => self.dispatch_workspace(cmd).await,
+            // Plan import
+            EngineCommand::ImportPlan { .. } => self.dispatch_plan(cmd).await,
         }
     }
 
@@ -603,6 +605,15 @@ impl CoreEngine {
                 self.handle_switch_workspace(target).await;
             }
             _ => unreachable!("dispatch_workspace called with non-workspace command"),
+        }
+    }
+
+    async fn dispatch_plan(&mut self, cmd: EngineCommand) {
+        match cmd {
+            EngineCommand::ImportPlan { path, replace } => {
+                self.handle_import_plan(path, replace).await;
+            }
+            _ => unreachable!("dispatch_plan called with non-plan command"),
         }
     }
 

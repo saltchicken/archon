@@ -91,6 +91,11 @@ pub enum TruncatedToolAction {
 pub enum EngineCommand {
     PasteClipboard,
     ImportFile(PathBuf),
+    /// Import a Markdown plan file into the current session's plan.
+    ImportPlan {
+        path: PathBuf,
+        replace: bool,
+    },
     ClearImages,
     SendPrompt {
         prompt: String,

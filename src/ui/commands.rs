@@ -16,6 +16,7 @@ pub(super) enum SlashCommand {
     Memory,
     Pin,
     Pins,
+    Plan,
     Rename,
     Reset,
     Run,
@@ -34,6 +35,7 @@ impl SlashCommand {
         ("memory", Self::Memory),
         ("pin", Self::Pin),
         ("pins", Self::Pins),
+        ("plan", Self::Plan),
         ("rename", Self::Rename),
         ("reset", Self::Reset),
         ("run", Self::Run),
@@ -375,6 +377,23 @@ impl TuiApp {
             .send(EngineCommand::SwitchWorkspace(target.to_string()));
     }
 
+    fn handle_plan_slash_command(&mut self, raw_prompt: &str, args: &str) {
+        self.record_prompt_and_clear(raw_prompt);
+        self.scroll_to_bottom();
+
+        match parse_plan_slash_args(args) {
+            Ok((path, replace)) => {
+                let _ = self.cmd_tx.send(EngineCommand::ImportPlan {
+                    path: std::path::PathBuf::from(path),
+                    replace,
+                });
+            }
+            Err(err) => {
+                self.push_error_message(err);
+            }
+        }
+    }
+
     fn handle_slash_command(&mut self, raw_prompt: &str, rest: &str) -> bool {
         let (cmd_token, args) = match rest.find(char::is_whitespace) {
             Some(idx) => (&rest[..idx], rest[idx..].trim()),
@@ -383,6 +402,10 @@ impl TuiApp {
         match SlashCommand::from_name(cmd_token) {
             Some(SlashCommand::Workspace) => {
                 self.handle_workspace_slash_command(raw_prompt, args);
+                false
+            }
+            Some(SlashCommand::Plan) => {
+                self.handle_plan_slash_command(raw_prompt, args);
                 false
             }
             Some(SlashCommand::Tools) => {
@@ -741,6 +764,31 @@ fn parse_pin_slash_args(args: &str) -> Result<PinSlashAction, String> {
     })
 }
 
+/// Parses `/plan <file.md> [--replace]` arguments.
+///
+/// Supports `--replace` in any position and quoted paths containing spaces
+/// (delegating tokenization to [`split_pin_args`], which handles quoting).
+fn parse_plan_slash_args(args: &str) -> Result<(String, bool), String> {
+    let mut replace = false;
+    let mut path: Option<String> = None;
+
+    for tok in split_pin_args(args)? {
+        if tok == "--replace" {
+            replace = true;
+        } else if path.is_none() {
+            path = Some(tok);
+        } else {
+            return Err("Unexpected extra argument for /plan.".to_string());
+        }
+    }
+
+    let path = path.ok_or_else(|| "Usage: /plan <file.md> [--replace]".to_string())?;
+    if path.trim().is_empty() {
+        return Err("Usage: /plan <file.md> [--replace]".to_string());
+    }
+    Ok((path, replace))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -804,6 +852,34 @@ mod tests {
 
         assert!(parse_pin_slash_args("https://example.com tab=1").is_err());
         assert!(parse_pin_slash_args(r#"selector="unclosed"#).is_err());
+    }
+
+    #[test]
+    fn parse_plan_slash_args_handles_path_replace_and_quotes() {
+        assert_eq!(
+            parse_plan_slash_args("plans/todo.md"),
+            Ok(("plans/todo.md".to_string(), false))
+        );
+        assert_eq!(
+            parse_plan_slash_args("plans/todo.md --replace"),
+            Ok(("plans/todo.md".to_string(), true))
+        );
+        // `--replace` may appear before the path.
+        assert_eq!(
+            parse_plan_slash_args("--replace plans/todo.md"),
+            Ok(("plans/todo.md".to_string(), true))
+        );
+        // Quoted paths with spaces are preserved as a single token.
+        assert_eq!(
+            parse_plan_slash_args(r#""my plans/big plan.md" --replace"#),
+            Ok(("my plans/big plan.md".to_string(), true))
+        );
+
+        // Missing path is rejected.
+        assert!(parse_plan_slash_args("").is_err());
+        assert!(parse_plan_slash_args("--replace").is_err());
+        // Extra positional args are rejected.
+        assert!(parse_plan_slash_args("a.md b.md").is_err());
     }
 
     #[test]

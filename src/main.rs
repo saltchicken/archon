@@ -25,6 +25,11 @@ async fn main() -> Result<()> {
                     *img = initial_cwd.join(&*img);
                 }
             }
+            if let Some(ref mut plan) = cli_args.plan
+                && !plan.is_absolute()
+            {
+                *plan = initial_cwd.join(plan.clone());
+            }
             let canon = canonicalize_workspace_dir(&raw.to_string_lossy())?;
             env::set_current_dir(&canon).with_context(|| {
                 format!(

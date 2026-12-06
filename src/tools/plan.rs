@@ -46,6 +46,265 @@ pub struct PlanArgs {
     pub notes: Option<String>,
 }
 
+/// Parses a Markdown document into plan tasks (the same [`NewPlanTask`] items
+/// used by [`PlanArgs::tasks`]).
+///
+/// Parsing rules:
+/// - Fenced code blocks (``` ``` ``` or `~~~`) are tracked; list/heading markers
+///   inside them are ignored, and their lines are captured as `notes` for the
+///   enclosing task.
+/// - **Mode 1 — GFM task lists:** if any top-level item is a checkbox (`- [ ]`,
+///   `* [ ]`, `+ [ ]`, or `1. [ ]`), only *unchecked* items become tasks; checked
+///   items (`[x]` / `[X]`) are skipped.
+/// - **Mode 2 — standard lists:** otherwise, top-level bulleted (`- `, `* `, `+ `)
+///   or numbered (`1. `, `1) `) items become tasks.
+/// - **Notes capture (Modes 1 & 2):** indented sub-bullets, continuation lines,
+///   and fenced code blocks directly under a top-level task become that task's
+///   `notes` (dedented/trimmed; empty string when there are none).
+/// - **Mode 3 — heading fallback:** if no list items exist, `##` / `###` headings
+///   become task titles and the text under each (until the next heading) becomes
+///   `notes`.
+///
+/// Returns an empty `Vec` when no tasks are found so the caller can surface a
+/// clear error.
+pub fn parse_markdown_plan(markdown: &str) -> Vec<NewPlanTask> {
+    let lines: Vec<&str> = markdown.lines().collect();
+    let code_mask = compute_code_mask(&lines);
+
+    // Detect which mode applies by scanning top-level, non-code list items.
+    let mut has_checkbox_item = false;
+    let mut has_list_item = false;
+    for (i, line) in lines.iter().enumerate() {
+        if code_mask[i] {
+            continue;
+        }
+        if let Some(content) = top_level_list_content(line) {
+            has_list_item = true;
+            if checkbox_state(content).is_some() {
+                has_checkbox_item = true;
+            }
+        }
+    }
+
+    let tasks = if has_checkbox_item {
+        parse_list_mode(&lines, &code_mask, true)
+    } else if has_list_item {
+        parse_list_mode(&lines, &code_mask, false)
+    } else {
+        parse_heading_mode(&lines, &code_mask)
+    };
+
+    // Drop degenerate empty-title tasks so `Action::Add` never bails on them.
+    tasks
+        .into_iter()
+        .filter(|t| !t.title.trim().is_empty())
+        .collect()
+}
+
+/// Marks each line that is part of a fenced code block (including the fence
+/// delimiter lines themselves) as `true`.
+fn compute_code_mask(lines: &[&str]) -> Vec<bool> {
+    let mut mask = vec![false; lines.len()];
+    let mut in_fence = false;
+    let mut fence_char: Option<char> = None;
+
+    for (i, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        let delim = if trimmed.starts_with("```") {
+            Some('`')
+        } else if trimmed.starts_with("~~~") {
+            Some('~')
+        } else {
+            None
+        };
+
+        match (in_fence, delim) {
+            (false, Some(c)) => {
+                in_fence = true;
+                fence_char = Some(c);
+                mask[i] = true;
+            }
+            (true, Some(c)) if Some(c) == fence_char => {
+                in_fence = false;
+                fence_char = None;
+                mask[i] = true;
+            }
+            _ => mask[i] = in_fence,
+        }
+    }
+
+    mask
+}
+
+/// Returns the content of a *top-level* (unindented) bulleted or numbered list
+/// item, or `None` if the line is not such an item.
+fn top_level_list_content(line: &str) -> Option<&str> {
+    if line.is_empty() || line.starts_with(' ') || line.starts_with('\t') {
+        return None;
+    }
+    let trimmed = line.trim_start();
+
+    // Bulleted markers: `-`, `*`, `+` followed by whitespace (or end of line).
+    for marker in ['-', '*', '+'] {
+        if let Some(rest) = trimmed.strip_prefix(marker)
+            && (rest.is_empty() || rest.starts_with(' '))
+        {
+            return Some(rest.trim_start());
+        }
+    }
+
+    // Numbered markers: one or more digits followed by `.` or `)` and whitespace.
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i > 0 {
+        let after_digits = &trimmed[i..];
+        for sep in ['.', ')'] {
+            if let Some(rest) = after_digits.strip_prefix(sep)
+                && (rest.is_empty() || rest.starts_with(' '))
+            {
+                return Some(rest.trim_start());
+            }
+        }
+    }
+
+    None
+}
+
+/// Detects a leading GFM checkbox in list-item content.
+/// Returns `Some(false)` for `[ ]`, `Some(true)` for `[x]`/`[X]`, and `None`
+/// when the content does not start with a checkbox.
+fn checkbox_state(content: &str) -> Option<bool> {
+    let rest = content.trim_start().strip_prefix('[')?;
+    let close = rest.find(']')?;
+    let inner = rest[..close].trim();
+    if inner.is_empty() {
+        Some(false)
+    } else if inner.eq_ignore_ascii_case("x") {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// Strips a leading checkbox (`[ ]` / `[x]`) from list-item content.
+fn content_after_checkbox(content: &str) -> String {
+    let t = content.trim_start();
+    if let Some(rest) = t.strip_prefix('[')
+        && let Some(close) = rest.find(']')
+    {
+        return rest[close + 1..].trim().to_string();
+    }
+    t.to_string()
+}
+
+/// Joins captured note lines into a single dedented/trimmed string.
+fn finalize_notes(notes: &[String]) -> String {
+    notes.join("\n").trim().to_string()
+}
+
+/// Writes the accumulated `notes` onto the most recently pushed task (if any).
+fn flush_last_notes(tasks: &mut [NewPlanTask], has_current: bool, notes: &[String]) {
+    if has_current && let Some(last) = tasks.last_mut() {
+        last.notes = finalize_notes(notes);
+    }
+}
+
+/// Parses Modes 1 (GFM task lists) and 2 (standard lists).
+fn parse_list_mode(lines: &[&str], code_mask: &[bool], mode1: bool) -> Vec<NewPlanTask> {
+    let mut tasks: Vec<NewPlanTask> = Vec::new();
+    let mut current_notes: Vec<String> = Vec::new();
+    let mut has_current = false;
+
+    for (i, line) in lines.iter().enumerate() {
+        if code_mask[i] {
+            // Fenced code content belongs to the enclosing task's notes.
+            if has_current {
+                current_notes.push(line.trim().to_string());
+            }
+            continue;
+        }
+
+        if let Some(content) = top_level_list_content(line) {
+            let checkbox = checkbox_state(content);
+            if mode1 && matches!(checkbox, Some(true)) {
+                // Skip checked items and any children that follow them.
+                has_current = false;
+                current_notes.clear();
+                continue;
+            }
+
+            // Finalize the previous task's notes before starting a new one.
+            flush_last_notes(&mut tasks, has_current, &current_notes);
+            current_notes.clear();
+
+            let title = match checkbox {
+                Some(false) => content_after_checkbox(content),
+                _ => content.to_string(),
+            };
+            tasks.push(NewPlanTask {
+                title: title.trim().to_string(),
+                notes: String::new(),
+            });
+            has_current = true;
+        } else if has_current {
+            // Indented sub-bullets / continuation lines become notes.
+            current_notes.push(line.trim().to_string());
+        }
+    }
+
+    flush_last_notes(&mut tasks, has_current, &current_notes);
+
+    tasks
+}
+
+/// Parses Mode 3 (heading fallback): `##` / `###` headings as titles, the text
+/// under each heading as notes.
+fn parse_heading_mode(lines: &[&str], code_mask: &[bool]) -> Vec<NewPlanTask> {
+    let mut tasks: Vec<NewPlanTask> = Vec::new();
+    let mut current_notes: Vec<String> = Vec::new();
+    let mut has_current = false;
+
+    for (i, line) in lines.iter().enumerate() {
+        if code_mask[i] {
+            if has_current {
+                current_notes.push(line.trim().to_string());
+            }
+            continue;
+        }
+
+        if let Some(title) = heading_title(line) {
+            flush_last_notes(&mut tasks, has_current, &current_notes);
+            current_notes.clear();
+            tasks.push(NewPlanTask {
+                title: title.trim().to_string(),
+                notes: String::new(),
+            });
+            has_current = true;
+        } else if has_current {
+            current_notes.push(line.trim().to_string());
+        }
+    }
+
+    flush_last_notes(&mut tasks, has_current, &current_notes);
+
+    tasks
+}
+
+/// Returns the title of a `##` / `###` heading line, or `None`.
+fn heading_title(line: &str) -> Option<String> {
+    let t = line.trim_start();
+    if let Some(rest) = t.strip_prefix("### ") {
+        return Some(rest.trim().to_string());
+    }
+    if let Some(rest) = t.strip_prefix("## ") {
+        return Some(rest.trim().to_string());
+    }
+    None
+}
+
 /// Formats the session plan for injection into the system prompt each turn.
 /// By default only the FIRST (current) task is rendered to keep context lean;
 /// a remaining-count hint tells the model there is more work queued behind it.
@@ -405,5 +664,93 @@ mod tests {
             format_active_plan_for_prompt(&ctx.config, "sess-cloned", false).unwrap();
         assert!(cloned_prompt.contains("#1 First step"), "expected #1 after clone:\n{cloned_prompt}");
         assert!(!cloned_prompt.contains("#2 Second step"), "should only show current task after clone:\n{cloned_prompt}");
+    }
+
+    #[test]
+    fn parse_markdown_plan_gfm_checkboxes_keeps_unchecked_skips_checked() {
+        let md = "- [ ] First step\n- [x] Done step\n- [X] Also done\n* [ ] Second step\n";
+        let tasks = parse_markdown_plan(md);
+        assert_eq!(
+            tasks.iter().map(|t| t.title.as_str()).collect::<Vec<_>>(),
+            vec!["First step", "Second step"]
+        );
+    }
+
+    #[test]
+    fn parse_markdown_plan_numbered_and_bulleted_with_notes() {
+        let md = concat!(
+            "1. Refactor the parser\n",
+            "   - touch src/tools/plan.rs\n",
+            "   - add tests\n",
+            "2. Ship it\n",
+            "   ```rust\n",
+            "   fn main() {}\n",
+            "   ```\n"
+        );
+        let tasks = parse_markdown_plan(md);
+        assert_eq!(tasks.len(), 2, "got: {tasks:?}");
+        assert_eq!(tasks[0].title, "Refactor the parser");
+        assert!(
+            tasks[0].notes.contains("touch src/tools/plan.rs"),
+            "{}",
+            tasks[0].notes
+        );
+        assert!(tasks[0].notes.contains("add tests"), "{}", tasks[0].notes);
+        assert_eq!(tasks[1].title, "Ship it");
+        assert!(
+            tasks[1].notes.contains("fn main() {}"),
+            "{}",
+            tasks[1].notes
+        );
+    }
+
+    #[test]
+    fn parse_markdown_plan_ignores_list_markers_inside_code_fences() {
+        let md = concat!(
+            "- Real task\n",
+            "  ```text\n",
+            "  - not a task (inside fence)\n",
+            "  ```\n"
+        );
+        let tasks = parse_markdown_plan(md);
+        assert_eq!(tasks.len(), 1, "got: {tasks:?}");
+        assert_eq!(tasks[0].title, "Real task");
+        // The fenced line is captured as a note, not a separate task.
+        assert!(
+            tasks[0].notes.contains("not a task (inside fence)"),
+            "{}",
+            tasks[0].notes
+        );
+    }
+
+    #[test]
+    fn parse_markdown_plan_heading_fallback() {
+        let md = concat!(
+            "# Top title (ignored)\n",
+            "## Setup\n",
+            "Install dependencies.\n",
+            "### Verify\n",
+            "Run the test suite.\n"
+        );
+        let tasks = parse_markdown_plan(md);
+        assert_eq!(tasks.len(), 2, "got: {tasks:?}");
+        assert_eq!(tasks[0].title, "Setup");
+        assert_eq!(tasks[0].notes, "Install dependencies.");
+        assert_eq!(tasks[1].title, "Verify");
+        assert_eq!(tasks[1].notes, "Run the test suite.");
+    }
+
+    #[test]
+    fn parse_markdown_plan_returns_empty_for_non_task_markdown() {
+        assert!(parse_markdown_plan("").is_empty());
+        assert!(parse_markdown_plan("Just a paragraph.\n\nAnother line.").is_empty());
+        // A single h1 heading is not a task (only ##/### count).
+        assert!(parse_markdown_plan("# Only a title\nSome text.").is_empty());
+    }
+
+    #[test]
+    fn parse_markdown_plan_all_checked_items_yield_no_tasks() {
+        let md = "- [x] one\n- [X] two\n";
+        assert!(parse_markdown_plan(md).is_empty());
     }
 }

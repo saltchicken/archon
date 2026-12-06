@@ -383,6 +383,9 @@ impl TuiApp {
                 if cmd.eq_ignore_ascii_case("unpin") {
                     return Some(" Prompt — /unpin [id | url | all] ".into());
                 }
+                if cmd.eq_ignore_ascii_case("plan") {
+                    return Some(" Prompt — /plan <file.md> [--replace] ".into());
+                }
                 if cmd.eq_ignore_ascii_case("workspace") || cmd.eq_ignore_ascii_case("cd") {
                     let arg_prefix = rest.trim_start();
                     if !arg_prefix.contains(char::is_whitespace)

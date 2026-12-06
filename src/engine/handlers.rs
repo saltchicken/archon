@@ -3,6 +3,7 @@ use crate::config::{self, Memory, MemoryScope};
 use crate::session::ChatMessage;
 use crate::tools;
 use std::fmt::Write as _;
+use std::path::PathBuf;
 use tracing::{error, info};
 
 impl CoreEngine {
@@ -211,6 +212,111 @@ impl CoreEngine {
         self.emit_estimated_token_usage();
     }
 
+    pub(super) async fn handle_import_plan(&mut self, path: PathBuf, replace: bool) {
+        if self.is_busy() {
+            self.emit_error("Cannot import a plan while a turn is in progress.")
+                .await;
+            return;
+        }
+
+        // Resolve the file path: expand `~`, then resolve relative paths against
+        // the workspace root (mirroring how tool paths are resolved).
+        let expanded = config::expand_tilde(&path.to_string_lossy());
+        let resolved = if expanded.is_absolute() {
+            expanded
+        } else {
+            match crate::tools::workspace_root_from_config(&self.config) {
+                Ok(root) => root.join(&expanded),
+                Err(_) => expanded,
+            }
+        };
+
+        let markdown = match std::fs::read_to_string(&resolved) {
+            Ok(m) => m,
+            Err(e) => {
+                self.emit_error(format!(
+                    "Failed to read plan file '{}': {e}",
+                    resolved.display()
+                ))
+                .await;
+                return;
+            }
+        };
+
+        let parsed = tools::plan::parse_markdown_plan(&markdown);
+        if parsed.is_empty() {
+            self.emit_error(format!(
+                "No plan tasks found in '{}' (expected a Markdown task list, a bulleted/numbered list, or ##/### headings).",
+                resolved.display()
+            ))
+            .await;
+            return;
+        }
+
+        let file_display = resolved.display().to_string();
+        let task_count = parsed.len();
+        info!("Importing {task_count} plan task(s) from {file_display}");
+
+        // Build a tool context scoped to the current session so the imported
+        // tasks land in exactly the same place a model `plan` call would.
+        let ctx = tools::ToolContext {
+            root: crate::tools::workspace_root_from_config(&self.config)
+                .unwrap_or_else(|_| std::env::current_dir().unwrap_or_default()),
+            max_output_size: self.active_max_tool_output_size,
+            active_skill: None,
+            session_id: Some(self.session.id.clone()),
+            session_tools: self.session.tools.clone(),
+            config: self.config.clone(),
+        };
+
+        let res = spawn_and_flatten(move || {
+            if replace {
+                <tools::plan::Tool as tools::BlockingTool>::execute(
+                    tools::plan::PlanArgs {
+                        action: tools::tasks::Action::Clear,
+                        id: None,
+                        title: None,
+                        tasks: vec![],
+                        notes: None,
+                    },
+                    &ctx,
+                )?;
+            }
+            <tools::plan::Tool as tools::BlockingTool>::execute(
+                tools::plan::PlanArgs {
+                    action: tools::tasks::Action::Add,
+                    id: None,
+                    title: None,
+                    tasks: parsed,
+                    notes: None,
+                },
+                &ctx,
+            )
+        })
+        .await;
+
+        if let Err(e) = res {
+            self.emit_error(format!("Failed to import plan from '{file_display}': {e}"))
+                .await;
+            return;
+        }
+
+        // Local status message only — the <plan> block is already injected
+        // ephemerally by `provider.rs`, so this must not enter model context.
+        self.session.messages.push(ChatMessage {
+            include_in_context: false,
+            tool_name: Some("/plan".into()),
+            ..ChatMessage::new(
+                "local",
+                format!("Imported {task_count} task(s) from {file_display} into the session plan."),
+            )
+        });
+
+        self.save_session_bg(Vec::new()).await;
+        self.emit_chat();
+        self.emit_estimated_token_usage();
+    }
+
     pub(super) async fn handle_toggle_preserve_on_compact(&mut self, msg_idx: usize) {
         if self.inflight.compact.pending_auto_compact.is_some() {
             self.emit_error("Cannot toggle preserve while auto-compaction is in progress.")
@@ -242,5 +348,169 @@ impl CoreEngine {
             msg_idx,
             preserve_on_compact: new_value,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use tokio::sync::mpsc::unbounded_channel;
+
+    fn test_config(tmp: &tempfile::TempDir) -> Config {
+        let mut cfg = Config::default();
+        cfg.app.history_dir = tmp.path().to_string_lossy().into_owned();
+        cfg
+    }
+
+    fn plan_ctx(engine: &CoreEngine, root: std::path::PathBuf) -> tools::ToolContext {
+        tools::ToolContext {
+            root,
+            max_output_size: 4096,
+            active_skill: None,
+            session_id: Some(engine.session.id.clone()),
+            session_tools: tools::SessionToolState::default(),
+            config: engine.config.clone(),
+        }
+    }
+
+    fn model_add(
+        engine: &CoreEngine,
+        root: std::path::PathBuf,
+        tasks: Vec<tools::plan::NewPlanTask>,
+    ) {
+        <tools::plan::Tool as tools::BlockingTool>::execute(
+            tools::plan::PlanArgs {
+                action: tools::tasks::Action::Add,
+                id: None,
+                title: None,
+                tasks,
+                notes: None,
+            },
+            &plan_ctx(engine, root),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn import_plan_matches_model_add_and_replace_clears_prior() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plan_md = "- [ ] First step\n- [x] Done step\n- [ ] Second step\n";
+        let plan_file = tmp.path().join("plan.md");
+        std::fs::write(&plan_file, plan_md).unwrap();
+
+        let (tx, _rx) = unbounded_channel();
+        let mut engine = CoreEngine::new("test-model".into(), test_config(&tmp), tx).unwrap();
+        engine.set_save_session(false);
+        // Sanity: the engine must be pointed at the temp DB, not the real one.
+        assert_eq!(
+            engine.config.app.history_dir,
+            tmp.path().to_string_lossy().into_owned()
+        );
+
+        // Read back the full task list for the session (the <plan> prompt only
+        // renders the current/first task, so we inspect the stored rows directly).
+        let titles = |e: &CoreEngine| -> Vec<String> {
+            let conn = tools::tasks::open_tasks_db(&e.config).unwrap();
+            tools::tasks::fetch_tasks(&conn, tools::tasks::TaskKind::Plan, &e.session.id, None)
+                .unwrap()
+                .into_iter()
+                .map(|r| r.title)
+                .collect()
+        };
+
+        // 1. Import the file into the session plan.
+        engine.handle_import_plan(plan_file.clone(), false).await;
+        assert_eq!(
+            titles(&engine),
+            vec!["First step".to_string(), "Second step".to_string()]
+        );
+
+        // The <plan> block shows the current (first) task plus a remaining hint.
+        let imported =
+            tools::plan::format_active_plan_for_prompt(&engine.config, &engine.session.id, true)
+                .unwrap();
+        assert!(imported.contains("First step"), "{imported}");
+        assert!(imported.contains("task 1 of 2"), "{imported}");
+        assert!(!imported.contains("Done step"), "{imported}");
+
+        // A local status message is pushed (not in context), tagged `/plan`.
+        let local = engine
+            .session
+            .messages
+            .iter()
+            .find(|m| m.tool_name.as_deref() == Some("/plan"))
+            .expect("expected a /plan local message");
+        assert!(!local.include_in_context);
+        assert!(local.content.contains("2 task(s)"), "{}", local.content);
+
+        // 2. Clear, then do a model-style `plan` add of the same parsed tasks and
+        //    confirm the injected <plan> block is identical.
+        let ctx = plan_ctx(&engine, tmp.path().to_path_buf());
+        <tools::plan::Tool as tools::BlockingTool>::execute(
+            tools::plan::PlanArgs {
+                action: tools::tasks::Action::Clear,
+                id: None,
+                title: None,
+                tasks: vec![],
+                notes: None,
+            },
+            &ctx,
+        )
+        .unwrap();
+        let parsed = tools::plan::parse_markdown_plan(plan_md);
+        model_add(&engine, tmp.path().to_path_buf(), parsed);
+        let model_prompt =
+            tools::plan::format_active_plan_for_prompt(&engine.config, &engine.session.id, true)
+                .unwrap();
+        assert_eq!(imported, model_prompt);
+
+        // 3. replace: true clears prior tasks first.
+        model_add(
+            &engine,
+            tmp.path().to_path_buf(),
+            vec![tools::plan::NewPlanTask {
+                title: "Stale task".into(),
+                notes: String::new(),
+            }],
+        );
+        engine.handle_import_plan(plan_file, true).await;
+        assert_eq!(
+            titles(&engine),
+            vec!["First step".to_string(), "Second step".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn import_plan_rejects_missing_or_empty_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (tx, _rx) = unbounded_channel();
+        let mut engine = CoreEngine::new("test-model".into(), test_config(&tmp), tx).unwrap();
+        engine.set_save_session(false);
+
+        // Missing file -> error message, no plan.
+        engine
+            .handle_import_plan(tmp.path().join("nope.md"), false)
+            .await;
+        assert!(
+            tools::plan::format_active_plan_for_prompt(&engine.config, &engine.session.id, true)
+                .is_none()
+        );
+        let err = engine
+            .session
+            .messages
+            .iter()
+            .find(|m| m.role == "error")
+            .expect("expected an error message");
+        assert!(err.content.contains("Failed to read"), "{}", err.content);
+
+        // Non-task file -> error, no plan.
+        let prose_file = tmp.path().join("prose.md");
+        std::fs::write(&prose_file, "Just prose.\nNo tasks here.\n").unwrap();
+        engine.handle_import_plan(prose_file, false).await;
+        assert!(
+            tools::plan::format_active_plan_for_prompt(&engine.config, &engine.session.id, true)
+                .is_none()
+        );
     }
 }

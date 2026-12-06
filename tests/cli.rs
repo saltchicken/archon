@@ -86,6 +86,28 @@ fn parse_schedule_rejects_extra_or_missing_positional_args() {
 }
 
 #[test]
+fn parse_plan_flag() {
+    let cli = CliArgs::parse_from(
+        ["--plan", "./plans/my plan.md", "-p", "hello"]
+            .into_iter()
+            .map(String::from),
+        None,
+    )
+    .unwrap();
+    assert_eq!(cli.plan, Some(PathBuf::from("./plans/my plan.md")));
+    assert_eq!(cli.prompt.as_deref(), Some("hello"));
+    assert!(cli.headless);
+
+    // `--plan` without a value is rejected.
+    let err = CliArgs::parse_from(["--plan"].into_iter().map(String::from), None).unwrap_err();
+    assert!(err.to_string().contains("Missing value"), "{err}");
+
+    // By default no plan is set.
+    let cli = CliArgs::parse_from(["-p", "hi"].into_iter().map(String::from), None).unwrap();
+    assert!(cli.plan.is_none());
+}
+
+#[test]
 fn parse_workspace_flags_and_missing_value() {
     for flag in ["-w", "--workspace", "-C"] {
         let cli = CliArgs::parse_from(
