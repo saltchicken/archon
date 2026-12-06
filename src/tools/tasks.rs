@@ -587,6 +587,10 @@ mod tests {
         assert!(out.contains("      Inspect `a.ts`"), "{}", out);
         assert!(out.contains("      Review `b/`"), "{}", out);
         // No note line should still carry a leading `- ` marker.
-        assert!(!out.lines().any(|l| l.trim_start().starts_with("- ")), "{}", out);
+        assert!(
+            !out.lines().any(|l| l.trim_start().starts_with("- ")),
+            "{}",
+            out
+        );
     }
 }

@@ -103,7 +103,8 @@ fn parse_plan_flag() {
     assert!(cli.headless);
 
     // `--plan clipboard` selects the system clipboard as the source.
-    let cli = CliArgs::parse_from(["--plan", "clipboard"].into_iter().map(String::from), None).unwrap();
+    let cli =
+        CliArgs::parse_from(["--plan", "clipboard"].into_iter().map(String::from), None).unwrap();
     assert_eq!(cli.plan, Some(PlanSource::Clipboard));
 
     // `--plan` without a value is rejected.

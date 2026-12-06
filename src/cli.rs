@@ -1,5 +1,7 @@
 use crate::config::Config;
-use crate::engine::{EngineCommand, EngineEvent, PlanSource, SkillState, TruncatedToolAction, TurnConfig};
+use crate::engine::{
+    EngineCommand, EngineEvent, PlanSource, SkillState, TruncatedToolAction, TurnConfig,
+};
 use crate::skills;
 use anyhow::{Result, bail};
 use std::{

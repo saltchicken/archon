@@ -383,7 +383,9 @@ impl TuiApp {
 
         match parse_plan_slash_args(args) {
             Ok((source, replace)) => {
-                let _ = self.cmd_tx.send(EngineCommand::ImportPlan { source, replace });
+                let _ = self
+                    .cmd_tx
+                    .send(EngineCommand::ImportPlan { source, replace });
             }
             Err(err) => {
                 self.push_error_message(err);
@@ -855,25 +857,40 @@ mod tests {
     fn parse_plan_slash_args_handles_path_replace_and_quotes() {
         assert_eq!(
             parse_plan_slash_args("plans/todo.md"),
-            Ok((PlanSource::File(std::path::PathBuf::from("plans/todo.md")), false))
+            Ok((
+                PlanSource::File(std::path::PathBuf::from("plans/todo.md")),
+                false
+            ))
         );
         assert_eq!(
             parse_plan_slash_args("plans/todo.md --replace"),
-            Ok((PlanSource::File(std::path::PathBuf::from("plans/todo.md")), true))
+            Ok((
+                PlanSource::File(std::path::PathBuf::from("plans/todo.md")),
+                true
+            ))
         );
         // `--replace` may appear before the path.
         assert_eq!(
             parse_plan_slash_args("--replace plans/todo.md"),
-            Ok((PlanSource::File(std::path::PathBuf::from("plans/todo.md")), true))
+            Ok((
+                PlanSource::File(std::path::PathBuf::from("plans/todo.md")),
+                true
+            ))
         );
         // Quoted paths with spaces are preserved as a single token.
         assert_eq!(
             parse_plan_slash_args(r#""my plans/big plan.md" --replace"#),
-            Ok((PlanSource::File(std::path::PathBuf::from("my plans/big plan.md")), true))
+            Ok((
+                PlanSource::File(std::path::PathBuf::from("my plans/big plan.md")),
+                true
+            ))
         );
 
         // The `clipboard` keyword selects the system clipboard as the source.
-        assert_eq!(parse_plan_slash_args("clipboard"), Ok((PlanSource::Clipboard, false)));
+        assert_eq!(
+            parse_plan_slash_args("clipboard"),
+            Ok((PlanSource::Clipboard, false))
+        );
         assert_eq!(
             parse_plan_slash_args("clipboard --replace"),
             Ok((PlanSource::Clipboard, true))

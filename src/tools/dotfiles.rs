@@ -1035,12 +1035,20 @@ fn preview_edit(
     };
 
     if effective_edits.is_empty() {
-        bail!("'edits' array cannot be empty for dotfiles edit (or provide search_string/replace_string)");
+        bail!(
+            "'edits' array cannot be empty for dotfiles edit (or provide search_string/replace_string)"
+        );
     }
     let (_, target_path, display) = resolve_existing_config_path(&args.path, false, config)?;
     let original = fs::read_to_string(&target_path).context("Error reading config file")?;
     let updated = apply_hunks_to_str(&original, &display, &effective_edits)?;
-    Ok((target_path, display, original, updated, effective_edits.len()))
+    Ok((
+        target_path,
+        display,
+        original,
+        updated,
+        effective_edits.len(),
+    ))
 }
 
 fn preview_create(args: &DotfilesArgs, config: &Config) -> Result<(PathBuf, String, bool)> {
@@ -1107,7 +1115,17 @@ impl ToolMeta for Tool {
         config: &Config,
         _active_skill: Option<&str>,
     ) {
-        approval::append_filtered_kvs(out, obj, &["edits", "content", "search_string", "replace_string", "overwrite"]);
+        approval::append_filtered_kvs(
+            out,
+            obj,
+            &[
+                "edits",
+                "content",
+                "search_string",
+                "replace_string",
+                "overwrite",
+            ],
+        );
 
         if let Ok(parsed) = parse_args::<DotfilesArgs>(args, Self::NAME) {
             match parsed.action {
@@ -1115,32 +1133,35 @@ impl ToolMeta for Tool {
                     out,
                     preview_edit(&parsed, config).map(|(_, d, o, u, n)| (d, o, u, Some(n.max(1)))),
                 ),
-                DotfilesAction::Create => {
-                    match preview_create(&parsed, config) {
-                        Ok((target_path, display, true)) => {
-                            let _ = writeln!(out, "  path: {display}");
-                            let _ = writeln!(out, "  overwrite: true");
-                            match fs::read_to_string(&target_path) {
-                                Ok(original) => {
-                                    approval::append_unified_diff(out, &display, &original, &parsed.content);
-                                }
-                                Err(_) => {
-                                    let _ = write!(out, "\n--- CONTENT ---\n{}\n", parsed.content);
-                                }
+                DotfilesAction::Create => match preview_create(&parsed, config) {
+                    Ok((target_path, display, true)) => {
+                        let _ = writeln!(out, "  path: {display}");
+                        let _ = writeln!(out, "  overwrite: true");
+                        match fs::read_to_string(&target_path) {
+                            Ok(original) => {
+                                approval::append_unified_diff(
+                                    out,
+                                    &display,
+                                    &original,
+                                    &parsed.content,
+                                );
+                            }
+                            Err(_) => {
+                                let _ = write!(out, "\n--- CONTENT ---\n{}\n", parsed.content);
                             }
                         }
-                        Ok((_, display, false)) => {
-                            approval::append_diff_result(
-                                out,
-                                Ok((display, String::new(), parsed.content.clone(), None)),
-                            );
-                        }
-                        Err(e) => {
-                            let _ = writeln!(out, "  path: {}", parsed.path.trim());
-                            approval::append_warning(out, &e);
-                        }
                     }
-                }
+                    Ok((_, display, false)) => {
+                        approval::append_diff_result(
+                            out,
+                            Ok((display, String::new(), parsed.content.clone(), None)),
+                        );
+                    }
+                    Err(e) => {
+                        let _ = writeln!(out, "  path: {}", parsed.path.trim());
+                        approval::append_warning(out, &e);
+                    }
+                },
                 DotfilesAction::Restore => match preview_restore(&parsed, config) {
                     Ok((file_count, diff)) => {
                         let _ = writeln!(out, "  files: {file_count}");
@@ -1373,8 +1394,14 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(args.action, DotfilesAction::Edit);
-        assert_eq!(args.search_string.as_deref(), Some("set fish_greeting hello"));
-        assert_eq!(args.replace_string.as_deref(), Some("set fish_greeting world"));
+        assert_eq!(
+            args.search_string.as_deref(),
+            Some("set fish_greeting hello")
+        );
+        assert_eq!(
+            args.replace_string.as_deref(),
+            Some("set fish_greeting world")
+        );
         assert_eq!(args.start_line, Some(12));
         assert!(args.edits.is_empty());
     }
@@ -1420,7 +1447,11 @@ mod tests {
             "path": "fish/config.fish",
             "edits": [{"search_string": "set a 1", "replace_string": "set a 2"}]
         });
-        let out = Tool::format_result(&args, "Successfully edited ~/.config/fish/config.fish", false);
+        let out = Tool::format_result(
+            &args,
+            "Successfully edited ~/.config/fish/config.fish",
+            false,
+        );
         assert!(out.contains("-set a 1"), "{out}");
         assert!(out.contains("+set a 2"), "{out}");
     }
@@ -1433,7 +1464,11 @@ mod tests {
             "search_string": "old line",
             "replace_string": "new line"
         });
-        let out = Tool::format_result(&args, "Successfully edited ~/.config/fish/config.fish", false);
+        let out = Tool::format_result(
+            &args,
+            "Successfully edited ~/.config/fish/config.fish",
+            false,
+        );
         assert!(out.contains("-old line"), "{out}");
         assert!(out.contains("+new line"), "{out}");
     }

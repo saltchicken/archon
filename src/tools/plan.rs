@@ -330,11 +330,7 @@ pub fn format_active_plan_for_prompt(
     let show_all = config.app.plan_show_all;
 
     // Render task lines (all or just the first).
-    let visible: &[super::tasks::TaskRow] = if show_all {
-        &active
-    } else {
-        &active[..1]
-    };
+    let visible: &[super::tasks::TaskRow] = if show_all { &active } else { &active[..1] };
     let mut lines = Vec::with_capacity(visible.len());
     for r in visible {
         let base = format!("- #{} {}", r.id, r.title);
@@ -666,15 +662,30 @@ mod tests {
         assert!(idx_1 < idx_2, "expected #1 before #2 in:\n{listed}");
 
         let prompt = format_active_plan_for_prompt(&ctx.config, "sess-legacy", false).unwrap();
-        assert!(prompt.contains("#1 First step"), "expected #1 in prompt:\n{prompt}");
-        assert!(!prompt.contains("#2 Second step"), "should only show current task:\n{prompt}");
-        assert!(prompt.contains("task 1 of 2"), "expected remaining count hint:\n{prompt}");
+        assert!(
+            prompt.contains("#1 First step"),
+            "expected #1 in prompt:\n{prompt}"
+        );
+        assert!(
+            !prompt.contains("#2 Second step"),
+            "should only show current task:\n{prompt}"
+        );
+        assert!(
+            prompt.contains("task 1 of 2"),
+            "expected remaining count hint:\n{prompt}"
+        );
 
         clone_session_plan(&ctx.config, "sess-legacy", "sess-cloned").unwrap();
         let cloned_prompt =
             format_active_plan_for_prompt(&ctx.config, "sess-cloned", false).unwrap();
-        assert!(cloned_prompt.contains("#1 First step"), "expected #1 after clone:\n{cloned_prompt}");
-        assert!(!cloned_prompt.contains("#2 Second step"), "should only show current task after clone:\n{cloned_prompt}");
+        assert!(
+            cloned_prompt.contains("#1 First step"),
+            "expected #1 after clone:\n{cloned_prompt}"
+        );
+        assert!(
+            !cloned_prompt.contains("#2 Second step"),
+            "should only show current task after clone:\n{cloned_prompt}"
+        );
     }
 
     #[test]

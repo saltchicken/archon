@@ -1,4 +1,6 @@
-use super::{CoreEngine, EngineEvent, PlanSource, SessionToolsAction, TurnConfig, spawn_and_flatten};
+use super::{
+    CoreEngine, EngineEvent, PlanSource, SessionToolsAction, TurnConfig, spawn_and_flatten,
+};
 use crate::config::{self, Memory, MemoryScope};
 use crate::session::ChatMessage;
 use crate::tools;
@@ -430,7 +432,9 @@ mod tests {
         };
 
         // 1. Import the file into the session plan.
-        engine.handle_import_plan(PlanSource::File(plan_file.clone()), false).await;
+        engine
+            .handle_import_plan(PlanSource::File(plan_file.clone()), false)
+            .await;
         assert_eq!(
             titles(&engine),
             vec!["First step".to_string(), "Second step".to_string()]
@@ -484,7 +488,9 @@ mod tests {
                 notes: String::new(),
             }],
         );
-        engine.handle_import_plan(PlanSource::File(plan_file), true).await;
+        engine
+            .handle_import_plan(PlanSource::File(plan_file), true)
+            .await;
         assert_eq!(
             titles(&engine),
             vec!["First step".to_string(), "Second step".to_string()]
@@ -517,7 +523,9 @@ mod tests {
         // Non-task file -> error, no plan.
         let prose_file = tmp.path().join("prose.md");
         std::fs::write(&prose_file, "Just prose.\nNo tasks here.\n").unwrap();
-        engine.handle_import_plan(PlanSource::File(prose_file), false).await;
+        engine
+            .handle_import_plan(PlanSource::File(prose_file), false)
+            .await;
         assert!(
             tools::plan::format_active_plan_for_prompt(&engine.config, &engine.session.id, true)
                 .is_none()

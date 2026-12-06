@@ -117,8 +117,9 @@ pub fn compose_system_prompt_for_turn(
         sections.push(base_system_prompt.trim().to_string());
     }
 
-    if let Some(mem_block) =
-        config.effective_memory().format_for_prompt(config.app.memory_include_date)
+    if let Some(mem_block) = config
+        .effective_memory()
+        .format_for_prompt(config.app.memory_include_date)
     {
         sections.push(mem_block);
     }

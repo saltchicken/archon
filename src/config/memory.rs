@@ -120,11 +120,7 @@ impl Memory {
     /// [`Memory::format_for_prompt`] (which supplies `Local::now()`), while tests can
     /// pin the date so the composed system prompt — and therefore the KV-cache
     /// prefix — is deterministic instead of silently changing at midnight.
-    pub fn format_for_prompt_with_date(
-        &self,
-        today: &str,
-        include_date: bool,
-    ) -> Option<String> {
+    pub fn format_for_prompt_with_date(&self, today: &str, include_date: bool) -> Option<String> {
         if !self.enabled {
             return None;
         }
