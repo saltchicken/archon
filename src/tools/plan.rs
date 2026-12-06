@@ -337,12 +337,23 @@ pub fn format_active_plan_for_prompt(
     };
     let mut lines = Vec::with_capacity(visible.len());
     for r in visible {
-        let note_suffix = if r.notes.trim().is_empty() {
-            String::new()
-        } else {
-            format!(" — {}", r.notes.trim())
-        };
-        lines.push(format!("- #{} {}{}", r.id, r.title, note_suffix));
+        let base = format!("- #{} {}", r.id, r.title);
+        if r.notes.trim().is_empty() {
+            lines.push(base);
+            continue;
+        }
+        // Notes may span multiple lines (e.g. imported Markdown sub-bullets).
+        // Keep the first line inline with the title and indent continuations so
+        // the <plan> block stays well-formed for the model.
+        let mut task_block = base;
+        for (idx, line) in r.notes.trim().lines().enumerate() {
+            if idx == 0 {
+                task_block.push_str(&format!(" — {line}"));
+            } else {
+                task_block.push_str(&format!("\n    {line}"));
+            }
+        }
+        lines.push(task_block);
     }
 
     let position_hint = if !show_all && total > 1 {
@@ -664,6 +675,38 @@ mod tests {
             format_active_plan_for_prompt(&ctx.config, "sess-cloned", false).unwrap();
         assert!(cloned_prompt.contains("#1 First step"), "expected #1 after clone:\n{cloned_prompt}");
         assert!(!cloned_prompt.contains("#2 Second step"), "should only show current task after clone:\n{cloned_prompt}");
+    }
+
+    #[test]
+    fn format_active_plan_prompt_indents_multiline_notes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = test_ctx(&tmp, "sess-multiline");
+
+        Tool::execute(
+            PlanArgs {
+                action: Action::Add,
+                id: None,
+                title: None,
+                tasks: vec![NewPlanTask {
+                    title: "Audit the provider contract".into(),
+                    notes: "- Inspect `a.ts`\n- Review `b/`".into(),
+                }],
+                notes: None,
+            },
+            &ctx,
+        )
+        .unwrap();
+
+        let prompt = format_active_plan_for_prompt(&ctx.config, "sess-multiline", false).unwrap();
+        // First note line stays inline with the title; continuation is indented.
+        assert!(
+            prompt.contains("- #1 Audit the provider contract — - Inspect `a.ts`"),
+            "{}",
+            prompt
+        );
+        assert!(prompt.contains("\n    - Review `b/`"), "{}", prompt);
+        // The continuation must not start at column 0 (would break the <plan> block).
+        assert!(!prompt.lines().any(|l| l == "- Review `b/`"), "{}", prompt);
     }
 
     #[test]

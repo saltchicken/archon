@@ -250,6 +250,37 @@ pub fn fetch_tasks(
     Ok(rows)
 }
 
+/// Strips a single leading Markdown list marker (`- `/`* `/`+ ` or `N. ` / `N) `)
+/// from a note line so it renders as plain text instead of being re-parsed as a
+/// top-level bullet by the TUI's Markdown renderer. Non-list lines are returned
+/// trimmed (unchanged otherwise).
+fn strip_leading_list_marker(line: &str) -> String {
+    let t = line.trim_start();
+
+    // Bulleted markers: `-`, `*`, `+` followed by whitespace.
+    if let Some(rest) = t.strip_prefix(['-', '*', '+'])
+        && rest.starts_with(' ')
+    {
+        return rest.trim_start().to_string();
+    }
+
+    // Numbered markers: one or more digits followed by `.` or `)` and whitespace.
+    let bytes = t.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i > 0
+        && i < bytes.len()
+        && matches!(bytes[i], b'.' | b')')
+        && bytes.get(i + 1) == Some(&b' ')
+    {
+        return t[i + 1..].trim_start().to_string();
+    }
+
+    line.trim_end().to_string()
+}
+
 /// Renders a human-readable list of tasks.
 pub fn format_task_list(
     rows: &[TaskRow],
@@ -294,7 +325,13 @@ pub fn format_task_list(
         }
         let _ = writeln!(out, " {}", r.title);
         if !r.notes.trim().is_empty() {
-            let _ = writeln!(out, "      note: {}", r.notes.trim());
+            // Notes may span multiple lines (e.g. imported Markdown sub-bullets).
+            // Render each line as plain indented text under its task. We strip a
+            // leading list marker (`- `/`* `/`+ ` or `N. `) so the TUI's Markdown
+            // renderer does not re-interpret it as a detached top-level bullet.
+            for line in r.notes.trim().lines() {
+                let _ = writeln!(out, "      {}", strip_leading_list_marker(line));
+            }
         }
     }
     out.trim_end().to_string()
@@ -533,5 +570,23 @@ mod tests {
         assert_eq!(todo_rows.len(), 1);
         assert_eq!(todo_rows[0].title, "Todo item");
         assert_eq!(todo_rows[0].priority, TaskPriority::High);
+    }
+
+    #[test]
+    fn format_task_list_indents_multiline_notes() {
+        let rows = vec![TaskRow {
+            id: 1,
+            title: "Audit the provider contract".into(),
+            status: TaskStatus::default(),
+            priority: TaskPriority::default(),
+            notes: "- Inspect `a.ts`\n- Review `b/`".into(),
+        }];
+        let out = format_task_list(&rows, "Session plan", "empty", false, false);
+        // Leading list markers are stripped so the TUI renderer does not turn
+        // them into detached top-level bullets; both lines render as plain text.
+        assert!(out.contains("      Inspect `a.ts`"), "{}", out);
+        assert!(out.contains("      Review `b/`"), "{}", out);
+        // No note line should still carry a leading `- ` marker.
+        assert!(!out.lines().any(|l| l.trim_start().starts_with("- ")), "{}", out);
     }
 }
