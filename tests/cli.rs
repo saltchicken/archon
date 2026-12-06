@@ -1,4 +1,5 @@
 use archon::cli::{CliArgs, ScheduleCommand, SkillCommand};
+use archon::engine::PlanSource;
 use std::path::PathBuf;
 
 fn parse_sched(args: &[&str]) -> anyhow::Result<ScheduleCommand> {
@@ -94,9 +95,16 @@ fn parse_plan_flag() {
         None,
     )
     .unwrap();
-    assert_eq!(cli.plan, Some(PathBuf::from("./plans/my plan.md")));
+    assert_eq!(
+        cli.plan,
+        Some(PlanSource::File(PathBuf::from("./plans/my plan.md")))
+    );
     assert_eq!(cli.prompt.as_deref(), Some("hello"));
     assert!(cli.headless);
+
+    // `--plan clipboard` selects the system clipboard as the source.
+    let cli = CliArgs::parse_from(["--plan", "clipboard"].into_iter().map(String::from), None).unwrap();
+    assert_eq!(cli.plan, Some(PlanSource::Clipboard));
 
     // `--plan` without a value is rejected.
     let err = CliArgs::parse_from(["--plan"].into_iter().map(String::from), None).unwrap_err();

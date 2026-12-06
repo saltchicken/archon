@@ -9,7 +9,7 @@ mod turns;
 mod workspace;
 
 pub use protocol::{
-    EngineCommand, EngineEvent, SessionToolsAction, SkillState, ToolExecSource,
+    EngineCommand, EngineEvent, PlanSource, SessionToolsAction, SkillState, ToolExecSource,
     TruncatedToolAction, TurnConfig,
 };
 
@@ -610,8 +610,8 @@ impl CoreEngine {
 
     async fn dispatch_plan(&mut self, cmd: EngineCommand) {
         match cmd {
-            EngineCommand::ImportPlan { path, replace } => {
-                self.handle_import_plan(path, replace).await;
+            EngineCommand::ImportPlan { source, replace } => {
+                self.handle_import_plan(source, replace).await;
             }
             _ => unreachable!("dispatch_plan called with non-plan command"),
         }

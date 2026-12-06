@@ -1,7 +1,7 @@
 use super::{TuiApp, create_text_area, create_text_area_with};
 use crate::{
     config::{Memory, MemoryScope, clean_memory_item, load_scoped_memory},
-    engine::{EngineCommand, SessionToolsAction},
+    engine::{EngineCommand, PlanSource, SessionToolsAction},
     session::ChatMessage,
     skills,
     tools::browser::CaptureMode,
@@ -382,11 +382,8 @@ impl TuiApp {
         self.scroll_to_bottom();
 
         match parse_plan_slash_args(args) {
-            Ok((path, replace)) => {
-                let _ = self.cmd_tx.send(EngineCommand::ImportPlan {
-                    path: std::path::PathBuf::from(path),
-                    replace,
-                });
+            Ok((source, replace)) => {
+                let _ = self.cmd_tx.send(EngineCommand::ImportPlan { source, replace });
             }
             Err(err) => {
                 self.push_error_message(err);
@@ -768,25 +765,25 @@ fn parse_pin_slash_args(args: &str) -> Result<PinSlashAction, String> {
 ///
 /// Supports `--replace` in any position and quoted paths containing spaces
 /// (delegating tokenization to [`split_pin_args`], which handles quoting).
-fn parse_plan_slash_args(args: &str) -> Result<(String, bool), String> {
+fn parse_plan_slash_args(args: &str) -> Result<(PlanSource, bool), String> {
+    let usage = "Usage: /plan <file.md|clipboard> [--replace]";
     let mut replace = false;
-    let mut path: Option<String> = None;
+    let mut source: Option<PlanSource> = None;
 
     for tok in split_pin_args(args)? {
         if tok == "--replace" {
             replace = true;
-        } else if path.is_none() {
-            path = Some(tok);
+        } else if tok.eq_ignore_ascii_case("clipboard") {
+            source = Some(PlanSource::Clipboard);
+        } else if source.is_none() && !tok.trim().is_empty() {
+            source = Some(PlanSource::File(std::path::PathBuf::from(tok)));
         } else {
-            return Err("Unexpected extra argument for /plan.".to_string());
+            return Err(usage.to_string());
         }
     }
 
-    let path = path.ok_or_else(|| "Usage: /plan <file.md> [--replace]".to_string())?;
-    if path.trim().is_empty() {
-        return Err("Usage: /plan <file.md> [--replace]".to_string());
-    }
-    Ok((path, replace))
+    let source = source.ok_or_else(|| usage.to_string())?;
+    Ok((source, replace))
 }
 
 #[cfg(test)]
@@ -858,24 +855,35 @@ mod tests {
     fn parse_plan_slash_args_handles_path_replace_and_quotes() {
         assert_eq!(
             parse_plan_slash_args("plans/todo.md"),
-            Ok(("plans/todo.md".to_string(), false))
+            Ok((PlanSource::File(std::path::PathBuf::from("plans/todo.md")), false))
         );
         assert_eq!(
             parse_plan_slash_args("plans/todo.md --replace"),
-            Ok(("plans/todo.md".to_string(), true))
+            Ok((PlanSource::File(std::path::PathBuf::from("plans/todo.md")), true))
         );
         // `--replace` may appear before the path.
         assert_eq!(
             parse_plan_slash_args("--replace plans/todo.md"),
-            Ok(("plans/todo.md".to_string(), true))
+            Ok((PlanSource::File(std::path::PathBuf::from("plans/todo.md")), true))
         );
         // Quoted paths with spaces are preserved as a single token.
         assert_eq!(
             parse_plan_slash_args(r#""my plans/big plan.md" --replace"#),
-            Ok(("my plans/big plan.md".to_string(), true))
+            Ok((PlanSource::File(std::path::PathBuf::from("my plans/big plan.md")), true))
         );
 
-        // Missing path is rejected.
+        // The `clipboard` keyword selects the system clipboard as the source.
+        assert_eq!(parse_plan_slash_args("clipboard"), Ok((PlanSource::Clipboard, false)));
+        assert_eq!(
+            parse_plan_slash_args("clipboard --replace"),
+            Ok((PlanSource::Clipboard, true))
+        );
+        assert_eq!(
+            parse_plan_slash_args("--replace clipboard"),
+            Ok((PlanSource::Clipboard, true))
+        );
+
+        // Missing source is rejected.
         assert!(parse_plan_slash_args("").is_err());
         assert!(parse_plan_slash_args("--replace").is_err());
         // Extra positional args are rejected.

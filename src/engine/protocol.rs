@@ -87,13 +87,22 @@ pub enum TruncatedToolAction {
     Discard,
 }
 
+/// Where a Markdown plan to import comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlanSource {
+    /// A file on disk (absolute, or relative to the workspace root).
+    File(PathBuf),
+    /// The current system clipboard text.
+    Clipboard,
+}
+
 #[derive(Debug)]
 pub enum EngineCommand {
     PasteClipboard,
     ImportFile(PathBuf),
-    /// Import a Markdown plan file into the current session's plan.
+    /// Import a Markdown plan (from a file or the clipboard) into the current session's plan.
     ImportPlan {
-        path: PathBuf,
+        source: PlanSource,
         replace: bool,
     },
     ClearImages,

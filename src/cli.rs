@@ -1,5 +1,5 @@
 use crate::config::Config;
-use crate::engine::{EngineCommand, EngineEvent, SkillState, TruncatedToolAction, TurnConfig};
+use crate::engine::{EngineCommand, EngineEvent, PlanSource, SkillState, TruncatedToolAction, TurnConfig};
 use crate::skills;
 use anyhow::{Result, bail};
 use std::{
@@ -55,7 +55,7 @@ pub struct CliArgs {
     pub skill_args: Vec<(String, String)>,
     pub session_id: Option<String>,
     pub images: Vec<PathBuf>,
-    pub plan: Option<PathBuf>,
+    pub plan: Option<PlanSource>,
     pub allowed_tools: Option<Vec<String>>,
     pub no_tools: bool,
     pub no_save: bool,
@@ -146,7 +146,12 @@ impl CliArgs {
                         .push(PathBuf::from(Self::require_value(&mut args, arg)?));
                 }
                 "--plan" => {
-                    cli.plan = Some(PathBuf::from(Self::require_value(&mut args, arg)?));
+                    let val = Self::require_value(&mut args, arg)?;
+                    cli.plan = Some(if val.eq_ignore_ascii_case("clipboard") {
+                        PlanSource::Clipboard
+                    } else {
+                        PlanSource::File(PathBuf::from(val))
+                    });
                 }
                 "--allowed-tools" | "--tools" => {
                     let raw = Self::require_value(&mut args, arg.as_str())?;
@@ -385,7 +390,7 @@ impl CliArgs {
                --arg <KEY=VALUE>       Pass a typed skill argument (repeatable)\n  \
                --session <ID>          Resume an existing session ID\n  \
                -i, --image <PATH>      Attach an image file (repeatable)\n  \
-               --plan <PATH>           Import a Markdown plan file into the session before the prompt\n  \
+               --plan <PATH|clipboard> Import a Markdown plan (file path or `clipboard`) into the session before the prompt\n  \
                -y, --yes               Auto-approve all tool executions in headless mode\n  \
                --allowed-tools <LIST>  Restrict enabled tools (names or @groups, comma-separated)\n  \
                --no-tools              Disable tool calls\n  \
@@ -489,11 +494,11 @@ impl CliApp {
             }
         }
 
-        // 2b. Import a Markdown plan file (if requested) so the <plan> block is
-        //     present for the first turn, matching a model `plan` add.
-        if let Some(ref plan_path) = self.args.plan {
+        // 2b. Import a Markdown plan (file or clipboard) if requested so the <plan>
+        //     block is present for the first turn, matching a model `plan` add.
+        if let Some(ref source) = self.args.plan {
             self.cmd_tx.send(EngineCommand::ImportPlan {
-                path: plan_path.clone(),
+                source: source.clone(),
                 replace: false,
             })?;
             while let Some(ev) = ev_rx.recv().await {

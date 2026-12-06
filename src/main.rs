@@ -4,7 +4,7 @@ use archon::config::{
     Config, WorkspaceEnsureOutcome, archon_config_root, ensure_workspace_config, load_dotenv,
     workspaces_config_path,
 };
-use archon::engine::CoreEngine;
+use archon::engine::{CoreEngine, PlanSource};
 use archon::processes::ProcessRegistry;
 use archon::provider::Provider;
 use archon::tools::{canonicalize_workspace_dir, workspace_root_from_config};
@@ -25,10 +25,10 @@ async fn main() -> Result<()> {
                     *img = initial_cwd.join(&*img);
                 }
             }
-            if let Some(ref mut plan) = cli_args.plan
-                && !plan.is_absolute()
+            if let Some(PlanSource::File(path)) = cli_args.plan.as_mut()
+                && !path.is_absolute()
             {
-                *plan = initial_cwd.join(plan.clone());
+                *path = initial_cwd.join(path.clone());
             }
             let canon = canonicalize_workspace_dir(&raw.to_string_lossy())?;
             env::set_current_dir(&canon).with_context(|| {

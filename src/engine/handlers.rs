@@ -1,9 +1,8 @@
-use super::{CoreEngine, EngineEvent, SessionToolsAction, TurnConfig, spawn_and_flatten};
+use super::{CoreEngine, EngineEvent, PlanSource, SessionToolsAction, TurnConfig, spawn_and_flatten};
 use crate::config::{self, Memory, MemoryScope};
 use crate::session::ChatMessage;
 use crate::tools;
 use std::fmt::Write as _;
-use std::path::PathBuf;
 use tracing::{error, info};
 
 impl CoreEngine {
@@ -212,33 +211,46 @@ impl CoreEngine {
         self.emit_estimated_token_usage();
     }
 
-    pub(super) async fn handle_import_plan(&mut self, path: PathBuf, replace: bool) {
+    pub(super) async fn handle_import_plan(&mut self, source: PlanSource, replace: bool) {
         if self.is_busy() {
             self.emit_error("Cannot import a plan while a turn is in progress.")
                 .await;
             return;
         }
 
-        // Resolve the file path: expand `~`, then resolve relative paths against
-        // the workspace root (mirroring how tool paths are resolved).
-        let expanded = config::expand_tilde(&path.to_string_lossy());
-        let resolved = if expanded.is_absolute() {
-            expanded
-        } else {
-            match crate::tools::workspace_root_from_config(&self.config) {
-                Ok(root) => root.join(&expanded),
-                Err(_) => expanded,
+        // Obtain the Markdown text from the chosen source (a file on disk or the
+        // system clipboard), along with a human-readable label for status messages.
+        let loaded = match source {
+            PlanSource::File(path) => {
+                // Resolve the file path: expand `~`, then resolve relative paths
+                // against the workspace root (mirroring how tool paths are resolved).
+                let expanded = config::expand_tilde(&path.to_string_lossy());
+                let resolved = if expanded.is_absolute() {
+                    expanded
+                } else {
+                    match crate::tools::workspace_root_from_config(&self.config) {
+                        Ok(root) => root.join(&expanded),
+                        Err(_) => expanded,
+                    }
+                };
+                match std::fs::read_to_string(&resolved) {
+                    Ok(m) => Ok((m, format!("'{}'", resolved.display()))),
+                    Err(e) => Err(format!(
+                        "Failed to read plan file '{}': {e}",
+                        resolved.display()
+                    )),
+                }
             }
+            PlanSource::Clipboard => match crate::attachments::read_text_from_clipboard() {
+                Ok(text) => Ok((text, "the clipboard".to_string())),
+                Err(e) => Err(format!("Failed to read plan from clipboard: {e}")),
+            },
         };
 
-        let markdown = match std::fs::read_to_string(&resolved) {
-            Ok(m) => m,
-            Err(e) => {
-                self.emit_error(format!(
-                    "Failed to read plan file '{}': {e}",
-                    resolved.display()
-                ))
-                .await;
+        let (markdown, label) = match loaded {
+            Ok(v) => v,
+            Err(msg) => {
+                self.emit_error(msg).await;
                 return;
             }
         };
@@ -246,16 +258,14 @@ impl CoreEngine {
         let parsed = tools::plan::parse_markdown_plan(&markdown);
         if parsed.is_empty() {
             self.emit_error(format!(
-                "No plan tasks found in '{}' (expected a Markdown task list, a bulleted/numbered list, or ##/### headings).",
-                resolved.display()
+                "No plan tasks found in {label} (expected a Markdown task list, a bulleted/numbered list, or ##/### headings)."
             ))
             .await;
             return;
         }
 
-        let file_display = resolved.display().to_string();
         let task_count = parsed.len();
-        info!("Importing {task_count} plan task(s) from {file_display}");
+        info!("Importing {task_count} plan task(s) from {label}");
 
         // Build a tool context scoped to the current session so the imported
         // tasks land in exactly the same place a model `plan` call would.
@@ -296,7 +306,7 @@ impl CoreEngine {
         .await;
 
         if let Err(e) = res {
-            self.emit_error(format!("Failed to import plan from '{file_display}': {e}"))
+            self.emit_error(format!("Failed to import plan from {label}: {e}"))
                 .await;
             return;
         }
@@ -308,7 +318,7 @@ impl CoreEngine {
             tool_name: Some("/plan".into()),
             ..ChatMessage::new(
                 "local",
-                format!("Imported {task_count} task(s) from {file_display} into the session plan."),
+                format!("Imported {task_count} task(s) from {label} into the session plan."),
             )
         });
 
@@ -420,7 +430,7 @@ mod tests {
         };
 
         // 1. Import the file into the session plan.
-        engine.handle_import_plan(plan_file.clone(), false).await;
+        engine.handle_import_plan(PlanSource::File(plan_file.clone()), false).await;
         assert_eq!(
             titles(&engine),
             vec!["First step".to_string(), "Second step".to_string()]
@@ -474,7 +484,7 @@ mod tests {
                 notes: String::new(),
             }],
         );
-        engine.handle_import_plan(plan_file, true).await;
+        engine.handle_import_plan(PlanSource::File(plan_file), true).await;
         assert_eq!(
             titles(&engine),
             vec!["First step".to_string(), "Second step".to_string()]
@@ -490,7 +500,7 @@ mod tests {
 
         // Missing file -> error message, no plan.
         engine
-            .handle_import_plan(tmp.path().join("nope.md"), false)
+            .handle_import_plan(PlanSource::File(tmp.path().join("nope.md")), false)
             .await;
         assert!(
             tools::plan::format_active_plan_for_prompt(&engine.config, &engine.session.id, true)
@@ -507,7 +517,7 @@ mod tests {
         // Non-task file -> error, no plan.
         let prose_file = tmp.path().join("prose.md");
         std::fs::write(&prose_file, "Just prose.\nNo tasks here.\n").unwrap();
-        engine.handle_import_plan(prose_file, false).await;
+        engine.handle_import_plan(PlanSource::File(prose_file), false).await;
         assert!(
             tools::plan::format_active_plan_for_prompt(&engine.config, &engine.session.id, true)
                 .is_none()
