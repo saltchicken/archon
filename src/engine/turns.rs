@@ -494,6 +494,59 @@ impl CoreEngine {
         true
     }
 
+    /// If the model produced only internal thoughts (no visible text, no tool
+    /// calls) and `plan_autoloop` is enabled, inject a generic continuation nudge
+    /// so the model produces a real response instead of silently ending the turn.
+    /// Unlike [`Self::maybe_continue_plan_autoloop`], this does not require an
+    /// active `<plan>`; it simply asks the model to keep going. The `ask_user`
+    /// mention in the prompt is gated on that tool being available for this turn.
+    /// Returns `true` if the nudge was injected (and a follow-up turn spawned).
+    async fn maybe_nudge_thoughts_only(
+        &mut self,
+        thoughts_only: bool,
+        prompt_tokens: u64,
+        eval_tokens: u64,
+    ) -> bool {
+        let max_turns = self.config.app.plan_autoloop_max_turns;
+        if !(thoughts_only
+            && self.config.app.plan_autoloop
+            && !self.inflight.flags.user_declined_tool_in_turn
+            && self.turn.enable_tools
+            && tools::is_tool_enabled_for_turn(
+                "plan",
+                &self.config,
+                &self.session.tools,
+                self.active_turn_skill(),
+            )
+            && self.inflight.queued_interjections.is_empty()
+            && self.session.auto_plan_turns < max_turns)
+        {
+            return false;
+        }
+
+        self.session.auto_plan_turns += 1;
+        info!(
+            "Model returned thoughts only; auto-retrying ({}/{max_turns})",
+            self.session.auto_plan_turns,
+        );
+        let reported_tokens = prompt_tokens.saturating_add(eval_tokens);
+        if reported_tokens > 0 {
+            self.emit_exact_token_usage(reported_tokens);
+        }
+        let ask_user_enabled = tools::is_tool_enabled_for_turn(
+            tools::ASK_USER_NAME,
+            &self.config,
+            &self.session.tools,
+            self.active_turn_skill(),
+        );
+        let prompt = thoughts_only_nudge_prompt(ask_user_enabled);
+        self.session.messages.push(ChatMessage::new("user", prompt));
+        self.save_and_emit_chat(Vec::new()).await;
+        let turn = self.turn.clone();
+        self.spawn_model_turn(&turn).await;
+        true
+    }
+
     pub(super) async fn on_stream_done(
         &mut self,
         ev: EngineEvent,
@@ -547,47 +600,10 @@ impl CoreEngine {
                 return;
             }
 
-            // When the model produced only internal thoughts (no visible text,
-            // no tool calls) and `plan_autoloop` is enabled, inject a generic
-            // continuation nudge so the model produces a real response instead
-            // of silently ending the turn. Unlike `maybe_continue_plan_autoloop`,
-            // this does not require an active `<plan>`; it simply asks the model
-            // to keep going. The `ask_user` mention in the prompt is gated on
-            // that tool being available for this turn.
-            if thoughts_only
-                && self.config.app.plan_autoloop
-                && !self.inflight.flags.user_declined_tool_in_turn
-                && self.turn.enable_tools
-                && tools::is_tool_enabled_for_turn(
-                    "plan",
-                    &self.config,
-                    &self.session.tools,
-                    self.active_turn_skill(),
-                )
-                && self.inflight.queued_interjections.is_empty()
-                && self.session.auto_plan_turns < self.config.app.plan_autoloop_max_turns
+            if self
+                .maybe_nudge_thoughts_only(thoughts_only, prompt_tokens, eval_tokens)
+                .await
             {
-                self.session.auto_plan_turns += 1;
-                info!(
-                    "Model returned thoughts only; auto-retrying ({}/{max_turns})",
-                    self.session.auto_plan_turns,
-                    max_turns = self.config.app.plan_autoloop_max_turns,
-                );
-                let reported_tokens = prompt_tokens.saturating_add(eval_tokens);
-                if reported_tokens > 0 {
-                    self.emit_exact_token_usage(reported_tokens);
-                }
-                let ask_user_enabled = tools::is_tool_enabled_for_turn(
-                    tools::ASK_USER_NAME,
-                    &self.config,
-                    &self.session.tools,
-                    self.active_turn_skill(),
-                );
-                let prompt = thoughts_only_nudge_prompt(ask_user_enabled);
-                self.session.messages.push(ChatMessage::new("user", prompt));
-                self.save_and_emit_chat(Vec::new()).await;
-                let turn = self.turn.clone();
-                self.spawn_model_turn(&turn).await;
                 return;
             }
 
@@ -869,12 +885,20 @@ mod tests {
             .collect();
         assert_eq!(assistant_msgs.len(), 1, "expected one assistant message");
         assert!(assistant_msgs[0].content.trim().is_empty());
-        assert!(assistant_msgs[0].thoughts.as_ref().is_some_and(|t| !t.is_empty()));
+        assert!(
+            assistant_msgs[0]
+                .thoughts
+                .as_ref()
+                .is_some_and(|t| !t.is_empty())
+        );
 
         // The autoloop retry should have injected a user prompt and incremented the counter.
         assert_eq!(engine.session.auto_plan_turns, 1);
         let last = engine.session.messages.last().unwrap();
-        assert_eq!(last.role, "user", "expected an injected user prompt as the last message");
+        assert_eq!(
+            last.role, "user",
+            "expected an injected user prompt as the last message"
+        );
         assert!(
             last.content.contains("no visible response"),
             "injected prompt should be the thoughts-only nudge, got: {}",
@@ -909,7 +933,10 @@ mod tests {
         // No retry should have occurred.
         assert_eq!(engine.session.auto_plan_turns, 0);
         let last = engine.session.messages.last().unwrap();
-        assert_eq!(last.role, "assistant", "no injected user prompt expected when autoloop is off");
+        assert_eq!(
+            last.role, "assistant",
+            "no injected user prompt expected when autoloop is off"
+        );
     }
 
     #[tokio::test]

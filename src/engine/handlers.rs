@@ -1,11 +1,42 @@
 use super::{
     CoreEngine, EngineEvent, PlanSource, SessionToolsAction, TurnConfig, spawn_and_flatten,
 };
-use crate::config::{self, Memory, MemoryScope};
+use crate::config::{self, Config, Memory, MemoryScope};
 use crate::session::ChatMessage;
 use crate::tools;
 use std::fmt::Write as _;
 use tracing::{error, info};
+
+/// Reads the Markdown plan text from the chosen source (a file on disk or the
+/// system clipboard), returning the text plus a human-readable label for status
+/// messages. For files, `~` is expanded and relative paths are resolved against
+/// the workspace root (mirroring how tool paths are resolved).
+fn load_plan_markdown(source: &PlanSource, cfg: &Config) -> Result<(String, String), String> {
+    match source {
+        PlanSource::File(path) => {
+            let expanded = config::expand_tilde(&path.to_string_lossy());
+            let resolved = if expanded.is_absolute() {
+                expanded
+            } else {
+                match crate::tools::workspace_root_from_config(cfg) {
+                    Ok(root) => root.join(&expanded),
+                    Err(_) => expanded,
+                }
+            };
+            match std::fs::read_to_string(&resolved) {
+                Ok(m) => Ok((m, format!("'{}'", resolved.display()))),
+                Err(e) => Err(format!(
+                    "Failed to read plan file '{}': {e}",
+                    resolved.display()
+                )),
+            }
+        }
+        PlanSource::Clipboard => match crate::attachments::read_text_from_clipboard() {
+            Ok(text) => Ok((text, "the clipboard".to_string())),
+            Err(e) => Err(format!("Failed to read plan from clipboard: {e}")),
+        },
+    }
+}
 
 impl CoreEngine {
     fn format_session_tools_summary(&self) -> String {
@@ -222,34 +253,7 @@ impl CoreEngine {
 
         // Obtain the Markdown text from the chosen source (a file on disk or the
         // system clipboard), along with a human-readable label for status messages.
-        let loaded = match source {
-            PlanSource::File(path) => {
-                // Resolve the file path: expand `~`, then resolve relative paths
-                // against the workspace root (mirroring how tool paths are resolved).
-                let expanded = config::expand_tilde(&path.to_string_lossy());
-                let resolved = if expanded.is_absolute() {
-                    expanded
-                } else {
-                    match crate::tools::workspace_root_from_config(&self.config) {
-                        Ok(root) => root.join(&expanded),
-                        Err(_) => expanded,
-                    }
-                };
-                match std::fs::read_to_string(&resolved) {
-                    Ok(m) => Ok((m, format!("'{}'", resolved.display()))),
-                    Err(e) => Err(format!(
-                        "Failed to read plan file '{}': {e}",
-                        resolved.display()
-                    )),
-                }
-            }
-            PlanSource::Clipboard => match crate::attachments::read_text_from_clipboard() {
-                Ok(text) => Ok((text, "the clipboard".to_string())),
-                Err(e) => Err(format!("Failed to read plan from clipboard: {e}")),
-            },
-        };
-
-        let (markdown, label) = match loaded {
+        let (markdown, label) = match load_plan_markdown(&source, &self.config) {
             Ok(v) => v,
             Err(msg) => {
                 self.emit_error(msg).await;
@@ -495,7 +499,11 @@ mod tests {
             .iter()
             .find(|m| m.role == "tool" && m.tool_name.as_deref() == Some("plan"))
             .expect("expected a plan tool result message");
-        assert!(result_msg.content.contains("Added"), "{}", result_msg.content);
+        assert!(
+            result_msg.content.contains("Added"),
+            "{}",
+            result_msg.content
+        );
 
         // 2. Clear, then do a model-style `plan` add of the same parsed tasks and
         //    confirm the injected <plan> block is identical.
