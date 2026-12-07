@@ -433,4 +433,41 @@ skill = "git-commit"
             "no active workflow → should report it did not handle the turn"
         );
     }
+
+    #[tokio::test]
+    async fn cancel_clears_active_workflow_state() {
+        let md = r#"+++
+name = "wf"
+command = "wf"
+
+[[steps]]
+label = "implement"
+skill = "coder"
+
+[[steps]]
+label = "review"
+skill = "review"
+gate = "verdict"
+loop_to = "implement"
++++"#;
+        let (_tmp, _cfg, mut engine, mut rx) = setup(md);
+        engine.set_save_session(false);
+        activate(&mut engine, 0, 0);
+        assert!(engine.session.workflow.is_active(), "precondition: workflow active");
+
+        // Cancelling the in-flight step must abort the workflow so its state
+        // doesn't dangle and "resume" (advance/loop) on the next turn.
+        engine.handle_cancel_stream().await;
+
+        assert!(!engine.session.workflow.is_active(), "cancel must clear workflow state");
+        let evs = drain(&mut rx);
+        assert!(
+            evs.iter().any(|e| matches!(e, EngineEvent::WorkflowFailed { name, .. } if name == "wf")),
+            "expected a WorkflowFailed event on cancel, got {evs:?}"
+        );
+
+        // A subsequent turn-end must be a no-op (no spurious advancement).
+        let continued = engine.maybe_continue_workflow(100, 20).await;
+        assert!(!continued, "no active workflow → should not handle the turn");
+    }
 }

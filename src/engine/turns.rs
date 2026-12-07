@@ -358,6 +358,9 @@ impl CoreEngine {
 
     pub(super) async fn handle_cancel_stream(&mut self) {
         let had_task = self.finish_active_task();
+        // A cancel stops any in-flight workflow so its state doesn't dangle and
+        // "resume" (advance/loop) on the next turn. No-op when none is active.
+        self.abort_workflow_if_active("cancelled by user");
         let had_pending_auto_compact = self.inflight.compact.pending_auto_compact.take().is_some();
         // Always clear the pending payload-dump flag on cancel (even when nothing
         // is active) so a stale dump is never written by a later turn.
@@ -645,6 +648,9 @@ impl CoreEngine {
             }
         } else {
             let _ = self.tx.send(ev);
+            // A step that produced no output did not complete; abort any active
+            // workflow so its state doesn't dangle and resume on the next turn.
+            self.abort_workflow_if_active("step produced an empty response");
             self.flush_queued_interjections().await;
         }
     }
