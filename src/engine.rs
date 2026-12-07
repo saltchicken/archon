@@ -6,6 +6,7 @@ pub mod protocol;
 mod runner;
 mod session_ops;
 mod turns;
+mod workflow;
 mod workspace;
 
 pub use protocol::{
@@ -67,6 +68,31 @@ struct ActiveSessionState {
     auto_plan_turns: usize,
     turns_since_auto_compact: u32,
     tools: SessionToolState,
+    /// Active workflow run (transient; cleared on completion, failure, or reset).
+    workflow: WorkflowState,
+}
+
+/// Transient state for an in-progress declarative workflow run.
+#[derive(Debug, Clone, Default)]
+pub struct WorkflowState {
+    /// Name of the active workflow (`None` when no workflow is running).
+    pub name: Option<String>,
+    /// Index into the workflow's `steps` of the step that just started.
+    pub step_index: usize,
+    /// Number of loop cycles taken so far (gate-fail → loop-back).
+    pub iteration: usize,
+    /// The workflow's invocation argument, passed to steps via `{{task}}`.
+    pub task: String,
+}
+
+impl WorkflowState {
+    pub fn is_active(&self) -> bool {
+        self.name.is_some()
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
 }
 
 impl ActiveSessionState {
@@ -84,6 +110,7 @@ impl ActiveSessionState {
             auto_plan_turns: 0,
             turns_since_auto_compact: u32::MAX,
             tools: SessionToolState::default(),
+            workflow: WorkflowState::default(),
         }
     }
 
@@ -96,6 +123,7 @@ impl ActiveSessionState {
         self.executed_skill_hooks.clear();
         self.auto_plan_turns = 0;
         self.turns_since_auto_compact = u32::MAX;
+        self.workflow.clear();
     }
 }
 
@@ -420,6 +448,7 @@ impl CoreEngine {
         match &cmd {
             // Turn & stream lifecycle
             EngineCommand::SendPrompt { .. }
+            | EngineCommand::RunWorkflow { .. }
             | EngineCommand::CancelStream
             | EngineCommand::CompactChat { .. }
             | EngineCommand::SwitchModel { .. }
@@ -460,6 +489,9 @@ impl CoreEngine {
         match cmd {
             EngineCommand::SendPrompt { prompt, turn } => {
                 self.handle_send_prompt(prompt, turn).await;
+            }
+            EngineCommand::RunWorkflow { name, args } => {
+                self.handle_run_workflow(name, args).await;
             }
             EngineCommand::CancelStream => {
                 self.handle_cancel_stream().await;

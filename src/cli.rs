@@ -441,7 +441,9 @@ impl CliApp {
             skill: SkillState::default(),
         };
 
-        // Resolve explicit `--skill` or leading `@skill` in the prompt
+        // Resolve explicit `--skill` or leading `@skill` in the prompt.
+        // A workflow trigger takes precedence over a same-named skill.
+        let mut workflow: Option<(String, String)> = None;
         let prompt = if let Some(ref explicit_skill) = self.args.skill {
             skills::activate_skill_for_turn(
                 explicit_skill,
@@ -452,18 +454,25 @@ impl CliApp {
             )
             .map_err(|e| anyhow::anyhow!(e))?
         } else if let Some((cmd_token, args_str)) = skills::parse_at_command(&raw_prompt) {
-            let p = skills::activate_skill_for_turn(
-                cmd_token,
-                args_str,
-                &self.args.skill_args,
-                &mut turn,
-                &self.config,
-            )
-            .map_err(|e| anyhow::anyhow!(e))?;
-            if args_str.is_empty() && self.args.skill_args.is_empty() {
-                raw_prompt.trim().to_string()
+            self.config.workflows = crate::workflows::discover_workflows(&self.config.app.workflows_dir);
+            if let Some(wf) = crate::workflows::find_workflow(&self.config, cmd_token) {
+                workflow = Some((wf.name.clone(), args_str.to_string()));
+                raw_prompt
             } else {
-                p
+                let p = skills::activate_skill_for_turn(
+                    cmd_token,
+                    args_str,
+                    &self.args.skill_args,
+                    &mut turn,
+                    &self.config,
+                )
+                .map_err(|e| anyhow::anyhow!(e))?
+                ;
+                if args_str.is_empty() && self.args.skill_args.is_empty() {
+                    raw_prompt.trim().to_string()
+                } else {
+                    p
+                }
             }
         } else {
             if !self.args.skill_args.is_empty() {
@@ -512,11 +521,15 @@ impl CliApp {
             }
         }
 
-        // 3. Dispatch the user prompt
-        self.cmd_tx.send(EngineCommand::SendPrompt {
-            prompt,
-            turn: turn.clone(),
-        })?;
+        // 3. Dispatch the user prompt (or a workflow run)
+        if let Some((name, args)) = workflow {
+            self.cmd_tx.send(EngineCommand::RunWorkflow { name, args })?;
+        } else {
+            self.cmd_tx.send(EngineCommand::SendPrompt {
+                prompt,
+                turn: turn.clone(),
+            })?;
+        }
 
         let mut stdout = io::stdout();
         let mut stderr = io::stderr();
@@ -666,6 +679,38 @@ impl CliApp {
                 EngineEvent::StreamError(err) | EngineEvent::Error(err) => {
                     close_thoughts(&mut stderr, &mut printed_thoughts);
                     bail!("{err}");
+                }
+                EngineEvent::WorkflowStep {
+                    name,
+                    label,
+                    index,
+                    total,
+                    iteration,
+                } => {
+                    close_thoughts(&mut stderr, &mut printed_thoughts);
+                    let iter = if iteration > 1 {
+                        format!(" (iteration {iteration})")
+                    } else {
+                        String::new()
+                    };
+                    let _ = writeln!(
+                        stderr,
+                        "\x1b[36m▶ workflow `{name}`: step {index}/{total} — {label}{iter}\x1b[0m"
+                    );
+                }
+                EngineEvent::WorkflowCompleted { name, iterations } => {
+                    close_thoughts(&mut stderr, &mut printed_thoughts);
+                    let iter = if iterations > 1 {
+                        format!(" after {iterations} iteration(s)")
+                    } else {
+                        String::new()
+                    };
+                    let _ = writeln!(stderr, "\x1b[32m✔ workflow `{name}` completed{iter}\x1b[0m");
+                    break;
+                }
+                EngineEvent::WorkflowFailed { name, reason } => {
+                    close_thoughts(&mut stderr, &mut printed_thoughts);
+                    bail!("workflow `{name}` failed: {reason}");
                 }
                 _ => {}
             }

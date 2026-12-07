@@ -110,6 +110,11 @@ pub enum EngineCommand {
         prompt: String,
         turn: TurnConfig,
     },
+    /// Start a declarative workflow run (a sequence of skill steps with gates).
+    RunWorkflow {
+        name: String,
+        args: String,
+    },
     CancelStream,
     ResolveTool {
         approved: bool,
@@ -192,6 +197,25 @@ pub enum EngineEvent {
     },
     StreamError(String),
     Error(String),
+    /// A workflow step is about to start (progress feedback).
+    WorkflowStep {
+        name: String,
+        label: String,
+        index: usize,
+        total: usize,
+        iteration: usize,
+    },
+    /// A workflow finished all of its steps successfully.
+    WorkflowCompleted {
+        name: String,
+        iterations: usize,
+    },
+    /// A workflow stopped early (gate failed with no loop target, max iterations
+    /// reached, or a step could not start).
+    WorkflowFailed {
+        name: String,
+        reason: String,
+    },
     ToolStarted {
         summary: String,
         index: usize,

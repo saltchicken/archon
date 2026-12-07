@@ -3,7 +3,7 @@ command = "review"
 description = "Review Rust code changes (a diff, commit, range, or file) and report severity-ranked findings on correctness, safety, error handling, concurrency, security, performance, and tests — without editing."
 name = "review"
 extends = ["base-rust", "base-knowledge"]
-tools = ["git"]
+tools = ["git", "review_verdict"]
 
 [[args]]
 name = "target"
@@ -65,6 +65,9 @@ Group findings by severity. Use this scale and keep it honest — don't inflate:
 For each finding: `file:line` → **severity** → one-line issue → concrete rationale → suggested fix (snippet, not applied).
 
 End with a short **verdict**: `✅ Approve`, `🟡 Approve with changes`, or `🔴 Request changes`, plus a one-sentence summary of the most important risk. Also state explicitly whether the change set is missing tests and whether the build/lints pass.
+
+### Structured verdict (required)
+After writing your report, **always** call the `review_verdict` tool exactly once with the count of findings at each severity (`critical`, `high`, `medium`, `low`, `nit`). Use `0` for any severity you have none of. This is a machine-readable gate: if `critical + high + medium > 0` the review is treated as **failing**. Count only genuine findings — do not pad the numbers to look thorough, and do not under-report real issues to force a pass.
 
 ## Rules
 - Never edit, reformat, or stage files — reporting only.

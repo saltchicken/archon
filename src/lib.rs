@@ -12,3 +12,4 @@ pub mod session;
 pub mod skills;
 pub mod tools;
 pub mod ui;
+pub mod workflows;

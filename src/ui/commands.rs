@@ -525,6 +525,21 @@ impl TuiApp {
 
         let mut turn = self.current_turn_config();
         let prompt = if let Some((cmd_token, args_str)) = skills::parse_at_command(&raw_prompt) {
+            // A workflow trigger takes precedence over a same-named skill.
+            self.config.workflows = crate::workflows::discover_workflows(&self.config.app.workflows_dir);
+            if let Some(wf_name) = crate::workflows::find_workflow(&self.config, cmd_token)
+                .map(|wf| wf.name.clone())
+            {
+                self.active_turn_skill = Some(cmd_token.to_string());
+                self.record_prompt_and_clear(&raw_prompt);
+                self.scroll_to_bottom();
+                let _ = self.cmd_tx.send(EngineCommand::RunWorkflow {
+                    name: wf_name,
+                    args: args_str.to_string(),
+                });
+                return false;
+            }
+
             self.config.skills = skills::discover_skills_with_groups(
                 &self.config.app.skills_dir,
                 &self.config.tool_groups,

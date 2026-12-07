@@ -184,6 +184,37 @@ impl TuiApp {
                     msg.preserve_on_compact = preserve_on_compact;
                 }
             }
+            EngineEvent::WorkflowStep {
+                name,
+                label,
+                index,
+                total,
+                iteration,
+            } => {
+                let iter = if iteration > 1 {
+                    format!(" (iteration {iteration})")
+                } else {
+                    String::new()
+                };
+                self.push_local_message(
+                    "workflow",
+                    format!("▶ workflow `{name}`: step {}/{} — {label}{iter}", index + 1, total),
+                );
+            }
+            EngineEvent::WorkflowCompleted { name, iterations } => {
+                let iter = if iterations > 1 {
+                    format!(" after {iterations} iteration(s)")
+                } else {
+                    String::new()
+                };
+                self.push_local_message(
+                    "workflow",
+                    format!("✔ workflow `{name}` completed{iter}"),
+                );
+            }
+            EngineEvent::WorkflowFailed { name, reason } => {
+                self.push_error_message(format!("workflow `{name}` failed: {reason}"));
+            }
         }
     }
 

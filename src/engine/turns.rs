@@ -594,6 +594,13 @@ impl CoreEngine {
             self.process_pending_tools().await;
         } else if has_response {
             if self
+                .maybe_continue_workflow(prompt_tokens, eval_tokens)
+                .await
+            {
+                return;
+            }
+
+            if self
                 .maybe_continue_plan_autoloop(prompt_tokens, eval_tokens)
                 .await
             {
@@ -646,9 +653,11 @@ impl CoreEngine {
         self.finish_active_task();
         self.inflight.flags.last_preflight_raw_tokens = None;
         let flushed = self.flush_interrupted_stream_buffers("Stream interrupted");
+        let wf_reason = format!("stream error: {err}");
         error!("API Error: {err}");
         self.session.messages.push(ChatMessage::new("error", err));
         self.save_session_bg(Vec::new()).await;
+        self.abort_workflow_if_active(&wf_reason);
         let _ = self.tx.send(ev);
         if flushed {
             self.emit_estimated_token_usage();
