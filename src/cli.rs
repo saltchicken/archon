@@ -10,8 +10,12 @@ use std::{
     fs::File,
     io::{self, BufRead, BufReader, IsTerminal, Read, Write},
     path::PathBuf,
+    time::{Duration, Instant},
 };
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use tokio::{
+    sync::mpsc::{UnboundedReceiver, UnboundedSender},
+    time::{self, MissedTickBehavior},
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScheduleCommand {
@@ -537,6 +541,7 @@ impl CliApp {
 
         let mut stdout = io::stdout();
         let mut stderr = io::stderr();
+        let mut status = CliStatus::new(stderr.is_terminal());
         let mut printed_thoughts = false;
         let mut printed_text = false;
 
@@ -547,22 +552,51 @@ impl CliApp {
             }
         };
 
+        let mut tick_interval = time::interval(Duration::from_millis(100));
+        tick_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
         // 4. Process engine events until the final StreamDone (with no pending tool calls)
-        while let Some(ev) = ev_rx.recv().await {
+        loop {
+            let ev = tokio::select! {
+                biased;
+                maybe_ev = ev_rx.recv() => {
+                    let Some(ev) = maybe_ev else {
+                        status.clear(&mut stderr);
+                        break;
+                    };
+                    ev
+                }
+                _ = tick_interval.tick(), if status.is_tty_active() => {
+                    status.tick(&mut stderr);
+                    continue;
+                }
+            };
+
             match ev {
-                EngineEvent::StreamThoughtChunk(chunk) if self.args.show_thoughts => {
-                    if !printed_thoughts {
-                        let _ = write!(stderr, "\x1b[2m[thinking] ");
-                        printed_thoughts = true;
+                EngineEvent::StreamStarted => {
+                    status.start_waiting(&mut stderr);
+                }
+                EngineEvent::StreamThoughtChunk(chunk) => {
+                    if self.args.show_thoughts {
+                        status.clear(&mut stderr);
+                        if !printed_thoughts {
+                            let _ = write!(stderr, "\x1b[2m[thinking] ");
+                            printed_thoughts = true;
+                        }
+                        let _ = write!(stderr, "{chunk}");
+                        let _ = stderr.flush();
+                    } else {
+                        status.enter_thinking(&mut stderr);
                     }
-                    let _ = write!(stderr, "{chunk}");
-                    let _ = stderr.flush();
                 }
                 EngineEvent::StreamChunk(chunk) => {
-                    close_thoughts(&mut stderr, &mut printed_thoughts);
-                    printed_text = true;
-                    write!(stdout, "{chunk}")?;
-                    stdout.flush()?;
+                    if !chunk.is_empty() {
+                        status.clear(&mut stderr);
+                        close_thoughts(&mut stderr, &mut printed_thoughts);
+                        printed_text = true;
+                        write!(stdout, "{chunk}")?;
+                        stdout.flush()?;
+                    }
                 }
                 EngineEvent::ToolStarted {
                     summary,
@@ -570,6 +604,7 @@ impl CliApp {
                     index: _,
                     total: _,
                 } => {
+                    status.clear(&mut stderr);
                     close_thoughts(&mut stderr, &mut printed_thoughts);
                     if printed_text {
                         writeln!(stdout)?;
@@ -581,12 +616,24 @@ impl CliApp {
                         .map(|l| format!(" {l}"))
                         .unwrap_or_default();
                     let _ = writeln!(stderr, "\x1b[33m⚙ {summary}{label_suffix}\x1b[0m");
+                    // In non-TTY mode the `⚙ ...` line above already serves as the
+                    // single static status line for the running tool.
+                    status.start_tool(&summary, &mut stderr);
+                }
+                EngineEvent::ToolCompleted
+                | EngineEvent::ToolExecFinished(..)
+                | EngineEvent::HookCompleted { .. }
+                | EngineEvent::HooksFinished { .. }
+                | EngineEvent::ToolCondensed(_)
+                | EngineEvent::ChatCompacted { .. } => {
+                    status.clear(&mut stderr);
                 }
                 EngineEvent::ToolApprovalRequested {
                     formatted_preview,
                     index,
                     total,
                 } => {
+                    status.clear(&mut stderr);
                     close_thoughts(&mut stderr, &mut printed_thoughts);
 
                     let is_ask_user = formatted_preview.starts_with("Tool: ask_user");
@@ -657,6 +704,7 @@ impl CliApp {
                     max_size,
                     ..
                 } => {
+                    status.clear(&mut stderr);
                     let _ = writeln!(
                         stderr,
                         "\x1b[33m⚠ Output from '{summary}' ({raw_bytes} B) exceeded {max_size} B; proceeding with truncated output.\x1b[0m"
@@ -668,6 +716,7 @@ impl CliApp {
                     })?;
                 }
                 EngineEvent::StreamDone { tool_calls, .. } => {
+                    status.clear(&mut stderr);
                     close_thoughts(&mut stderr, &mut printed_thoughts);
                     if printed_text {
                         writeln!(stdout)?;
@@ -681,6 +730,7 @@ impl CliApp {
                     }
                 }
                 EngineEvent::StreamError(err) | EngineEvent::Error(err) => {
+                    status.clear(&mut stderr);
                     close_thoughts(&mut stderr, &mut printed_thoughts);
                     bail!("{err}");
                 }
@@ -692,6 +742,7 @@ impl CliApp {
                     total,
                     iteration,
                 } => {
+                    status.clear(&mut stderr);
                     close_thoughts(&mut stderr, &mut printed_thoughts);
                     if printed_text {
                         writeln!(stdout)?;
@@ -704,6 +755,7 @@ impl CliApp {
                     let _ = writeln!(stderr, "\x1b[36m{banner}\x1b[0m");
                 }
                 EngineEvent::WorkflowCompleted { name, iterations } => {
+                    status.clear(&mut stderr);
                     close_thoughts(&mut stderr, &mut printed_thoughts);
                     if printed_text {
                         writeln!(stdout)?;
@@ -714,6 +766,7 @@ impl CliApp {
                     break;
                 }
                 EngineEvent::WorkflowFailed { name, reason } => {
+                    status.clear(&mut stderr);
                     close_thoughts(&mut stderr, &mut printed_thoughts);
                     if printed_text {
                         writeln!(stdout)?;
@@ -869,4 +922,217 @@ async fn prompt_tool_approval_tty(
         always_approve: false,
         feedback: String::new(),
     })
+}
+
+const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const TOOL_SPINNER_LABEL_MAX_CHARS: usize = 40;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StatusPhase {
+    WaitingForModel,
+    Thinking,
+    RunningTool(String),
+}
+
+struct CliStatus {
+    is_tty: bool,
+    phase: Option<StatusPhase>,
+    started_at: Instant,
+    tick_idx: usize,
+    line_drawn: bool,
+}
+
+impl CliStatus {
+    fn new(is_tty: bool) -> Self {
+        Self {
+            is_tty,
+            phase: None,
+            started_at: Instant::now(),
+            tick_idx: 0,
+            line_drawn: false,
+        }
+    }
+
+    fn is_tty_active(&self) -> bool {
+        self.is_tty && self.phase.is_some()
+    }
+
+    fn start_waiting(&mut self, err: &mut impl Write) {
+        if matches!(self.phase, Some(StatusPhase::WaitingForModel)) {
+            return;
+        }
+        self.phase = Some(StatusPhase::WaitingForModel);
+        self.started_at = Instant::now();
+        self.tick_idx = 0;
+        if self.is_tty {
+            self.render_tty_line(err);
+        } else {
+            let _ = writeln!(err, "Waiting for model...");
+            let _ = err.flush();
+        }
+    }
+
+    fn enter_thinking(&mut self, err: &mut impl Write) {
+        if matches!(self.phase, Some(StatusPhase::Thinking)) {
+            return;
+        }
+        if !matches!(self.phase, Some(StatusPhase::WaitingForModel)) {
+            self.started_at = Instant::now();
+            self.tick_idx = 0;
+        }
+        self.phase = Some(StatusPhase::Thinking);
+        if self.is_tty {
+            self.render_tty_line(err);
+        } else {
+            let _ = writeln!(err, "Thinking...");
+            let _ = err.flush();
+        }
+    }
+
+    fn start_tool(&mut self, summary: &str, err: &mut impl Write) {
+        let label = truncate_status_label(summary, TOOL_SPINNER_LABEL_MAX_CHARS);
+        self.phase = Some(StatusPhase::RunningTool(label));
+        self.started_at = Instant::now();
+        self.tick_idx = 0;
+        if self.is_tty {
+            self.render_tty_line(err);
+        }
+    }
+
+    fn tick(&mut self, err: &mut impl Write) {
+        if !self.is_tty_active() {
+            return;
+        }
+        self.tick_idx = (self.tick_idx + 1) % SPINNER_FRAMES.len();
+        self.render_tty_line(err);
+    }
+
+    fn clear(&mut self, err: &mut impl Write) {
+        self.phase = None;
+        if self.line_drawn {
+            let _ = write!(err, "\r\x1b[2K");
+            let _ = err.flush();
+            self.line_drawn = false;
+        }
+    }
+
+    fn render_tty_line(&mut self, err: &mut impl Write) {
+        let Some(ref phase) = self.phase else {
+            return;
+        };
+        let frame = SPINNER_FRAMES[self.tick_idx % SPINNER_FRAMES.len()];
+        let elapsed = format_elapsed(self.started_at.elapsed());
+        let label = match phase {
+            StatusPhase::WaitingForModel => format!("Waiting for model... ({elapsed})"),
+            StatusPhase::Thinking => format!("Thinking... ({elapsed})"),
+            StatusPhase::RunningTool(tool) => format!("Running {tool}... ({elapsed})"),
+        };
+        let _ = write!(err, "\r\x1b[2K\x1b[2m{frame} {label}\x1b[0m");
+        let _ = err.flush();
+        self.line_drawn = true;
+    }
+}
+
+fn format_elapsed(elapsed: Duration) -> String {
+    let secs = elapsed.as_secs_f64();
+    if secs < 60.0 {
+        format!("{secs:.1}s")
+    } else {
+        let total = elapsed.as_secs();
+        format!("{}m{:02}s", total / 60, total % 60)
+    }
+}
+
+fn truncate_status_label(raw: &str, max_chars: usize) -> String {
+    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let count = collapsed.chars().count();
+    if count <= max_chars {
+        collapsed
+    } else {
+        let keep = max_chars.saturating_sub(1);
+        let mut out: String = collapsed.chars().take(keep).collect();
+        out.push('…');
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_elapsed_sub_minute_and_minute_plus() {
+        assert_eq!(format_elapsed(Duration::from_millis(0)), "0.0s");
+        assert_eq!(format_elapsed(Duration::from_millis(1250)), "1.2s");
+        assert_eq!(format_elapsed(Duration::from_secs(65)), "1m05s");
+        assert_eq!(format_elapsed(Duration::from_secs(130)), "2m10s");
+    }
+
+    #[test]
+    fn truncate_status_label_collapses_whitespace_and_truncates() {
+        assert_eq!(
+            truncate_status_label("read_file(\"src/cli.rs\")", 40),
+            "read_file(\"src/cli.rs\")"
+        );
+        assert_eq!(
+            truncate_status_label("line1\n\tline2   line3", 40),
+            "line1 line2 line3"
+        );
+        let long = "a_very_long_tool_signature_that_exceeds_limit";
+        let truncated = truncate_status_label(long, 12);
+        assert_eq!(truncated.chars().count(), 12);
+        assert!(truncated.ends_with('…'));
+    }
+
+    #[test]
+    fn cli_status_tty_animates_and_clears() {
+        let mut buf = Vec::new();
+        let mut status = CliStatus::new(true);
+        assert!(!status.is_tty_active());
+
+        status.start_waiting(&mut buf);
+        assert!(status.is_tty_active());
+        let first = String::from_utf8(std::mem::take(&mut buf)).unwrap();
+        assert!(first.contains("⠋ Waiting for model..."));
+
+        status.tick(&mut buf);
+        let tick = String::from_utf8(std::mem::take(&mut buf)).unwrap();
+        assert!(tick.contains("⠙ Waiting for model..."));
+
+        status.enter_thinking(&mut buf);
+        let thinking = String::from_utf8(std::mem::take(&mut buf)).unwrap();
+        assert!(thinking.contains("Thinking..."));
+
+        status.clear(&mut buf);
+        assert!(!status.is_tty_active());
+        let cleared = String::from_utf8(std::mem::take(&mut buf)).unwrap();
+        assert_eq!(cleared, "\r\x1b[2K");
+
+        status.start_tool("cargo(action=\"test\")", &mut buf);
+        assert!(status.is_tty_active());
+        let tool = String::from_utf8(std::mem::take(&mut buf)).unwrap();
+        assert!(tool.contains("⠋ Running cargo(action=\"test\")..."));
+
+        status.clear(&mut buf);
+        assert!(!status.is_tty_active());
+    }
+
+    #[test]
+    fn cli_status_non_tty_prints_single_static_lines() {
+        let mut buf = Vec::new();
+        let mut status = CliStatus::new(false);
+
+        status.start_waiting(&mut buf);
+        status.start_waiting(&mut buf);
+        status.tick(&mut buf);
+        status.enter_thinking(&mut buf);
+        status.enter_thinking(&mut buf);
+        status.clear(&mut buf);
+        status.start_tool("read_file(\"src/cli.rs\")", &mut buf);
+        status.clear(&mut buf);
+
+        assert!(!status.is_tty_active());
+        let out = String::from_utf8(buf).unwrap();
+        assert_eq!(out, "Waiting for model...\nThinking...\n");
+    }
 }
