@@ -1192,6 +1192,36 @@ mod tests {
     }
 
     #[test]
+    fn build_compacted_messages_strips_tool_calls_from_preserved_assistant() {
+        // Regression test for parent-assistant preservation: when an assistant
+        // message that initiated a tool call is preserved, its `tool_calls` must be
+        // stripped in the rendered block so no dangling functionCall parts leak into
+        // the provider payload. The intent (content) is kept, with a note.
+        let preserved = vec![ChatMessage {
+            tool_calls: Some(vec![ToolCall {
+                function: ToolFunction {
+                    name: "read_file".into(),
+                    arguments: json!({ "file_path": "src/main.rs" }),
+                },
+                thought_signature: None,
+            }]),
+            ..ChatMessage::new("assistant", "Let me read the file first.")
+        }];
+
+        let msgs = build_compacted_messages("Summary", 10, None, &preserved);
+
+        // Layout: [header, summary, preserved_block]
+        assert_eq!(msgs.len(), 3);
+        let block = &msgs[2].content;
+        assert!(block.contains("<preserved_message role=\"assistant\">"));
+        assert!(block.contains("Let me read the file first."));
+        assert!(block.contains("[tool calls omitted — see checkpoint summary]"));
+        // The initiating tool call must NOT leak as a dangling functionCall.
+        assert!(!block.contains("read_file"));
+        assert!(!block.contains("functionCall"));
+    }
+
+    #[test]
     fn classify_preserve_on_compact_respected_when_tool_preservation_off() {
         let msgs = vec![
             ChatMessage::new("user", "q"),
