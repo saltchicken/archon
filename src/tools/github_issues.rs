@@ -302,7 +302,7 @@ async fn do_search(args: &GithubIssuesArgs, client: &reqwest::Client) -> Result<
     )
     .map_err(|e| anyhow::anyhow!("Invalid URL: {e}"))?;
 
-    let data = api_request(client, reqwest::Method::GET, &url.to_string(), None).await?;
+    let data = api_request(client, reqwest::Method::GET, url.as_ref(), None).await?;
     let total = data.get("total_count").and_then(Value::as_u64).unwrap_or(0);
     let items = data
         .get("items")
