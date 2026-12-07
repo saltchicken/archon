@@ -281,6 +281,22 @@ impl CoreEngine {
             config: self.config.clone(),
         };
 
+        // Serialize the import as a `plan` add tool call so it enters model
+        // context exactly like a model-initiated `plan` add. The ephemeral
+        // `<plan>` block only surfaces the current task, so this is how the
+        // model learns that a plan was just added and sees the full list.
+        let plan_arguments = serde_json::json!({
+            "action": "add",
+            "tasks": parsed.iter().map(|t| {
+                let mut obj = serde_json::Map::new();
+                obj.insert("title".into(), serde_json::Value::String(t.title.clone()));
+                if !t.notes.trim().is_empty() {
+                    obj.insert("notes".into(), serde_json::Value::String(t.notes.clone()));
+                }
+                serde_json::Value::Object(obj)
+            }).collect::<Vec<_>>(),
+        });
+
         let res = spawn_and_flatten(move || {
             if replace {
                 <tools::plan::Tool as tools::BlockingTool>::execute(
@@ -307,22 +323,30 @@ impl CoreEngine {
         })
         .await;
 
-        if let Err(e) = res {
-            self.emit_error(format!("Failed to import plan from {label}: {e}"))
-                .await;
-            return;
-        }
+        let add_result = match res {
+            Ok(r) => r,
+            Err(e) => {
+                self.emit_error(format!("Failed to import plan from {label}: {e}"))
+                    .await;
+                return;
+            }
+        };
 
-        // Local status message only — the <plan> block is already injected
-        // ephemerally by `provider.rs`, so this must not enter model context.
+        // Record the import as a `plan` add tool call + result so the model sees
+        // the full task list in context (not just the current task from `<plan>`).
         self.session.messages.push(ChatMessage {
-            include_in_context: false,
-            tool_name: Some("/plan".into()),
-            ..ChatMessage::new(
-                "local",
-                format!("Imported {task_count} task(s) from {label} into the session plan."),
-            )
+            tool_calls: Some(vec![tools::ToolCall {
+                function: tools::ToolFunction {
+                    name: "plan".into(),
+                    arguments: plan_arguments,
+                },
+                thought_signature: None,
+            }]),
+            ..ChatMessage::new("assistant", "")
         });
+        self.session
+            .messages
+            .push(ChatMessage::new_tool("plan", add_result, false, false));
 
         self.save_session_bg(Vec::new()).await;
         self.emit_chat();
@@ -448,15 +472,30 @@ mod tests {
         assert!(imported.contains("task 1 of 2"), "{imported}");
         assert!(!imported.contains("Done step"), "{imported}");
 
-        // A local status message is pushed (not in context), tagged `/plan`.
-        let local = engine
+        // The import is recorded as a `plan` add tool call + result so the model
+        // sees the full task list in context (not just the current task).
+        let call_msg = engine
             .session
             .messages
             .iter()
-            .find(|m| m.tool_name.as_deref() == Some("/plan"))
-            .expect("expected a /plan local message");
-        assert!(!local.include_in_context);
-        assert!(local.content.contains("2 task(s)"), "{}", local.content);
+            .find(|m| m.role == "assistant" && m.tool_calls.as_ref().is_some_and(|t| !t.is_empty()))
+            .expect("expected an assistant message carrying the plan add tool call");
+        let call = &call_msg.tool_calls.as_ref().unwrap()[0];
+        assert_eq!(call.function.name, "plan");
+        assert_eq!(call.function.arguments["action"], "add");
+        let tasks = call.function.arguments["tasks"].as_array().unwrap();
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[0]["title"], "First step");
+        assert_eq!(tasks[1]["title"], "Second step");
+
+        // The tool result is recorded and carries the added-task confirmation.
+        let result_msg = engine
+            .session
+            .messages
+            .iter()
+            .find(|m| m.role == "tool" && m.tool_name.as_deref() == Some("plan"))
+            .expect("expected a plan tool result message");
+        assert!(result_msg.content.contains("Added"), "{}", result_msg.content);
 
         // 2. Clear, then do a model-style `plan` add of the same parsed tasks and
         //    confirm the injected <plan> block is identical.
