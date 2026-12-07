@@ -117,6 +117,7 @@ impl CoreEngine {
             for (idx, (summary, call)) in hooks.into_iter().enumerate() {
                 let _ = tx.send(EngineEvent::ToolStarted {
                     summary: format!("hook: {summary}"),
+                    label: None,
                     index: idx + 1,
                     total,
                 });

@@ -304,6 +304,7 @@ impl CoreEngine {
         let mode_label = if use_full { "full" } else { "truncated" };
         let _ = self.tx.send(EngineEvent::ToolStarted {
             summary: format!("condensing ({mode_label}) {}", pending.summary),
+            label: None,
             index: pending.index,
             total: pending.total,
         });
@@ -361,8 +362,13 @@ impl CoreEngine {
         feedback: Option<String>,
     ) {
         let sig = tools::call_signature(&call);
+        let label = tools::tool_header_label(
+            &call.function.name,
+            &call.function.arguments,
+        );
         let _ = self.tx.send(EngineEvent::ToolStarted {
             summary: sig.clone(),
+            label,
             index,
             total,
         });
@@ -666,6 +672,7 @@ impl CoreEngine {
         info!("Executing manual shell command ({prefix}): {cmd_str}");
         let _ = self.tx.send(EngineEvent::ToolStarted {
             summary: format!("{prefix} {cmd_str}"),
+            label: None,
             index: 1,
             total: 1,
         });
@@ -706,6 +713,7 @@ impl CoreEngine {
         info!("Executing manual tool call ({prefix}): {summary}");
         let _ = self.tx.send(EngineEvent::ToolStarted {
             summary: format!("{prefix}{summary}"),
+            label: None,
             index: 1,
             total: 1,
         });

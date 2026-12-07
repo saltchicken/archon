@@ -562,8 +562,9 @@ impl CliApp {
                 }
                 EngineEvent::ToolStarted {
                     summary,
-                    index,
-                    total,
+                    label,
+                    index: _,
+                    total: _,
                 } => {
                     close_thoughts(&mut stderr, &mut printed_thoughts);
                     if printed_text {
@@ -571,12 +572,11 @@ impl CliApp {
                         stdout.flush()?;
                         printed_text = false;
                     }
-                    let progress = if total > 1 {
-                        format!(" ({index}/{total})")
-                    } else {
-                        String::new()
-                    };
-                    let _ = writeln!(stderr, "\x1b[33m⚙ {summary}{progress}\x1b[0m");
+                    let label_suffix = label
+                        .as_deref()
+                        .map(|l| format!(" {l}"))
+                        .unwrap_or_default();
+                    let _ = writeln!(stderr, "\x1b[33m⚙ {summary}{label_suffix}\x1b[0m");
                 }
                 EngineEvent::ToolApprovalRequested {
                     formatted_preview,

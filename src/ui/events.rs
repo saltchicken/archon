@@ -74,15 +74,15 @@ impl TuiApp {
             }
             EngineEvent::ToolStarted {
                 summary,
-                index,
-                total,
+                label,
+                index: _,
+                total: _,
             } => {
-                let progress = if total > 1 {
-                    format!(" ({index}/{total})")
-                } else {
-                    String::new()
-                };
-                self.active_tool_status = Some(format!("⚙ {summary}{progress} ..."));
+                let label_suffix = label
+                    .as_deref()
+                    .map(|l| format!(" {l}"))
+                    .unwrap_or_default();
+                self.active_tool_status = Some(format!("⚙ {summary}{label_suffix} ..."));
                 self.scroll_to_bottom();
             }
             EngineEvent::ToolCompleted

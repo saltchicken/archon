@@ -218,6 +218,7 @@ pub enum EngineEvent {
     },
     ToolStarted {
         summary: String,
+        label: Option<String>,
         index: usize,
         total: usize,
     },
