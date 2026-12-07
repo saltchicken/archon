@@ -259,7 +259,7 @@ pub fn estimate_turn_tokens(
     };
 
     let tool_schema_tokens = if turn.enable_tools {
-        let schemas = tools::schemas_for_turn(config, session_tools, active_skill);
+        let schemas = tools::TurnToolSet::new(config, session_tools, active_skill).schemas();
         let schema_bytes: usize = schemas.iter().map(estimate_json_bytes).sum();
         bytes_to_tokens(schema_bytes)
     } else {

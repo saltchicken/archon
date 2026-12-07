@@ -175,7 +175,7 @@ pub fn compose_system_prompt_for_turn(
 
     if enable_tools {
         let deferred =
-            crate::tools::catalog_deferred_tool_names_for_turn(config, session_tools, active_skill);
+            crate::tools::TurnToolSet::new(config, session_tools, active_skill).deferred_catalog();
         if let Some(deferred_block) = format_deferred_tools_catalog(&deferred, &config.tool_groups)
         {
             sections.push(deferred_block);

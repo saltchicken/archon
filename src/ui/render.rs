@@ -853,24 +853,17 @@ impl TuiApp {
         let active_skill_name = active_skill.map(|s| s.name.as_str());
         let total_tools = tools::ALL_TOOL_NAMES.len();
 
-        let active_regular = if self.enable_tools {
-            tools::active_regular_tools_for_turn(
+        let ts = if self.enable_tools {
+            Some(tools::TurnToolSet::new(
                 &self.config,
                 &self.session_tools,
                 active_skill_name,
-            )
+            ))
         } else {
-            Vec::new()
+            None
         };
-        let deferred_regular = if self.enable_tools {
-            tools::deferred_tool_names_for_turn(
-                &self.config,
-                &self.session_tools,
-                active_skill_name,
-            )
-        } else {
-            Vec::new()
-        };
+        let active_regular = ts.as_ref().map(|ts| ts.active()).unwrap_or_default();
+        let deferred_regular = ts.as_ref().map(|ts| ts.deferred()).unwrap_or_default();
         let loaded_count = active_regular.len();
         let deferred_count = deferred_regular.len();
 

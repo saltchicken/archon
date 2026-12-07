@@ -50,7 +50,7 @@ pub fn resolve_load_tools_request(
     }
 
     let currently_active =
-        crate::tools::active_regular_tools_for_turn(config, session_tools, active_skill);
+        crate::tools::TurnToolSet::new(config, session_tools, active_skill).active();
 
     let mut unknown = Vec::new();
     let mut disabled = Vec::new();
@@ -145,8 +145,9 @@ pub fn resolve_load_tools_request(
 
     // Reject single requests that exceed the available dynamic slot budget so we never
     // immediately evict newly requested tools in the same call.
-    let core_count =
-        crate::tools::core_regular_tools_for_turn(config, session_tools, active_skill).len();
+    let core_count = crate::tools::TurnToolSet::new(config, session_tools, active_skill)
+        .core()
+        .len();
     if config.app.max_loaded_tools > 0 {
         let dynamic_cap = config
             .app

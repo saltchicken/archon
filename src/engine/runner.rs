@@ -156,11 +156,12 @@ impl CoreEngine {
             return;
         };
         if !res.newly_loaded.is_empty() {
-            let core_count = tools::core_regular_tools_for_turn(
+            let core_count = tools::TurnToolSet::new(
                 &self.config,
                 &self.session.tools,
                 self.active_turn_skill(),
             )
+            .core()
             .len();
             let evicted = self.session.tools.apply_loaded(
                 &res.newly_loaded,

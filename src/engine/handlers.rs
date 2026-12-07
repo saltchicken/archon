@@ -41,10 +41,9 @@ fn load_plan_markdown(source: &PlanSource, cfg: &Config) -> Result<(String, Stri
 impl CoreEngine {
     fn format_session_tools_summary(&self) -> String {
         let active_skill = self.active_turn_skill();
-        let loaded =
-            tools::active_regular_tools_for_turn(&self.config, &self.session.tools, active_skill);
-        let deferred =
-            tools::deferred_tool_names_for_turn(&self.config, &self.session.tools, active_skill);
+        let ts = tools::TurnToolSet::new(&self.config, &self.session.tools, active_skill);
+        let loaded = ts.active();
+        let deferred = ts.deferred();
         let disabled: Vec<&str> = tools::ALL_TOOL_NAMES
             .iter()
             .copied()

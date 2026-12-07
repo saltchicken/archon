@@ -280,7 +280,7 @@ impl Provider {
 
         let tools_schema = turn
             .enable_tools
-            .then(|| tools::schemas_for_turn(config, session_tools, active_skill))
+            .then(|| tools::TurnToolSet::new(config, session_tools, active_skill).schemas())
             .filter(|t| !t.is_empty());
 
         let effective_system_prompt = crate::skills::compose_system_prompt_for_turn(

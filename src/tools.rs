@@ -1064,116 +1064,97 @@ pub fn is_tool_enabled_for_turn(
     skill.allows_tool(name)
 }
 
-/// Regular tools that are immediately active on this turn without calling `load_tools`:
-/// turn-eligible `core_tools` plus any tools explicitly declared by an active `@skill`.
-pub fn core_regular_tools_for_turn(
-    config: &Config,
-    session_tools: &SessionToolState,
-    active_skill: Option<&str>,
-) -> Vec<String> {
-    let skill = active_skill.and_then(|s| crate::skills::find_skill(config, s));
-    ALL_TOOL_NAMES
-        .iter()
-        .filter(|&&name| {
-            is_tool_enabled_for_turn(name, config, session_tools, active_skill)
-                && (is_core_tool(name, config)
-                    || skill.is_some_and(|s| s.explicitly_declares_tool(name)))
-        })
-        .map(|&name| name.to_string())
-        .collect()
+/// Snapshot of tool availability for a single turn, consolidating the
+/// `(config, session_tools, active_skill)` parameter triple into a single
+/// receiver so callers read as `TurnToolSet::new(...).core()` instead of
+/// threading three arguments through every function.
+pub struct TurnToolSet<'a> {
+    config: &'a Config,
+    session_tools: &'a SessionToolState,
+    active_skill: Option<&'a str>,
 }
 
-/// All regular tools whose full JSON schemas are active on this turn:
-/// core/skill-declared tools followed by dynamically loaded session tools in insertion order.
-pub fn active_regular_tools_for_turn(
-    config: &Config,
-    session_tools: &SessionToolState,
-    active_skill: Option<&str>,
-) -> Vec<String> {
-    let mut active = core_regular_tools_for_turn(config, session_tools, active_skill);
-    for loaded in &session_tools.loaded {
-        if is_tool_enabled_for_turn(loaded, config, session_tools, active_skill)
-            && !active.iter().any(|a| a == loaded)
-        {
-            active.push(loaded.clone());
+impl<'a> TurnToolSet<'a> {
+    pub fn new(
+        config: &'a Config,
+        session_tools: &'a SessionToolState,
+        active_skill: Option<&'a str>,
+    ) -> Self {
+        Self {
+            config,
+            session_tools,
+            active_skill,
         }
     }
-    active
-}
 
-/// Regular tools enabled for this turn that are not core/skill-declared tools,
-/// independent of `session_tools.loaded`, returned in canonical `ALL_TOOL_NAMES` order.
-///
-/// Keeping this set independent of dynamically loaded tools ensures the
-/// `<deferred_tools>` system-prompt catalog and `load_tools` declaration stay
-/// byte-stable across `load_tools` calls for prompt-cache stability.
-pub fn catalog_deferred_tool_names_for_turn(
-    config: &Config,
-    session_tools: &SessionToolState,
-    active_skill: Option<&str>,
-) -> Vec<String> {
-    let core = core_regular_tools_for_turn(config, session_tools, active_skill);
-    ALL_TOOL_NAMES
-        .iter()
-        .filter(|&&name| {
-            is_tool_enabled_for_turn(name, config, session_tools, active_skill)
-                && !core.iter().any(|c| c == name)
-        })
-        .map(|&name| name.to_string())
-        .collect()
-}
-
-/// Regular tools enabled for this turn but currently deferred (available via `load_tools`),
-/// returned in canonical `ALL_TOOL_NAMES` order.
-pub fn deferred_tool_names_for_turn(
-    config: &Config,
-    session_tools: &SessionToolState,
-    active_skill: Option<&str>,
-) -> Vec<String> {
-    let active = active_regular_tools_for_turn(config, session_tools, active_skill);
-    ALL_TOOL_NAMES
-        .iter()
-        .filter(|&&name| {
-            is_tool_enabled_for_turn(name, config, session_tools, active_skill)
-                && !active.iter().any(|a| a == name)
-        })
-        .map(|&name| name.to_string())
-        .collect()
-}
-
-/// Ordered tool names whose schemas are sent to the model on this turn.
-///
-/// Placement of `load_tools` right after `core_tools` (before dynamically `loaded` tools)
-/// — and keeping it present whenever any non-core enabled tools exist — keeps tool
-/// declarations strictly append-only across `load_tools` calls for prompt-cache stability.
-pub fn active_tool_names_for_turn(
-    config: &Config,
-    session_tools: &SessionToolState,
-    active_skill: Option<&str>,
-) -> Vec<String> {
-    let mut names = core_regular_tools_for_turn(config, session_tools, active_skill);
-    let has_non_core =
-        !catalog_deferred_tool_names_for_turn(config, session_tools, active_skill).is_empty();
-    if has_non_core {
-        names.push(LOAD_TOOLS_NAME.to_string());
+    fn filter_all<F: Fn(&str) -> bool>(&self, extra: F) -> Vec<String> {
+        ALL_TOOL_NAMES
+            .iter()
+            .filter(|&&name| {
+                is_tool_enabled_for_turn(name, self.config, self.session_tools, self.active_skill)
+                    && extra(name)
+            })
+            .map(|&name| name.to_string())
+            .collect()
     }
-    for loaded in &session_tools.loaded {
-        if is_tool_enabled_for_turn(loaded, config, session_tools, active_skill)
-            && !names.iter().any(|a| a == loaded)
-        {
-            names.push(loaded.clone());
+
+    /// Regular tools immediately active without `load_tools`:
+    /// turn-eligible `core_tools` plus any tools explicitly declared by an active skill.
+    pub fn core(&self) -> Vec<String> {
+        let skill = self
+            .active_skill
+            .and_then(|s| crate::skills::find_skill(self.config, s));
+        self.filter_all(|name| {
+            is_core_tool(name, self.config)
+                || skill.is_some_and(|s| s.explicitly_declares_tool(name))
+        })
+    }
+
+    /// All tools whose schemas are active: core + loaded in insertion order.
+    pub fn active(&self) -> Vec<String> {
+        let mut active = self.core();
+        for loaded in &self.session_tools.loaded {
+            if is_tool_enabled_for_turn(loaded, self.config, self.session_tools, self.active_skill)
+                && !active.iter().any(|a| a == loaded)
+            {
+                active.push(loaded.clone());
+            }
         }
+        active
     }
-    names
-}
 
-pub fn schemas_for_turn(
-    config: &Config,
-    session_tools: &SessionToolState,
-    active_skill: Option<&str>,
-) -> Vec<Value> {
-    let names = active_tool_names_for_turn(config, session_tools, active_skill);
-    schemas_for_tool_names(&names)
+    /// Enabled non-core tools in canonical order (for `<deferred_tools>` catalog).
+    pub fn deferred_catalog(&self) -> Vec<String> {
+        let core = self.core();
+        self.filter_all(|name| !core.iter().any(|c| c == name))
+    }
+
+    /// Enabled tools not yet active (available via `load_tools`).
+    pub fn deferred(&self) -> Vec<String> {
+        let active = self.active();
+        self.filter_all(|name| !active.iter().any(|a| a == name))
+    }
+
+    /// Ordered tool names for schema emission (core → load_tools → loaded).
+    pub fn schema_names(&self) -> Vec<String> {
+        let mut names = self.core();
+        if !self.deferred_catalog().is_empty() {
+            names.push(LOAD_TOOLS_NAME.to_string());
+        }
+        for loaded in &self.session_tools.loaded {
+            if is_tool_enabled_for_turn(loaded, self.config, self.session_tools, self.active_skill)
+                && !names.iter().any(|a| a == loaded)
+            {
+                names.push(loaded.clone());
+            }
+        }
+        names
+    }
+
+    /// JSON schemas for all active tools this turn.
+    pub fn schemas(&self) -> Vec<Value> {
+        schemas_for_tool_names(&self.schema_names())
+    }
 }
 
 macro_rules! register_tools {
@@ -1843,7 +1824,8 @@ mod tests {
         let mut session_tools = SessionToolState::default();
 
         let schema_names = |cfg: &Config, st: &SessionToolState, skill: Option<&str>| {
-            super::schemas_for_turn(cfg, st, skill)
+            super::TurnToolSet::new(cfg, st, skill)
+                .schemas()
                 .into_iter()
                 .map(|s| s["function"]["name"].as_str().unwrap().to_string())
                 .collect::<Vec<_>>()
@@ -1869,7 +1851,11 @@ mod tests {
             vec!["edit_file", "read_file", "load_tools", "git", "cargo"]
         );
         assert_eq!(&t3[..t2.len()], &t2[..]);
-        assert!(super::deferred_tool_names_for_turn(&cfg, &session_tools, None).is_empty());
+        assert!(
+            super::TurnToolSet::new(&cfg, &session_tools, None)
+                .deferred()
+                .is_empty()
+        );
 
         // When `core_tools = ["*"]`, all enabled tools are active and `load_tools` is omitted.
         cfg.app.core_tools = vec!["*".into()];
@@ -1903,12 +1889,17 @@ mod tests {
         let st = SessionToolState::default();
 
         // Explicit `tools = ["git", "cargo"]`: both immediately loaded, no `load_tools`, no deferred.
-        let names: Vec<String> = super::schemas_for_turn(&cfg, &st, Some("git-cargo"))
+        let names: Vec<String> = super::TurnToolSet::new(&cfg, &st, Some("git-cargo"))
+            .schemas()
             .into_iter()
             .map(|s| s["function"]["name"].as_str().unwrap().to_string())
             .collect();
         assert_eq!(names, vec!["cargo", "git"]);
-        assert!(super::deferred_tool_names_for_turn(&cfg, &st, Some("git-cargo")).is_empty());
+        assert!(
+            super::TurnToolSet::new(&cfg, &st, Some("git-cargo"))
+                .deferred()
+                .is_empty()
+        );
 
         let sys_explicit = crate::skills::compose_system_prompt_for_turn(
             "",
@@ -1924,7 +1915,8 @@ mod tests {
         assert!(!sys_explicit.contains("<deferred_tools>"));
 
         // Prompt-only skill (unrestricted): normal deferred loading still applies.
-        let names_prompt_only: Vec<String> = super::schemas_for_turn(&cfg, &st, Some("helper"))
+        let names_prompt_only: Vec<String> = super::TurnToolSet::new(&cfg, &st, Some("helper"))
+            .schemas()
             .into_iter()
             .map(|s| s["function"]["name"].as_str().unwrap().to_string())
             .collect();
@@ -1979,7 +1971,7 @@ mod tests {
         // removes `git`, while the system prompt stays byte-identical for prompt-cache stability.
         st.apply_loaded(&["git".into()], 1, cfg.app.max_loaded_tools);
         assert_eq!(
-            super::deferred_tool_names_for_turn(&cfg, &st, None),
+            super::TurnToolSet::new(&cfg, &st, None).deferred(),
             vec!["cargo"]
         );
         let sys2 = crate::skills::compose_system_prompt_for_turn(
@@ -1997,7 +1989,11 @@ mod tests {
 
         // After loading `cargo` too, UI deferred list is empty while system prompt remains stable.
         st.apply_loaded(&["cargo".into()], 1, cfg.app.max_loaded_tools);
-        assert!(super::deferred_tool_names_for_turn(&cfg, &st, None).is_empty());
+        assert!(
+            super::TurnToolSet::new(&cfg, &st, None)
+                .deferred()
+                .is_empty()
+        );
         let sys3 = crate::skills::compose_system_prompt_for_turn(
             "Base.",
             None,
