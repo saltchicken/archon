@@ -11,6 +11,7 @@ mod fetch_url;
 pub mod fs;
 mod git;
 mod github_repo;
+mod github_issues;
 mod knowledge;
 pub mod loop_guard;
 mod manual;
@@ -1363,6 +1364,7 @@ register_tools! {
     blocking: fs,
     async: git,
     async: github_repo,
+    async: github_issues,
     async: knowledge,
     blocking: memory,
     async: notify,
