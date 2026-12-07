@@ -2,7 +2,7 @@
 name = "coder"
 description = "Rust engineering mode with workspace knowledge retrieval, targeted editing, and Cargo verification."
 extends = ["base-rust", "base-knowledge"]
-tools = ["edit_file", "create_file"]
+tools = ["edit_file", "create_file", "plan"]
 auto_approve = ["edit_file", "create_file", "cargo:fmt"]
 +++
 # Rust Coder Workflow
