@@ -515,6 +515,8 @@ impl CoreEngine {
 
         let has_response =
             !final_text.trim().is_empty() || !tool_calls.is_empty() || !thoughts.is_empty();
+        let thoughts_only =
+            final_text.trim().is_empty() && tool_calls.is_empty() && !thoughts.is_empty();
         if has_response {
             self.session.messages.push(ChatMessage {
                 tool_calls: (!tool_calls.is_empty()).then(|| tool_calls.clone()),
@@ -544,6 +546,51 @@ impl CoreEngine {
             {
                 return;
             }
+
+            // When the model produced only internal thoughts (no visible text,
+            // no tool calls) and `plan_autoloop` is enabled, inject a generic
+            // continuation nudge so the model produces a real response instead
+            // of silently ending the turn. Unlike `maybe_continue_plan_autoloop`,
+            // this does not require an active `<plan>`; it simply asks the model
+            // to keep going. The `ask_user` mention in the prompt is gated on
+            // that tool being available for this turn.
+            if thoughts_only
+                && self.config.app.plan_autoloop
+                && !self.inflight.flags.user_declined_tool_in_turn
+                && self.turn.enable_tools
+                && tools::is_tool_enabled_for_turn(
+                    "plan",
+                    &self.config,
+                    &self.session.tools,
+                    self.active_turn_skill(),
+                )
+                && self.inflight.queued_interjections.is_empty()
+                && self.session.auto_plan_turns < self.config.app.plan_autoloop_max_turns
+            {
+                self.session.auto_plan_turns += 1;
+                info!(
+                    "Model returned thoughts only; auto-retrying ({}/{max_turns})",
+                    self.session.auto_plan_turns,
+                    max_turns = self.config.app.plan_autoloop_max_turns,
+                );
+                let reported_tokens = prompt_tokens.saturating_add(eval_tokens);
+                if reported_tokens > 0 {
+                    self.emit_exact_token_usage(reported_tokens);
+                }
+                let ask_user_enabled = tools::is_tool_enabled_for_turn(
+                    tools::ASK_USER_NAME,
+                    &self.config,
+                    &self.session.tools,
+                    self.active_turn_skill(),
+                );
+                let prompt = thoughts_only_nudge_prompt(ask_user_enabled);
+                self.session.messages.push(ChatMessage::new("user", prompt));
+                self.save_and_emit_chat(Vec::new()).await;
+                let turn = self.turn.clone();
+                self.spawn_model_turn(&turn).await;
+                return;
+            }
+
             self.session.auto_plan_turns = 0;
             self.inflight.flags.user_declined_tool_in_turn = false;
 
@@ -639,6 +686,17 @@ fn plan_autoloop_prompt(ask_user_enabled: bool) -> &'static str {
         "Continue working through `<plan>`. Work on the FIRST task (the current one), then remove it with `plan` (`action: \"remove\"`) once finished so the next becomes current. If you need user input before proceeding, call `ask_user`."
     } else {
         "Continue working through `<plan>`. Work on the FIRST task (the current one), then remove it with `plan` (`action: \"remove\"`) once finished so the next becomes current."
+    }
+}
+
+/// Generic continuation nudge used when the model returns only internal
+/// thoughts (no visible text, no tool calls). Intentionally not tied to any
+/// `<plan>` tasks; it just asks the model to produce a real response.
+fn thoughts_only_nudge_prompt(ask_user_enabled: bool) -> &'static str {
+    if ask_user_enabled {
+        "You returned only internal reasoning with no visible response. Please continue and provide your answer or take the next action. If you need user input before proceeding, call `ask_user`."
+    } else {
+        "You returned only internal reasoning with no visible response. Please continue and provide your answer or take the next action."
     }
 }
 
@@ -774,6 +832,120 @@ mod tests {
         assert!(
             !engine.inflight.flags.pending_payload_dump,
             "cancelling a stream must clear the pending payload-dump flag"
+        );
+    }
+
+    #[tokio::test]
+    async fn thoughts_only_response_triggers_autoloop_retry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.app.history_dir = tmp.path().to_string_lossy().into_owned();
+        cfg.app.plan_autoloop = true;
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut engine = CoreEngine::new("qwen3.8:27b".into(), cfg.clone(), tx).unwrap();
+        engine.set_save_session(false);
+        engine.turn = test_turn(32_768);
+
+        // Simulate a model response with only thoughts (no text, no tool calls).
+        let thoughts = vec![ThoughtPart {
+            text: Some("Let me think about this problem...".into()),
+            thought_signature: None,
+        }];
+        let ev = EngineEvent::StreamDone {
+            prompt_tokens: 100,
+            eval_tokens: 50,
+            tool_calls: vec![],
+            thoughts: thoughts.clone(),
+        };
+        engine.on_stream_done(ev, 100, 50, vec![], thoughts).await;
+
+        // The assistant message should have been saved with empty content and thoughts.
+        let assistant_msgs: Vec<_> = engine
+            .session
+            .messages
+            .iter()
+            .filter(|m| m.role == "assistant")
+            .collect();
+        assert_eq!(assistant_msgs.len(), 1, "expected one assistant message");
+        assert!(assistant_msgs[0].content.trim().is_empty());
+        assert!(assistant_msgs[0].thoughts.as_ref().is_some_and(|t| !t.is_empty()));
+
+        // The autoloop retry should have injected a user prompt and incremented the counter.
+        assert_eq!(engine.session.auto_plan_turns, 1);
+        let last = engine.session.messages.last().unwrap();
+        assert_eq!(last.role, "user", "expected an injected user prompt as the last message");
+        assert!(
+            last.content.contains("no visible response"),
+            "injected prompt should be the thoughts-only nudge, got: {}",
+            last.content
+        );
+    }
+
+    #[tokio::test]
+    async fn thoughts_only_no_retry_when_autoloop_disabled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.app.history_dir = tmp.path().to_string_lossy().into_owned();
+        cfg.app.plan_autoloop = false; // disabled
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut engine = CoreEngine::new("qwen3.8:27b".into(), cfg, tx).unwrap();
+        engine.set_save_session(false);
+        engine.turn = test_turn(32_768);
+
+        let thoughts = vec![ThoughtPart {
+            text: Some("Thinking...".into()),
+            thought_signature: None,
+        }];
+        let ev = EngineEvent::StreamDone {
+            prompt_tokens: 100,
+            eval_tokens: 50,
+            tool_calls: vec![],
+            thoughts: thoughts.clone(),
+        };
+        engine.on_stream_done(ev, 100, 50, vec![], thoughts).await;
+
+        // No retry should have occurred.
+        assert_eq!(engine.session.auto_plan_turns, 0);
+        let last = engine.session.messages.last().unwrap();
+        assert_eq!(last.role, "assistant", "no injected user prompt expected when autoloop is off");
+    }
+
+    #[tokio::test]
+    async fn thoughts_only_no_retry_when_plan_tool_disabled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.app.history_dir = tmp.path().to_string_lossy().into_owned();
+        cfg.app.plan_autoloop = true;
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut engine = CoreEngine::new("qwen3.8:27b".into(), cfg, tx).unwrap();
+        engine.set_save_session(false);
+        engine.turn = test_turn(32_768);
+
+        // Force-disable the `plan` tool for this session so the autoloop gate fails,
+        // even though `plan_autoloop` is enabled.
+        engine.session.tools.force_disabled.push("plan".into());
+
+        let thoughts = vec![ThoughtPart {
+            text: Some("Thinking...".into()),
+            thought_signature: None,
+        }];
+        let ev = EngineEvent::StreamDone {
+            prompt_tokens: 100,
+            eval_tokens: 50,
+            tool_calls: vec![],
+            thoughts: thoughts.clone(),
+        };
+        engine.on_stream_done(ev, 100, 50, vec![], thoughts).await;
+
+        // No retry should have occurred because the `plan` tool is unavailable.
+        assert_eq!(engine.session.auto_plan_turns, 0);
+        let last = engine.session.messages.last().unwrap();
+        assert_eq!(
+            last.role, "assistant",
+            "no injected user prompt expected when the plan tool is disabled"
         );
     }
 }
