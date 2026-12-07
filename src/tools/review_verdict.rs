@@ -31,7 +31,10 @@ pub struct ReviewVerdict {
 impl ReviewVerdict {
     /// Findings at "medium" severity or above — the ones that block a clean pass.
     pub fn blocking(&self) -> i64 {
-        self.critical.max(0) + self.high.max(0) + self.medium.max(0)
+        self.critical
+            .max(0)
+            .saturating_add(self.high.max(0))
+            .saturating_add(self.medium.max(0))
     }
 
     /// `true` when there are no critical/high/medium findings.
@@ -87,7 +90,9 @@ pub fn store_verdict(config: &Config, session_id: &str, v: &ReviewVerdict) -> Re
 pub fn load_verdict(config: &Config, session_id: &str) -> Option<ReviewVerdict> {
     let conn = open_verdict_db(config).ok()?;
     let mut stmt = conn
-        .prepare("SELECT critical, high, medium, low, nit FROM review_verdicts WHERE session_id = ?1")
+        .prepare(
+            "SELECT critical, high, medium, low, nit FROM review_verdicts WHERE session_id = ?1",
+        )
         .ok()?;
     stmt.query_row(rusqlite::params![session_id], |r| {
         Ok(ReviewVerdict {
@@ -134,7 +139,8 @@ pub struct VerdictArgs {
 impl ToolMeta for Tool {
     const NAME: &'static str = "review_verdict";
     const DESCRIPTION: &'static str = "Record the structured severity counts of a code review (critical/high/medium/low/nit) so an automated workflow gate can decide whether to loop back for fixes. Call this exactly once at the end of a review with integer counts of your findings by severity.";
-    const SHORT_SUMMARY: &'static str = "Record structured review severity counts for workflow gating.";
+    const SHORT_SUMMARY: &'static str =
+        "Record structured review severity counts for workflow gating.";
 
     type Args = VerdictArgs;
 }

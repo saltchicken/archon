@@ -362,10 +362,7 @@ impl CoreEngine {
         feedback: Option<String>,
     ) {
         let sig = tools::call_signature(&call);
-        let label = tools::tool_header_label(
-            &call.function.name,
-            &call.function.arguments,
-        );
+        let label = tools::tool_header_label(&call.function.name, &call.function.arguments);
         let _ = self.tx.send(EngineEvent::ToolStarted {
             summary: sig.clone(),
             label,

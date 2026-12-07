@@ -114,6 +114,7 @@ pub enum EngineCommand {
     RunWorkflow {
         name: String,
         args: String,
+        turn: TurnConfig,
     },
     CancelStream,
     ResolveTool {
@@ -201,6 +202,7 @@ pub enum EngineEvent {
     WorkflowStep {
         name: String,
         label: String,
+        skill: String,
         index: usize,
         total: usize,
         iteration: usize,

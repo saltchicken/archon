@@ -137,8 +137,7 @@ async fn api_request(
         bail!("GitHub API error (HTTP {status}): {msg}");
     }
 
-    serde_json::from_str(&text)
-        .map_err(|e| anyhow::anyhow!("Invalid JSON from GitHub API: {e}"))
+    serde_json::from_str(&text).map_err(|e| anyhow::anyhow!("Invalid JSON from GitHub API: {e}"))
 }
 
 // ── Formatting helpers ────────────────────────────────────────────────────────
@@ -170,13 +169,15 @@ fn format_issue_summary(issue: &Value) -> String {
     let state = issue.get("state").and_then(Value::as_str).unwrap_or("");
     let labels = issue_labels(issue);
     let user = issue_user(issue);
-    let created = issue.get("created_at").and_then(Value::as_str).unwrap_or("");
+    let created = issue
+        .get("created_at")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let comments = issue.get("comments").and_then(Value::as_u64).unwrap_or(0);
     let html_url = issue.get("html_url").and_then(Value::as_str).unwrap_or("");
 
-    let mut out = format!(
-        "## #{number} — {title}\n- State: {state}\n- Author: {user}\n- Created: {created}"
-    );
+    let mut out =
+        format!("## #{number} — {title}\n- State: {state}\n- Author: {user}\n- Created: {created}");
     if !labels.is_empty() {
         out.push_str(&format!("\n- Labels: {}", labels.join(", ")));
     }
@@ -190,8 +191,14 @@ fn format_issue_detail(issue: &Value, comments: &[Value]) -> String {
     let state = issue.get("state").and_then(Value::as_str).unwrap_or("");
     let labels = issue_labels(issue);
     let user = issue_user(issue);
-    let created = issue.get("created_at").and_then(Value::as_str).unwrap_or("");
-    let updated = issue.get("updated_at").and_then(Value::as_str).unwrap_or("");
+    let created = issue
+        .get("created_at")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let updated = issue
+        .get("updated_at")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let html_url = issue.get("html_url").and_then(Value::as_str).unwrap_or("");
     let body = issue.get("body").and_then(Value::as_str).unwrap_or("");
 
@@ -223,9 +230,21 @@ fn format_issue_detail(issue: &Value, comments: &[Value]) -> String {
 
 async fn do_list(args: &GithubIssuesArgs, client: &reqwest::Client) -> Result<String> {
     let (owner, name) = parse_repo_slug(&args.repo)?;
-    let state = if args.state.is_empty() { "open" } else { args.state.as_str() };
-    let sort = if args.sort.is_empty() { "created" } else { args.sort.as_str() };
-    let direction = if args.direction.is_empty() { "desc" } else { args.direction.as_str() };
+    let state = if args.state.is_empty() {
+        "open"
+    } else {
+        args.state.as_str()
+    };
+    let sort = if args.sort.is_empty() {
+        "created"
+    } else {
+        args.sort.as_str()
+    };
+    let direction = if args.direction.is_empty() {
+        "desc"
+    } else {
+        args.direction.as_str()
+    };
     let per_page = args.per_page.unwrap_or(30).clamp(1, 100);
     let page = args.page.unwrap_or(1).max(1);
 
@@ -240,10 +259,15 @@ async fn do_list(args: &GithubIssuesArgs, client: &reqwest::Client) -> Result<St
     let issues = data.as_array().cloned().unwrap_or_default();
 
     if issues.is_empty() {
-        return Ok(format!("No issues found in {owner}/{name} (state: {state})."));
+        return Ok(format!(
+            "No issues found in {owner}/{name} (state: {state})."
+        ));
     }
 
-    let mut out = format!("# Issues in {owner}/{name} ({} shown, page {page})\n", issues.len());
+    let mut out = format!(
+        "# Issues in {owner}/{name} ({} shown, page {page})\n",
+        issues.len()
+    );
     for issue in &issues {
         // Skip pull requests (they appear in the issues API)
         if issue.get("pull_request").is_some() {
@@ -258,14 +282,15 @@ async fn do_list(args: &GithubIssuesArgs, client: &reqwest::Client) -> Result<St
 
 async fn do_get(args: &GithubIssuesArgs, client: &reqwest::Client) -> Result<String> {
     let (owner, name) = parse_repo_slug(&args.repo)?;
-    let number = args.number.ok_or_else(|| {
-        anyhow::anyhow!("'number' is required for the 'get' action")
-    })?;
+    let number = args
+        .number
+        .ok_or_else(|| anyhow::anyhow!("'number' is required for the 'get' action"))?;
 
     let url = format!("{API_BASE}/repos/{owner}/{name}/issues/{number}");
     let issue = api_request(client, reqwest::Method::GET, &url, None).await?;
 
-    let comments_url = format!("{API_BASE}/repos/{owner}/{name}/issues/{number}/comments?per_page=100");
+    let comments_url =
+        format!("{API_BASE}/repos/{owner}/{name}/issues/{number}/comments?per_page=100");
     let comments_data = api_request(client, reqwest::Method::GET, &comments_url, None).await?;
     let comments = comments_data.as_array().cloned().unwrap_or_default();
 
@@ -314,7 +339,11 @@ async fn do_search(args: &GithubIssuesArgs, client: &reqwest::Client) -> Result<
         return Ok(format!("No issues matched the search query: '{full_q}'"));
     }
 
-    let mut out = format!("# Search results ({} total, {} shown)\n", total, items.len());
+    let mut out = format!(
+        "# Search results ({} total, {} shown)\n",
+        total,
+        items.len()
+    );
     for issue in &items {
         out.push('\n');
         out.push_str(&format_issue_summary(issue));
@@ -336,12 +365,18 @@ async fn do_create(args: &GithubIssuesArgs, client: &reqwest::Client) -> Result<
     }
     if !args.labels.is_empty() {
         body["labels"] = Value::Array(
-            args.labels.iter().map(|l| Value::String(l.clone())).collect(),
+            args.labels
+                .iter()
+                .map(|l| Value::String(l.clone()))
+                .collect(),
         );
     }
     if !args.assignees.is_empty() {
         body["assignees"] = Value::Array(
-            args.assignees.iter().map(|a| Value::String(a.clone())).collect(),
+            args.assignees
+                .iter()
+                .map(|a| Value::String(a.clone()))
+                .collect(),
         );
     }
 
@@ -357,9 +392,9 @@ async fn do_create(args: &GithubIssuesArgs, client: &reqwest::Client) -> Result<
 
 async fn do_comment(args: &GithubIssuesArgs, client: &reqwest::Client) -> Result<String> {
     let (owner, name) = parse_repo_slug(&args.repo)?;
-    let number = args.number.ok_or_else(|| {
-        anyhow::anyhow!("'number' is required for the 'comment' action")
-    })?;
+    let number = args
+        .number
+        .ok_or_else(|| anyhow::anyhow!("'number' is required for the 'comment' action"))?;
     let body = args.body.trim();
     if body.is_empty() {
         bail!("'body' (comment text) is required for the 'comment' action");
@@ -369,7 +404,10 @@ async fn do_comment(args: &GithubIssuesArgs, client: &reqwest::Client) -> Result
     let payload = serde_json::json!({ "body": body });
     let comment = api_request(client, reqwest::Method::POST, &url, Some(&payload)).await?;
 
-    let html_url = comment.get("html_url").and_then(Value::as_str).unwrap_or("");
+    let html_url = comment
+        .get("html_url")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     Ok(format!(
         "Comment added to issue #{number} in {owner}/{name}.\nURL: {html_url}"
     ))
@@ -377,9 +415,9 @@ async fn do_comment(args: &GithubIssuesArgs, client: &reqwest::Client) -> Result
 
 async fn do_close(args: &GithubIssuesArgs, client: &reqwest::Client) -> Result<String> {
     let (owner, name) = parse_repo_slug(&args.repo)?;
-    let number = args.number.ok_or_else(|| {
-        anyhow::anyhow!("'number' is required for the 'close' action")
-    })?;
+    let number = args
+        .number
+        .ok_or_else(|| anyhow::anyhow!("'number' is required for the 'close' action"))?;
     let reason = if args.state_reason.is_empty() {
         "completed"
     } else {
@@ -398,18 +436,16 @@ async fn do_close(args: &GithubIssuesArgs, client: &reqwest::Client) -> Result<S
 
 async fn do_reopen(args: &GithubIssuesArgs, client: &reqwest::Client) -> Result<String> {
     let (owner, name) = parse_repo_slug(&args.repo)?;
-    let number = args.number.ok_or_else(|| {
-        anyhow::anyhow!("'number' is required for the 'reopen' action")
-    })?;
+    let number = args
+        .number
+        .ok_or_else(|| anyhow::anyhow!("'number' is required for the 'reopen' action"))?;
 
     let url = format!("{API_BASE}/repos/{owner}/{name}/issues/{number}");
     let payload = serde_json::json!({ "state": "open" });
     let issue = api_request(client, reqwest::Method::PATCH, &url, Some(&payload)).await?;
 
     let html_url = issue.get("html_url").and_then(Value::as_str).unwrap_or("");
-    Ok(format!(
-        "Issue #{number} reopened.\nURL: {html_url}"
-    ))
+    Ok(format!("Issue #{number} reopened.\nURL: {html_url}"))
 }
 
 // ── Trait implementations ─────────────────────────────────────────────────────
@@ -418,17 +454,13 @@ impl ToolMeta for Tool {
     const NAME: &'static str = "github_issues";
     const DESCRIPTION: &'static str = "Interact with GitHub Issues via the REST API. Supports `list` (browse issues), `get` (read issue + comments), `search` (full-text search), `create` (file a new issue), `comment` (add a comment), `close` (close an issue), and `reopen` (reopen a closed issue). Requires the `GITHUB_TOKEN` environment variable to be set.";
     const SUBACTIONS: &'static [&'static str] = &[
-        "list",
-        "get",
-        "search",
-        "create",
-        "comment",
-        "close",
-        "reopen",
+        "list", "get", "search", "create", "comment", "close", "reopen",
     ];
     const DEFAULT_ACTION: Option<&'static str> = Some("list");
-    const PARAM_HINT: &'static str = "<list|get|search|create|comment|close|reopen> <owner/repo> [number|title|q]";
-    const SHORT_SUMMARY: &'static str = "List, read, search, create, comment on, close, and reopen GitHub Issues via the REST API.";
+    const PARAM_HINT: &'static str =
+        "<list|get|search|create|comment|close|reopen> <owner/repo> [number|title|q]";
+    const SHORT_SUMMARY: &'static str =
+        "List, read, search, create, comment on, close, and reopen GitHub Issues via the REST API.";
     type Args = GithubIssuesArgs;
 
     fn positional_keys(
@@ -438,11 +470,7 @@ impl ToolMeta for Tool {
         if !map.contains_key("action") && Self::SUBACTIONS.contains(&token) {
             return &["action"];
         }
-        match map
-            .get("action")
-            .and_then(Value::as_str)
-            .unwrap_or("list")
-        {
+        match map.get("action").and_then(Value::as_str).unwrap_or("list") {
             "list" => &["repo", "state"],
             "get" | "close" | "reopen" => &["repo", "number"],
             "comment" => &["repo", "number", "body"],
@@ -607,7 +635,10 @@ mod tests {
 
         let mut map2 = serde_json::Map::new();
         map2.insert("action".into(), Value::String("create".into()));
-        assert_eq!(Tool::positional_keys("o/r", &map2), &["repo", "title", "body"]);
+        assert_eq!(
+            Tool::positional_keys("o/r", &map2),
+            &["repo", "title", "body"]
+        );
 
         // Action token itself
         let empty_map = serde_json::Map::new();

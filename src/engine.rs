@@ -490,8 +490,8 @@ impl CoreEngine {
             EngineCommand::SendPrompt { prompt, turn } => {
                 self.handle_send_prompt(prompt, turn).await;
             }
-            EngineCommand::RunWorkflow { name, args } => {
-                self.handle_run_workflow(name, args).await;
+            EngineCommand::RunWorkflow { name, args, turn } => {
+                self.handle_run_workflow(name, args, turn).await;
             }
             EngineCommand::CancelStream => {
                 self.handle_cancel_stream().await;

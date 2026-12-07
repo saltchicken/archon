@@ -54,6 +54,13 @@ pub enum Gate {
     /// for this session is clean (no critical/high/medium findings); otherwise
     /// loop back (if `loop_to` is set) or terminate.
     Verdict,
+    /// Advance only once the session plan is empty (all tasks removed). While
+    /// tasks remain the step HOLDS and the plan autoloop re-prompts the same
+    /// step to keep working — turning a single "do it all in one turn"
+    /// expectation into a deterministic multi-turn loop. Requires
+    /// `app.plan_autoloop` to be enabled and the step's skill to allow the
+    /// `plan` tool (both validated up-front before a run starts).
+    Plan,
 }
 
 impl Gate {
@@ -61,6 +68,7 @@ impl Gate {
         match self {
             Self::Always => "always",
             Self::Verdict => "verdict",
+            Self::Plan => "plan",
         }
     }
 }
@@ -144,7 +152,10 @@ pub fn parse_workflow_markdown(raw: &str, dir_path: &Path) -> Option<WorkflowDef
     let fm: WorkflowFrontmatter = match toml::from_str(fm_str) {
         Ok(parsed) => parsed,
         Err(e) => {
-            tracing::warn!("Failed to parse workflow frontmatter in '{}': {e}", dir_path.display());
+            tracing::warn!(
+                "Failed to parse workflow frontmatter in '{}': {e}",
+                dir_path.display()
+            );
             return None;
         }
     };
@@ -167,6 +178,7 @@ pub fn parse_workflow_markdown(raw: &str, dir_path: &Path) -> Option<WorkflowDef
     // Normalize steps and collect labels for cross-referencing `loop_to`.
     let mut steps: Vec<WorkflowStep> = Vec::new();
     let mut seen_labels: HashSet<String> = HashSet::new();
+    let mut resolution_errors = Vec::new();
     for (idx, raw_step) in fm.steps.iter().enumerate() {
         let skill = raw_step.skill.trim().trim_start_matches('@').to_string();
         if skill.is_empty() {
@@ -184,6 +196,7 @@ pub fn parse_workflow_markdown(raw: &str, dir_path: &Path) -> Option<WorkflowDef
         };
         if !seen_labels.insert(label.to_ascii_lowercase()) {
             tracing::warn!("Workflow '{}' has duplicate step label '{label}'.", name);
+            resolution_errors.push(format!("duplicate step label '{label}'"));
         }
         steps.push(WorkflowStep {
             label,
@@ -200,7 +213,6 @@ pub fn parse_workflow_markdown(raw: &str, dir_path: &Path) -> Option<WorkflowDef
 
     // Validate `loop_to` targets resolve to a known step label.
     let labels: HashSet<String> = steps.iter().map(|s| s.label.to_ascii_lowercase()).collect();
-    let mut resolution_errors = Vec::new();
     for step in &steps {
         if let Some(ref target) = step.loop_to
             && !labels.contains(&target.to_ascii_lowercase())
@@ -213,14 +225,21 @@ pub fn parse_workflow_markdown(raw: &str, dir_path: &Path) -> Option<WorkflowDef
     }
 
     let description = if fm.description.trim().is_empty() {
-        format!("Workflow: {}", steps.iter().map(|s| s.label.as_str()).collect::<Vec<_>>().join(" → "))
+        format!(
+            "Workflow: {}",
+            steps
+                .iter()
+                .map(|s| s.label.as_str())
+                .collect::<Vec<_>>()
+                .join(" → ")
+        )
     } else {
         fm.description.trim().to_string()
     };
 
     Some(WorkflowDefinition {
         name,
-        command: fm.command.trim().trim_start_matches('/').to_string(),
+        command: fm.command.trim().trim_start_matches(['@', '/']).to_string(),
         description,
         steps,
         max_iterations: fm.max_iterations,
@@ -284,17 +303,38 @@ pub fn find_workflow<'a>(config: &'a Config, name_or_cmd: &str) -> Option<&'a Wo
     })
 }
 
-/// Renders a step's `args` template, substituting `{{task}}` and
-/// `{{last_response}}`.
+/// Renders a step's `args` template in a single pass, substituting `{{task}}`
+/// and `{{last_response}}` without double-expanding placeholders contained in
+/// the substituted values.
 pub fn render_step_args(template: &str, task: &str, last_response: &str) -> String {
-    let mut out = template.replace("{{task}}", task);
-    out = out.replace("{{last_response}}", last_response);
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find("{{") {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open..];
+        if let Some(after_task) = after_open.strip_prefix("{{task}}") {
+            out.push_str(task);
+            rest = after_task;
+        } else if let Some(after_last) = after_open.strip_prefix("{{last_response}}") {
+            out.push_str(last_response);
+            rest = after_last;
+        } else {
+            out.push_str("{{");
+            rest = &rest[open + 2..];
+        }
+    }
+    out.push_str(rest);
     out
 }
 
 /// The directive appended to a `verdict`-gated step's args so the reviewing
 /// model is instructed to emit the structured verdict the gate relies on.
 pub const VERDICT_DIRECTIVE: &str = "\n\n[WORKFLOW GATE] When you finish your review, you MUST call the `review_verdict` tool exactly once with integer counts of your findings by severity (critical, high, medium, low, nit). The workflow uses this to decide whether to loop back for fixes.";
+
+/// The directive appended to a `plan`-gated step's user message so the model
+/// drives the step through the session plan — which the workflow treats as its
+/// "done" signal (advance only once the plan is empty, via the plan autoloop).
+pub const PLAN_GATE_DIRECTIVE: &str = "\n\n[WORKFLOW GATE] This step is plan-gated: it is only complete once `<plan>` is empty. A task is queued in `<plan>` — if the work has multiple parts and `<plan>` only has a single baseline item, break it down into concrete ordered tasks with `plan` (`action: \"add\"` / `remove`), otherwise work through `<plan>` top-to-bottom, removing each task with `plan` (`action: \"remove\"`) as soon as it is done. Keep going until `<plan>` is empty — do not stop early.";
 
 /// Returns `true` when a `verdict` gate should be treated as failed.
 ///
@@ -305,6 +345,40 @@ pub fn verdict_gate_failed(verdict: Option<&crate::tools::review_verdict::Review
         Some(v) => !v.is_clean(),
         None => true,
     }
+}
+
+/// Formats the 1-based progress banner for a workflow step.
+pub fn format_step_banner(
+    name: &str,
+    label: &str,
+    index: usize,
+    total: usize,
+    iteration: usize,
+) -> String {
+    let iter = if iteration > 0 {
+        format!(" (iteration {iteration})")
+    } else {
+        String::new()
+    };
+    format!("▶ workflow `{name}`: step {index}/{total} — {label}{iter}")
+}
+
+/// Formats the completion banner for a finished workflow.
+pub fn format_completed_banner(name: &str, iterations: usize) -> String {
+    let iter = if iterations > 0 {
+        format!(" after {iterations} iteration(s)")
+    } else {
+        String::new()
+    };
+    format!("✔ workflow `{name}` completed{iter}")
+}
+
+/// Returns `true` when a `plan` gate is "not done yet": there are still active
+/// plan tasks to work through. Unlike [`verdict_gate_failed`], a failing plan
+/// gate means HOLD (let the plan autoloop re-prompt the same step), not
+/// loop/terminate — see [`crate::engine::workflow`].
+pub fn plan_gate_failed(config: &Config, session_id: &str) -> bool {
+    crate::tools::plan::should_autoloop(config, session_id)
 }
 
 #[cfg(test)]
@@ -381,7 +455,9 @@ loop_to = "does-not-exist"
 +++"#;
         let wf = parse(raw).expect("should parse");
         assert!(
-            wf.resolution_errors.iter().any(|e| e.contains("does-not-exist")),
+            wf.resolution_errors
+                .iter()
+                .any(|e| e.contains("does-not-exist")),
             "expected an error about the unknown loop target, got {:?}",
             wf.resolution_errors
         );
@@ -414,6 +490,13 @@ loop_to = "@a"
         assert_eq!(out, "Do add a feature now");
         let out2 = render_step_args("Fix: {{last_response}}", "task", "a bug in foo.rs");
         assert_eq!(out2, "Fix: a bug in foo.rs");
+        // Single-pass: `{{last_response}}` inside `task` must not be expanded.
+        let out3 = render_step_args(
+            "{{task}} | {{last_response}}",
+            "fix {{last_response}}",
+            "SECRET",
+        );
+        assert_eq!(out3, "fix {{last_response}} | SECRET");
     }
 
     #[test]
@@ -422,15 +505,123 @@ loop_to = "@a"
         // Missing verdict → fail (never advance past review without confirmation).
         assert!(verdict_gate_failed(None));
         // Clean verdict → pass.
-        let clean = ReviewVerdict { critical: 0, high: 0, medium: 0, low: 2, nit: 3 };
+        let clean = ReviewVerdict {
+            critical: 0,
+            high: 0,
+            medium: 0,
+            low: 2,
+            nit: 3,
+        };
         assert!(!verdict_gate_failed(Some(&clean)));
         // Any medium+ finding → fail.
-        let dirty = ReviewVerdict { critical: 0, high: 0, medium: 1, low: 0, nit: 0 };
+        let dirty = ReviewVerdict {
+            critical: 0,
+            high: 0,
+            medium: 1,
+            low: 0,
+            nit: 0,
+        };
         assert!(verdict_gate_failed(Some(&dirty)));
+    }
+
+    #[test]
+    fn parses_plan_gate() {
+        let raw = r#"+++
+name = "wf"
+
+[[steps]]
+label = "implement"
+skill = "coder"
+gate = "plan"
++++"#;
+        let wf = parse(raw).expect("should parse");
+        assert_eq!(wf.steps[0].gate, Gate::Plan);
+        assert_eq!(Gate::Plan.as_str(), "plan");
+    }
+
+    #[test]
+    fn plan_gate_failed_tracks_active_plan_tasks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.app.history_dir = tmp.path().to_string_lossy().into_owned();
+        // No tasks → gate passes (not failed).
+        assert!(!plan_gate_failed(&cfg, "sess-x"));
+        // Add a task → gate fails (tasks remain).
+        crate::tools::tasks::execute(
+            &cfg,
+            crate::tools::tasks::ExecParams {
+                kind: crate::tools::tasks::TaskKind::Plan,
+                scope_key: "sess-x".into(),
+                action: crate::tools::tasks::Action::Add,
+                id: None,
+                title: Some("do the thing".into()),
+                tasks: Vec::new(),
+                status: None,
+                priority: None,
+                notes: None,
+                show_priority: false,
+                show_status: false,
+                header_label: "Session plan",
+                empty_message: "none",
+                noun: "task",
+            },
+        )
+        .unwrap();
+        assert!(plan_gate_failed(&cfg, "sess-x"));
     }
 
     #[test]
     fn no_frontmatter_yields_none() {
         assert!(parse("Just some prose.\nNo frontmatter here.").is_none());
+    }
+
+    #[test]
+    fn strips_at_prefix_from_command_and_flags_duplicate_step_labels() {
+        let raw = r#"+++
+name = "ship"
+command = "@ship"
+
+[[steps]]
+label = "work"
+skill = "coder"
+
+[[steps]]
+label = "work"
+skill = "review"
++++"#;
+        let wf = parse(raw).expect("should parse");
+        assert_eq!(wf.command, "ship");
+        assert!(
+            wf.resolution_errors
+                .iter()
+                .any(|e| e.contains("duplicate step label")),
+            "expected duplicate label error, got {:?}",
+            wf.resolution_errors
+        );
+
+        let mut cfg = Config::default();
+        cfg.workflows.push(wf);
+        assert!(find_workflow(&cfg, "@ship").is_some());
+        assert!(find_workflow(&cfg, "ship").is_some());
+    }
+
+    #[test]
+    fn banner_formatters_handle_zero_and_positive_iterations() {
+        assert_eq!(
+            format_step_banner("ship", "implement", 1, 3, 0),
+            "▶ workflow `ship`: step 1/3 — implement"
+        );
+        assert_eq!(
+            format_step_banner("ship", "implement", 1, 3, 1),
+            "▶ workflow `ship`: step 1/3 — implement (iteration 1)"
+        );
+        assert_eq!(
+            format_completed_banner("ship", 0),
+            "✔ workflow `ship` completed"
+        );
+        assert_eq!(
+            format_completed_banner("ship", 2),
+            "✔ workflow `ship` completed after 2 iteration(s)"
+        );
     }
 }

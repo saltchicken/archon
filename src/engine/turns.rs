@@ -84,7 +84,11 @@ impl CoreEngine {
                     .push(ChatMessage::new("error", reason));
                 continue;
             }
-            self.turn = item.turn;
+            if self.session.workflow.is_active() && !item.turn.skill.is_active() {
+                self.update_turn_preserving_skill(item.turn);
+            } else {
+                self.turn = item.turn;
+            }
             self.session.messages.push(item.msg);
             new_images.extend(item.new_images);
             has_valid_prompt = true;
@@ -361,7 +365,7 @@ impl CoreEngine {
         let had_task = self.finish_active_task();
         // A cancel stops any in-flight workflow so its state doesn't dangle and
         // "resume" (advance/loop) on the next turn. No-op when none is active.
-        self.abort_workflow_if_active("cancelled by user");
+        self.abort_workflow_if_active("cancelled by user").await;
         let had_pending_auto_compact = self.inflight.compact.pending_auto_compact.take().is_some();
         // Always clear the pending payload-dump flag on cancel (even when nothing
         // is active) so a stale dump is never written by a later turn.
@@ -512,16 +516,18 @@ impl CoreEngine {
         eval_tokens: u64,
     ) -> bool {
         let max_turns = self.config.app.plan_autoloop_max_turns;
-        if !(thoughts_only
-            && self.config.app.plan_autoloop
-            && !self.inflight.flags.user_declined_tool_in_turn
-            && self.turn.enable_tools
-            && tools::is_tool_enabled_for_turn(
+        let plan_or_workflow = self.session.workflow.is_active()
+            || tools::is_tool_enabled_for_turn(
                 "plan",
                 &self.config,
                 &self.session.tools,
                 self.active_turn_skill(),
-            )
+            );
+        if !(thoughts_only
+            && self.config.app.plan_autoloop
+            && !self.inflight.flags.user_declined_tool_in_turn
+            && self.turn.enable_tools
+            && plan_or_workflow
             && self.inflight.queued_interjections.is_empty()
             && self.session.auto_plan_turns < max_turns)
         {
@@ -598,6 +604,32 @@ impl CoreEngine {
             self.process_pending_tools().await;
         } else if has_response {
             if self
+                .maybe_nudge_thoughts_only(thoughts_only, prompt_tokens, eval_tokens)
+                .await
+            {
+                return;
+            }
+
+            // A thoughts-only turn that could not be retried (e.g. autoloop
+            // disabled or turn cap hit) must never evaluate a workflow gate as
+            // "done" (which would falsely pass `gate = "always"` steps or burn
+            // a `gate = "verdict"` iteration).
+            if thoughts_only
+                && self.session.workflow.is_active()
+                && self.inflight.queued_interjections.is_empty()
+            {
+                let reported = prompt_tokens.saturating_add(eval_tokens);
+                if reported > 0 {
+                    self.emit_exact_token_usage(reported);
+                }
+                self.abort_workflow_if_active(
+                    "step returned only internal thoughts with no visible response",
+                )
+                .await;
+                return;
+            }
+
+            if self
                 .maybe_continue_workflow(prompt_tokens, eval_tokens)
                 .await
             {
@@ -611,10 +643,13 @@ impl CoreEngine {
                 return;
             }
 
-            if self
-                .maybe_nudge_thoughts_only(thoughts_only, prompt_tokens, eval_tokens)
-                .await
-            {
+            // If a workflow is still active here (e.g. a `plan`-gated step held
+            // for the plan autoloop, but the autoloop hit its turn cap, a tool
+            // was declined, or `plan` was disabled), terminate the workflow so
+            // its state never dangles across future turns (unless we're only
+            // pausing to process a queued user interjection).
+            if self.session.workflow.is_active() && self.inflight.queued_interjections.is_empty() {
+                self.terminate_stalled_plan_workflow().await;
                 return;
             }
 
@@ -637,7 +672,11 @@ impl CoreEngine {
                 last_response,
             );
             if after_hooks.is_empty() {
-                let _ = self.tx.send(ev);
+                if !(self.session.workflow.is_active()
+                    && !self.inflight.queued_interjections.is_empty())
+                {
+                    let _ = self.tx.send(ev);
+                }
                 self.flush_queued_interjections().await;
             } else {
                 let reported_tokens = prompt_tokens.saturating_add(eval_tokens);
@@ -647,11 +686,15 @@ impl CoreEngine {
                 self.inflight.tools.pending_stream_done = Some(ev);
                 self.spawn_hooks(after_hooks, self.turn.skill.name.clone(), true);
             }
+        } else if self.session.workflow.is_active() {
+            // A step that produced no output did not complete; abort the active
+            // workflow *before/without* sending StreamDone so headless CLI does
+            // not exit 0 before seeing WorkflowFailed.
+            self.abort_workflow_if_active("step produced an empty response")
+                .await;
+            self.flush_queued_interjections().await;
         } else {
             let _ = self.tx.send(ev);
-            // A step that produced no output did not complete; abort any active
-            // workflow so its state doesn't dangle and resume on the next turn.
-            self.abort_workflow_if_active("step produced an empty response");
             self.flush_queued_interjections().await;
         }
     }
@@ -664,7 +707,7 @@ impl CoreEngine {
         error!("API Error: {err}");
         self.session.messages.push(ChatMessage::new("error", err));
         self.save_session_bg(Vec::new()).await;
-        self.abort_workflow_if_active(&wf_reason);
+        self.abort_workflow_if_active(&wf_reason).await;
         let _ = self.tx.send(ev);
         if flushed {
             self.emit_estimated_token_usage();

@@ -184,36 +184,17 @@ impl TuiApp {
                     msg.preserve_on_compact = preserve_on_compact;
                 }
             }
-            EngineEvent::WorkflowStep {
-                name,
-                label,
-                index,
-                total,
-                iteration,
-            } => {
-                let iter = if iteration > 1 {
-                    format!(" (iteration {iteration})")
-                } else {
-                    String::new()
-                };
-                self.push_local_message(
-                    "workflow",
-                    format!("▶ workflow `{name}`: step {}/{} — {label}{iter}", index + 1, total),
-                );
+            EngineEvent::WorkflowStep { skill, .. } => {
+                // Step banners are persisted in session messages by CoreEngine
+                // (as non-context `local` messages) so `ChatUpdated` never
+                // overwrites them. Update the sidebar's active skill here.
+                self.active_turn_skill = Some(skill);
             }
-            EngineEvent::WorkflowCompleted { name, iterations } => {
-                let iter = if iterations > 1 {
-                    format!(" after {iterations} iteration(s)")
-                } else {
-                    String::new()
-                };
-                self.push_local_message(
-                    "workflow",
-                    format!("✔ workflow `{name}` completed{iter}"),
-                );
+            EngineEvent::WorkflowCompleted { .. } => {
+                self.active_turn_skill = None;
             }
-            EngineEvent::WorkflowFailed { name, reason } => {
-                self.push_error_message(format!("workflow `{name}` failed: {reason}"));
+            EngineEvent::WorkflowFailed { .. } => {
+                self.active_turn_skill = None;
             }
         }
     }
@@ -513,5 +494,52 @@ mod tests {
         assert_eq!(app.global_memory_draft.items, vec!["global fact"]);
         assert!(app.sessions.is_empty());
         assert_eq!(app.config.models[app.model_idx].name, "custom-beta:14b");
+    }
+
+    #[test]
+    fn workflow_events_track_active_step_skill_without_duplicating_chat_messages() {
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let mut app = TuiApp::new("qwen3.8:27b".into(), Config::default(), cmd_tx);
+
+        // WorkflowStep updates active_turn_skill to the step's skill (so the
+        // sidebar displays it) and does not push ephemeral local messages that
+        // ChatUpdated would overwrite.
+        app.handle_engine_event(EngineEvent::WorkflowStep {
+            name: "ship".into(),
+            label: "implement".into(),
+            skill: "coder".into(),
+            index: 1,
+            total: 3,
+            iteration: 0,
+        });
+        assert_eq!(app.active_turn_skill.as_deref(), Some("coder"));
+        assert!(app.messages.is_empty());
+
+        app.handle_engine_event(EngineEvent::WorkflowStep {
+            name: "ship".into(),
+            label: "review".into(),
+            skill: "review".into(),
+            index: 2,
+            total: 3,
+            iteration: 1,
+        });
+        assert_eq!(app.active_turn_skill.as_deref(), Some("review"));
+
+        // WorkflowCompleted clears active_turn_skill.
+        app.handle_engine_event(EngineEvent::WorkflowCompleted {
+            name: "ship".into(),
+            iterations: 1,
+        });
+        assert!(app.active_turn_skill.is_none());
+
+        // WorkflowFailed also clears active_turn_skill (error message is
+        // emitted via ChatUpdated by CoreEngine to avoid duplicates).
+        app.active_turn_skill = Some("review".into());
+        app.handle_engine_event(EngineEvent::WorkflowFailed {
+            name: "ship".into(),
+            reason: "stalled".into(),
+        });
+        assert!(app.active_turn_skill.is_none());
+        assert!(app.messages.is_empty());
     }
 }

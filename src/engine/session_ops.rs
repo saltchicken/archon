@@ -361,7 +361,8 @@ impl CoreEngine {
         let cfg = self.config.clone();
         let del_id = session_id.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            crate::tools::plan::delete_session_plan(&cfg, &del_id)
+            let _ = crate::tools::plan::delete_session_plan(&cfg, &del_id);
+            let _ = crate::tools::review_verdict::clear_verdict(&cfg, &del_id);
         })
         .await;
         self.emit_sessions(Some(session_id)).await;
