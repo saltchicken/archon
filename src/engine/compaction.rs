@@ -71,7 +71,32 @@ pub(super) fn classify_for_compaction(
                 .map(|(i, _)| i)
                 .collect();
             let preserve_start = tool_indices.len().saturating_sub(recent_tool_keep);
-            tool_indices[preserve_start..].iter().copied().collect()
+            let mut set: std::collections::HashSet<usize> =
+                tool_indices[preserve_start..].iter().copied().collect();
+
+            // Ensure the split boundary falls at an assistant-message boundary:
+            // for each preserved tool result, also preserve the nearest preceding
+            // assistant message that initiated it (has `tool_calls`). This prevents
+            // the model from seeing orphaned tool output without understanding the
+            // intent behind it (the reasoning, plan, or explanation the assistant
+            // provided before calling the tool).
+            for &tool_idx in &tool_indices[preserve_start..] {
+                for candidate in (0..tool_idx).rev() {
+                    let msg = &messages[candidate];
+                    if msg.role == "assistant"
+                        && msg.tool_calls.as_ref().is_some_and(|t| !t.is_empty())
+                    {
+                        set.insert(candidate);
+                        break;
+                    }
+                    // Stop scanning if we hit a user message (turn boundary).
+                    if msg.role == "user" {
+                        break;
+                    }
+                }
+            }
+
+            set
         } else {
             std::collections::HashSet::new()
         };
@@ -983,14 +1008,71 @@ mod tests {
 
         let result = classify_for_compaction(&msgs, true, 2);
 
-        // Preserved: last 2 tool results (indices 2, 5) + 1 preserve_on_compact message (index 7) = 3.
-        assert_eq!(result.preserved.len(), 3);
+        // Preserved: last 2 tool results (indices 2, 5) + their parent assistant
+        // messages (indices 1, 4) + 1 preserve_on_compact message (index 7) = 5.
+        assert_eq!(result.preserved.len(), 5);
         let preserved_roles: Vec<&str> = result.preserved.iter().map(|m| m.role.as_str()).collect();
-        assert_eq!(preserved_roles, vec!["tool", "tool", "user"]);
+        assert_eq!(preserved_roles, vec!["assistant", "tool", "assistant", "tool", "user"]);
 
-        // Compactable: user prompt (0), assistant tool-call (1), assistant reasoning (3),
-        // assistant tool-call (4), assistant reasoning (6) = 5.
-        assert_eq!(result.compactable.len(), 5);
+        // Compactable: user prompt (0), assistant reasoning (3), assistant reasoning (6) = 3.
+        assert_eq!(result.compactable.len(), 3);
+    }
+
+    #[test]
+    fn classify_preserves_parent_assistant_with_tool_calls() {
+        // Regression test: when a tool result is preserved, the assistant message
+        // that initiated it (with tool_calls) must also be preserved so the model
+        // retains the intent behind the data.
+        let msgs = vec![
+            ChatMessage::new("user", "fix the bug in main.rs"),
+            // Assistant decides to read the file — this is the "intent" message.
+            ChatMessage {
+                tool_calls: Some(vec![ToolCall {
+                    function: ToolFunction {
+                        name: "read_file".into(),
+                        arguments: json!({ "file_path": "src/main.rs" }),
+                    },
+                    thought_signature: None,
+                }]),
+                ..ChatMessage::new("assistant", "Let me look at the file first.")
+            },
+            ChatMessage::new_tool("read_file", "fn main() { panic!(\"bug\") }", false, false),
+            ChatMessage::new("assistant", "I see the bug. Let me fix it."),
+        ];
+
+        // Keep 1 recent tool result.
+        let result = classify_for_compaction(&msgs, true, 1);
+
+        // Preserved: assistant (intent) + tool result = 2 messages.
+        assert_eq!(result.preserved.len(), 2);
+        assert_eq!(result.preserved[0].role, "assistant");
+        assert_eq!(result.preserved[0].content, "Let me look at the file first.");
+        assert!(result.preserved[0].tool_calls.is_some());
+        assert_eq!(result.preserved[1].role, "tool");
+        assert_eq!(result.preserved[1].content, "fn main() { panic!(\"bug\") }");
+
+        // Compactable: user prompt + final assistant = 2.
+        assert_eq!(result.compactable.len(), 2);
+    }
+
+    #[test]
+    fn classify_parent_assistant_not_preserved_when_no_tool_calls() {
+        // An assistant message WITHOUT tool_calls should NOT be pulled in just
+        // because it precedes a preserved tool result. Only the initiating
+        // assistant (with tool_calls) is preserved.
+        let msgs = vec![
+            ChatMessage::new("user", "q"),
+            ChatMessage::new("assistant", "Here's what I found:"), // no tool_calls
+            ChatMessage::new_tool("search", "result data", false, false),
+        ];
+
+        let result = classify_for_compaction(&msgs, true, 1);
+
+        // Only the tool result is preserved; the assistant has no tool_calls so
+        // it's not the "initiator" and stays compactable.
+        assert_eq!(result.preserved.len(), 1);
+        assert_eq!(result.preserved[0].role, "tool");
+        assert_eq!(result.compactable.len(), 2);
     }
 
     #[test]
