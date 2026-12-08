@@ -532,32 +532,62 @@ impl CoreEngine {
 
             // Loop guard: intercept repetitive call patterns or consecutive
             // target-specific failure streaks before prompting or executing.
-            if let Some(nudge) = self
+            match self
                 .inflight
                 .flags
                 .loop_guard
                 .check_call(&call.function.name, &call.function.arguments)
             {
-                let tool_name = call.function.name.clone();
-                let tool_args = call.function.arguments.clone();
-                warn!(
-                    "LoopGuard: blocking repetitive/failing tool call '{tool_name}' — nudging model"
-                );
-                self.session
-                    .messages
-                    .push(ChatMessage::new_tool(&tool_name, nudge, false, true));
-                self.close_unresolved_tool_calls(
-                    "Skipped remaining tool call after LoopGuard intervention.",
-                );
-                self.inflight
-                    .flags
-                    .loop_guard
-                    .clear_after_nudge(&tool_name, &tool_args);
-                self.save_and_emit_chat(Vec::new()).await;
-                self.emit_estimated_token_usage();
-                let turn = self.turn.clone();
-                self.spawn_model_turn(&turn).await;
-                return;
+                tools::loop_guard::LoopGuardAction::Allow => {}
+                tools::loop_guard::LoopGuardAction::Nudge(nudge) => {
+                    let tool_name = call.function.name.clone();
+                    let tool_args = call.function.arguments.clone();
+                    warn!(
+                        "LoopGuard: blocking repetitive/failing tool call '{tool_name}' — nudging model"
+                    );
+                    self.session
+                        .messages
+                        .push(ChatMessage::new_tool(&tool_name, nudge, false, true));
+                    self.close_unresolved_tool_calls(
+                        "Skipped remaining tool call after LoopGuard intervention.",
+                    );
+                    self.inflight
+                        .flags
+                        .loop_guard
+                        .clear_after_nudge(&tool_name, &tool_args);
+                    self.save_and_emit_chat(Vec::new()).await;
+                    self.emit_estimated_token_usage();
+                    let turn = self.turn.clone();
+                    self.spawn_model_turn(&turn).await;
+                    return;
+                }
+                tools::loop_guard::LoopGuardAction::Abort(reason) => {
+                    let tool_name = call.function.name.clone();
+                    warn!(
+                        "LoopGuard: hard-aborting turn on persistent '{tool_name}' loop: {reason}"
+                    );
+                    self.session.messages.push(ChatMessage::new_tool(
+                        &tool_name,
+                        reason.clone(),
+                        false,
+                        true,
+                    ));
+                    self.close_unresolved_tool_calls(
+                        "Skipped remaining tool call after LoopGuard abort.",
+                    );
+                    self.inflight.flags.loop_guard.reset();
+                    self.session.auto_plan_turns = 0;
+                    self.inflight.flags.user_declined_tool_in_turn = false;
+                    self.save_and_emit_chat(Vec::new()).await;
+                    self.emit_estimated_token_usage();
+                    if self.session.workflow.is_active() {
+                        self.abort_workflow_if_active(&reason).await;
+                    } else {
+                        self.emit_error(reason).await;
+                    }
+                    self.flush_queued_interjections().await;
+                    return;
+                }
             }
 
             if !self.is_call_auto_approved(call) {
@@ -1178,6 +1208,125 @@ Coder."#,
         assert_eq!(
             parse_plan_update_kind(&json!({ "action": "list" }), "Session plan (1 total):"),
             PlanUpdateKind::Listed
+        );
+    }
+
+    #[tokio::test]
+    async fn loop_guard_abort_stops_turn_and_emits_error_without_spawning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = config::Config::default();
+        cfg.app.history_dir = tmp.path().to_string_lossy().into_owned();
+        let (tx, mut rx) = unbounded_channel();
+        let mut engine = CoreEngine::new("test-model".to_string(), cfg, tx).unwrap();
+
+        let args = json!({ "file_path": "src/shape.rs", "start_line": 1, "end_line": 8 });
+        let key = tools::loop_guard::LoopGuard::call_key("read_file", &args);
+
+        // Prime LoopGuard past both soft nudges so the next identical call triggers Abort.
+        engine.inflight.flags.loop_guard.record("read_file", &key);
+        engine.inflight.flags.loop_guard.record("read_file", &key);
+        engine
+            .inflight
+            .flags
+            .loop_guard
+            .clear_after_nudge("read_file", &args);
+        engine
+            .inflight
+            .flags
+            .loop_guard
+            .clear_after_nudge("read_file", &args);
+
+        let call = ToolCall {
+            function: ToolFunction {
+                name: "read_file".to_string(),
+                arguments: args,
+            },
+            thought_signature: None,
+        };
+        engine.session.messages.push(ChatMessage {
+            tool_calls: Some(vec![call.clone()]),
+            ..ChatMessage::new("assistant", "")
+        });
+        engine.inflight.tools.pending_tools.push_back(call);
+
+        engine.process_pending_tools().await;
+
+        assert!(engine.inflight.tools.pending_tools.is_empty());
+        assert!(!engine.is_busy(), "Abort must not spawn another model turn");
+
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                EngineEvent::Error(msg) if msg.contains("LoopGuard aborted turn")
+            )),
+            "expected EngineEvent::Error on LoopGuard abort, got {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn loop_guard_abort_aborts_active_workflow() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = config::Config::default();
+        cfg.app.history_dir = tmp.path().to_string_lossy().into_owned();
+        let (tx, mut rx) = unbounded_channel();
+        let mut engine = CoreEngine::new("test-model".to_string(), cfg, tx).unwrap();
+
+        engine.session.workflow = crate::engine::WorkflowState {
+            name: Some("ship".to_string()),
+            step_index: 1,
+            iteration: 1,
+            ..Default::default()
+        };
+
+        let args = json!({ "file_path": "src/shape.rs", "start_line": 1, "end_line": 8 });
+        let key = tools::loop_guard::LoopGuard::call_key("read_file", &args);
+
+        engine.inflight.flags.loop_guard.record("read_file", &key);
+        engine.inflight.flags.loop_guard.record("read_file", &key);
+        engine
+            .inflight
+            .flags
+            .loop_guard
+            .clear_after_nudge("read_file", &args);
+        engine
+            .inflight
+            .flags
+            .loop_guard
+            .clear_after_nudge("read_file", &args);
+
+        let call = ToolCall {
+            function: ToolFunction {
+                name: "read_file".to_string(),
+                arguments: args,
+            },
+            thought_signature: None,
+        };
+        engine.session.messages.push(ChatMessage {
+            tool_calls: Some(vec![call.clone()]),
+            ..ChatMessage::new("assistant", "")
+        });
+        engine.inflight.tools.pending_tools.push_back(call);
+
+        engine.process_pending_tools().await;
+
+        assert!(!engine.session.workflow.is_active());
+        assert!(!engine.is_busy(), "Abort must not spawn another model turn");
+
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                EngineEvent::WorkflowFailed { name, reason }
+                    if name == "ship" && reason.contains("LoopGuard aborted turn")
+            )),
+            "expected EngineEvent::WorkflowFailed on LoopGuard abort, got {events:?}"
         );
     }
 }
