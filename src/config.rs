@@ -139,9 +139,6 @@ pub struct Config {
     pub global_schedules: Vec<ScheduleConfig>,
     #[serde(skip)]
     pub skills: Vec<SkillDefinition>,
-    /// Discovered workflow definitions (populated from `app.workflows_dir`).
-    #[serde(skip)]
-    pub workflows: Vec<crate::workflows::WorkflowDefinition>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
     #[serde(skip)]
@@ -220,9 +217,6 @@ pub struct AppSettings {
     pub max_msg_lines: usize,
     pub history_dir: String,
     pub skills_dir: String,
-    /// Directory scanned for workflow definitions (`WORKFLOW.md`). Default is
-    /// `~/.config/archon/workflows`.
-    pub workflows_dir: String,
     /// Optional default compaction-guide skill name used by `/compact` when no
     /// explicit `@name` is given (e.g. `compact_skill = "compact"`).
     pub compact_skill: Option<String>,
@@ -413,7 +407,6 @@ impl Default for AppSettings {
             max_msg_lines: 25,
             history_dir: "~/.local/share/archon/sessions".into(),
             skills_dir: "~/.config/archon/skills".into(),
-            workflows_dir: "~/.config/archon/workflows".into(),
             compact_skill: None,
             auto_compact: false,
             auto_compact_threshold: 0.75,
@@ -586,7 +579,6 @@ impl Default for Config {
             schedules: Vec::new(),
             global_schedules: Vec::new(),
             skills: Vec::new(),
-            workflows: Vec::new(),
             workspace: None,
             workspace_name: None,
             cli_model_override: false,
@@ -1419,7 +1411,6 @@ impl Config {
             .is_some();
         cfg.skills =
             crate::skills::discover_skills_with_groups(&cfg.app.skills_dir, &cfg.tool_groups);
-        cfg.workflows = crate::workflows::discover_workflows(&cfg.app.workflows_dir);
         (cfg, err)
     }
 }

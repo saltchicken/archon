@@ -423,6 +423,14 @@ impl TuiApp {
                             " Prompt — Skill: {} (abstract base — cannot be invoked directly) ",
                             s.name
                         )
+                    } else if s.is_multi_step() {
+                        let chain = s
+                            .steps
+                            .iter()
+                            .map(|st| st.label.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" → ");
+                        format!(" Prompt — Skill: @{} ({chain}) [+<task>] ", s.name)
                     } else {
                         let args_hint = s.args_usage_hint();
                         if args_hint.is_empty() {

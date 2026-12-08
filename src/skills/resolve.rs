@@ -130,6 +130,15 @@ fn resolve_skill_at(
         resolved.excluded_auto_approve.clear();
         resolved.excluded_tools.clear();
         resolved.tools_restricted = declared_restricted && !resolved.tools.iter().any(|t| t == "*");
+        if resolved.is_multi_step() && resolved.is_abstract {
+            push_unique_string(
+                &mut resolved.resolution_errors,
+                &format!(
+                    "Multi-step skill '{}' cannot be declared `abstract = true`",
+                    resolved.name
+                ),
+            );
+        }
         memo[idx] = Some(resolved.clone());
         return resolved;
     }
@@ -146,7 +155,22 @@ fn resolve_skill_at(
     let mut merged_args: Vec<SkillArgDef> = Vec::new();
     let mut inherited_dirs: Vec<PathBuf> = Vec::new();
     let mut base_prompts: Vec<String> = Vec::new();
-    let mut errors: Vec<String> = Vec::new();
+    let mut errors: Vec<String> = child.resolution_errors.clone();
+    if child.is_multi_step() {
+        push_unique_string(
+            &mut errors,
+            &format!("Multi-step skill '{}' cannot use `extends`", child.name),
+        );
+        if child.is_abstract {
+            push_unique_string(
+                &mut errors,
+                &format!(
+                    "Multi-step skill '{}' cannot be declared `abstract = true`",
+                    child.name
+                ),
+            );
+        }
+    }
 
     for parent_ref in &child.extends {
         let key = parent_ref
@@ -188,6 +212,16 @@ fn resolve_skill_at(
             memo,
             visiting,
         );
+        if parent.is_multi_step() {
+            push_unique_string(
+                &mut errors,
+                &format!(
+                    "Skill '{}' cannot extend multi-step skill '{}'",
+                    child.name, parent.name
+                ),
+            );
+            continue;
+        }
         for err in &parent.resolution_errors {
             push_unique_string(&mut errors, err);
         }
@@ -356,6 +390,8 @@ fn resolve_skill_at(
         excluded_auto_approve,
         hooks: merged_hooks,
         args: merged_args,
+        steps: child.steps.clone(),
+        max_iterations: child.max_iterations,
         prompt: final_prompt,
         dir_path: child.dir_path.clone(),
         inherited_dirs,
@@ -475,6 +511,12 @@ pub fn check_skill_activation(
             "Cannot activate skill '@{}': {}",
             skill.name,
             skill.resolution_errors.join("; ")
+        ));
+    }
+    if skill.is_multi_step() && !enable_tools {
+        return Err(format!(
+            "Cannot activate multi-step skill '@{}': tools are currently disabled (press ^T or drop --no-tools).",
+            skill.name
         ));
     }
     if (!skill.tools.is_empty() || !skill.hooks.is_empty()) && !enable_tools {

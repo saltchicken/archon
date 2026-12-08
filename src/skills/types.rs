@@ -1,6 +1,7 @@
 //! Core data types for the skill system: triggers, hooks, argument definitions,
 //! and the `SkillDefinition` struct.
 
+use super::steps::SkillStep;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -18,6 +19,8 @@ pub const KNOWN_FRONTMATTER_KEYS: &[&str] = &[
     "auto_approve",
     "hooks",
     "args",
+    "steps",
+    "max_iterations",
 ];
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
@@ -178,6 +181,9 @@ pub struct SkillDefinition {
     pub excluded_auto_approve: Vec<String>,
     pub hooks: Vec<SkillHook>,
     pub args: Vec<SkillArgDef>,
+    pub steps: Vec<SkillStep>,
+    /// Per-skill cap on loop cycles for multi-step skills (overrides config default when set).
+    pub max_iterations: Option<usize>,
     pub prompt: String,
     pub dir_path: Option<PathBuf>,
     pub inherited_dirs: Vec<PathBuf>,
@@ -191,6 +197,23 @@ impl SkillDefinition {
         } else {
             &self.command
         }
+    }
+
+    /// Returns `true` when this skill defines a multi-step pipeline (`[[steps]]`).
+    pub fn is_multi_step(&self) -> bool {
+        !self.steps.is_empty()
+    }
+
+    /// Effective loop cap for a multi-step skill: the per-skill override, else
+    /// `default`, minimum 1.
+    pub fn effective_max_iterations(&self, default: usize) -> usize {
+        self.max_iterations.unwrap_or(default).max(1)
+    }
+
+    pub fn step_by_label(&self, label: &str) -> Option<&SkillStep> {
+        self.steps
+            .iter()
+            .find(|s| s.label.eq_ignore_ascii_case(label))
     }
 
     pub fn allows_tool(&self, name: &str) -> bool {

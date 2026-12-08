@@ -448,7 +448,6 @@ impl CoreEngine {
         match &cmd {
             // Turn & stream lifecycle
             EngineCommand::SendPrompt { .. }
-            | EngineCommand::RunWorkflow { .. }
             | EngineCommand::CancelStream
             | EngineCommand::CompactChat { .. }
             | EngineCommand::SwitchModel { .. }
@@ -489,9 +488,6 @@ impl CoreEngine {
         match cmd {
             EngineCommand::SendPrompt { prompt, turn } => {
                 self.handle_send_prompt(prompt, turn).await;
-            }
-            EngineCommand::RunWorkflow { name, args, turn } => {
-                self.handle_run_workflow(name, args, turn).await;
             }
             EngineCommand::CancelStream => {
                 self.handle_cancel_stream().await;

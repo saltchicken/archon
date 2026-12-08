@@ -110,12 +110,6 @@ pub enum EngineCommand {
         prompt: String,
         turn: TurnConfig,
     },
-    /// Start a declarative workflow run (a sequence of skill steps with gates).
-    RunWorkflow {
-        name: String,
-        args: String,
-        turn: TurnConfig,
-    },
     CancelStream,
     ResolveTool {
         approved: bool,

@@ -11,7 +11,7 @@ use super::{
 use crate::config::{Config, expand_tilde, format_tilde_path};
 use crate::skills::check as skill_check;
 use crate::skills::{
-    HookTrigger, SkillArgDef, SkillDefinition, SkillHook, format_hook_summary,
+    Gate, HookTrigger, SkillArgDef, SkillDefinition, SkillHook, SkillStep, format_hook_summary,
     parse_skill_markdown_detailed, resolve_skills_with_groups, scan_skills_dir,
     split_toml_frontmatter,
 };
@@ -35,7 +35,7 @@ pub enum SkillAction {
     Read,
     /// Create a new skill (`SKILL.md` with `+++` TOML frontmatter and markdown prompt).
     Create,
-    /// Modify an existing skill by updating its frontmatter fields (`description`, `command`, `extends`, `abstract`, `tools`, `auto_approve`, `hooks`, `args`), replacing its `prompt`/`content`, or applying disjoint search/replace `edits` hunks to `SKILL.md`.
+    /// Modify an existing skill by updating its frontmatter fields (`description`, `command`, `extends`, `abstract`, `tools`, `auto_approve`, `hooks`, `args`, `steps`, `max_iterations`), replacing its `prompt`/`content`, or applying disjoint search/replace `edits` hunks to `SKILL.md`.
     #[serde(alias = "edit", alias = "update")]
     Modify,
     /// Validate skills (`SKILL.md` frontmatter, `extends` chains, tool names, hook argument JSON Schemas, typed `[[args]]`, and template variables).
@@ -82,6 +82,15 @@ pub struct SkillArgs {
     /// Optional typed input argument declarations (`[[args]]`) for `create` or `modify` frontmatter.
     #[serde(default)]
     pub args: Option<Vec<SkillArgDef>>,
+    /// Optional ordered list of steps (`[[steps]]`) for creating/modifying a multi-step skill.
+    #[serde(default)]
+    pub steps: Option<Vec<SkillStep>>,
+    /// Optional loop-cycle cap (`max_iterations`) for a multi-step skill.
+    #[serde(
+        default,
+        deserialize_with = "super::executor::utils::serde_helpers::opt_usize"
+    )]
+    pub max_iterations: Option<usize>,
 
     /// Optional markdown prompt body for `SKILL.md` (without `+++` frontmatter) when `action` is `create` or `modify`.
     #[serde(default)]
@@ -119,6 +128,8 @@ impl SkillArgs {
             || self.auto_approve.is_some()
             || self.hooks.is_some()
             || self.args.is_some()
+            || self.steps.is_some()
+            || self.max_iterations.is_some()
     }
 }
 
@@ -203,6 +214,8 @@ fn format_skill_document(
     auto_approve: &[String],
     hooks: &[SkillHook],
     skill_args: &[SkillArgDef],
+    steps: &[SkillStep],
+    max_iterations: Option<usize>,
     extra: Option<&toml::Table>,
     prompt: &str,
 ) -> Result<String> {
@@ -242,7 +255,7 @@ fn format_skill_document(
         .filter(|t| !t.is_empty())
         .map(|t| toml::Value::String(t.to_string()))
         .collect();
-    if !clean_tools.is_empty() || extends.is_empty() {
+    if !clean_tools.is_empty() || (extends.is_empty() && steps.is_empty()) {
         table.insert("tools".into(), toml::Value::Array(clean_tools));
     }
 
@@ -300,6 +313,49 @@ fn format_skill_document(
         table.insert("hooks".into(), toml::Value::Array(clean_hooks));
     }
 
+    if let Some(max_iter) = max_iterations {
+        table.insert(
+            "max_iterations".into(),
+            toml::Value::Integer(max_iter as i64),
+        );
+    }
+
+    let clean_steps: Vec<toml::Value> = steps
+        .iter()
+        .filter(|s| !s.skill.trim().is_empty())
+        .map(|s| {
+            let mut st = toml::Table::new();
+            let label = s.label.trim();
+            if !label.is_empty() {
+                st.insert("label".into(), toml::Value::String(label.to_string()));
+            }
+            st.insert(
+                "skill".into(),
+                toml::Value::String(s.skill.trim().trim_start_matches('@').to_string()),
+            );
+            let step_args = s.args.trim();
+            if !step_args.is_empty() {
+                st.insert("args".into(), toml::Value::String(step_args.to_string()));
+            }
+            if s.gate != Gate::Always {
+                st.insert(
+                    "gate".into(),
+                    toml::Value::String(s.gate.as_str().to_string()),
+                );
+            }
+            if let Some(ref target) = s.loop_to {
+                let t = target.trim().trim_start_matches('@');
+                if !t.is_empty() {
+                    st.insert("loop_to".into(), toml::Value::String(t.to_string()));
+                }
+            }
+            toml::Value::Table(st)
+        })
+        .collect();
+    if !clean_steps.is_empty() {
+        table.insert("steps".into(), toml::Value::Array(clean_steps));
+    }
+
     if let Some(ext) = extra {
         for (k, v) in ext {
             if !matches!(
@@ -313,6 +369,8 @@ fn format_skill_document(
                     | "auto_approve"
                     | "hooks"
                     | "args"
+                    | "steps"
+                    | "max_iterations"
             ) {
                 table.insert(k.clone(), v.clone());
             }
@@ -391,6 +449,18 @@ fn table_args(table: &toml::Table) -> Option<Vec<SkillArgDef>> {
     val.try_into::<Vec<SkillArgDef>>().ok()
 }
 
+fn table_steps(table: &toml::Table) -> Option<Vec<SkillStep>> {
+    let val = table.get("steps")?.clone();
+    val.try_into::<Vec<SkillStep>>().ok()
+}
+
+fn table_max_iterations(table: &toml::Table) -> Option<usize> {
+    table
+        .get("max_iterations")
+        .and_then(toml::Value::as_integer)
+        .and_then(|v| usize::try_from(v).ok())
+}
+
 fn check_unknown_tools(
     tools: &[String],
     custom_groups: &std::collections::BTreeMap<String, Vec<String>>,
@@ -434,6 +504,8 @@ fn merge_and_format_skill_doc(
     fallback_auto_approve: &[String],
     fallback_hooks: &[SkillHook],
     fallback_args: &[SkillArgDef],
+    fallback_steps: &[SkillStep],
+    fallback_max_iterations: Option<usize>,
     body: &str,
     validate_cmd: bool,
 ) -> Result<String> {
@@ -480,6 +552,15 @@ fn merge_and_format_skill_doc(
         .clone()
         .or_else(|| table_args(table))
         .unwrap_or_else(|| fallback_args.to_vec());
+    let steps = args
+        .steps
+        .clone()
+        .or_else(|| table_steps(table))
+        .unwrap_or_else(|| fallback_steps.to_vec());
+    let max_iterations = args
+        .max_iterations
+        .or_else(|| table_max_iterations(table))
+        .or(fallback_max_iterations);
     format_skill_document(
         &name,
         &desc,
@@ -490,6 +571,8 @@ fn merge_and_format_skill_doc(
         &auto_approve,
         &hooks,
         &skill_args,
+        &steps,
+        max_iterations,
         Some(table),
         body,
     )
@@ -551,6 +634,8 @@ fn preview_create(args: &SkillArgs, ctx: &ToolContext) -> Result<(PathBuf, Strin
                 &[],
                 &[],
                 &[],
+                &[],
+                None,
                 prompt_body,
                 false,
             )?
@@ -565,10 +650,11 @@ fn preview_create(args: &SkillArgs, ctx: &ToolContext) -> Result<(PathBuf, Strin
             .unwrap_or("")
             .trim();
         let has_extends = args.extends.as_ref().is_some_and(|e| !e.is_empty());
+        let has_steps = args.steps.as_ref().is_some_and(|s| !s.is_empty());
         let is_abstract = args.is_abstract.unwrap_or(false);
-        if prompt_body.is_empty() && !has_extends && !is_abstract {
+        if prompt_body.is_empty() && !has_extends && !is_abstract && !has_steps {
             bail!(
-                "Creating a skill requires 'prompt' (the markdown instructions), 'extends', or full 'content'"
+                "Creating a skill requires 'prompt' (the markdown instructions), 'steps', 'extends', or full 'content'"
             );
         }
         let desc = args
@@ -581,7 +667,11 @@ fn preview_create(args: &SkillArgs, ctx: &ToolContext) -> Result<(PathBuf, Strin
                     .lines()
                     .map(|l| l.trim().trim_start_matches('#').trim())
                     .find(|l| !l.is_empty())
-                    .unwrap_or("Custom skill")
+                    .unwrap_or(if has_steps {
+                        "Multi-step skill"
+                    } else {
+                        "Custom skill"
+                    })
             });
         let cmd = args
             .command
@@ -597,6 +687,7 @@ fn preview_create(args: &SkillArgs, ctx: &ToolContext) -> Result<(PathBuf, Strin
         let auto_approve = args.auto_approve.as_deref().unwrap_or(&[]);
         let hooks = args.hooks.as_deref().unwrap_or(&[]);
         let skill_args = args.args.as_deref().unwrap_or(&[]);
+        let steps = args.steps.as_deref().unwrap_or(&[]);
         format_skill_document(
             &slug,
             desc,
@@ -607,6 +698,8 @@ fn preview_create(args: &SkillArgs, ctx: &ToolContext) -> Result<(PathBuf, Strin
             auto_approve,
             hooks,
             skill_args,
+            steps,
+            args.max_iterations,
             None,
             prompt_body,
         )?
@@ -637,7 +730,7 @@ fn preview_modify(
 
     if args.edits.is_empty() && !has_field_updates {
         bail!(
-            "Nothing to modify for skill '{}': provide 'edits' hunks or at least one of 'description', 'command', 'extends', 'abstract', 'tools', 'auto_approve', 'hooks', 'args', 'prompt', or 'content'",
+            "Nothing to modify for skill '{}': provide 'edits' hunks or at least one of 'description', 'command', 'extends', 'abstract', 'tools', 'auto_approve', 'hooks', 'args', 'steps', 'max_iterations', 'prompt', or 'content'",
             resolved.definition.name
         );
     }
@@ -671,6 +764,8 @@ fn preview_modify(
             &def.auto_approve,
             &def.hooks,
             &def.args,
+            &def.steps,
+            def.max_iterations,
             body,
             true,
         )?;
@@ -747,7 +842,28 @@ fn execute_list(args: &SkillArgs, ctx: &ToolContext) -> Result<String> {
         if !skill.extends.is_empty() {
             let _ = writeln!(out, "  extends:     {}", skill.extends.join(", "));
         }
-        let _ = writeln!(out, "  tools:       {tools_str}");
+        if skill.is_multi_step() {
+            let steps_str: Vec<String> = skill
+                .steps
+                .iter()
+                .map(|st| {
+                    let mut details = vec![format!("@{}", st.skill)];
+                    if st.gate != Gate::Always {
+                        details.push(format!("gate={}", st.gate.as_str()));
+                    }
+                    if let Some(ref target) = st.loop_to {
+                        details.push(format!("loop→{target}"));
+                    }
+                    format!("{} ({})", st.label, details.join(", "))
+                })
+                .collect();
+            let _ = writeln!(out, "  steps:       {}", steps_str.join(" → "));
+            if let Some(max_iter) = skill.max_iterations {
+                let _ = writeln!(out, "  max_iter:    {max_iter}");
+            }
+        } else {
+            let _ = writeln!(out, "  tools:       {tools_str}");
+        }
         if !skill.auto_approve.is_empty() || !skill.excluded_auto_approve.is_empty() {
             let mut aa_parts = skill.auto_approve.clone();
             aa_parts.extend(skill.excluded_auto_approve.iter().map(|r| format!("!{r}")));
@@ -956,6 +1072,8 @@ mod tests {
                 choices: Vec::new(),
                 description: "Target mood".to_string(),
             }]),
+            steps: None,
+            max_iterations: None,
             prompt: Some("# Music Prompting\n\nGenerate prompts.".to_string()),
             content: None,
             edits: Vec::new(),
@@ -1034,5 +1152,94 @@ mod tests {
                 .join("SKILL.md")
                 .is_file()
         );
+    }
+
+    #[test]
+    fn skill_create_and_list_support_multi_step_skills() {
+        let tmp = tempfile::tempdir().unwrap();
+        let skills_dir = tmp.path().join("skills");
+        let ctx = test_ctx(&skills_dir);
+
+        let args = SkillArgs {
+            action: SkillAction::Create,
+            name: "ship".to_string(),
+            description: Some("Implement, review, commit.".to_string()),
+            command: Some("ship".to_string()),
+            extends: None,
+            is_abstract: None,
+            tools: None,
+            auto_approve: None,
+            hooks: None,
+            args: None,
+            steps: Some(vec![
+                SkillStep {
+                    label: "implement".to_string(),
+                    skill: "coder".to_string(),
+                    args: "{{task}}".to_string(),
+                    gate: Gate::Plan,
+                    loop_to: None,
+                },
+                SkillStep {
+                    label: "review".to_string(),
+                    skill: "review".to_string(),
+                    args: String::new(),
+                    gate: Gate::Verdict,
+                    loop_to: Some("implement".to_string()),
+                },
+            ]),
+            max_iterations: Some(4),
+            prompt: None,
+            content: None,
+            edits: Vec::new(),
+            start_line: None,
+            end_line: None,
+        };
+
+        let out = Tool::execute(args, &ctx).unwrap();
+        assert!(out.contains("Successfully created"), "{out}");
+
+        let created = skills_dir.join("ship").join("SKILL.md");
+        let raw = fs::read_to_string(&created).unwrap();
+        let parsed = parse_skill_markdown(&raw, created.parent().unwrap()).unwrap();
+        assert!(parsed.is_multi_step());
+        assert_eq!(parsed.steps.len(), 2);
+        assert_eq!(parsed.steps[0].gate, Gate::Plan);
+        assert_eq!(parsed.steps[1].gate, Gate::Verdict);
+        assert_eq!(parsed.steps[1].loop_to.as_deref(), Some("implement"));
+        assert_eq!(parsed.max_iterations, Some(4));
+
+        let list_out = Tool::execute(
+            SkillArgs {
+                action: SkillAction::List,
+                name: "ship".to_string(),
+                description: None,
+                command: None,
+                extends: None,
+                is_abstract: None,
+                tools: None,
+                auto_approve: None,
+                hooks: None,
+                args: None,
+                steps: None,
+                max_iterations: None,
+                prompt: None,
+                content: None,
+                edits: Vec::new(),
+                start_line: None,
+                end_line: None,
+            },
+            &ctx,
+        )
+        .unwrap();
+        assert!(list_out.contains("steps:"), "{list_out}");
+        assert!(
+            list_out.contains("implement (@coder, gate=plan)"),
+            "{list_out}"
+        );
+        assert!(
+            list_out.contains("review (@review, gate=verdict, loop→implement)"),
+            "{list_out}"
+        );
+        assert!(list_out.contains("max_iter:    4"), "{list_out}");
     }
 }

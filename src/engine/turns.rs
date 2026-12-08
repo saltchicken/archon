@@ -320,6 +320,19 @@ impl CoreEngine {
             return;
         }
 
+        // Multi-step skills (skills declaring `[[steps]]`) run through the
+        // deterministic step-and-gate driver rather than a single turn.
+        if let Some(ref skill_name) = turn.skill.name
+            && let Some(skill) = skills::find_skill(&self.config, skill_name)
+            && skill.is_multi_step()
+        {
+            let name = skill.name.clone();
+            let task = turn.skill.args.clone().unwrap_or_default();
+            turn.skill.clear();
+            self.handle_run_workflow(name, task, turn).await;
+            return;
+        }
+
         info!(
             "User submitted prompt. Enable tools: {}, Active skill: {:?}",
             turn.enable_tools, turn.skill.name

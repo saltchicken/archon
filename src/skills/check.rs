@@ -4,9 +4,9 @@ use crate::{
     config::{Config, expand_tilde, format_tilde_path},
     schema_utils,
     skills::{
-        HookTrigger, RESERVED_ARG_NAMES, SkillArgDef, SkillArgType, SkillDefinition, SkillHook,
-        TemplateContext, inspect_template, interpolate_hook_args, resolve_skills_with_groups,
-        validate_arg_json_value,
+        Gate, HookTrigger, RESERVED_ARG_NAMES, SkillArgDef, SkillArgType, SkillDefinition,
+        SkillHook, TemplateContext, inspect_template, interpolate_hook_args,
+        resolve_skills_with_groups, validate_arg_json_value,
     },
     tools::{self, ALL_TOOL_NAMES},
 };
@@ -57,6 +57,7 @@ pub struct SkillCheckResult {
     pub tool_count: usize,
     pub hook_count: usize,
     pub arg_count: usize,
+    pub step_count: usize,
     pub diagnostics: Vec<SkillDiagnostic>,
 }
 
@@ -143,6 +144,10 @@ impl SkillCheckReport {
             if res.arg_count > 0 {
                 let s = if res.arg_count == 1 { "" } else { "s" };
                 meta.push(format!("{} arg{s}", res.arg_count));
+            }
+            if res.step_count > 0 {
+                let s = if res.step_count == 1 { "" } else { "s" };
+                meta.push(format!("{} step{s}", res.step_count));
             }
             let meta_str = if meta.is_empty() {
                 String::new()
@@ -677,6 +682,149 @@ fn validate_hooks(
     }
 }
 
+fn validate_steps(
+    raw_skill: &SkillDefinition,
+    effective: &SkillDefinition,
+    parsed: &super::parse::DetailedSkillParse,
+    resolved_all: &[SkillDefinition],
+    config: &Config,
+    check_enabled: bool,
+    diagnostics: &mut Vec<SkillDiagnostic>,
+) {
+    if parsed.raw_steps.is_empty() {
+        if raw_skill.max_iterations.is_some() {
+            diagnostics.push(SkillDiagnostic::warning(
+                "`max_iterations` has no effect on a skill without `[[steps]]`",
+            ));
+        }
+        return;
+    }
+
+    if raw_skill.max_iterations == Some(0) {
+        diagnostics.push(SkillDiagnostic::warning(
+            "`max_iterations = 0` will be clamped to 1 at runtime",
+        ));
+    }
+
+    if !raw_skill.prompt.is_empty() {
+        diagnostics.push(SkillDiagnostic::warning(
+            "Prompt body is ignored on a multi-step skill (each step uses its target skill's prompt)",
+        ));
+    }
+    if !parsed.raw_tools.is_empty() {
+        diagnostics.push(SkillDiagnostic::warning(
+            "`tools` is ignored on a multi-step skill (each step uses its target skill's tools)",
+        ));
+    }
+    if !parsed.raw_auto_approve.is_empty() {
+        diagnostics.push(SkillDiagnostic::warning(
+            "`auto_approve` is ignored on a multi-step skill (each step uses its target skill's auto-approve rules)",
+        ));
+    }
+    if !parsed.raw_hooks.is_empty() {
+        diagnostics.push(SkillDiagnostic::warning(
+            "`hooks` is ignored on a multi-step skill (each step runs its target skill's hooks)",
+        ));
+    }
+    if !raw_skill.args.is_empty() {
+        diagnostics.push(SkillDiagnostic::warning(
+            "`[[args]]` is ignored on a multi-step skill (invocation text is passed to steps via `{{task}}`)",
+        ));
+    }
+
+    for step in &effective.steps {
+        let target = resolved_all.iter().find(|s| {
+            s.name.eq_ignore_ascii_case(&step.skill)
+                || (!s.command.is_empty() && s.command.eq_ignore_ascii_case(&step.skill))
+        });
+        match target {
+            None => {
+                diagnostics.push(SkillDiagnostic::error(format!(
+                    "Step '{}' references unknown skill '{}'",
+                    step.label, step.skill
+                )));
+            }
+            Some(target_skill) => {
+                if target_skill.is_abstract {
+                    diagnostics.push(SkillDiagnostic::error(format!(
+                        "Step '{}' references abstract skill '{}'",
+                        step.label, target_skill.name
+                    )));
+                } else if target_skill.is_multi_step() {
+                    diagnostics.push(SkillDiagnostic::error(format!(
+                        "Step '{}' cannot invoke another multi-step skill '{}'",
+                        step.label, target_skill.name
+                    )));
+                } else {
+                    match step.gate {
+                        Gate::Always => {}
+                        Gate::Plan => {
+                            if !target_skill.allows_tool("plan") {
+                                diagnostics.push(SkillDiagnostic::error(format!(
+                                    "Step '{}' uses `gate = \"plan\"`, but skill '{}' does not allow the `plan` tool",
+                                    step.label, target_skill.name
+                                )));
+                            }
+                            if check_enabled && !tools::is_tool_enabled("plan", config) {
+                                diagnostics.push(SkillDiagnostic::warning(format!(
+                                    "Step '{}' uses `gate = \"plan\"`, but `plan` is not enabled in current config (`app.enabled_tools`)",
+                                    step.label
+                                )));
+                            }
+                            if check_enabled && !config.app.plan_autoloop {
+                                diagnostics.push(SkillDiagnostic::warning(format!(
+                                    "Step '{}' uses `gate = \"plan\"`, which requires `app.plan_autoloop = true` in config.toml",
+                                    step.label
+                                )));
+                            }
+                        }
+                        Gate::Verdict => {
+                            if !target_skill.allows_tool("review_verdict") {
+                                diagnostics.push(SkillDiagnostic::error(format!(
+                                    "Step '{}' uses `gate = \"verdict\"`, but skill '{}' does not allow the `review_verdict` tool",
+                                    step.label, target_skill.name
+                                )));
+                            }
+                            if check_enabled && !tools::is_tool_enabled("review_verdict", config) {
+                                diagnostics.push(SkillDiagnostic::warning(format!(
+                                    "Step '{}' uses `gate = \"verdict\"`, but `review_verdict` is not enabled in current config (`app.enabled_tools`)",
+                                    step.label
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if step.loop_to.is_some() && step.gate != Gate::Verdict {
+            diagnostics.push(SkillDiagnostic::warning(format!(
+                "Step '{}' sets `loop_to` but `gate = \"{}\"` never loops back (only `gate = \"verdict\"` uses `loop_to`)",
+                step.label,
+                step.gate.as_str()
+            )));
+        }
+
+        if !step.args.is_empty() {
+            let (step_vars, syntax_errs) = inspect_template(&step.args);
+            for err in syntax_errs {
+                diagnostics.push(SkillDiagnostic::error(format!(
+                    "Step '{}' `args` template error: {err}",
+                    step.label
+                )));
+            }
+            for var in step_vars {
+                if !matches!(var.as_str(), "task" | "last_response") {
+                    diagnostics.push(SkillDiagnostic::warning(format!(
+                        "Step '{}' `args` references unrecognized placeholder `{{{{{var}}}}}` (supported: `{{{{task}}}}`, `{{{{last_response}}}}`)",
+                        step.label
+                    )));
+                }
+            }
+        }
+    }
+}
+
 fn check_scanned_registry(
     scanned: Vec<ScannedRawSkill>,
     config: &Config,
@@ -718,6 +866,7 @@ fn check_scanned_registry(
                 tool_count: 0,
                 hook_count: 0,
                 arg_count: 0,
+                step_count: 0,
                 diagnostics: vec![SkillDiagnostic::error(format!(
                     "Failed to read SKILL.md: {read_err}"
                 ))],
@@ -785,6 +934,7 @@ fn check_scanned_registry(
                 tool_count: 0,
                 hook_count: 0,
                 arg_count: 0,
+                step_count: 0,
                 diagnostics,
             });
             continue;
@@ -1017,6 +1167,17 @@ fn check_scanned_registry(
             }
         }
 
+        // 8. Multi-step (`[[steps]]`) validation
+        validate_steps(
+            &raw_skill,
+            effective,
+            &parsed,
+            &resolved_all,
+            config,
+            check_enabled,
+            &mut diagnostics,
+        );
+
         results.push(SkillCheckResult {
             name: effective.name.clone(),
             scope_label: item.scope_label,
@@ -1026,6 +1187,7 @@ fn check_scanned_registry(
             tool_count: effective.tools.len(),
             hook_count: effective.hooks.len(),
             arg_count: effective.args.len(),
+            step_count: effective.steps.len(),
             diagnostics,
         });
     }
@@ -1140,15 +1302,31 @@ pub fn handle_command(cmd: SkillCommand, config: &Config) -> Result<()> {
                 } else {
                     format!(" | args: {}", s.args_usage_hint())
                 };
-                println!(
-                    "  - {} ({}){}{} | {} tools, {} hooks",
-                    s.name,
-                    kind,
-                    ext,
-                    args_str,
-                    s.tools.len(),
-                    s.hooks.len()
-                );
+                if s.is_multi_step() {
+                    let chain = s
+                        .steps
+                        .iter()
+                        .map(|st| st.label.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" → ");
+                    println!(
+                        "  - {} ({}) | {} step(s): {}",
+                        s.name,
+                        kind,
+                        s.steps.len(),
+                        chain
+                    );
+                } else {
+                    println!(
+                        "  - {} ({}){}{} | {} tools, {} hooks",
+                        s.name,
+                        kind,
+                        ext,
+                        args_str,
+                        s.tools.len(),
+                        s.hooks.len()
+                    );
+                }
             }
             Ok(())
         }

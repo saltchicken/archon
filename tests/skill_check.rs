@@ -393,3 +393,161 @@ fn skill_check_and_resolve_support_custom_tool_groups_and_catch_bad_members() {
     assert!(custom_empty.tools_restricted);
     assert!(!custom_empty.allows_tool("git"));
 }
+
+#[test]
+fn skill_check_validates_multi_step_skills() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+
+    // Valid leaf skills
+    fs::create_dir_all(dir.join("coder")).unwrap();
+    fs::write(
+        dir.join("coder/SKILL.md"),
+        "+++\nname = \"coder\"\ntools = [\"*\"]\n+++\nImplement.",
+    )
+    .unwrap();
+    fs::create_dir_all(dir.join("review")).unwrap();
+    fs::write(
+        dir.join("review/SKILL.md"),
+        "+++\nname = \"review\"\ntools = [\"git\", \"review_verdict\"]\n+++\nReview.",
+    )
+    .unwrap();
+    fs::create_dir_all(dir.join("review-no-verdict")).unwrap();
+    fs::write(
+        dir.join("review-no-verdict/SKILL.md"),
+        "+++\nname = \"review-no-verdict\"\ntools = [\"git\"]\n+++\nReview without verdict tool.",
+    )
+    .unwrap();
+    fs::create_dir_all(dir.join("base")).unwrap();
+    fs::write(
+        dir.join("base/SKILL.md"),
+        "+++\nname = \"base\"\nabstract = true\ntools = [\"git\"]\n+++\nBase.",
+    )
+    .unwrap();
+
+    // Valid multi-step skill
+    fs::create_dir_all(dir.join("ship")).unwrap();
+    fs::write(
+        dir.join("ship/SKILL.md"),
+        r#"+++
+name = "ship"
+description = "Implement then review."
+max_iterations = 3
+
+[[steps]]
+label = "implement"
+skill = "coder"
+args = "{{task}}"
+gate = "plan"
+
+[[steps]]
+label = "review"
+skill = "review"
+gate = "verdict"
+loop_to = "implement"
++++"#,
+    )
+    .unwrap();
+
+    // Broken multi-step skill: unknown target, abstract target, nested multi-step target,
+    // missing gate tool, unknown loop_to, extends, and unused prompt body.
+    fs::create_dir_all(dir.join("broken-wf")).unwrap();
+    fs::write(
+        dir.join("broken-wf/SKILL.md"),
+        r#"+++
+name = "broken-wf"
+extends = "base"
+
+[[steps]]
+label = "s1"
+skill = "does-not-exist"
+
+[[steps]]
+label = "s2"
+skill = "base"
+
+[[steps]]
+label = "s3"
+skill = "ship"
+
+[[steps]]
+label = "s4"
+skill = "review-no-verdict"
+gate = "verdict"
+loop_to = "missing-label"
++++
+Unused prompt body."#,
+    )
+    .unwrap();
+
+    let mut cfg = Config::default();
+    cfg.app.plan_autoloop = true;
+
+    let report = check_skills_in_dir(dir, "test", &cfg, true, None);
+    let ship = report.results.iter().find(|r| r.name == "ship").unwrap();
+    assert!(
+        ship.is_ok(true),
+        "expected valid multi-step skill to pass strictly:\n{}",
+        report.format_report(true)
+    );
+    assert_eq!(ship.step_count, 2);
+
+    let broken = report
+        .results
+        .iter()
+        .find(|r| r.name == "broken-wf")
+        .unwrap();
+    assert!(!broken.is_ok(false));
+    let msgs: Vec<&str> = broken
+        .diagnostics
+        .iter()
+        .map(|d| d.message.as_str())
+        .collect();
+    assert!(
+        msgs.iter().any(|m| m.contains("cannot use `extends`")),
+        "{msgs:?}"
+    );
+    assert!(
+        msgs.iter()
+            .any(|m| m.contains("unknown skill 'does-not-exist'")),
+        "{msgs:?}"
+    );
+    assert!(
+        msgs.iter().any(|m| m.contains("abstract skill 'base'")),
+        "{msgs:?}"
+    );
+    assert!(
+        msgs.iter()
+            .any(|m| m.contains("cannot invoke another multi-step skill 'ship'")),
+        "{msgs:?}"
+    );
+    assert!(
+        msgs.iter()
+            .any(|m| m.contains("does not allow the `review_verdict` tool")),
+        "{msgs:?}"
+    );
+    assert!(
+        msgs.iter()
+            .any(|m| m.contains("unknown label 'missing-label'")),
+        "{msgs:?}"
+    );
+    assert!(
+        msgs.iter().any(|m| m.contains("Prompt body is ignored")),
+        "{msgs:?}"
+    );
+}
+
+#[test]
+fn repo_ship_skill_passes_skill_check() {
+    let repo_skills = Path::new(env!("CARGO_MANIFEST_DIR")).join("skills");
+    let mut cfg = Config::default();
+    cfg.app.plan_autoloop = true;
+    let report = check_skills_in_dir(&repo_skills, "repo", &cfg, true, Some("ship"));
+    assert_eq!(report.results.len(), 1);
+    assert!(
+        report.is_ok(true),
+        "repo skills/ship/SKILL.md should pass strict skill check:\n{}",
+        report.format_report(true)
+    );
+    assert_eq!(report.results[0].step_count, 3);
+}

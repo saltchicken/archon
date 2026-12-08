@@ -1,5 +1,6 @@
 //! Parsing, scanning, and discovery of `SKILL.md` files.
 
+use super::steps::{SkillStep, normalize_steps};
 use super::types::{KNOWN_FRONTMATTER_KEYS, SkillArgDef, SkillDefinition, SkillHook};
 use crate::config::{Config, expand_tilde};
 use serde::{Deserialize, Deserializer};
@@ -52,6 +53,8 @@ struct SkillFrontmatter {
     auto_approve: Vec<String>,
     hooks: Vec<SkillHook>,
     args: Vec<SkillArgDef>,
+    steps: Vec<SkillStep>,
+    max_iterations: Option<usize>,
 }
 
 /// Detailed parse outcome for `archon skill check` and strict validation.
@@ -64,6 +67,7 @@ pub struct DetailedSkillParse {
     pub raw_tools: Vec<String>,
     pub raw_auto_approve: Vec<String>,
     pub raw_hooks: Vec<SkillHook>,
+    pub raw_steps: Vec<SkillStep>,
 }
 
 pub fn split_toml_frontmatter(raw: &str) -> (Option<&str>, &str) {
@@ -138,19 +142,38 @@ pub fn parse_skill_markdown_detailed(raw: &str, dir_path: &Path) -> DetailedSkil
             raw_tools: Vec::new(),
             raw_auto_approve: Vec::new(),
             raw_hooks: Vec::new(),
+            raw_steps: Vec::new(),
         };
     }
 
+    let raw_steps = fm.steps.clone();
+    let (steps, step_errors) = if fm.steps.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        normalize_steps(&fm.steps, &name)
+    };
+
     let prompt = body.trim().to_string();
     let description = if fm.description.trim().is_empty() {
-        prompt
-            .lines()
-            .map(|l| l.trim().trim_start_matches('#').trim())
-            .find(|l| !l.is_empty())
-            .unwrap_or("Custom skill")
-            .chars()
-            .take(120)
-            .collect()
+        if !steps.is_empty() {
+            format!(
+                "Steps: {}",
+                steps
+                    .iter()
+                    .map(|s| s.label.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" → ")
+            )
+        } else {
+            prompt
+                .lines()
+                .map(|l| l.trim().trim_start_matches('#').trim())
+                .find(|l| !l.is_empty())
+                .unwrap_or("Custom skill")
+                .chars()
+                .take(120)
+                .collect()
+        }
     } else {
         fm.description.trim().to_string()
     };
@@ -201,7 +224,7 @@ pub fn parse_skill_markdown_detailed(raw: &str, dir_path: &Path) -> DetailedSkil
         definition: Some(SkillDefinition {
             name,
             description,
-            command: fm.command.trim().trim_start_matches('/').to_string(),
+            command: fm.command.trim().trim_start_matches(['@', '/']).to_string(),
             extends,
             is_abstract: fm.is_abstract,
             tools: fm.tools,
@@ -211,10 +234,12 @@ pub fn parse_skill_markdown_detailed(raw: &str, dir_path: &Path) -> DetailedSkil
             excluded_auto_approve: Vec::new(),
             hooks,
             args,
+            steps,
+            max_iterations: fm.max_iterations,
             prompt,
             dir_path: Some(dir_path.to_path_buf()),
             inherited_dirs: Vec::new(),
-            resolution_errors: Vec::new(),
+            resolution_errors: step_errors,
         }),
         unclosed_frontmatter,
         frontmatter_error,
@@ -222,6 +247,7 @@ pub fn parse_skill_markdown_detailed(raw: &str, dir_path: &Path) -> DetailedSkil
         raw_tools,
         raw_auto_approve,
         raw_hooks,
+        raw_steps,
     }
 }
 

@@ -1,50 +1,19 @@
-//! Workflow system: declarative, multi-step automation pipelines.
+//! Multi-step skill orchestration primitives: step definitions, gates, argument
+//! templating, gate evaluators, and progress banner formatting.
 //!
-//! A *workflow* is an ordered list of **steps**, each of which runs a single
-//! skill (e.g. `coder`, `review`, `commit`) as its own turn. After a step
-//! completes, a **gate** decides whether to advance to the next step, loop back
-//! to an earlier step, or terminate. This is what lets a workflow express things
-//! like "implement → review until there are no medium+ findings → commit" with
-//! deterministic, engine-driven control flow (rather than relying on the model
-//! to self-orchestrate).
-//!
-//! Workflows live in `workflows/<name>/WORKFLOW.md` (or `workflows/<name>.md`)
-//! and use TOML frontmatter, mirroring the skill system:
-//!
-//! ```toml
-//! +++
-//! name = "ship"
-//! command = "ship"
-//! description = "Implement, review until clean, then commit."
-//! max_iterations = 5
-//!
-//! [[steps]]
-//! label = "implement"
-//! skill = "coder"
-//! args = "{{task}}"
-//!
-//! [[steps]]
-//! label = "review"
-//! skill = "review"
-//! gate = "verdict"
-//! loop_to = "implement"
-//!
-//! [[steps]]
-//! label = "commit"
-//! skill = "commit"
-//! +++
-//! ```
+//! A skill in `skills/<name>/SKILL.md` becomes a *multi-step skill* when it
+//! declares one or more `[[steps]]` in its TOML frontmatter. Each step activates
+//! a leaf skill (e.g. `coder`, `review`, `git-commit`) as its own turn, and a
+//! deterministic [`Gate`] decides whether to advance, hold for the plan
+//! autoloop, loop back to an earlier step, or terminate.
 
-use crate::config::{Config, expand_tilde};
+use crate::config::Config;
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::HashSet,
-    fs,
-    path::{Path, PathBuf},
-};
+use std::collections::HashSet;
 
 /// Gate evaluated after a step completes.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Gate {
     /// Always advance to the next step (default).
@@ -73,120 +42,48 @@ impl Gate {
     }
 }
 
-/// A single step in a workflow: run one skill, then evaluate its gate.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WorkflowStep {
+fn is_default_gate(gate: &Gate) -> bool {
+    *gate == Gate::Always
+}
+
+/// A single step in a multi-step skill: run one leaf skill, then evaluate its gate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SkillStep {
     /// Human-readable label (used for `loop_to` references and UI progress).
     /// Optional — defaults to the step's skill name when omitted.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub label: String,
-    /// The skill to activate for this step (e.g. `"coder"`, `"review"`).
+    /// The leaf skill to activate for this step (e.g. `"coder"`, `"review"`).
     pub skill: String,
-    /// Optional args passed to the skill. Supports `{{task}}` (the workflow's
-    /// invocation argument) and `{{last_response}}` (the previous step's reply).
-    #[serde(default)]
+    /// Optional args passed to the skill. Supports `{{task}}` (the invocation
+    /// argument) and `{{last_response}}` (the previous step's reply).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub args: String,
     /// Gate evaluated after this step completes (default: `always`).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default_gate")]
     pub gate: Gate,
     /// Label of the step to loop back to when the gate fails. If absent and the
-    /// gate fails, the workflow terminates with an escalation message.
-    #[serde(default)]
+    /// gate fails, the run terminates with an escalation message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loop_to: Option<String>,
 }
 
-/// A fully-parsed workflow definition.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WorkflowDefinition {
-    pub name: String,
-    pub command: String,
-    pub description: String,
-    pub steps: Vec<WorkflowStep>,
-    /// Per-workflow cap on loop cycles (overrides the config default when set).
-    #[serde(default)]
-    pub max_iterations: Option<usize>,
-    pub dir_path: Option<PathBuf>,
-    /// Non-fatal problems found during parsing (e.g. a `loop_to` that names an
-    /// unknown label). Surfaced to the user but does not block discovery.
-    pub resolution_errors: Vec<String>,
-}
+/// Normalizes parsed `[[steps]]` entries and validates labels and `loop_to`
+/// targets, returning `(normalized_steps, resolution_errors)`.
+pub fn normalize_steps(raw_steps: &[SkillStep], skill_name: &str) -> (Vec<SkillStep>, Vec<String>) {
+    let mut steps = Vec::new();
+    let mut seen_labels = HashSet::new();
+    let mut errors = Vec::new();
 
-impl WorkflowDefinition {
-    /// The `@`-trigger used to invoke this workflow (command, falling back to name).
-    pub fn trigger(&self) -> &str {
-        if self.command.is_empty() {
-            &self.name
-        } else {
-            &self.command
-        }
-    }
-
-    /// Effective loop cap: the per-workflow override, else `default`, minimum 1.
-    pub fn effective_max_iterations(&self, default: usize) -> usize {
-        self.max_iterations.unwrap_or(default).max(1)
-    }
-
-    pub fn step_by_label(&self, label: &str) -> Option<&WorkflowStep> {
-        self.steps
-            .iter()
-            .find(|s| s.label.eq_ignore_ascii_case(label))
-    }
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-struct WorkflowFrontmatter {
-    name: String,
-    command: String,
-    description: String,
-    steps: Vec<WorkflowStep>,
-    max_iterations: Option<usize>,
-}
-
-/// Parses a `WORKFLOW.md` file into a [`WorkflowDefinition`], or `None` when the
-/// file has no usable frontmatter / name.
-pub fn parse_workflow_markdown(raw: &str, dir_path: &Path) -> Option<WorkflowDefinition> {
-    let (fm_str, _body) = crate::skills::split_toml_frontmatter(raw);
-    let fm_str = fm_str?;
-
-    let fm: WorkflowFrontmatter = match toml::from_str(fm_str) {
-        Ok(parsed) => parsed,
-        Err(e) => {
-            tracing::warn!(
-                "Failed to parse workflow frontmatter in '{}': {e}",
-                dir_path.display()
-            );
-            return None;
-        }
-    };
-
-    let fallback_name = dir_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default();
-
-    let name = if fm.name.trim().is_empty() {
-        fallback_name
-    } else {
-        fm.name.trim().to_string()
-    };
-    if name.is_empty() {
-        return None;
-    }
-
-    // Normalize steps and collect labels for cross-referencing `loop_to`.
-    let mut steps: Vec<WorkflowStep> = Vec::new();
-    let mut seen_labels: HashSet<String> = HashSet::new();
-    let mut resolution_errors = Vec::new();
-    for (idx, raw_step) in fm.steps.iter().enumerate() {
+    for (idx, raw_step) in raw_steps.iter().enumerate() {
         let skill = raw_step.skill.trim().trim_start_matches('@').to_string();
         if skill.is_empty() {
             tracing::warn!(
-                "Workflow '{}' step {} is missing a `skill`; skipping.",
-                name,
+                "Multi-step skill '{}' step {} is missing a `skill`; skipping.",
+                skill_name,
                 idx + 1
             );
+            errors.push(format!("step {} is missing a `skill`", idx + 1));
             continue;
         }
         let label = if raw_step.label.trim().is_empty() {
@@ -195,10 +92,13 @@ pub fn parse_workflow_markdown(raw: &str, dir_path: &Path) -> Option<WorkflowDef
             raw_step.label.trim().to_string()
         };
         if !seen_labels.insert(label.to_ascii_lowercase()) {
-            tracing::warn!("Workflow '{}' has duplicate step label '{label}'.", name);
-            resolution_errors.push(format!("duplicate step label '{label}'"));
+            tracing::warn!(
+                "Multi-step skill '{}' has duplicate step label '{label}'.",
+                skill_name
+            );
+            errors.push(format!("duplicate step label '{label}'"));
         }
-        steps.push(WorkflowStep {
+        steps.push(SkillStep {
             label,
             skill,
             args: raw_step.args.trim().to_string(),
@@ -211,96 +111,19 @@ pub fn parse_workflow_markdown(raw: &str, dir_path: &Path) -> Option<WorkflowDef
         });
     }
 
-    // Validate `loop_to` targets resolve to a known step label.
     let labels: HashSet<String> = steps.iter().map(|s| s.label.to_ascii_lowercase()).collect();
     for step in &steps {
         if let Some(ref target) = step.loop_to
             && !labels.contains(&target.to_ascii_lowercase())
         {
-            resolution_errors.push(format!(
+            errors.push(format!(
                 "step '{}' loops to unknown label '{target}'",
                 step.label
             ));
         }
     }
 
-    let description = if fm.description.trim().is_empty() {
-        format!(
-            "Workflow: {}",
-            steps
-                .iter()
-                .map(|s| s.label.as_str())
-                .collect::<Vec<_>>()
-                .join(" → ")
-        )
-    } else {
-        fm.description.trim().to_string()
-    };
-
-    Some(WorkflowDefinition {
-        name,
-        command: fm.command.trim().trim_start_matches(['@', '/']).to_string(),
-        description,
-        steps,
-        max_iterations: fm.max_iterations,
-        dir_path: Some(dir_path.to_path_buf()),
-        resolution_errors,
-    })
-}
-
-/// Scans a directory for workflow definitions (subdir `WORKFLOW.md` or `*.md`).
-pub fn scan_workflows_dir(dir: &Path) -> Vec<WorkflowDefinition> {
-    let Ok(rd) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-    entries.sort();
-
-    let mut out = Vec::new();
-    for path in entries {
-        let (md_path, wf_dir) = if path.is_dir() {
-            let md = path.join("WORKFLOW.md");
-            if !md.exists() {
-                continue;
-            }
-            (md, path)
-        } else if path.extension().and_then(|e| e.to_str()) == Some("md") {
-            let stem = path.with_extension("");
-            (path, stem)
-        } else {
-            continue;
-        };
-
-        match fs::read_to_string(&md_path) {
-            Ok(raw) => {
-                if let Some(def) = parse_workflow_markdown(&raw, &wf_dir) {
-                    out.push(def);
-                }
-            }
-            Err(e) => {
-                tracing::warn!("Failed to read workflow file '{}': {e}", md_path.display());
-            }
-        }
-    }
-    out
-}
-
-/// Discovers and resolves all workflows under the configured directory.
-pub fn discover_workflows(workflows_dir: &str) -> Vec<WorkflowDefinition> {
-    let dir = expand_tilde(workflows_dir);
-    scan_workflows_dir(&dir)
-}
-
-/// Finds a workflow by name or `@command` trigger (case-insensitive).
-pub fn find_workflow<'a>(config: &'a Config, name_or_cmd: &str) -> Option<&'a WorkflowDefinition> {
-    let q = name_or_cmd.trim().trim_start_matches('@');
-    if q.is_empty() {
-        return None;
-    }
-    config.workflows.iter().find(|w| {
-        w.name.eq_ignore_ascii_case(q)
-            || (!w.command.is_empty() && w.command.eq_ignore_ascii_case(q))
-    })
+    (steps, errors)
 }
 
 /// Renders a step's `args` template in a single pass, substituting `{{task}}`
@@ -347,7 +170,15 @@ pub fn verdict_gate_failed(verdict: Option<&crate::tools::review_verdict::Review
     }
 }
 
-/// Formats the 1-based progress banner for a workflow step.
+/// Returns `true` when a `plan` gate is "not done yet": there are still active
+/// plan tasks to work through. Unlike [`verdict_gate_failed`], a failing plan
+/// gate means HOLD (let the plan autoloop re-prompt the same step), not
+/// loop/terminate — see [`crate::engine::workflow`].
+pub fn plan_gate_failed(config: &Config, session_id: &str) -> bool {
+    crate::tools::plan::should_autoloop(config, session_id)
+}
+
+/// Formats the 1-based progress banner for a multi-step skill step.
 pub fn format_step_banner(
     name: &str,
     label: &str,
@@ -363,7 +194,7 @@ pub fn format_step_banner(
     format!("▶ workflow `{name}`: step {index}/{total} — {label}{iter}")
 }
 
-/// Formats the completion banner for a finished workflow.
+/// Formats the completion banner for a finished multi-step skill run.
 pub fn format_completed_banner(name: &str, iterations: usize) -> String {
     let iter = if iterations > 0 {
         format!(" after {iterations} iteration(s)")
@@ -373,24 +204,18 @@ pub fn format_completed_banner(name: &str, iterations: usize) -> String {
     format!("✔ workflow `{name}` completed{iter}")
 }
 
-/// Returns `true` when a `plan` gate is "not done yet": there are still active
-/// plan tasks to work through. Unlike [`verdict_gate_failed`], a failing plan
-/// gate means HOLD (let the plan autoloop re-prompt the same step), not
-/// loop/terminate — see [`crate::engine::workflow`].
-pub fn plan_gate_failed(config: &Config, session_id: &str) -> bool {
-    crate::tools::plan::should_autoloop(config, session_id)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::skills::{SkillDefinition, find_skill, parse_skill_markdown};
+    use std::path::Path;
 
-    fn parse(raw: &str) -> Option<WorkflowDefinition> {
-        parse_workflow_markdown(raw, Path::new("ship"))
+    fn parse(raw: &str) -> Option<SkillDefinition> {
+        parse_skill_markdown(raw, Path::new("ship"))
     }
 
     #[test]
-    fn parses_full_workflow_with_steps_and_gate() {
+    fn parses_multi_step_skill_with_steps_and_gate() {
         let raw = r#"+++
 name = "ship"
 command = "ship"
@@ -412,17 +237,18 @@ loop_to = "implement"
 label = "commit"
 skill = "commit"
 +++"#;
-        let wf = parse(raw).expect("should parse");
-        assert_eq!(wf.name, "ship");
-        assert_eq!(wf.trigger(), "ship");
-        assert_eq!(wf.steps.len(), 3);
-        assert_eq!(wf.steps[0].skill, "coder");
-        assert_eq!(wf.steps[0].args, "{{task}}");
-        assert_eq!(wf.steps[1].gate, Gate::Verdict);
-        assert_eq!(wf.steps[1].loop_to.as_deref(), Some("implement"));
-        assert_eq!(wf.steps[2].gate, Gate::Always);
-        assert_eq!(wf.effective_max_iterations(3), 5);
-        assert!(wf.resolution_errors.is_empty());
+        let sk = parse(raw).expect("should parse");
+        assert!(sk.is_multi_step());
+        assert_eq!(sk.name, "ship");
+        assert_eq!(sk.trigger(), "ship");
+        assert_eq!(sk.steps.len(), 3);
+        assert_eq!(sk.steps[0].skill, "coder");
+        assert_eq!(sk.steps[0].args, "{{task}}");
+        assert_eq!(sk.steps[1].gate, Gate::Verdict);
+        assert_eq!(sk.steps[1].loop_to.as_deref(), Some("implement"));
+        assert_eq!(sk.steps[2].gate, Gate::Always);
+        assert_eq!(sk.effective_max_iterations(3), 5);
+        assert!(sk.resolution_errors.is_empty());
     }
 
     #[test]
@@ -433,13 +259,13 @@ name = "quick"
 [[steps]]
 skill = "commit"
 +++"#;
-        let wf = parse(raw).expect("should parse");
-        assert_eq!(wf.steps.len(), 1);
-        assert_eq!(wf.steps[0].label, "commit");
-        assert_eq!(wf.steps[0].gate, Gate::Always);
-        assert!(wf.steps[0].loop_to.is_none());
-        // No max_iterations override → falls back to the provided default.
-        assert_eq!(wf.effective_max_iterations(7), 7);
+        let sk = parse(raw).expect("should parse");
+        assert!(sk.is_multi_step());
+        assert_eq!(sk.steps.len(), 1);
+        assert_eq!(sk.steps[0].label, "commit");
+        assert_eq!(sk.steps[0].gate, Gate::Always);
+        assert!(sk.steps[0].loop_to.is_none());
+        assert_eq!(sk.effective_max_iterations(7), 7);
     }
 
     #[test]
@@ -453,13 +279,13 @@ skill = "review"
 gate = "verdict"
 loop_to = "does-not-exist"
 +++"#;
-        let wf = parse(raw).expect("should parse");
+        let sk = parse(raw).expect("should parse");
         assert!(
-            wf.resolution_errors
+            sk.resolution_errors
                 .iter()
                 .any(|e| e.contains("does-not-exist")),
             "expected an error about the unknown loop target, got {:?}",
-            wf.resolution_errors
+            sk.resolution_errors
         );
     }
 
@@ -478,10 +304,10 @@ skill = "review"
 gate = "verdict"
 loop_to = "@a"
 +++"#;
-        let wf = parse(raw).expect("should parse");
-        assert_eq!(wf.steps[0].skill, "coder");
-        assert_eq!(wf.steps[1].loop_to.as_deref(), Some("a"));
-        assert!(wf.resolution_errors.is_empty());
+        let sk = parse(raw).expect("should parse");
+        assert_eq!(sk.steps[0].skill, "coder");
+        assert_eq!(sk.steps[1].loop_to.as_deref(), Some("a"));
+        assert!(sk.resolution_errors.is_empty());
     }
 
     #[test]
@@ -502,9 +328,7 @@ loop_to = "@a"
     #[test]
     fn verdict_gate_failed_semantics() {
         use crate::tools::review_verdict::ReviewVerdict;
-        // Missing verdict → fail (never advance past review without confirmation).
         assert!(verdict_gate_failed(None));
-        // Clean verdict → pass.
         let clean = ReviewVerdict {
             critical: 0,
             high: 0,
@@ -513,7 +337,6 @@ loop_to = "@a"
             nit: 3,
         };
         assert!(!verdict_gate_failed(Some(&clean)));
-        // Any medium+ finding → fail.
         let dirty = ReviewVerdict {
             critical: 0,
             high: 0,
@@ -534,19 +357,17 @@ label = "implement"
 skill = "coder"
 gate = "plan"
 +++"#;
-        let wf = parse(raw).expect("should parse");
-        assert_eq!(wf.steps[0].gate, Gate::Plan);
+        let sk = parse(raw).expect("should parse");
+        assert_eq!(sk.steps[0].gate, Gate::Plan);
         assert_eq!(Gate::Plan.as_str(), "plan");
     }
 
     #[test]
     fn plan_gate_failed_tracks_active_plan_tasks() {
         let tmp = tempfile::tempdir().unwrap();
-        let mut cfg = crate::config::Config::default();
+        let mut cfg = Config::default();
         cfg.app.history_dir = tmp.path().to_string_lossy().into_owned();
-        // No tasks → gate passes (not failed).
         assert!(!plan_gate_failed(&cfg, "sess-x"));
-        // Add a task → gate fails (tasks remain).
         crate::tools::tasks::execute(
             &cfg,
             crate::tools::tasks::ExecParams {
@@ -571,11 +392,6 @@ gate = "plan"
     }
 
     #[test]
-    fn no_frontmatter_yields_none() {
-        assert!(parse("Just some prose.\nNo frontmatter here.").is_none());
-    }
-
-    #[test]
     fn strips_at_prefix_from_command_and_flags_duplicate_step_labels() {
         let raw = r#"+++
 name = "ship"
@@ -589,20 +405,20 @@ skill = "coder"
 label = "work"
 skill = "review"
 +++"#;
-        let wf = parse(raw).expect("should parse");
-        assert_eq!(wf.command, "ship");
+        let sk = parse(raw).expect("should parse");
+        assert_eq!(sk.command, "ship");
         assert!(
-            wf.resolution_errors
+            sk.resolution_errors
                 .iter()
                 .any(|e| e.contains("duplicate step label")),
             "expected duplicate label error, got {:?}",
-            wf.resolution_errors
+            sk.resolution_errors
         );
 
         let mut cfg = Config::default();
-        cfg.workflows.push(wf);
-        assert!(find_workflow(&cfg, "@ship").is_some());
-        assert!(find_workflow(&cfg, "ship").is_some());
+        cfg.skills.push(sk);
+        assert!(find_skill(&cfg, "@ship").is_some());
+        assert!(find_skill(&cfg, "ship").is_some());
     }
 
     #[test]

@@ -441,6 +441,12 @@ impl CoreEngine {
         let clean = name.trim().trim_start_matches('@');
         let skill = skills::find_skill(&self.config, clean)
             .ok_or_else(|| format!("Compaction skill '@{clean}' not found."))?;
+        if skill.is_multi_step() {
+            return Err(format!(
+                "Compaction skill '@{}' is a multi-step skill and cannot be used as a compaction guide.",
+                skill.name
+            ));
+        }
 
         // The guide provides static instructions; the user's one-off focus (if
         // any) is exposed to the template as {{args}} and also appended

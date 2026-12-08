@@ -1,25 +1,21 @@
-//! Engine-side driver for declarative workflows.
+//! Engine-side driver for multi-step skills (skills declaring `[[steps]]`).
 //!
-//! A workflow is a sequence of skill steps with gates. This module owns the
-//! control flow: launching each step as its own skill turn, evaluating the gate
-//! after a step completes, and deciding whether to advance, loop back, or
-//! terminate. It reuses the same "auto-spawn the next model turn" pattern as the
-//! plan autoloop (see [`super::turns`]), but generalized to switch the active
-//! skill per step and to enforce a deterministic gate + iteration cap.
+//! A multi-step skill is an ordered list of leaf-skill steps with gates. This
+//! module owns the control flow: launching each step as its own skill turn,
+//! evaluating the gate after a step completes, and deciding whether to advance,
+//! hold for the plan autoloop, loop back, or terminate. It reuses the same
+//! "auto-spawn the next model turn" pattern as the plan autoloop (see
+//! [`super::turns`]), generalized to switch the active skill per step and to
+//! enforce a deterministic gate + iteration cap.
 
 use super::{CoreEngine, EngineEvent, PlanTaskItem, PlanUpdateKind, TurnConfig};
 use crate::session::ChatMessage;
-use crate::workflows::{self, Gate, WorkflowDefinition};
+use crate::skills::{self, Gate, SkillDefinition};
 use tracing::{info, warn};
 
 impl CoreEngine {
-    /// Re-discovers workflows from disk (mirrors [`Self::refresh_skills`]).
-    fn refresh_workflows(&mut self) {
-        self.config.workflows = workflows::discover_workflows(&self.config.app.workflows_dir);
-    }
-
-    /// Starts a workflow run: validates every step's skill up-front, initializes
-    /// the session's workflow state, and launches step 0.
+    /// Starts a multi-step skill run: validates every step's skill up-front,
+    /// initializes the session's workflow state, and launches step 0.
     pub(super) async fn handle_run_workflow(
         &mut self,
         name: String,
@@ -28,32 +24,32 @@ impl CoreEngine {
     ) {
         if self.is_busy() {
             self.emit_error(
-                "A turn or tool approval is already in progress; wait for it to finish before starting a workflow.",
+                "A turn or tool approval is already in progress; wait for it to finish before starting a multi-step skill.",
             )
             .await;
             return;
         }
         if !turn.enable_tools {
-            self.emit_error("Workflows require tools to be enabled (press ^T or drop --no-tools).")
-                .await;
+            self.emit_error(
+                "Multi-step skills require tools to be enabled (press ^T or drop --no-tools).",
+            )
+            .await;
             return;
         }
 
-        self.refresh_workflows();
         self.refresh_skills();
-        let Some(wf) = workflows::find_workflow(&self.config, &name).cloned() else {
-            self.emit_error(format!("Workflow '@{name}' not found."))
-                .await;
+        let Some(wf) = skills::find_skill(&self.config, &name).cloned() else {
+            self.emit_error(format!("Skill '@{name}' not found.")).await;
             return;
         };
-        if wf.steps.is_empty() {
-            self.emit_error(format!("Workflow '{}' has no steps.", wf.name))
+        if !wf.is_multi_step() {
+            self.emit_error(format!("Skill '{}' has no steps.", wf.name))
                 .await;
             return;
         }
         if !wf.resolution_errors.is_empty() {
             self.emit_error(format!(
-                "Workflow '{}' has invalid step configuration: {}",
+                "Multi-step skill '{}' has invalid configuration: {}",
                 wf.name,
                 wf.resolution_errors.join("; ")
             ))
@@ -61,38 +57,49 @@ impl CoreEngine {
             return;
         }
 
-        // Fail fast: every step's skill must be activatable before we commit to a run.
+        // Fail fast: every step's skill must be a valid, non-nested leaf skill
+        // before we commit to a run.
         for step in &wf.steps {
-            if let Err(e) = crate::skills::check_skill_activation(&step.skill, true, &self.config) {
+            if let Err(e) = skills::check_skill_activation(&step.skill, true, &self.config) {
                 self.emit_error(format!(
-                    "Workflow '{}' step '{}' cannot activate skill '@{}': {e}",
+                    "Multi-step skill '{}' step '{}' cannot activate skill '@{}': {e}",
                     wf.name, step.label, step.skill
+                ))
+                .await;
+                return;
+            }
+            if let Some(target) = skills::find_skill(&self.config, &step.skill)
+                && target.is_multi_step()
+            {
+                self.emit_error(format!(
+                    "Multi-step skill '{}' step '{}' cannot invoke another multi-step skill '@{}'.",
+                    wf.name, step.label, target.name
                 ))
                 .await;
                 return;
             }
         }
 
-        // Fail fast: validate gate prerequisites up-front so a workflow cannot
-        // run for many turns only to stall or loop endlessly on a disabled gate
-        // tool (`plan` for `plan` gates, `review_verdict` for `verdict` gates).
+        // Fail fast: validate gate prerequisites up-front so a run cannot
+        // proceed for many turns only to stall or loop endlessly on a disabled
+        // gate tool (`plan` for `plan` gates, `review_verdict` for `verdict` gates).
         for step in &wf.steps {
             match step.gate {
                 Gate::Always => {}
                 Gate::Plan => {
                     if !self.config.app.plan_autoloop {
                         self.emit_error(format!(
-                            "Workflow '{}' step '{}' uses gate = \"plan\", which requires `app.plan_autoloop = true` in config.toml (otherwise the step would hold forever). Enable it and retry.",
+                            "Multi-step skill '{}' step '{}' uses gate = \"plan\", which requires `app.plan_autoloop = true` in config.toml (otherwise the step would hold forever). Enable it and retry.",
                             wf.name, step.label
                         ))
                         .await;
                         return;
                     }
-                    if let Some(skill) = crate::skills::find_skill(&self.config, &step.skill)
+                    if let Some(skill) = skills::find_skill(&self.config, &step.skill)
                         && !skill.allows_tool("plan")
                     {
                         self.emit_error(format!(
-                            "Workflow '{}' step '{}' uses gate = \"plan\", but skill '@{}' does not allow the `plan` tool (add it to the skill's `tools`).",
+                            "Multi-step skill '{}' step '{}' uses gate = \"plan\", but skill '@{}' does not allow the `plan` tool (add it to the skill's `tools`).",
                             wf.name, step.label, step.skill
                         ))
                         .await;
@@ -105,7 +112,7 @@ impl CoreEngine {
                         Some(&step.skill),
                     ) {
                         self.emit_error(format!(
-                            "Workflow '{}' step '{}' uses gate = \"plan\", but the `plan` tool is disabled in config.toml or via `/tools`.",
+                            "Multi-step skill '{}' step '{}' uses gate = \"plan\", but the `plan` tool is disabled in config.toml or via `/tools`.",
                             wf.name, step.label
                         ))
                         .await;
@@ -113,11 +120,11 @@ impl CoreEngine {
                     }
                 }
                 Gate::Verdict => {
-                    if let Some(skill) = crate::skills::find_skill(&self.config, &step.skill)
+                    if let Some(skill) = skills::find_skill(&self.config, &step.skill)
                         && !skill.allows_tool("review_verdict")
                     {
                         self.emit_error(format!(
-                            "Workflow '{}' step '{}' uses gate = \"verdict\", but skill '@{}' does not allow the `review_verdict` tool (add it to the skill's `tools`).",
+                            "Multi-step skill '{}' step '{}' uses gate = \"verdict\", but skill '@{}' does not allow the `review_verdict` tool (add it to the skill's `tools`).",
                             wf.name, step.label, step.skill
                         ))
                         .await;
@@ -130,7 +137,7 @@ impl CoreEngine {
                         Some(&step.skill),
                     ) {
                         self.emit_error(format!(
-                            "Workflow '{}' step '{}' uses gate = \"verdict\", but the `review_verdict` tool is disabled in config.toml or via `/tools`.",
+                            "Multi-step skill '{}' step '{}' uses gate = \"verdict\", but the `review_verdict` tool is disabled in config.toml or via `/tools`.",
                             wf.name, step.label
                         ))
                         .await;
@@ -161,8 +168,8 @@ impl CoreEngine {
         self.start_workflow_step(&wf, 0).await;
     }
 
-    /// Launches a single workflow step as a skill turn.
-    pub(super) async fn start_workflow_step(&mut self, wf: &WorkflowDefinition, step_idx: usize) {
+    /// Launches a single step as a leaf-skill turn.
+    pub(super) async fn start_workflow_step(&mut self, wf: &SkillDefinition, step_idx: usize) {
         let step = &wf.steps[step_idx];
         let total = wf.steps.len();
         let iteration = self.session.workflow.iteration;
@@ -180,21 +187,15 @@ impl CoreEngine {
         // Render the step's args template before starting the turn.
         let last_response = self.last_assistant_text();
         let rendered =
-            workflows::render_step_args(&step.args, &self.session.workflow.task, &last_response);
+            skills::render_step_args(&step.args, &self.session.workflow.task, &last_response);
         let rendered = rendered.trim();
         let gate_directive = match step.gate {
-            Gate::Verdict => Some(workflows::VERDICT_DIRECTIVE),
-            Gate::Plan => Some(workflows::PLAN_GATE_DIRECTIVE),
+            Gate::Verdict => Some(skills::VERDICT_DIRECTIVE),
+            Gate::Plan => Some(skills::PLAN_GATE_DIRECTIVE),
             Gate::Always => None,
         };
 
-        match crate::skills::activate_skill_for_turn(
-            &step.skill,
-            rendered,
-            &[],
-            &mut turn,
-            &self.config,
-        ) {
+        match skills::activate_skill_for_turn(&step.skill, rendered, &[], &mut turn, &self.config) {
             Ok(prompt) => {
                 self.turn = turn.clone();
                 let mut user_text = if prompt.trim().is_empty() {
@@ -211,7 +212,7 @@ impl CoreEngine {
                 if let Some(directive) = gate_directive {
                     user_text.push_str(directive);
                 }
-                let banner = workflows::format_step_banner(
+                let banner = skills::format_step_banner(
                     &wf.name,
                     &step.label,
                     step_idx + 1,
@@ -359,7 +360,10 @@ impl CoreEngine {
         if !self.inflight.queued_interjections.is_empty() {
             return false;
         }
-        let Some(wf) = workflows::find_workflow(&self.config, &wf_name).cloned() else {
+        let Some(wf) = skills::find_skill(&self.config, &wf_name)
+            .filter(|s| s.is_multi_step())
+            .cloned()
+        else {
             self.session.workflow.clear();
             return false;
         };
@@ -381,7 +385,7 @@ impl CoreEngine {
             let cfg = self.config.clone();
             let sid = self.session.id.clone();
             let has_tasks =
-                tokio::task::spawn_blocking(move || workflows::plan_gate_failed(&cfg, &sid))
+                tokio::task::spawn_blocking(move || skills::plan_gate_failed(&cfg, &sid))
                     .await
                     .unwrap_or(false);
             if has_tasks {
@@ -404,7 +408,7 @@ impl CoreEngine {
                 })
                 .await
                 .unwrap_or(None);
-                workflows::verdict_gate_failed(verdict.as_ref())
+                skills::verdict_gate_failed(verdict.as_ref())
             }
         };
 
@@ -474,8 +478,11 @@ impl CoreEngine {
         let Some(wf_name) = self.session.workflow.name.clone() else {
             return;
         };
-        let Some(wf) = workflows::find_workflow(&self.config, &wf_name).cloned() else {
-            self.abort_workflow_if_active("workflow definition no longer available")
+        let Some(wf) = skills::find_skill(&self.config, &wf_name)
+            .filter(|s| s.is_multi_step())
+            .cloned()
+        else {
+            self.abort_workflow_if_active("multi-step skill definition no longer available")
                 .await;
             return;
         };
@@ -502,7 +509,7 @@ impl CoreEngine {
     }
 
     /// Marks the workflow complete and clears its state.
-    async fn complete_workflow(&mut self, wf: &WorkflowDefinition) {
+    async fn complete_workflow(&mut self, wf: &SkillDefinition) {
         let iterations = self.session.workflow.iteration;
         self.session.workflow.clear();
         self.session.auto_plan_turns = 0;
@@ -511,7 +518,7 @@ impl CoreEngine {
             "Workflow '{}' completed ({} loop iteration(s)).",
             wf.name, iterations
         );
-        let banner = workflows::format_completed_banner(&wf.name, iterations);
+        let banner = skills::format_completed_banner(&wf.name, iterations);
         self.session.messages.push(ChatMessage {
             include_in_context: false,
             tool_name: Some("workflow".into()),
@@ -525,7 +532,7 @@ impl CoreEngine {
     }
 
     /// Terminates the workflow early, surfacing a reason to the user.
-    async fn terminate_workflow(&mut self, wf: &WorkflowDefinition, reason: &str) {
+    async fn terminate_workflow(&mut self, wf: &SkillDefinition, reason: &str) {
         self.session.workflow.clear();
         self.session.auto_plan_turns = 0;
         self.inflight.flags.user_declined_tool_in_turn = false;
@@ -581,10 +588,10 @@ mod tests {
     use crate::config::Config;
     use std::io::Write as _;
 
-    /// Builds a temp config whose `workflows_dir` holds one workflow defined by
-    /// `workflow_md`, plus a ready engine and its event receiver.
+    /// Builds a temp config whose `skills_dir` holds one multi-step skill
+    /// defined by `skill_md`, plus a ready engine and its event receiver.
     fn setup(
-        workflow_md: &str,
+        skill_md: &str,
     ) -> (
         tempfile::TempDir,
         Config,
@@ -592,21 +599,18 @@ mod tests {
         tokio::sync::mpsc::UnboundedReceiver<EngineEvent>,
     ) {
         let tmp = tempfile::tempdir().unwrap();
-        let wf_dir = tmp.path().join("workflows");
-        let wf_file_dir = wf_dir.join("wf");
-        std::fs::create_dir_all(&wf_file_dir).unwrap();
-        let mut f = std::fs::File::create(wf_file_dir.join("WORKFLOW.md")).unwrap();
-        f.write_all(workflow_md.as_bytes()).unwrap();
-
         let skills_dir = tmp.path().join("skills");
-        std::fs::create_dir_all(&skills_dir).unwrap();
+        let wf_file_dir = skills_dir.join("wf");
+        std::fs::create_dir_all(&wf_file_dir).unwrap();
+        let mut f = std::fs::File::create(wf_file_dir.join("SKILL.md")).unwrap();
+        f.write_all(skill_md.as_bytes()).unwrap();
 
         let mut cfg = Config::default();
         cfg.app.history_dir = tmp.path().join("history").to_string_lossy().into_owned();
-        cfg.app.workflows_dir = wf_dir.to_string_lossy().into_owned();
         cfg.app.skills_dir = skills_dir.to_string_lossy().into_owned();
-        // Populate the discovered workflows (normally done in `Config::load`).
-        cfg.workflows = crate::workflows::discover_workflows(&cfg.app.workflows_dir);
+        // Populate the discovered skills (normally done in `Config::load`).
+        cfg.skills =
+            crate::skills::discover_skills_with_groups(&cfg.app.skills_dir, &cfg.tool_groups);
 
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let engine = CoreEngine::new("qwen3.8:27b".into(), cfg.clone(), tx).unwrap();
@@ -1368,6 +1372,60 @@ skill = "git-commit"
         assert_eq!(
             banner.content,
             "✔ workflow `wf` completed after 1 iteration(s)"
+        );
+    }
+
+    #[tokio::test]
+    async fn send_prompt_dispatches_multi_step_skill_and_rejects_nested_multi_step() {
+        let outer_md = r#"+++
+name = "outer"
+command = "outer"
+
+[[steps]]
+label = "run-inner"
+skill = "inner"
++++"#;
+        let inner_md = r#"+++
+name = "inner"
+command = "inner"
+
+[[steps]]
+label = "do-work"
+skill = "coder"
++++"#;
+        let coder_md = "+++\nname = \"coder\"\ncommand = \"coder\"\ntools = [\"*\"]\n+++\nCoder";
+
+        let (tmp, _cfg, mut engine, mut rx) = setup(outer_md);
+        engine.set_save_session(false);
+        write_test_skill(&tmp, "inner", inner_md);
+        write_test_skill(&tmp, "coder", coder_md);
+        engine.refresh_skills();
+
+        // Dispatching `outer` through `handle_send_prompt` (the unified `@name`
+        // / `--skill` path) must route into the multi-step driver and reject the
+        // nested multi-step step reference up-front.
+        let mut turn = engine.turn.clone();
+        turn.skill.name = Some("outer".into());
+        turn.skill.args = Some("build thing".into());
+        engine.handle_send_prompt("build thing".into(), turn).await;
+
+        assert!(!engine.session.workflow.is_active());
+        let evs = drain(&mut rx);
+        assert!(
+            evs.iter().any(|e| matches!(
+                e,
+                EngineEvent::Error(msg) if msg.contains("another multi-step skill")
+            )),
+            "expected error rejecting nested multi-step skill, got {evs:?}"
+        );
+
+        // Also verify multi-step skills are rejected as compaction guides.
+        let compact_res = engine.resolve_compact_instructions(Some("inner"), None, false);
+        assert!(
+            compact_res
+                .as_ref()
+                .is_err_and(|e| e.contains("multi-step skill")),
+            "expected multi-step skill to be rejected for compaction, got {compact_res:?}"
         );
     }
 }

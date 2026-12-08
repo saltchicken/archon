@@ -266,9 +266,7 @@ impl CliArgs {
             let mut list = Vec::new();
             for item in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                 let is_group_syntax = item.strip_prefix('@').is_some_and(|g| !g.trim().is_empty());
-                if item != "*"
-                    && !is_group_syntax
-                    && !crate::tools::ALL_TOOL_NAMES.contains(&item)
+                if item != "*" && !is_group_syntax && !crate::tools::ALL_TOOL_NAMES.contains(&item)
                 {
                     bail!(
                         "Unknown tool '{item}' in --allowed-tools. {}",
@@ -294,7 +292,10 @@ impl CliArgs {
             .map(String::from)
             .chain(args)
             .collect();
-        match CliArgs::try_parse_from(full).map_err(|e| anyhow::anyhow!("{e}"))?.command {
+        match CliArgs::try_parse_from(full)
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+            .command
+        {
             Some(ArchonCommand::Schedule(group)) => Ok(group.command),
             _ => bail!("expected a `schedule` subcommand"),
         }
@@ -309,7 +310,10 @@ impl CliArgs {
             .map(String::from)
             .chain(args)
             .collect();
-        match CliArgs::try_parse_from(full).map_err(|e| anyhow::anyhow!("{e}"))?.command {
+        match CliArgs::try_parse_from(full)
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+            .command
+        {
             Some(ArchonCommand::Skill(group)) => Ok(group.command),
             _ => bail!("expected a `skill` subcommand"),
         }
@@ -354,9 +358,8 @@ impl CliApp {
             skill: SkillState::default(),
         };
 
-        // Resolve explicit `--skill` or leading `@skill` in the prompt.
-        // A workflow trigger takes precedence over a same-named skill.
-        let mut workflow: Option<(String, String)> = None;
+        // Resolve explicit `--skill` or leading `@skill` in the prompt (covers
+        // both single-turn skills and multi-step skills declaring `[[steps]]`).
         let prompt = if let Some(ref explicit_skill) = self.args.skill {
             skills::activate_skill_for_turn(
                 explicit_skill,
@@ -367,25 +370,18 @@ impl CliApp {
             )
             .map_err(|e| anyhow::anyhow!(e))?
         } else if let Some((cmd_token, args_str)) = skills::parse_at_command(&raw_prompt) {
-            self.config.workflows =
-                crate::workflows::discover_workflows(&self.config.app.workflows_dir);
-            if let Some(wf) = crate::workflows::find_workflow(&self.config, cmd_token) {
-                workflow = Some((wf.name.clone(), args_str.to_string()));
-                raw_prompt
+            let p = skills::activate_skill_for_turn(
+                cmd_token,
+                args_str,
+                &self.args.skill_args,
+                &mut turn,
+                &self.config,
+            )
+            .map_err(|e| anyhow::anyhow!(e))?;
+            if args_str.is_empty() && self.args.skill_args.is_empty() {
+                raw_prompt.trim().to_string()
             } else {
-                let p = skills::activate_skill_for_turn(
-                    cmd_token,
-                    args_str,
-                    &self.args.skill_args,
-                    &mut turn,
-                    &self.config,
-                )
-                .map_err(|e| anyhow::anyhow!(e))?;
-                if args_str.is_empty() && self.args.skill_args.is_empty() {
-                    raw_prompt.trim().to_string()
-                } else {
-                    p
-                }
+                p
             }
         } else {
             if !self.args.skill_args.is_empty() {
@@ -483,19 +479,11 @@ impl CliApp {
             }
         }
 
-        // 3. Dispatch the user prompt (or a workflow run)
-        if let Some((name, args)) = workflow {
-            self.cmd_tx.send(EngineCommand::RunWorkflow {
-                name,
-                args,
-                turn: turn.clone(),
-            })?;
-        } else {
-            self.cmd_tx.send(EngineCommand::SendPrompt {
-                prompt,
-                turn: turn.clone(),
-            })?;
-        }
+        // 3. Dispatch the user prompt (multi-step skills are detected by CoreEngine)
+        self.cmd_tx.send(EngineCommand::SendPrompt {
+            prompt,
+            turn: turn.clone(),
+        })?;
 
         let mut status = CliStatus::new(use_ansi);
         let mut printed_thoughts = false;
@@ -839,9 +827,7 @@ impl CliApp {
                         &mut streaming_text,
                         &mut printed_text,
                     );
-                    let banner = crate::workflows::format_step_banner(
-                        &name, &label, index, total, iteration,
-                    );
+                    let banner = skills::format_step_banner(&name, &label, index, total, iteration);
                     let _ = writeln!(stderr, "\x1b[36m{banner}\x1b[0m");
                 }
                 EngineEvent::WorkflowCompleted { name, iterations } => {
@@ -853,7 +839,7 @@ impl CliApp {
                         &mut streaming_text,
                         &mut printed_text,
                     );
-                    let banner = crate::workflows::format_completed_banner(&name, iterations);
+                    let banner = skills::format_completed_banner(&name, iterations);
                     let _ = writeln!(stderr, "\x1b[32m{banner}\x1b[0m");
                     break;
                 }
