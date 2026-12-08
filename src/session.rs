@@ -141,6 +141,25 @@ pub fn default_title_for_messages(messages: &[ChatMessage]) -> String {
         .map_or_else(|| "Untitled Session".into(), |line| truncate_str(line, 50))
 }
 
+/// Computes the display/stored session title from an optional custom title,
+/// message history, and fork flag.
+pub fn effective_title(
+    custom_title: Option<&str>,
+    messages: &[ChatMessage],
+    is_fork: bool,
+) -> String {
+    let base_title = custom_title
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_str(s, 50))
+        .unwrap_or_else(|| default_title_for_messages(messages));
+    if is_fork {
+        format!("{FORK_TITLE_PREFIX}{base_title}")
+    } else {
+        base_title
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionData {
     pub id: String,
@@ -206,4 +225,30 @@ pub struct SessionStats {
     pub pinned_sessions: usize,
     pub total_messages: usize,
     pub models: Vec<(String, usize)>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effective_title_uses_custom_then_first_user_msg_and_fork_prefix() {
+        let msgs = vec![
+            ChatMessage::new("local", "banner"),
+            ChatMessage::new("user", "Investigate parser panic\non second line"),
+        ];
+        assert_eq!(
+            effective_title(None, &msgs, false),
+            "Investigate parser panic"
+        );
+        assert_eq!(
+            effective_title(Some("Custom Title"), &msgs, false),
+            "Custom Title"
+        );
+        assert_eq!(
+            effective_title(Some("  "), &msgs, true),
+            format!("{FORK_TITLE_PREFIX}Investigate parser panic")
+        );
+        assert_eq!(effective_title(None, &[], false), "Untitled Session");
+    }
 }

@@ -125,8 +125,14 @@ impl CoreEngine {
             .iter()
             .map(ChatMessage::with_ui_image_placeholders)
             .collect();
+        let session_title = session::effective_title(
+            self.session.custom_title.as_deref(),
+            &self.session.messages,
+            self.session.is_fork,
+        );
         let _ = self.tx.send(EngineEvent::ChatUpdated {
             session_id: self.session.id.clone(),
+            session_title,
             is_fork: self.session.is_fork,
             is_pinned: self.session.is_pinned,
             messages,

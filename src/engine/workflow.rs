@@ -167,15 +167,6 @@ impl CoreEngine {
         let total = wf.steps.len();
         let iteration = self.session.workflow.iteration;
 
-        let _ = self.tx.send(EngineEvent::WorkflowStep {
-            name: wf.name.clone(),
-            label: step.label.clone(),
-            skill: step.skill.clone(),
-            index: step_idx + 1,
-            total,
-            iteration,
-        });
-
         let mut turn = self.turn.clone();
         turn.enable_tools = true;
 
@@ -186,28 +177,14 @@ impl CoreEngine {
 
         self.flush_save_task().await;
 
-        // Render the step's args template and prepare any gate state before
-        // starting the turn.
+        // Render the step's args template before starting the turn.
         let last_response = self.last_assistant_text();
         let rendered =
             workflows::render_step_args(&step.args, &self.session.workflow.task, &last_response);
         let rendered = rendered.trim();
         let gate_directive = match step.gate {
-            Gate::Verdict => {
-                let cfg = self.config.clone();
-                let sid = self.session.id.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    crate::tools::review_verdict::clear_verdict(&cfg, &sid)
-                })
-                .await;
-                Some(workflows::VERDICT_DIRECTIVE)
-            }
-            Gate::Plan => {
-                // Seed a baseline plan task when empty so the step has autoloop
-                // fuel from turn one (without clobbering a premade `--plan`).
-                self.seed_plan_gate_baseline(&step.label).await;
-                Some(workflows::PLAN_GATE_DIRECTIVE)
-            }
+            Gate::Verdict => Some(workflows::VERDICT_DIRECTIVE),
+            Gate::Plan => Some(workflows::PLAN_GATE_DIRECTIVE),
             Gate::Always => None,
         };
 
@@ -250,6 +227,33 @@ impl CoreEngine {
                     .messages
                     .push(ChatMessage::new("user", user_text));
                 self.save_and_emit_chat(Vec::new()).await;
+
+                let _ = self.tx.send(EngineEvent::WorkflowStep {
+                    name: wf.name.clone(),
+                    label: step.label.clone(),
+                    skill: step.skill.clone(),
+                    index: step_idx + 1,
+                    total,
+                    iteration,
+                });
+
+                match step.gate {
+                    Gate::Verdict => {
+                        let cfg = self.config.clone();
+                        let sid = self.session.id.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            crate::tools::review_verdict::clear_verdict(&cfg, &sid)
+                        })
+                        .await;
+                    }
+                    Gate::Plan => {
+                        // Seed a baseline plan task when empty so the step has autoloop
+                        // fuel from turn one (without clobbering a premade `--plan`).
+                        self.seed_plan_gate_baseline(&step.label).await;
+                    }
+                    Gate::Always => {}
+                }
+
                 self.emit_estimated_token_usage();
                 self.start_user_turn(&turn).await;
             }

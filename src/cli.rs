@@ -490,17 +490,52 @@ impl CliApp {
         let mut stdout = io::stdout();
         let mut stderr = io::stderr();
         let use_ansi = stderr.is_terminal();
+        let workspace_label = format_workspace_label(&self.config);
+        let resumed = self.args.session_id.is_some();
+        let mut active_model = self.model.clone();
+        let mut printed_session: Option<(String, String)> = None;
+        let mut deferred_plan: Option<(PlanUpdateKind, Vec<PlanTaskItem>)> = None;
 
         // 1. Load existing session if requested
         if let Some(ref session_id) = self.args.session_id {
             self.cmd_tx
                 .send(EngineCommand::LoadSession(session_id.clone()))?;
+            let mut loaded_plan: Option<(PlanUpdateKind, Vec<PlanTaskItem>)> = None;
             while let Some(ev) = ev_rx.recv().await {
                 match ev {
-                    EngineEvent::PlanUpdated { kind, tasks } => {
-                        print_plan_update(&mut stderr, &kind, &tasks, use_ansi);
+                    EngineEvent::ModelConfigUpdated { model, .. } => {
+                        active_model = model;
                     }
-                    EngineEvent::ChatUpdated { .. } => break,
+                    EngineEvent::PlanUpdated { kind, tasks } => {
+                        loaded_plan = Some((kind, tasks));
+                    }
+                    EngineEvent::ChatUpdated {
+                        session_id,
+                        session_title,
+                        is_fork,
+                        is_pinned,
+                        ..
+                    } => {
+                        print_session_banner(
+                            &mut stderr,
+                            &SessionBanner {
+                                session_id: &session_id,
+                                session_title: &session_title,
+                                model: &active_model,
+                                workspace: workspace_label.as_deref(),
+                                resumed,
+                                is_fork,
+                                is_pinned,
+                                no_save: self.args.no_save,
+                            },
+                            use_ansi,
+                        );
+                        printed_session = Some((session_id, session_title));
+                        if let Some((kind, tasks)) = loaded_plan.take() {
+                            print_plan_update(&mut stderr, &kind, &tasks, use_ansi);
+                        }
+                        break;
+                    }
                     EngineEvent::Error(e) => bail!("{e}"),
                     _ => {}
                 }
@@ -528,7 +563,11 @@ impl CliApp {
             while let Some(ev) = ev_rx.recv().await {
                 match ev {
                     EngineEvent::PlanUpdated { kind, tasks } => {
-                        print_plan_update(&mut stderr, &kind, &tasks, use_ansi);
+                        if printed_session.is_some() {
+                            print_plan_update(&mut stderr, &kind, &tasks, use_ansi);
+                        } else {
+                            deferred_plan = Some((kind, tasks));
+                        }
                     }
                     EngineEvent::ChatUpdated { .. } => break,
                     EngineEvent::Error(e) => bail!("{e}"),
@@ -744,6 +783,61 @@ impl CliApp {
                     close_thoughts(&mut stderr, &mut printed_thoughts);
                     bail!("{err}");
                 }
+                EngineEvent::ModelConfigUpdated { model, .. } => {
+                    active_model = model;
+                }
+                EngineEvent::ChatUpdated {
+                    session_id,
+                    session_title,
+                    is_fork,
+                    is_pinned,
+                    ..
+                } => {
+                    let needs_banner = printed_session
+                        .as_ref()
+                        .is_none_or(|(prev_id, _)| prev_id != &session_id);
+                    if needs_banner {
+                        status.clear(&mut stderr);
+                        close_thoughts(&mut stderr, &mut printed_thoughts);
+                        if printed_text {
+                            writeln!(stdout)?;
+                            stdout.flush()?;
+                            printed_text = false;
+                        }
+                        print_session_banner(
+                            &mut stderr,
+                            &SessionBanner {
+                                session_id: &session_id,
+                                session_title: &session_title,
+                                model: &active_model,
+                                workspace: workspace_label.as_deref(),
+                                resumed,
+                                is_fork,
+                                is_pinned,
+                                no_save: self.args.no_save,
+                            },
+                            use_ansi,
+                        );
+                        printed_session = Some((session_id, session_title));
+                        if let Some((kind, tasks)) = deferred_plan.take() {
+                            print_plan_update(&mut stderr, &kind, &tasks, use_ansi);
+                        }
+                    } else if let Some((prev_id, prev_title)) = printed_session.as_mut()
+                        && prev_title != &session_title
+                    {
+                        status.clear(&mut stderr);
+                        close_thoughts(&mut stderr, &mut printed_thoughts);
+                        if printed_text {
+                            writeln!(stdout)?;
+                            stdout.flush()?;
+                            printed_text = false;
+                        }
+                        let rendered = format_session_renamed(prev_id, &session_title, use_ansi);
+                        let _ = writeln!(stderr, "{rendered}");
+                        let _ = stderr.flush();
+                        *prev_title = session_title;
+                    }
+                }
                 EngineEvent::PlanUpdated { kind, tasks } => {
                     status.clear(&mut stderr);
                     close_thoughts(&mut stderr, &mut printed_thoughts);
@@ -801,6 +895,101 @@ impl CliApp {
         // Dropping `self` drops `cmd_tx`, signaling `CoreEngine::run` to flush SQLite saves and exit.
         Ok(())
     }
+}
+
+struct SessionBanner<'a> {
+    session_id: &'a str,
+    session_title: &'a str,
+    model: &'a str,
+    workspace: Option<&'a str>,
+    resumed: bool,
+    is_fork: bool,
+    is_pinned: bool,
+    no_save: bool,
+}
+
+fn format_workspace_label(config: &Config) -> Option<String> {
+    let raw_path = config
+        .workspace
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(crate::config::expand_tilde)
+        .or_else(|| env::current_dir().ok());
+    let path_str = raw_path.map(|p| crate::config::format_tilde_path(&p));
+    let name = config
+        .workspace_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match (name, path_str) {
+        (Some(n), Some(p)) if n != p => Some(format!("{n} ({p})")),
+        (Some(n), _) => Some(n.to_string()),
+        (None, Some(p)) => Some(p),
+        (None, None) => None,
+    }
+}
+
+fn format_session_banner(b: &SessionBanner<'_>, ansi: bool) -> String {
+    let (cyan, dim, bold, yellow, reset) = if ansi {
+        ("\x1b[36m", "\x1b[2m", "\x1b[1m", "\x1b[33m", "\x1b[0m")
+    } else {
+        ("", "", "", "", "")
+    };
+
+    let display_title = crate::session::strip_fork_prefix(b.session_title);
+
+    let mut tags = Vec::new();
+    if b.resumed {
+        tags.push("resumed");
+    }
+    if b.is_fork {
+        tags.push("fork");
+    }
+    if b.is_pinned {
+        tags.push("pinned");
+    }
+    if b.no_save {
+        tags.push("unsaved");
+    }
+    let tag_suffix = if tags.is_empty() {
+        String::new()
+    } else {
+        format!(" {yellow}[{}]{reset}", tags.join(", "))
+    };
+
+    let mut meta_parts = vec![format!("model: {}", b.model)];
+    if let Some(ws) = b.workspace {
+        meta_parts.push(format!("workspace: {ws}"));
+    }
+    if b.no_save {
+        meta_parts.push("--no-save (not persisted)".to_string());
+    } else {
+        meta_parts.push(format!("resume: archon --session {}", b.session_id));
+    }
+
+    format!(
+        "{cyan}💬 Session:{reset} {bold}{}{reset} — \"{display_title}\"{tag_suffix}\n   {dim}{}{reset}",
+        b.session_id,
+        meta_parts.join(" · ")
+    )
+}
+
+fn format_session_renamed(session_id: &str, new_title: &str, ansi: bool) -> String {
+    let display_title = crate::session::strip_fork_prefix(new_title);
+    if ansi {
+        format!(
+            "\x1b[36m💬 Session renamed:\x1b[0m \"{display_title}\" \x1b[2m({session_id})\x1b[0m"
+        )
+    } else {
+        format!("💬 Session renamed: \"{display_title}\" ({session_id})")
+    }
+}
+
+fn print_session_banner(err: &mut impl Write, banner: &SessionBanner<'_>, ansi: bool) {
+    let rendered = format_session_banner(banner, ansi);
+    let _ = writeln!(err, "{rendered}");
+    let _ = err.flush();
 }
 
 fn print_plan_update(
@@ -1410,5 +1599,70 @@ mod tests {
         assert!(cleared.contains("Plan: Cleared 2 task(s) (0 remaining)"));
         assert!(cleared.contains("- #1 Fix parser"));
         assert!(cleared.contains("- #2 Add tests"));
+    }
+
+    #[test]
+    fn format_session_banner_includes_id_name_model_workspace_and_flags() {
+        let normal = format_session_banner(
+            &SessionBanner {
+                session_id: "20261207_143012_123",
+                session_title: "Fix parser bug",
+                model: "gemini-2.5-pro",
+                workspace: Some("archon (~/dev/archon)"),
+                resumed: false,
+                is_fork: false,
+                is_pinned: false,
+                no_save: false,
+            },
+            false,
+        );
+        assert_eq!(
+            normal,
+            "💬 Session: 20261207_143012_123 — \"Fix parser bug\"\n   model: gemini-2.5-pro · workspace: archon (~/dev/archon) · resume: archon --session 20261207_143012_123"
+        );
+
+        let resumed_unsaved = format_session_banner(
+            &SessionBanner {
+                session_id: "20261207_143012_456",
+                session_title: "󰘬 Branched work",
+                model: "qwen3:32b",
+                workspace: None,
+                resumed: true,
+                is_fork: true,
+                is_pinned: true,
+                no_save: true,
+            },
+            false,
+        );
+        assert!(resumed_unsaved.contains(
+            "💬 Session: 20261207_143012_456 — \"Branched work\" [resumed, fork, pinned, unsaved]"
+        ));
+        assert!(resumed_unsaved.contains("model: qwen3:32b · --no-save (not persisted)"));
+        assert!(!resumed_unsaved.contains("resume: archon --session"));
+
+        let renamed = format_session_renamed("20261207_143012_123", "Renamed session", false);
+        assert_eq!(
+            renamed,
+            "💬 Session renamed: \"Renamed session\" (20261207_143012_123)"
+        );
+    }
+
+    #[test]
+    fn format_workspace_label_uses_name_and_tilde_path() {
+        let mut cfg = Config {
+            workspace: Some("/tmp/my-repo".into()),
+            workspace_name: Some("my-repo".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_workspace_label(&cfg).as_deref(),
+            Some("my-repo (/tmp/my-repo)")
+        );
+
+        cfg.workspace_name = None;
+        assert_eq!(
+            format_workspace_label(&cfg).as_deref(),
+            Some("/tmp/my-repo")
+        );
     }
 }

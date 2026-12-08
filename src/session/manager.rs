@@ -6,7 +6,7 @@ use std::sync::Mutex;
 
 use super::{
     ChatMessage, FORK_TITLE_PREFIX, PinnedPage, SessionData, SessionDetails, SessionMatchSnippet,
-    SessionSearchHit, SessionStats, SessionSummary, default_title_for_messages, strip_fork_prefix,
+    SessionSearchHit, SessionStats, SessionSummary, effective_title, strip_fork_prefix,
     truncate_str,
 };
 
@@ -125,16 +125,7 @@ impl SessionManager {
                 ..m.clone()
             })
             .collect();
-        let base_title = custom_title
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| truncate_str(s, 50))
-            .unwrap_or_else(|| default_title_for_messages(&clean_msgs));
-        let title = if is_fork {
-            format!("{FORK_TITLE_PREFIX}{base_title}")
-        } else {
-            base_title
-        };
+        let title = effective_title(custom_title, &clean_msgs, is_fork);
 
         let updated_at = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
         let messages_json = serde_json::to_string(&clean_msgs)?;

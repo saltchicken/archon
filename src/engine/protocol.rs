@@ -223,6 +223,7 @@ pub enum EngineEvent {
     AttachmentsUpdated(Vec<ImageAttachment>),
     ChatUpdated {
         session_id: String,
+        session_title: String,
         is_fork: bool,
         is_pinned: bool,
         messages: Vec<ChatMessage>,
