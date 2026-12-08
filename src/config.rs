@@ -250,6 +250,10 @@ pub struct AppSettings {
     /// and pending work. This gives the model its "working memory" back
     /// after the conversation history is compressed.
     pub compact_state_anchor: bool,
+    /// When `true` (default), a snapshot of the full conversation is saved as
+    /// a separate session before compaction replaces the context. This allows
+    /// reviewing the pre-compaction history later via `/sessions`.
+    pub auto_compact_snapshot: bool,
     #[serde(alias = "include_hidden")]
     pub allow_hidden: bool,
     pub enabled_tools: Vec<String>,
@@ -417,6 +421,7 @@ impl Default for AppSettings {
             compact_preserve_tool_results: true,
             compact_recent_tool_keep: 3,
             compact_state_anchor: true,
+            auto_compact_snapshot: true,
             allow_hidden: false,
             enabled_tools: crate::tools::ALL_TOOL_NAMES
                 .iter()

@@ -1,8 +1,9 @@
 use super::{CoreEngine, EngineEvent, TurnConfig};
 use crate::config::Config;
-use crate::session::ChatMessage;
+use crate::session::{self, ChatMessage, SessionManager};
 use crate::skills;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use tracing::{error, info, warn};
 
 pub(super) struct PendingAutoCompact {
@@ -475,6 +476,68 @@ impl CoreEngine {
         Ok(out)
     }
 
+    /// Saves a snapshot of the current conversation as a separate session entry
+    /// before compaction replaces the context. This preserves the full pre-compaction
+    /// history for later review via `/sessions`.
+    pub(super) async fn save_compaction_snapshot(&mut self) {
+        if !self.config.app.auto_compact_snapshot {
+            return;
+        }
+        if self.session.messages.is_empty() {
+            return;
+        }
+
+        let sessions = Arc::clone(&self.sessions);
+        let current_id = self.session.id.clone();
+        let snapshot_id = SessionManager::new_id();
+        let model = self.model.clone();
+        let sys = self.turn.system_prompt.clone();
+        let ctx = self.turn.num_ctx;
+        let msgs = self.session.messages.clone();
+        let custom_title = self.session.custom_title.clone();
+
+        // Build a snapshot title with the prefix so it's recognizable in the list.
+        let base_title = session::effective_title(custom_title.as_deref(), &msgs, false);
+        let snapshot_title = format!("{}{}", session::SNAPSHOT_TITLE_PREFIX, base_title);
+
+        // Collect image names referenced by messages so we can copy them.
+        let all_image_names: Vec<String> = msgs
+            .iter()
+            .filter_map(|m| m.image_names.as_ref())
+            .flatten()
+            .cloned()
+            .collect();
+
+        let _ = tokio::task::spawn_blocking(move || {
+            // Load existing image blobs from the current session to copy into snapshot.
+            let image_blobs: Vec<(String, Vec<u8>)> = if all_image_names.is_empty() {
+                Vec::new()
+            } else {
+                sessions.load_images(&current_id, &all_image_names)
+            };
+
+            if let Err(e) = sessions.save(
+                &snapshot_id,
+                Some(&snapshot_title),
+                &model,
+                &sys,
+                ctx,
+                &msgs,
+                &image_blobs,
+                false, // not a fork
+                false, // not pinned
+            ) {
+                error!("Failed to save compaction snapshot {snapshot_id}: {e}");
+            } else {
+                info!(
+                    "Saved pre-compaction snapshot as session {snapshot_id} ({} messages)",
+                    msgs.len()
+                );
+            }
+        })
+        .await;
+    }
+
     pub(super) async fn on_chat_compacted(
         &mut self,
         res: Result<String, String>,
@@ -489,6 +552,8 @@ impl CoreEngine {
         match res {
             Ok(summary) => {
                 self.session.turns_since_auto_compact = 0;
+                // Save a snapshot of the full pre-compaction context before it's replaced.
+                self.save_compaction_snapshot().await;
                 match pending_auto {
                     Some(pending) => {
                         let prev_count = pending.compacted_count;

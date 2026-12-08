@@ -128,9 +128,14 @@ impl ChatMessage {
 }
 
 pub const FORK_TITLE_PREFIX: &str = "󰘬 ";
+pub const SNAPSHOT_TITLE_PREFIX: &str = "⧉ ";
 
 pub fn strip_fork_prefix(title: &str) -> &str {
     title.strip_prefix(FORK_TITLE_PREFIX).unwrap_or(title)
+}
+
+pub fn strip_snapshot_prefix(title: &str) -> &str {
+    title.strip_prefix(SNAPSHOT_TITLE_PREFIX).unwrap_or(title)
 }
 
 pub fn default_title_for_messages(messages: &[ChatMessage]) -> String {
@@ -179,7 +184,7 @@ impl SessionData {
     }
 
     pub fn custom_title(&self) -> Option<String> {
-        let raw_title = strip_fork_prefix(&self.title);
+        let raw_title = strip_fork_prefix(strip_snapshot_prefix(&self.title));
         let default_title = default_title_for_messages(&self.messages);
         (raw_title != default_title && raw_title != "Untitled Session")
             .then(|| raw_title.to_string())
@@ -250,5 +255,27 @@ mod tests {
             format!("{FORK_TITLE_PREFIX}Investigate parser panic")
         );
         assert_eq!(effective_title(None, &[], false), "Untitled Session");
+    }
+
+    #[test]
+    fn strip_snapshot_prefix_removes_marker() {
+        let prefixed = format!("{SNAPSHOT_TITLE_PREFIX}Foo");
+        assert_eq!(strip_snapshot_prefix(&prefixed), "Foo");
+        assert_eq!(strip_snapshot_prefix("Foo"), "Foo");
+    }
+
+    #[test]
+    fn custom_title_strips_snapshot_prefix() {
+        let data = SessionData {
+            id: "snap1".into(),
+            title: format!("{SNAPSHOT_TITLE_PREFIX}My Custom Work"),
+            model: "m".into(),
+            updated_at: "now".into(),
+            system_prompt: String::new(),
+            num_ctx: 4096,
+            pinned: false,
+            messages: vec![ChatMessage::new("user", "Investigate parser panic")],
+        };
+        assert_eq!(data.custom_title(), Some("My Custom Work".to_string()));
     }
 }
