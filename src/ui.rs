@@ -1,7 +1,7 @@
 mod commands;
 mod events;
 mod input;
-mod markdown;
+pub mod markdown;
 mod modals;
 mod render;
 pub mod theme;

@@ -4,6 +4,7 @@ use crate::engine::{
     TruncatedToolAction, TurnConfig,
 };
 use crate::skills;
+use crate::ui::markdown::AnsiMarkdownRenderer;
 use anyhow::{Result, bail};
 use std::{
     collections::BTreeMap,
@@ -69,6 +70,7 @@ pub struct CliArgs {
     pub no_save: bool,
     pub auto_approve_all: bool,
     pub show_thoughts: bool,
+    pub no_markdown: bool,
     pub headless: bool,
     pub schedule_cmd: Option<ScheduleCommand>,
     pub skill_cmd: Option<SkillCommand>,
@@ -185,6 +187,7 @@ impl CliArgs {
                 "--no-save" | "--ephemeral" => cli.no_save = true,
                 "-y" | "--yes" | "--auto-approve" => cli.auto_approve_all = true,
                 "--thoughts" => cli.show_thoughts = true,
+                "--no-markdown" => cli.no_markdown = true,
                 _ if arg.starts_with('-') => bail!("Unknown flag: {arg}"),
                 _ => positional.push(arg),
             }
@@ -404,6 +407,7 @@ impl CliArgs {
                --no-tools              Disable tool calls\n  \
                --no-save               Do not persist the session to archon.db\n  \
                --thoughts              Stream model thinking to stderr\n  \
+               --no-markdown           Disable pretty Markdown rendering in headless mode (print raw text)\n  \
                -h, --help              Print help"
         );
     }
@@ -594,6 +598,21 @@ impl CliApp {
         let mut printed_thoughts = false;
         let mut printed_text = false;
 
+        // Render streamed Markdown the same way the TUI does when stdout is an
+        // interactive terminal (and the user hasn't opted out). Piped output
+        // stays raw so scripts can still consume the source text.
+        let markdown_enabled = io::stdout().is_terminal() && !self.args.no_markdown;
+        let ansi_colors = env::var_os("NO_COLOR").is_none();
+        let mut renderer: Option<AnsiMarkdownRenderer> = if markdown_enabled {
+            let width = crossterm::terminal::size()
+                .map(|(w, _)| w as usize)
+                .unwrap_or(80);
+            Some(AnsiMarkdownRenderer::new(width, ansi_colors))
+        } else {
+            None
+        };
+        let mut streaming_text = String::new();
+
         let close_thoughts = |err: &mut io::Stderr, flag: &mut bool| {
             if *flag {
                 let _ = writeln!(err, "\x1b[0m");
@@ -611,6 +630,13 @@ impl CliApp {
                 maybe_ev = ev_rx.recv() => {
                     let Some(ev) = maybe_ev else {
                         status.clear(&mut stderr);
+                        close_thoughts(&mut stderr, &mut printed_thoughts);
+                        finalize_text_out(
+                            &mut stdout,
+                            &mut renderer,
+                            &mut streaming_text,
+                            &mut printed_text,
+                        );
                         break;
                     };
                     ev
@@ -642,9 +668,19 @@ impl CliApp {
                     if !chunk.is_empty() {
                         status.clear(&mut stderr);
                         close_thoughts(&mut stderr, &mut printed_thoughts);
-                        printed_text = true;
-                        write!(stdout, "{chunk}")?;
-                        stdout.flush()?;
+                        if let Some(r) = renderer.as_mut() {
+                            streaming_text.push_str(&chunk);
+                            let delta = r.feed(&streaming_text);
+                            if !delta.is_empty() {
+                                let _ = stdout.write_all(delta.as_bytes());
+                                let _ = stdout.flush();
+                                printed_text = true;
+                            }
+                        } else {
+                            let _ = write!(stdout, "{chunk}");
+                            let _ = stdout.flush();
+                            printed_text = true;
+                        }
                     }
                 }
                 EngineEvent::ToolStarted {
@@ -655,11 +691,12 @@ impl CliApp {
                 } => {
                     status.clear(&mut stderr);
                     close_thoughts(&mut stderr, &mut printed_thoughts);
-                    if printed_text {
-                        writeln!(stdout)?;
-                        stdout.flush()?;
-                        printed_text = false;
-                    }
+                    finalize_text_out(
+                        &mut stdout,
+                        &mut renderer,
+                        &mut streaming_text,
+                        &mut printed_text,
+                    );
                     let label_suffix = label
                         .as_deref()
                         .map(|l| format!(" {l}"))
@@ -767,11 +804,12 @@ impl CliApp {
                 EngineEvent::StreamDone { tool_calls, .. } => {
                     status.clear(&mut stderr);
                     close_thoughts(&mut stderr, &mut printed_thoughts);
-                    if printed_text {
-                        writeln!(stdout)?;
-                        stdout.flush()?;
-                        printed_text = false;
-                    }
+                    finalize_text_out(
+                        &mut stdout,
+                        &mut renderer,
+                        &mut streaming_text,
+                        &mut printed_text,
+                    );
                     // If the model requested tool calls, CoreEngine will automatically
                     // process them and start the next model turn. Only exit when done.
                     if tool_calls.is_empty() {
@@ -781,6 +819,12 @@ impl CliApp {
                 EngineEvent::StreamError(err) | EngineEvent::Error(err) => {
                     status.clear(&mut stderr);
                     close_thoughts(&mut stderr, &mut printed_thoughts);
+                    finalize_text_out(
+                        &mut stdout,
+                        &mut renderer,
+                        &mut streaming_text,
+                        &mut printed_text,
+                    );
                     bail!("{err}");
                 }
                 EngineEvent::ModelConfigUpdated { model, .. } => {
@@ -799,11 +843,12 @@ impl CliApp {
                     if needs_banner {
                         status.clear(&mut stderr);
                         close_thoughts(&mut stderr, &mut printed_thoughts);
-                        if printed_text {
-                            writeln!(stdout)?;
-                            stdout.flush()?;
-                            printed_text = false;
-                        }
+                        finalize_text_out(
+                            &mut stdout,
+                            &mut renderer,
+                            &mut streaming_text,
+                            &mut printed_text,
+                        );
                         print_session_banner(
                             &mut stderr,
                             &SessionBanner {
@@ -827,11 +872,12 @@ impl CliApp {
                     {
                         status.clear(&mut stderr);
                         close_thoughts(&mut stderr, &mut printed_thoughts);
-                        if printed_text {
-                            writeln!(stdout)?;
-                            stdout.flush()?;
-                            printed_text = false;
-                        }
+                        finalize_text_out(
+                            &mut stdout,
+                            &mut renderer,
+                            &mut streaming_text,
+                            &mut printed_text,
+                        );
                         let rendered = format_session_renamed(prev_id, &session_title, use_ansi);
                         let _ = writeln!(stderr, "{rendered}");
                         let _ = stderr.flush();
@@ -841,11 +887,12 @@ impl CliApp {
                 EngineEvent::PlanUpdated { kind, tasks } => {
                     status.clear(&mut stderr);
                     close_thoughts(&mut stderr, &mut printed_thoughts);
-                    if printed_text {
-                        writeln!(stdout)?;
-                        stdout.flush()?;
-                        printed_text = false;
-                    }
+                    finalize_text_out(
+                        &mut stdout,
+                        &mut renderer,
+                        &mut streaming_text,
+                        &mut printed_text,
+                    );
                     print_plan_update(&mut stderr, &kind, &tasks, use_ansi);
                 }
                 EngineEvent::WorkflowStep {
@@ -858,11 +905,12 @@ impl CliApp {
                 } => {
                     status.clear(&mut stderr);
                     close_thoughts(&mut stderr, &mut printed_thoughts);
-                    if printed_text {
-                        writeln!(stdout)?;
-                        stdout.flush()?;
-                        printed_text = false;
-                    }
+                    finalize_text_out(
+                        &mut stdout,
+                        &mut renderer,
+                        &mut streaming_text,
+                        &mut printed_text,
+                    );
                     let banner = crate::workflows::format_step_banner(
                         &name, &label, index, total, iteration,
                     );
@@ -871,10 +919,12 @@ impl CliApp {
                 EngineEvent::WorkflowCompleted { name, iterations } => {
                     status.clear(&mut stderr);
                     close_thoughts(&mut stderr, &mut printed_thoughts);
-                    if printed_text {
-                        writeln!(stdout)?;
-                        stdout.flush()?;
-                    }
+                    finalize_text_out(
+                        &mut stdout,
+                        &mut renderer,
+                        &mut streaming_text,
+                        &mut printed_text,
+                    );
                     let banner = crate::workflows::format_completed_banner(&name, iterations);
                     let _ = writeln!(stderr, "\x1b[32m{banner}\x1b[0m");
                     break;
@@ -882,10 +932,12 @@ impl CliApp {
                 EngineEvent::WorkflowFailed { name, reason } => {
                     status.clear(&mut stderr);
                     close_thoughts(&mut stderr, &mut printed_thoughts);
-                    if printed_text {
-                        writeln!(stdout)?;
-                        stdout.flush()?;
-                    }
+                    finalize_text_out(
+                        &mut stdout,
+                        &mut renderer,
+                        &mut streaming_text,
+                        &mut printed_text,
+                    );
                     bail!("workflow `{name}` failed: {reason}");
                 }
                 _ => {}
@@ -1001,6 +1053,29 @@ fn print_plan_update(
     let rendered = format_plan_update(kind, tasks, ansi);
     let _ = writeln!(err, "{rendered}");
     let _ = err.flush();
+}
+
+/// Flush any pending Markdown-rendered tail to stdout, ensure a separating
+/// newline if text was printed this turn, and reset the per-turn buffers.
+fn finalize_text_out(
+    out: &mut io::Stdout,
+    renderer: &mut Option<AnsiMarkdownRenderer>,
+    buf: &mut String,
+    printed: &mut bool,
+) {
+    if let Some(r) = renderer.as_mut() {
+        let tail = r.finish();
+        if !tail.is_empty() {
+            let _ = out.write_all(tail.as_bytes());
+            *printed = true;
+        }
+    }
+    if *printed {
+        let _ = writeln!(out);
+        let _ = out.flush();
+        *printed = false;
+    }
+    buf.clear();
 }
 
 fn push_task_notes(out: &mut String, notes: &str, ansi: bool) {

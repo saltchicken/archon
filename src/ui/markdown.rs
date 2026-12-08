@@ -1,6 +1,6 @@
 use super::theme;
 use ratatui::{
-    style::{Modifier, Style},
+    style::{Color, Modifier, Style},
     text::{Line, Span},
 };
 use textwrap::core::display_width;
@@ -1575,6 +1575,141 @@ pub(super) fn extract_code_block_from(
     code_lines.join("\n")
 }
 
+// ─── ANSI rendering (shared by the headless CLI) ─────────────────────────────
+
+fn color_to_sgr(color: Color) -> String {
+    use Color::*;
+    match color {
+        Reset => "39".to_string(),
+        Black => "30".to_string(),
+        Red => "31".to_string(),
+        Green => "32".to_string(),
+        Yellow => "33".to_string(),
+        Blue => "34".to_string(),
+        Magenta => "35".to_string(),
+        Cyan => "36".to_string(),
+        Gray => "37".to_string(),
+        DarkGray => "90".to_string(),
+        LightRed => "91".to_string(),
+        LightGreen => "92".to_string(),
+        LightYellow => "93".to_string(),
+        LightBlue => "94".to_string(),
+        LightMagenta => "95".to_string(),
+        LightCyan => "96".to_string(),
+        White => "97".to_string(),
+        Rgb(r, g, b) => format!("38;2;{r};{g};{b}"),
+        Indexed(n) => format!("38;5;{n}"),
+    }
+}
+
+fn style_to_sgr(style: &Style) -> Option<String> {
+    let mut codes: Vec<String> = Vec::new();
+    if style.add_modifier.contains(Modifier::BOLD) {
+        codes.push("1".to_string());
+    }
+    if style.add_modifier.contains(Modifier::ITALIC) {
+        codes.push("3".to_string());
+    }
+    if style.add_modifier.contains(Modifier::UNDERLINED) {
+        codes.push("4".to_string());
+    }
+    if style.add_modifier.contains(Modifier::CROSSED_OUT) {
+        codes.push("9".to_string());
+    }
+    if style.add_modifier.contains(Modifier::REVERSED) {
+        codes.push("7".to_string());
+    }
+    if let Some(fg) = style.fg {
+        codes.push(color_to_sgr(fg));
+    }
+    (!codes.is_empty()).then(|| codes.join(";"))
+}
+
+/// Render a single styled line to an ANSI-colored string (or plain text when
+/// `ansi` is false).
+pub fn line_to_ansi(line: &Line<'_>, ansi: bool) -> String {
+    let mut out = String::new();
+    for span in &line.spans {
+        let text = span.content.as_ref();
+        if text.is_empty() {
+            continue;
+        }
+        if ansi {
+            if let Some(codes) = style_to_sgr(&span.style) {
+                out.push_str("\x1b[");
+                out.push_str(&codes);
+                out.push('m');
+                out.push_str(text);
+                out.push_str("\x1b[0m");
+            } else {
+                out.push_str(text);
+            }
+        } else {
+            out.push_str(text);
+        }
+    }
+    out
+}
+
+/// Render a block of styled lines to an ANSI-colored string joined by newlines.
+pub fn lines_to_ansi(lines: &[Line<'_>], ansi: bool) -> String {
+    let mut out = String::new();
+    for (i, line) in lines.iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        out.push_str(&line_to_ansi(line, ansi));
+    }
+    out
+}
+
+/// Incrementally renders streamed Markdown into ANSI-colored terminal output,
+/// reusing the exact same parser and theme as the TUI. Feed it the full
+/// accumulated text as chunks arrive; `feed` returns only the newly-committed
+/// lines so output can be emitted without redrawing or flicker, and `finish`
+/// flushes any remaining (uncommitted tail) line.
+pub struct AnsiMarkdownRenderer {
+    cache: MarkdownStreamCache,
+    options: textwrap::Options<'static>,
+    ansi: bool,
+    emitted_lines: usize,
+}
+
+impl AnsiMarkdownRenderer {
+    pub fn new(width: usize, ansi: bool) -> Self {
+        Self {
+            cache: MarkdownStreamCache::default(),
+            options: textwrap::Options::new(width.max(1)),
+            ansi,
+            emitted_lines: 0,
+        }
+    }
+
+    /// Feed the full accumulated text and return ANSI for newly-committed lines.
+    pub fn feed(&mut self, full_text: &str) -> String {
+        self.cache.update(full_text, &self.options, false);
+        let committed = self.cache.committed_line_count;
+        if committed > self.emitted_lines {
+            let slice = &self.cache.lines[self.emitted_lines..committed];
+            self.emitted_lines = committed;
+            let mut out = lines_to_ansi(slice, self.ansi);
+            out.push('\n');
+            out
+        } else {
+            String::new()
+        }
+    }
+
+    /// Flush any remaining (uncommitted tail) lines and reset the renderer.
+    pub fn finish(&mut self) -> String {
+        let slice = &self.cache.lines[self.emitted_lines..];
+        let out = lines_to_ansi(slice, self.ansi);
+        self.emitted_lines = 0;
+        self.cache.clear();
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1684,5 +1819,28 @@ mod tests {
         let mut cache = MarkdownStreamCache::default();
         cache.update(md, &opts, false);
         assert_eq!(cache.lines, lines);
+    }
+
+    #[test]
+    fn ansi_renderer_streams_committed_lines_and_flushes_tail() {
+        let mut r = AnsiMarkdownRenderer::new(80, true);
+        // One complete line is committed immediately (with its trailing newline);
+        // the partial second line stays in the tail until finish().
+        let first = r.feed("Hello **world**\npartial");
+        assert_eq!(first, "  Hello \x1b[1mworld\x1b[0m\n");
+        let tail = r.finish();
+        assert_eq!(tail, "  partial");
+        assert_eq!(format!("{first}{tail}"), "  Hello \x1b[1mworld\x1b[0m\n  partial");
+
+        // Multi-chunk streaming preserves newlines between chunks and blank lines.
+        let mut r2 = AnsiMarkdownRenderer::new(80, false);
+        let mut streamed = String::new();
+        streamed.push_str(&r2.feed("Line 1\n"));
+        let blank = r2.feed("Line 1\n\n");
+        assert_eq!(blank, "  \n");
+        streamed.push_str(&blank);
+        streamed.push_str(&r2.feed("Line 1\n\nLine 3"));
+        streamed.push_str(&r2.finish());
+        assert_eq!(streamed, "  Line 1\n  \n  Line 3");
     }
 }
