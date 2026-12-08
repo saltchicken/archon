@@ -508,30 +508,12 @@ impl CoreEngine {
         let mut modified = false;
 
         while let Some(call) = self.inflight.tools.pending_tools.front() {
-            if !tools::is_tool_enabled_for_turn(
-                &call.function.name,
-                &self.config,
-                &self.session.tools,
-                self.active_turn_skill(),
-            ) {
-                let call = self.inflight.tools.pending_tools.pop_front().unwrap();
-                warn!(
-                    "Rejecting disabled tool call '{}' without prompting",
-                    call.function.name
-                );
-                let err_msg = format!("Error: Unknown tool: '{}'", call.function.name);
-                self.session.messages.push(ChatMessage::new_tool(
-                    call.function.name,
-                    err_msg,
-                    false,
-                    true,
-                ));
-                modified = true;
-                continue;
-            }
-
             // Loop guard: intercept repetitive call patterns or consecutive
-            // target-specific failure streaks before prompting or executing.
+            // target-specific failure streaks before prompting, executing, or
+            // rejecting. This runs for disabled/unknown tools too — otherwise a
+            // model that hammers an unavailable tool (e.g. `read_file` in a step
+            // whose skill only allows `git`) would be rejected forever without
+            // ever escalating to a nudge or hard abort.
             match self
                 .inflight
                 .flags
@@ -588,6 +570,44 @@ impl CoreEngine {
                     self.flush_queued_interjections().await;
                     return;
                 }
+            }
+
+            if !tools::is_tool_enabled_for_turn(
+                &call.function.name,
+                &self.config,
+                &self.session.tools,
+                self.active_turn_skill(),
+            ) {
+                let call = self.inflight.tools.pending_tools.pop_front().unwrap();
+                warn!(
+                    "Rejecting disabled tool call '{}' without prompting",
+                    call.function.name
+                );
+                let err_msg = format!("Error: Unknown tool: '{}'", call.function.name);
+                self.session.messages.push(ChatMessage::new_tool(
+                    &call.function.name,
+                    err_msg,
+                    false,
+                    true,
+                ));
+                // Record the rejection as a failed outcome so that repeated
+                // identical rejections accumulate in the LoopGuard and escalate
+                // to a nudge / hard abort instead of looping forever.
+                let call_key = tools::loop_guard::LoopGuard::call_key(
+                    &call.function.name,
+                    &call.function.arguments,
+                );
+                self.inflight
+                    .flags
+                    .loop_guard
+                    .record(&call.function.name, &call_key);
+                self.inflight.flags.loop_guard.record_outcome(
+                    &call.function.name,
+                    &call.function.arguments,
+                    true,
+                );
+                modified = true;
+                continue;
             }
 
             if !self.is_call_auto_approved(call) {
@@ -1327,6 +1347,75 @@ Coder."#,
                     if name == "ship" && reason.contains("LoopGuard aborted turn")
             )),
             "expected EngineEvent::WorkflowFailed on LoopGuard abort, got {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn loop_guard_aborts_repeated_disabled_tool_calls() {
+        // Regression test for the tesseract `ship`/commit loop: a tool that is
+        // disabled for the turn (e.g. `read_file` in a step whose skill only
+        // allows `git`) used to be rejected with "Unknown tool" forever, and the
+        // rejection path `continue`d *before* the LoopGuard was consulted — so
+        // the model could repeat the identical failing call indefinitely.
+        // Rejections must now route through the guard so repeated identical
+        // calls escalate to a hard abort instead of spinning.
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = config::Config::default();
+        cfg.app.history_dir = tmp.path().to_string_lossy().into_owned();
+        let (tx, mut rx) = unbounded_channel();
+        let mut engine = CoreEngine::new("test-model".to_string(), cfg, tx).unwrap();
+
+        // Force-disable `read_file` so it takes the "disabled/unknown" path.
+        engine
+            .session
+            .tools
+            .disable_tools(&["read_file".to_string()]);
+
+        let args = json!({ "file_path": "src/main.rs", "start_line": 1, "end_line": 6 });
+        let key = tools::loop_guard::LoopGuard::call_key("read_file", &args);
+
+        // Prime the guard past both soft nudges so the next identical call aborts.
+        engine.inflight.flags.loop_guard.record("read_file", &key);
+        engine.inflight.flags.loop_guard.record("read_file", &key);
+        engine
+            .inflight
+            .flags
+            .loop_guard
+            .clear_after_nudge("read_file", &args);
+        engine
+            .inflight
+            .flags
+            .loop_guard
+            .clear_after_nudge("read_file", &args);
+
+        let call = ToolCall {
+            function: ToolFunction {
+                name: "read_file".to_string(),
+                arguments: args,
+            },
+            thought_signature: None,
+        };
+        engine.session.messages.push(ChatMessage {
+            tool_calls: Some(vec![call.clone()]),
+            ..ChatMessage::new("assistant", "")
+        });
+        engine.inflight.tools.pending_tools.push_back(call);
+
+        engine.process_pending_tools().await;
+
+        assert!(engine.inflight.tools.pending_tools.is_empty());
+        assert!(!engine.is_busy(), "Abort must not spawn another model turn");
+
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                EngineEvent::Error(msg) if msg.contains("LoopGuard aborted turn")
+            )),
+            "expected LoopGuard abort for a repeated disabled tool call, got {events:?}"
         );
     }
 }
