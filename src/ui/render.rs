@@ -115,13 +115,16 @@ impl TuiApp {
             "error" => primary("⚠ ERROR".to_string(), theme::HEADER_ERROR),
             "local" => {
                 let ctx_suffix = if m.include_in_context { " [+CTX]" } else { "" };
-                if let Some(ref summary) = m.tool_name {
-                    primary(
+                match m.tool_name.as_deref() {
+                    // LoopGuard intervention banners get a dedicated, eye-catching header.
+                    Some("LoopGuard") => {
+                        primary(format!("🛑 LOOPGUARD{ctx_suffix}"), theme::HEADER_ERROR)
+                    }
+                    Some(summary) => primary(
                         sanitize_line(&format!("TOOL [{summary}]{ctx_suffix}")),
                         theme::HEADER_LOCAL,
-                    )
-                } else {
-                    primary(format!("SHELL{ctx_suffix}"), theme::HEADER_LOCAL)
+                    ),
+                    None => primary(format!("SHELL{ctx_suffix}"), theme::HEADER_LOCAL),
                 }
             }
             "tool" => {
@@ -1189,5 +1192,47 @@ impl TuiApp {
         self.text_area
             .set_cursor_style(super::cursor_style(prompt_cursor_visible));
         f.render_widget(&self.text_area, chunks[1]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use tokio::sync::mpsc;
+
+    fn header_text(app: &TuiApp, idx: usize) -> String {
+        app.message_header(idx)
+            .iter()
+            .map(|s| s.content.to_string())
+            .collect()
+    }
+
+    #[test]
+    fn loop_guard_banner_gets_dedicated_header() {
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let mut app = TuiApp::new("test-model".into(), Config::default(), cmd_tx);
+        app.messages.push(ChatMessage {
+            include_in_context: false,
+            tool_name: Some("LoopGuard".into()),
+            ..ChatMessage::new("local", "⚠️ LoopGuard: repeated call blocked")
+        });
+
+        let text = header_text(&app, 0);
+        assert!(text.contains("LOOPGUARD"), "got: {text}");
+    }
+
+    #[test]
+    fn other_local_messages_keep_generic_tool_header() {
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let mut app = TuiApp::new("test-model".into(), Config::default(), cmd_tx);
+        app.messages.push(ChatMessage {
+            include_in_context: false,
+            tool_name: Some("workflow".into()),
+            ..ChatMessage::new("local", "step banner")
+        });
+
+        let text = header_text(&app, 0);
+        assert!(text.contains("TOOL [workflow]"), "got: {text}");
     }
 }

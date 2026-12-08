@@ -5,7 +5,7 @@ use super::{
 use crate::config;
 use crate::session::ChatMessage;
 use crate::tools::{self, ToolCall, ToolExecutionOutput};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 pub(super) struct PendingTruncatedTool {
     pub(super) source: ToolExecSource,
@@ -44,11 +44,24 @@ fn parse_plan_update_kind(arguments: &serde_json::Value, output: &str) -> PlanUp
                         .filter_map(|tok| tok.trim().strip_prefix('#')?.parse::<i64>().ok())
                         .collect()
                 })
-                .unwrap_or_default();
+                .unwrap_or_else(|| {
+                    debug!(
+                        "parse_plan_update_kind: 'add' output did not match expected prefix; first_line={first_line:?}"
+                    );
+                    Vec::new()
+                });
             PlanUpdateKind::Added { ids }
         }
         "update" => {
-            let id = parse_plan_arg_id(arguments.get("id")).unwrap_or(0);
+            let id = match parse_plan_arg_id(arguments.get("id")) {
+                Some(v) => v,
+                None => {
+                    debug!(
+                        "parse_plan_update_kind: 'update' missing or invalid 'id' argument; arguments={arguments}"
+                    );
+                    0
+                }
+            };
             PlanUpdateKind::Updated { id }
         }
         "remove" => {
@@ -59,6 +72,9 @@ fn parse_plan_update_kind(arguments: &serde_json::Value, output: &str) -> PlanUp
                 Some((id, title))
             });
             let (id, title) = parsed.unwrap_or_else(|| {
+                debug!(
+                    "parse_plan_update_kind: 'remove' output did not match expected format; first_line={first_line:?}, falling back to argument id"
+                );
                 (
                     parse_plan_arg_id(arguments.get("id")).unwrap_or(0),
                     String::new(),
@@ -106,6 +122,17 @@ impl CoreEngine {
             }
         }
         Vec::new()
+    }
+
+    /// Push a prominent, persisted banner announcing a LoopGuard intervention.
+    /// The nudge tool result itself is collapsed by default in the UI, so
+    /// without this banner the intervention would be easy to miss in chat.
+    pub(super) fn push_loop_guard_banner(&mut self, nudge: &str) {
+        self.session.messages.push(ChatMessage {
+            include_in_context: false,
+            tool_name: Some("LoopGuard".into()),
+            ..ChatMessage::new("local", nudge.to_string())
+        });
     }
 
     pub(super) fn close_unresolved_tool_calls(&mut self, message: &str) -> usize {
@@ -527,9 +554,16 @@ impl CoreEngine {
                     warn!(
                         "LoopGuard: blocking repetitive/failing tool call '{tool_name}' — nudging model"
                     );
-                    self.session
-                        .messages
-                        .push(ChatMessage::new_tool(&tool_name, nudge, false, true));
+                    self.session.messages.push(ChatMessage::new_tool(
+                        &tool_name,
+                        nudge.clone(),
+                        false,
+                        true,
+                    ));
+                    // Prominent, persisted banner so the intervention is obvious in
+                    // the UI — the tool result above is collapsed by default and
+                    // easy to miss.
+                    self.push_loop_guard_banner(&nudge);
                     self.close_unresolved_tool_calls(
                         "Skipped remaining tool call after LoopGuard intervention.",
                     );
@@ -1285,6 +1319,32 @@ Coder."#,
             )),
             "expected EngineEvent::Error on LoopGuard abort, got {events:?}"
         );
+    }
+
+    #[test]
+    fn loop_guard_nudge_banner_is_persisted_as_local_message() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = config::Config::default();
+        cfg.app.history_dir = tmp.path().to_string_lossy().into_owned();
+        let (tx, _rx) = unbounded_channel();
+        let mut engine = CoreEngine::new("test-model".to_string(), cfg, tx).unwrap();
+
+        engine.push_loop_guard_banner(
+            "⚠️ LoopGuard: You've been calling `read_file` repeatedly with the same parameters.",
+        );
+
+        let banner = engine
+            .session
+            .messages
+            .last()
+            .expect("expected banner message");
+        assert_eq!(banner.role, "local");
+        assert!(
+            !banner.include_in_context,
+            "banner must stay out of model context"
+        );
+        assert_eq!(banner.tool_name.as_deref(), Some("LoopGuard"));
+        assert!(banner.content.contains("LoopGuard"));
     }
 
     #[tokio::test]
