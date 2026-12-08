@@ -6,6 +6,7 @@ use crate::engine::{
 use crate::skills;
 use crate::ui::markdown::AnsiMarkdownRenderer;
 use anyhow::{Result, bail};
+use clap::{ArgAction, Args, Parser, Subcommand};
 use std::{
     collections::BTreeMap,
     env,
@@ -20,60 +21,165 @@ use tokio::{
     time::{self, MissedTickBehavior},
 };
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum ScheduleCommand {
     Sync {
+        #[arg(short, long)]
         global: bool,
     },
     List {
+        #[arg(short, long)]
         global: bool,
     },
     Run {
         name: String,
+        #[arg(short, long)]
         global: bool,
     },
     Logs {
         name: Option<String>,
+        #[arg(short = 'n', long, default_value_t = 50)]
         lines: usize,
+        #[arg(short, long)]
         global: bool,
     },
     Clean {
+        #[arg(short, long)]
         global: bool,
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum SkillCommand {
     Check {
         name: Option<String>,
+        #[arg(short = 'd', long)]
         dir: Option<PathBuf>,
+        #[arg(long)]
         strict: bool,
     },
     List {
+        #[arg(short = 'd', long)]
         dir: Option<PathBuf>,
     },
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct ScheduleGroup {
+    #[command(subcommand)]
+    pub command: ScheduleCommand,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct SkillGroup {
+    #[command(subcommand)]
+    pub command: SkillCommand,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum ArchonCommand {
+    Schedule(ScheduleGroup),
+    Skill(SkillGroup),
+}
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "archon",
+    version,
+    about = "Archon — an AI coding assistant with a tool-driven engine"
+)]
 pub struct CliArgs {
-    pub model: Option<String>,
+    /// Run in a specific workspace directory (alias: -C)
+    #[arg(short = 'w', long = "workspace", short_alias = 'C')]
     pub workspace: Option<PathBuf>,
+
+    /// Run in headless CLI mode with the given prompt
+    #[arg(short = 'p', long = "prompt")]
     pub prompt: Option<String>,
+
+    /// Model name to use
+    #[arg(short = 'm', long = "model")]
+    pub model: Option<String>,
+
+    /// Custom base system prompt
+    #[arg(short = 's', long = "system")]
     pub system_prompt: Option<String>,
+
+    /// Activate a skill for the turn
+    #[arg(long = "skill")]
     pub skill: Option<String>,
-    pub skill_args: Vec<(String, String)>,
+
+    /// Pass a typed skill argument as KEY=VALUE (repeatable)
+    #[arg(long = "arg")]
+    raw_skill_args: Vec<String>,
+
+    /// Resume an existing session ID
+    #[arg(long = "session")]
     pub session_id: Option<String>,
+
+    /// Attach an image file (repeatable)
+    #[arg(short = 'i', long = "image")]
     pub images: Vec<PathBuf>,
-    pub plan: Option<PlanSource>,
-    pub allowed_tools: Option<Vec<String>>,
+
+    /// Import a Markdown plan (file path or `clipboard`) before the prompt
+    #[arg(long = "plan")]
+    raw_plan: Option<String>,
+
+    /// Restrict enabled tools (names or @groups, comma-separated)
+    #[arg(long = "allowed-tools", visible_alias = "tools")]
+    raw_allowed_tools: Option<String>,
+
+    /// Disable tool calls
+    #[arg(long = "no-tools")]
     pub no_tools: bool,
+
+    /// Do not persist the session to archon.db (alias: --ephemeral)
+    #[arg(long = "no-save", visible_alias = "ephemeral")]
     pub no_save: bool,
+
+    /// Auto-approve all tool executions in headless mode (aliases: -y, --yes)
+    #[arg(short = 'y', long = "auto-approve", visible_alias = "yes")]
     pub auto_approve_all: bool,
+
+    /// Stream model thinking to stderr
+    #[arg(long = "thoughts")]
     pub show_thoughts: bool,
+
+    /// Disable pretty Markdown rendering in headless mode (print raw text)
+    #[arg(long = "no-markdown")]
     pub no_markdown: bool,
+
+    /// Maximum time in seconds to wait for the run to complete (headless only)
+    #[arg(long = "timeout")]
+    pub timeout: Option<u64>,
+
+    /// Increase log verbosity (-v = debug, -vv = trace)
+    #[arg(short = 'v', action = ArgAction::Count)]
+    pub verbose: u8,
+
+    /// Reduce log output to errors only
+    #[arg(long = "quiet")]
+    pub quiet: bool,
+
+    /// Positional argument(s): a model name, or a prompt
+    pub positional: Vec<String>,
+
+    /// Subcommand (`schedule`, `skill`)
+    #[command(subcommand)]
+    pub command: Option<ArchonCommand>,
+
+    // Transformed fields (populated by `parse`/`parse_from`; not parsed directly).
+    #[arg(skip)]
+    pub skill_args: Vec<(String, String)>,
+
+    #[arg(skip)]
+    pub plan: Option<PlanSource>,
+
+    #[arg(skip)]
+    pub allowed_tools: Option<Vec<String>>,
+
+    #[arg(skip)]
     pub headless: bool,
-    pub schedule_cmd: Option<ScheduleCommand>,
-    pub skill_cmd: Option<SkillCommand>,
 }
 
 impl CliArgs {
@@ -96,320 +202,117 @@ impl CliArgs {
     where
         I: IntoIterator<Item = String>,
     {
-        let mut cli = Self::default();
-        let mut args = args.into_iter().peekable();
+        let full: Vec<String> = std::iter::once("archon".to_string()).chain(args).collect();
+        let mut cli = CliArgs::try_parse_from(full).map_err(|e| anyhow::anyhow!("{e}"))?;
 
-        if args.peek().is_some_and(|a| a == "schedule") {
-            args.next();
-            cli.schedule_cmd = Some(Self::parse_schedule_args(args)?);
-            return Ok(cli);
-        }
-
-        if args.peek().is_some_and(|a| a == "skill") {
-            args.next();
-            cli.skill_cmd = Some(Self::parse_skill_args(args)?);
-            return Ok(cli);
-        }
-
-        let mut positional = Vec::new();
-
-        while let Some(arg) = args.next() {
-            match arg.as_str() {
-                "-h" | "--help" => {
-                    Self::print_help();
-                    std::process::exit(0);
-                }
-                "-m" | "--model" => {
-                    cli.model = Some(Self::require_value(&mut args, arg)?);
-                }
-                "-w" | "--workspace" | "-C" => {
-                    cli.workspace = Some(PathBuf::from(Self::require_value(&mut args, arg)?));
-                }
-                "-p" | "--prompt" => {
-                    cli.prompt = Some(Self::require_value(&mut args, arg)?);
-                    cli.headless = true;
-                }
-                "-s" | "--system" => {
-                    cli.system_prompt = Some(Self::require_value(&mut args, arg)?);
-                }
-                "--skill" => {
-                    cli.skill = Some(Self::require_value(&mut args, arg)?);
-                }
-                "--arg" => {
-                    let raw = args.next().ok_or_else(|| {
-                        anyhow::anyhow!("Missing value for {arg} (expected KEY=VALUE)")
-                    })?;
-                    let Some((k, v)) = raw.split_once('=') else {
-                        bail!("Invalid {arg} value '{raw}': expected KEY=VALUE");
-                    };
-                    let key = k.trim();
-                    if key.is_empty() {
-                        bail!("Invalid {arg} value '{raw}': argument name cannot be empty");
-                    }
-                    cli.skill_args.push((key.to_string(), v.to_string()));
-                }
-                "--session" => {
-                    cli.session_id = Some(Self::require_value(&mut args, arg)?);
-                }
-                "-i" | "--image" => {
-                    cli.images
-                        .push(PathBuf::from(Self::require_value(&mut args, arg)?));
-                }
-                "--plan" => {
-                    let val = Self::require_value(&mut args, arg)?;
-                    cli.plan = Some(if val.eq_ignore_ascii_case("clipboard") {
-                        PlanSource::Clipboard
-                    } else {
-                        PlanSource::File(PathBuf::from(val))
-                    });
-                }
-                "--allowed-tools" | "--tools" => {
-                    let raw = Self::require_value(&mut args, arg.as_str())?;
-                    let list = cli.allowed_tools.get_or_insert_with(Vec::new);
-                    for item in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                        let is_group_syntax =
-                            item.strip_prefix('@').is_some_and(|g| !g.trim().is_empty());
-                        if item != "*"
-                            && !is_group_syntax
-                            && !crate::tools::ALL_TOOL_NAMES.contains(&item)
-                        {
-                            bail!(
-                                "Unknown tool '{item}' in {arg}. {}",
-                                crate::tools::format_valid_tools_and_groups(&BTreeMap::new())
-                            );
-                        }
-                        if !list.iter().any(|existing| existing == item) {
-                            list.push(item.to_string());
-                        }
-                    }
-                }
-                "--no-tools" => cli.no_tools = true,
-                "--no-save" | "--ephemeral" => cli.no_save = true,
-                "-y" | "--yes" | "--auto-approve" => cli.auto_approve_all = true,
-                "--thoughts" => cli.show_thoughts = true,
-                "--no-markdown" => cli.no_markdown = true,
-                _ if arg.starts_with('-') => bail!("Unknown flag: {arg}"),
-                _ => positional.push(arg),
-            }
-        }
-
+        // Backwards-compatible positional handling: a single positional that looks like a
+        // prompt (has whitespace or starts with `@`) becomes the prompt; otherwise it is
+        // treated as a model name. Multiple positionals are joined into a prompt.
         let stdin_is_tty = piped_stdin.is_none();
-
-        // Backwards compatibility: if a single positional arg is passed with interactive stdin,
-        // treat it as a prompt if it contains spaces or starts with `@`, otherwise treat as `<model>`.
-        if cli.prompt.is_none() && !positional.is_empty() {
-            if cli.model.is_none() && positional.len() == 1 && stdin_is_tty {
-                if positional[0].contains(char::is_whitespace) || positional[0].starts_with('@') {
-                    cli.prompt = Some(positional.remove(0));
-                    cli.headless = true;
+        if cli.prompt.is_none() && !cli.positional.is_empty() {
+            if cli.model.is_none() && cli.positional.len() == 1 && stdin_is_tty {
+                if cli.positional[0].contains(char::is_whitespace)
+                    || cli.positional[0].starts_with('@')
+                {
+                    cli.prompt = Some(cli.positional.remove(0));
                 } else {
-                    cli.model = Some(positional.remove(0));
+                    cli.model = Some(cli.positional.remove(0));
                 }
             } else {
-                cli.prompt = Some(positional.join(" "));
-                cli.headless = true;
+                cli.prompt = Some(cli.positional.join(" "));
             }
         }
 
-        // Read piped stdin if available
         if let Some(piped) = piped_stdin.map(str::trim).filter(|s| !s.is_empty()) {
             cli.prompt = Some(match cli.prompt.take() {
                 Some(existing) => format!("{existing}\n\n{piped}"),
                 None => piped.to_string(),
             });
-            cli.headless = true;
         }
 
+        // Headless mode is active whenever a prompt is present (from `-p`, a positional, or piped stdin).
+        cli.headless = cli.prompt.is_some();
+
+        cli.finish_transform()?;
         Ok(cli)
     }
 
-    fn require_value<I, F>(args: &mut I, flag: F) -> Result<String>
+    fn finish_transform(&mut self) -> Result<()> {
+        // --arg KEY=VALUE
+        let mut skill_args = Vec::new();
+        for raw in std::mem::take(&mut self.raw_skill_args) {
+            let Some((k, v)) = raw.split_once('=') else {
+                bail!("Invalid --arg value '{raw}': expected KEY=VALUE");
+            };
+            let key = k.trim();
+            if key.is_empty() {
+                bail!("Invalid --arg value '{raw}': argument name cannot be empty");
+            }
+            skill_args.push((key.to_string(), v.to_string()));
+        }
+        self.skill_args = skill_args;
+
+        // --plan <PATH|clipboard>
+        if let Some(raw) = std::mem::take(&mut self.raw_plan) {
+            self.plan = Some(if raw.eq_ignore_ascii_case("clipboard") {
+                PlanSource::Clipboard
+            } else {
+                PlanSource::File(PathBuf::from(raw))
+            });
+        }
+
+        // --allowed-tools <LIST>
+        if let Some(raw) = std::mem::take(&mut self.raw_allowed_tools) {
+            let mut list = Vec::new();
+            for item in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                let is_group_syntax = item.strip_prefix('@').is_some_and(|g| !g.trim().is_empty());
+                if item != "*"
+                    && !is_group_syntax
+                    && !crate::tools::ALL_TOOL_NAMES.contains(&item)
+                {
+                    bail!(
+                        "Unknown tool '{item}' in --allowed-tools. {}",
+                        crate::tools::format_valid_tools_and_groups(&BTreeMap::new())
+                    );
+                }
+                if !list.iter().any(|existing| existing == item) {
+                    list.push(item.to_string());
+                }
+            }
+            self.allowed_tools = Some(list);
+        }
+
+        Ok(())
+    }
+
+    pub fn parse_schedule_args<I>(args: I) -> Result<ScheduleCommand>
     where
-        I: Iterator<Item = String>,
-        F: AsRef<str>,
+        I: IntoIterator<Item = String>,
     {
-        args.next()
-            .ok_or_else(|| anyhow::anyhow!("Missing value for {}", flag.as_ref()))
+        let full: Vec<String> = ["archon", "schedule"]
+            .into_iter()
+            .map(String::from)
+            .chain(args)
+            .collect();
+        match CliArgs::try_parse_from(full).map_err(|e| anyhow::anyhow!("{e}"))?.command {
+            Some(ArchonCommand::Schedule(group)) => Ok(group.command),
+            _ => bail!("expected a `schedule` subcommand"),
+        }
     }
 
-    pub fn parse_schedule_args<I>(mut args: I) -> Result<ScheduleCommand>
+    pub fn parse_skill_args<I>(args: I) -> Result<SkillCommand>
     where
-        I: Iterator<Item = String>,
+        I: IntoIterator<Item = String>,
     {
-        let Some(sub) = args.next() else {
-            Self::print_schedule_help();
-            std::process::exit(0);
-        };
-
-        if matches!(sub.as_str(), "-h" | "--help") {
-            Self::print_schedule_help();
-            std::process::exit(0);
+        let full: Vec<String> = ["archon", "skill"]
+            .into_iter()
+            .map(String::from)
+            .chain(args)
+            .collect();
+        match CliArgs::try_parse_from(full).map_err(|e| anyhow::anyhow!("{e}"))?.command {
+            Some(ArchonCommand::Skill(group)) => Ok(group.command),
+            _ => bail!("expected a `skill` subcommand"),
         }
-
-        let mut global = false;
-        let mut lines = 50usize;
-        let mut positional = Vec::new();
-
-        while let Some(arg) = args.next() {
-            match arg.as_str() {
-                "-h" | "--help" => {
-                    Self::print_schedule_help();
-                    std::process::exit(0);
-                }
-                "-g" | "--global" => global = true,
-                "-n" | "--lines" => {
-                    let val = Self::require_value(&mut args, arg.as_str())?;
-                    lines = val
-                        .parse()
-                        .map_err(|_| anyhow::anyhow!("Invalid line count for {arg}: {val}"))?;
-                }
-                _ if arg.starts_with('-') => bail!("Unknown schedule flag: {arg}"),
-                _ => positional.push(arg),
-            }
-        }
-
-        match sub.as_str() {
-            "sync" | "list" | "clean" => {
-                if let Some(extra) = positional.first() {
-                    bail!("Unexpected argument '{extra}' for `archon schedule {sub}`.");
-                }
-                match sub.as_str() {
-                    "sync" => Ok(ScheduleCommand::Sync { global }),
-                    "list" => Ok(ScheduleCommand::List { global }),
-                    _ => Ok(ScheduleCommand::Clean { global }),
-                }
-            }
-            "run" => {
-                if positional.len() != 1 {
-                    bail!("Usage: archon schedule run <NAME> [--global]");
-                }
-                Ok(ScheduleCommand::Run {
-                    name: positional.remove(0),
-                    global,
-                })
-            }
-            "logs" => {
-                if positional.len() > 1 {
-                    bail!("Usage: archon schedule logs [NAME] [-n LINES] [--global]");
-                }
-                Ok(ScheduleCommand::Logs {
-                    name: positional.pop(),
-                    lines,
-                    global,
-                })
-            }
-            other => bail!("Unknown schedule subcommand: '{other}'. Run `archon schedule --help`."),
-        }
-    }
-
-    pub fn parse_skill_args<I>(mut args: I) -> Result<SkillCommand>
-    where
-        I: Iterator<Item = String>,
-    {
-        let Some(sub) = args.next() else {
-            Self::print_skill_help();
-            std::process::exit(0);
-        };
-
-        if matches!(sub.as_str(), "-h" | "--help") {
-            Self::print_skill_help();
-            std::process::exit(0);
-        }
-
-        let mut dir: Option<PathBuf> = None;
-        let mut strict = false;
-        let mut positional = Vec::new();
-
-        while let Some(arg) = args.next() {
-            match arg.as_str() {
-                "-h" | "--help" => {
-                    Self::print_skill_help();
-                    std::process::exit(0);
-                }
-                "-d" | "--dir" => {
-                    let val = Self::require_value(&mut args, arg)?;
-                    dir = Some(PathBuf::from(val));
-                }
-                "--strict" => strict = true,
-                _ if arg.starts_with('-') => bail!("Unknown skill flag: {arg}"),
-                _ => positional.push(arg),
-            }
-        }
-
-        match sub.as_str() {
-            "check" => {
-                if positional.len() > 1 {
-                    bail!("Usage: archon skill check [NAME] [--dir PATH] [--strict]");
-                }
-                Ok(SkillCommand::Check {
-                    name: positional.pop(),
-                    dir,
-                    strict,
-                })
-            }
-            "list" => {
-                if strict {
-                    bail!("`--strict` is only valid with `archon skill check`.");
-                }
-                if let Some(extra) = positional.first() {
-                    bail!("Unexpected argument '{extra}' for `archon skill list`.");
-                }
-                Ok(SkillCommand::List { dir })
-            }
-            other => bail!("Unknown skill subcommand: '{other}'. Run `archon skill --help`."),
-        }
-    }
-
-    pub fn print_skill_help() {
-        println!(
-            "Usage: archon skill <COMMAND> [OPTIONS]\n\n\
-             Commands:\n  \
-               check [NAME]            Validate SKILL.md frontmatter, extends, tools, hook schemas, and args\n  \
-               list                    List loaded skills with inheritance, typed args, tools, and hooks\n\n\
-             Options:\n  \
-               -d, --dir <PATH>        Validate or list skills from a specific directory\n  \
-               --strict                Treat warnings as errors during `check`\n  \
-               -h, --help              Print help"
-        );
-    }
-
-    pub fn print_schedule_help() {
-        println!(
-            "Usage: archon schedule <COMMAND> [OPTIONS]\n\n\
-             Commands:\n  \
-               sync                    Generate and sync systemd user units from config.toml / workspaces.toml\n  \
-               list                    List configured schedules and active systemd timers\n  \
-               run <NAME>              Trigger a scheduled service immediately\n  \
-               logs [NAME]             Show journalctl logs for a schedule (or all in scope)\n  \
-               clean                   Disable and remove all managed units for this scope\n\n\
-             Options:\n  \
-               -g, --global            Operate on global ~/.config/archon/config.toml schedules\n  \
-               -n, --lines <N>         Number of log lines for `logs` (default: 50)\n  \
-               -h, --help              Print help"
-        );
-    }
-
-    pub fn print_help() {
-        println!(
-            "Usage: archon [OPTIONS] [MODEL]\n       archon schedule <sync|list|run|logs|clean> [OPTIONS]\n       archon skill <check|list> [OPTIONS]\n\n\
-             Options:\n  \
-               -w, --workspace <PATH>  Run in a specific workspace directory (alias: -C)\n  \
-               -p, --prompt <TEXT>     Run in headless CLI mode with the given prompt\n  \
-               -m, --model <MODEL>     Model name to use\n  \
-               -s, --system <PROMPT>   Custom base system prompt\n  \
-               --skill <NAME>          Activate a skill for the turn\n  \
-               --arg <KEY=VALUE>       Pass a typed skill argument (repeatable)\n  \
-               --session <ID>          Resume an existing session ID\n  \
-               -i, --image <PATH>      Attach an image file (repeatable)\n  \
-               --plan <PATH|clipboard> Import a Markdown plan (file path or `clipboard`) into the session before the prompt\n  \
-               -y, --yes               Auto-approve all tool executions in headless mode\n  \
-               --allowed-tools <LIST>  Restrict enabled tools (names or @groups, comma-separated)\n  \
-               --no-tools              Disable tool calls\n  \
-               --no-save               Do not persist the session to archon.db\n  \
-               --thoughts              Stream model thinking to stderr\n  \
-               --no-markdown           Disable pretty Markdown rendering in headless mode (print raw text)\n  \
-               -h, --help              Print help"
-        );
     }
 }
 
@@ -623,6 +526,12 @@ impl CliApp {
         let mut tick_interval = time::interval(Duration::from_millis(100));
         tick_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
+        // Optional overall deadline for headless runs (`--timeout`); `None` means no limit.
+        let deadline_instant = self
+            .args
+            .timeout
+            .map(|secs| time::Instant::now() + Duration::from_secs(secs));
+
         // 4. Process engine events until the final StreamDone (with no pending tool calls)
         loop {
             let ev = tokio::select! {
@@ -644,6 +553,25 @@ impl CliApp {
                 _ = tick_interval.tick(), if status.is_tty_active() => {
                     status.tick(&mut stderr);
                     continue;
+                }
+                _ = async {
+                    match deadline_instant {
+                        Some(instant) => time::sleep_until(instant).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    status.clear(&mut stderr);
+                    close_thoughts(&mut stderr, &mut printed_thoughts);
+                    finalize_text_out(
+                        &mut stdout,
+                        &mut renderer,
+                        &mut streaming_text,
+                        &mut printed_text,
+                    );
+                    bail!(
+                        "timed out after {}s waiting for the run to complete",
+                        self.args.timeout.unwrap()
+                    );
                 }
             };
 

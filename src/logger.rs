@@ -102,14 +102,22 @@ impl Write for BoundedFileWriter {
     }
 }
 
-pub fn init(history_dir: &str) -> tracing_appender::non_blocking::WorkerGuard {
+pub fn init(
+    history_dir: &str,
+    explicit_filter: Option<&str>,
+) -> tracing_appender::non_blocking::WorkerGuard {
     let log_dir = expand_tilde(history_dir).join("logs");
     let _ = fs::create_dir_all(&log_dir);
 
     let log_path = log_dir.join("archon.log");
     let writer = BoundedFileWriter::new(log_path);
     let (non_blocking, guard) = tracing_appender::non_blocking(writer);
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    // An explicit CLI-provided directive (`-v`/`--quiet`) wins; otherwise honor `RUST_LOG`,
+    // falling back to `info`.
+    let filter = match explicit_filter {
+        Some(directive) => EnvFilter::new(directive),
+        None => EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+    };
 
     tracing_subscriber::registry()
         .with(filter)

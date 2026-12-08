@@ -49,26 +49,21 @@ async fn main() -> Result<()> {
     load_dotenv(".env");
     load_dotenv(config_root.join(".env"));
 
-    if let Some(sched_cmd) = cli_args.schedule_cmd {
+    if let Some(command) = cli_args.command.clone() {
         let (config, config_err) = Config::load(&base_config_path, &workspaces_path, &cwd);
         if let Some(cfg_err) = config_err {
             eprintln!("{cfg_err}");
             std::process::exit(1);
         }
-        if let Err(e) = archon::schedule::handle_command(sched_cmd, &config) {
-            eprintln!("{e}");
-            std::process::exit(1);
-        }
-        std::process::exit(0);
-    }
-
-    if let Some(skill_cmd) = cli_args.skill_cmd {
-        let (config, config_err) = Config::load(&base_config_path, &workspaces_path, &cwd);
-        if let Some(cfg_err) = config_err {
-            eprintln!("{cfg_err}");
-            std::process::exit(1);
-        }
-        if let Err(e) = archon::skills::check::handle_command(skill_cmd, &config) {
+        let result = match command {
+            archon::cli::ArchonCommand::Schedule(group) => {
+                archon::schedule::handle_command(group.command, &config)
+            }
+            archon::cli::ArchonCommand::Skill(group) => {
+                archon::skills::check::handle_command(group.command, &config)
+            }
+        };
+        if let Err(e) = result {
             eprintln!("{e}");
             std::process::exit(1);
         }
@@ -104,7 +99,14 @@ async fn main() -> Result<()> {
     if cli_args.model.is_some() {
         config.set_cli_model_override();
     }
-    let guard = archon::logger::init(&config.app.history_dir);
+    // Resolve the log level: an explicit CLI flag wins; otherwise `RUST_LOG`/default is honored.
+    let log_filter = match (cli_args.quiet, cli_args.verbose) {
+        (true, _) => Some("error"),
+        (false, 0) => None,
+        (false, 1) => Some("debug"),
+        _ => Some("trace"),
+    };
+    let guard = archon::logger::init(&config.app.history_dir, log_filter);
     if let Some(ref err) = config_err {
         warn!("{err}");
     } else {

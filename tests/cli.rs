@@ -109,7 +109,7 @@ fn parse_plan_flag() {
 
     // `--plan` without a value is rejected.
     let err = CliArgs::parse_from(["--plan"].into_iter().map(String::from), None).unwrap_err();
-    assert!(err.to_string().contains("Missing value"), "{err}");
+    assert!(err.to_string().contains("value"), "{err}");
 
     // By default no plan is set.
     let cli = CliArgs::parse_from(["-p", "hi"].into_iter().map(String::from), None).unwrap();
@@ -131,6 +131,6 @@ fn parse_workspace_flags_and_missing_value() {
         assert!(cli.headless);
 
         let err = CliArgs::parse_from([flag].into_iter().map(String::from), None).unwrap_err();
-        assert!(err.to_string().contains("Missing value"), "{err}");
+        assert!(err.to_string().contains("value"), "{err}");
     }
 }
