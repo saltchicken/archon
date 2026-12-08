@@ -1,4 +1,6 @@
-use super::{ActiveSessionState, CoreEngine, EngineEvent, spawn_and_flatten};
+use super::{
+    ActiveSessionState, CoreEngine, EngineEvent, PlanTaskItem, PlanUpdateKind, spawn_and_flatten,
+};
 use crate::attachments::ImageStaging;
 use crate::provider::Provider;
 use crate::session::{self, ChatMessage, SessionManager};
@@ -140,6 +142,7 @@ impl CoreEngine {
 
         let sessions = Arc::clone(&self.sessions);
         let staging = Arc::clone(&self.attachments);
+        let cfg = self.config.clone();
         let res = spawn_and_flatten(move || -> anyhow::Result<_> {
             let mut data = sessions.load(&session_id)?;
             for msg in &mut data.messages {
@@ -157,12 +160,17 @@ impl CoreEngine {
             let image_blobs = sessions.load_images(&data.id, &all_image_names);
             let restored_paths = staging.restore_from_bytes(&image_blobs);
             let attachments = staging.list_attachments();
-            Ok((data, pinned_pages, restored_paths, attachments))
+            let plan_tasks: Vec<PlanTaskItem> =
+                crate::tools::plan::fetch_session_plan(&cfg, &data.id)
+                    .into_iter()
+                    .map(PlanTaskItem::from)
+                    .collect();
+            Ok((data, pinned_pages, restored_paths, attachments, plan_tasks))
         })
         .await;
 
         match res {
-            Ok((data, pinned_pages, restored_staging_paths, attachments)) => {
+            Ok((data, pinned_pages, restored_staging_paths, attachments, plan_tasks)) => {
                 self.abort_active_state();
                 self.session.reset_transient_state();
                 self.session.tools.reset();
@@ -210,6 +218,12 @@ impl CoreEngine {
                     .and_then(|m| m.tool_calls.clone())
                     .filter(|c| !c.is_empty());
                 self.session.messages = data.messages;
+                if !plan_tasks.is_empty() {
+                    let _ = self.tx.send(EngineEvent::PlanUpdated {
+                        kind: PlanUpdateKind::Loaded,
+                        tasks: plan_tasks,
+                    });
+                }
                 self.emit_chat();
                 self.emit_estimated_token_usage();
                 if let Some(err) = model_switch_err {

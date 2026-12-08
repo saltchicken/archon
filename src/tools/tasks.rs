@@ -459,7 +459,7 @@ pub fn execute(config: &Config, p: ExecParams) -> Result<String> {
 
             let rows = fetch_tasks(&conn, p.kind, &p.scope_key, None)?;
             Ok(format!(
-                "Updated {noun} #{id}.\n\n{}",
+                "Updated {noun} #{id} (\"{new_title}\").\n\n{}",
                 format_task_list(
                     &rows,
                     p.header_label,
@@ -472,16 +472,23 @@ pub fn execute(config: &Config, p: ExecParams) -> Result<String> {
         }
         Action::Remove => {
             let id = p.id.context(format!("`{kind}:remove` requires `id`."))?;
-            let deleted = conn.execute(
+            let title: Option<String> = conn
+                .query_row(
+                    "SELECT title FROM tasks WHERE kind = ?1 AND scope_key = ?2 AND id = ?3",
+                    params![kind, p.scope_key, id],
+                    |r| r.get(0),
+                )
+                .ok();
+            let Some(title) = title else {
+                bail!("{noun} #{id} not found.", noun = p.noun);
+            };
+            conn.execute(
                 "DELETE FROM tasks WHERE kind = ?1 AND scope_key = ?2 AND id = ?3",
                 params![kind, p.scope_key, id],
             )?;
-            if deleted == 0 {
-                bail!("{noun} #{id} not found.", noun = p.noun);
-            }
             let rows = fetch_tasks(&conn, p.kind, &p.scope_key, None)?;
             Ok(format!(
-                "Removed {noun} #{id}.\n\n{}",
+                "Removed {noun} #{id} (\"{title}\").\n\n{}",
                 format_task_list(
                     &rows,
                     p.header_label,
@@ -493,6 +500,22 @@ pub fn execute(config: &Config, p: ExecParams) -> Result<String> {
             ))
         }
         Action::Clear => {
+            let cleared_rows: Vec<(i64, String)> = if let Some(status) = p.status {
+                let mut stmt = conn.prepare(
+                    "SELECT id, title FROM tasks WHERE kind = ?1 AND scope_key = ?2 AND status = ?3 ORDER BY id ASC",
+                )?;
+                let iter = stmt.query_map(params![kind, p.scope_key, status.as_str()], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?;
+                iter.flatten().collect()
+            } else {
+                let mut stmt = conn.prepare(
+                    "SELECT id, title FROM tasks WHERE kind = ?1 AND scope_key = ?2 ORDER BY id ASC",
+                )?;
+                let iter =
+                    stmt.query_map(params![kind, p.scope_key], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                iter.flatten().collect()
+            };
             let deleted = if let Some(status) = p.status {
                 conn.execute(
                     "DELETE FROM tasks WHERE kind = ?1 AND scope_key = ?2 AND status = ?3",
@@ -504,7 +527,15 @@ pub fn execute(config: &Config, p: ExecParams) -> Result<String> {
                     params![kind, p.scope_key],
                 )?
             };
-            Ok(format!("Cleared {deleted} {noun}(s).", noun = p.noun))
+            if cleared_rows.is_empty() {
+                Ok(format!("Cleared {deleted} {noun}(s).", noun = p.noun))
+            } else {
+                let mut out = format!("Cleared {deleted} {noun}(s).\n", noun = p.noun);
+                for (id, title) in cleared_rows {
+                    let _ = writeln!(out, "  #{id} {title}");
+                }
+                Ok(out.trim_end().to_string())
+            }
         }
     }
 }

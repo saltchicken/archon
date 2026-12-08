@@ -374,6 +374,17 @@ pub fn format_active_plan_for_prompt(
     ))
 }
 
+/// Returns all active plan tasks for `session_id` in queue order (`id ASC`).
+pub fn fetch_session_plan(config: &Config, session_id: &str) -> Vec<tasks::TaskRow> {
+    if session_id.trim().is_empty() {
+        return Vec::new();
+    }
+    let Ok(conn) = tasks::open_tasks_db(config) else {
+        return Vec::new();
+    };
+    tasks::fetch_tasks(&conn, TaskKind::Plan, session_id, None).unwrap_or_default()
+}
+
 /// Returns `true` if `plan_autoloop` should continue into another turn.
 pub fn should_autoloop(config: &Config, session_id: &str) -> bool {
     if session_id.trim().is_empty() {
@@ -415,6 +426,22 @@ pub fn delete_session_plan(config: &Config, session_id: &str) -> Result<()> {
     Ok(())
 }
 
+fn truncate_header_title(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    match trimmed.char_indices().nth(max_chars) {
+        Some((idx, _)) => format!("{}…", &trimmed[..idx]),
+        None => trimmed,
+    }
+}
+
+fn format_arg_id(val: Option<&serde_json::Value>) -> Option<i64> {
+    match val? {
+        serde_json::Value::Number(n) => n.as_i64(),
+        serde_json::Value::String(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
 impl ToolMeta for Tool {
     const NAME: &'static str = "plan";
     const DESCRIPTION: &'static str = "Manage a session-scoped execution plan (`list`, `add`, `update`, `remove`, `clear`) to track active multi-step work across turns and compactions. The plan is an ordered queue: the FIRST task is the current one, and when a task finishes remove it with `action: \"remove\"` and its `id` so the next becomes current.";
@@ -425,6 +452,54 @@ impl ToolMeta for Tool {
         "Manage a session-scoped execution plan of tasks across turns and compactions.";
 
     type Args = PlanArgs;
+
+    fn header_label(args: &serde_json::Value) -> Option<String> {
+        let action = args
+            .get("action")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("list")
+            .trim();
+        match action {
+            "add" => {
+                if let Some(tasks) = args.get("tasks").and_then(serde_json::Value::as_array)
+                    && !tasks.is_empty()
+                {
+                    if tasks.len() == 1 {
+                        let title = tasks[0]
+                            .get("title")
+                            .and_then(serde_json::Value::as_str)
+                            .map(|t| truncate_header_title(t, 60))
+                            .filter(|t| !t.is_empty())?;
+                        return Some(format!("\"{title}\""));
+                    }
+                    return Some(format!("{} tasks", tasks.len()));
+                }
+                let title = args
+                    .get("title")
+                    .and_then(serde_json::Value::as_str)
+                    .map(|t| truncate_header_title(t, 60))
+                    .filter(|t| !t.is_empty())?;
+                Some(format!("\"{title}\""))
+            }
+            "remove" => {
+                let id = format_arg_id(args.get("id"))?;
+                Some(format!("#{id}"))
+            }
+            "update" => {
+                let id = format_arg_id(args.get("id"))?;
+                let title = args
+                    .get("title")
+                    .and_then(serde_json::Value::as_str)
+                    .map(|t| truncate_header_title(t, 50))
+                    .filter(|t| !t.is_empty());
+                match title {
+                    Some(t) => Some(format!("#{id} \"{t}\"")),
+                    None => Some(format!("#{id}")),
+                }
+            }
+            _ => None,
+        }
+    }
 }
 
 impl BlockingTool for Tool {
@@ -539,7 +614,7 @@ mod tests {
             &ctx_a,
         )
         .unwrap();
-        assert!(removed.contains("Removed task #1."));
+        assert!(removed.contains("Removed task #1 (\"Implement plan tool\")."));
         assert!(removed.contains("1 total"));
 
         let cleared = Tool::execute(
@@ -806,5 +881,43 @@ mod tests {
     fn parse_markdown_plan_all_checked_items_yield_no_tasks() {
         let md = "- [x] one\n- [X] two\n";
         assert!(parse_markdown_plan(md).is_empty());
+    }
+
+    #[test]
+    fn header_label_formats_each_action() {
+        use serde_json::json;
+
+        assert_eq!(
+            Tool::header_label(&json!({ "action": "add", "title": "Fix bug" })),
+            Some("\"Fix bug\"".to_string())
+        );
+        assert_eq!(
+            Tool::header_label(&json!({
+                "action": "add",
+                "tasks": [{ "title": "Only one" }]
+            })),
+            Some("\"Only one\"".to_string())
+        );
+        assert_eq!(
+            Tool::header_label(&json!({
+                "action": "add",
+                "tasks": [{ "title": "A" }, { "title": "B" }, { "title": "C" }]
+            })),
+            Some("3 tasks".to_string())
+        );
+        assert_eq!(
+            Tool::header_label(&json!({ "action": "remove", "id": 2 })),
+            Some("#2".to_string())
+        );
+        assert_eq!(
+            Tool::header_label(&json!({ "action": "update", "id": 3, "title": "Renamed" })),
+            Some("#3 \"Renamed\"".to_string())
+        );
+        assert_eq!(
+            Tool::header_label(&json!({ "action": "update", "id": 3 })),
+            Some("#3".to_string())
+        );
+        assert_eq!(Tool::header_label(&json!({ "action": "list" })), None);
+        assert_eq!(Tool::header_label(&json!({ "action": "clear" })), None);
     }
 }

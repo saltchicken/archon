@@ -1,12 +1,14 @@
 use crate::config::Config;
 use crate::engine::{
-    EngineCommand, EngineEvent, PlanSource, SkillState, TruncatedToolAction, TurnConfig,
+    EngineCommand, EngineEvent, PlanSource, PlanTaskItem, PlanUpdateKind, SkillState,
+    TruncatedToolAction, TurnConfig,
 };
 use crate::skills;
 use anyhow::{Result, bail};
 use std::{
     collections::BTreeMap,
     env,
+    fmt::Write as _,
     fs::File,
     io::{self, BufRead, BufReader, IsTerminal, Read, Write},
     path::PathBuf,
@@ -485,12 +487,19 @@ impl CliApp {
             raw_prompt
         };
 
+        let mut stdout = io::stdout();
+        let mut stderr = io::stderr();
+        let use_ansi = stderr.is_terminal();
+
         // 1. Load existing session if requested
         if let Some(ref session_id) = self.args.session_id {
             self.cmd_tx
                 .send(EngineCommand::LoadSession(session_id.clone()))?;
             while let Some(ev) = ev_rx.recv().await {
                 match ev {
+                    EngineEvent::PlanUpdated { kind, tasks } => {
+                        print_plan_update(&mut stderr, &kind, &tasks, use_ansi);
+                    }
                     EngineEvent::ChatUpdated { .. } => break,
                     EngineEvent::Error(e) => bail!("{e}"),
                     _ => {}
@@ -518,6 +527,9 @@ impl CliApp {
             })?;
             while let Some(ev) = ev_rx.recv().await {
                 match ev {
+                    EngineEvent::PlanUpdated { kind, tasks } => {
+                        print_plan_update(&mut stderr, &kind, &tasks, use_ansi);
+                    }
                     EngineEvent::ChatUpdated { .. } => break,
                     EngineEvent::Error(e) => bail!("{e}"),
                     _ => {}
@@ -539,9 +551,7 @@ impl CliApp {
             })?;
         }
 
-        let mut stdout = io::stdout();
-        let mut stderr = io::stderr();
-        let mut status = CliStatus::new(stderr.is_terminal());
+        let mut status = CliStatus::new(use_ansi);
         let mut printed_thoughts = false;
         let mut printed_text = false;
 
@@ -734,6 +744,16 @@ impl CliApp {
                     close_thoughts(&mut stderr, &mut printed_thoughts);
                     bail!("{err}");
                 }
+                EngineEvent::PlanUpdated { kind, tasks } => {
+                    status.clear(&mut stderr);
+                    close_thoughts(&mut stderr, &mut printed_thoughts);
+                    if printed_text {
+                        writeln!(stdout)?;
+                        stdout.flush()?;
+                        printed_text = false;
+                    }
+                    print_plan_update(&mut stderr, &kind, &tasks, use_ansi);
+                }
                 EngineEvent::WorkflowStep {
                     name,
                     label,
@@ -781,6 +801,189 @@ impl CliApp {
         // Dropping `self` drops `cmd_tx`, signaling `CoreEngine::run` to flush SQLite saves and exit.
         Ok(())
     }
+}
+
+fn print_plan_update(
+    err: &mut impl Write,
+    kind: &PlanUpdateKind,
+    tasks: &[PlanTaskItem],
+    ansi: bool,
+) {
+    let rendered = format_plan_update(kind, tasks, ansi);
+    let _ = writeln!(err, "{rendered}");
+    let _ = err.flush();
+}
+
+fn push_task_notes(out: &mut String, notes: &str, ansi: bool) {
+    let trimmed = notes.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    for line in trimmed.lines() {
+        if ansi {
+            let _ = writeln!(out, "      \x1b[2m{}\x1b[0m", line.trim_end());
+        } else {
+            let _ = writeln!(out, "      {}", line.trim_end());
+        }
+    }
+}
+
+fn format_plan_update(kind: &PlanUpdateKind, tasks: &[PlanTaskItem], ansi: bool) -> String {
+    let (cyan, green, yellow, red, dim, bold, reset) = if ansi {
+        (
+            "\x1b[36m", "\x1b[32m", "\x1b[33m", "\x1b[31m", "\x1b[2m", "\x1b[1m", "\x1b[0m",
+        )
+    } else {
+        ("", "", "", "", "", "", "")
+    };
+
+    let mut out = String::new();
+    let total = tasks.len();
+
+    let render_full_queue = |out: &mut String, show_notes: bool| {
+        for (idx, t) in tasks.iter().enumerate() {
+            if idx == 0 {
+                let _ = writeln!(
+                    out,
+                    "  {cyan}{bold}▸ #{}{reset} {bold}{}{reset}",
+                    t.id, t.title
+                );
+            } else {
+                let _ = writeln!(out, "    #{} {}", t.id, t.title);
+            }
+            if show_notes {
+                push_task_notes(out, &t.notes, ansi);
+            }
+        }
+    };
+
+    match kind {
+        PlanUpdateKind::Imported {
+            source,
+            replaced,
+            imported_count,
+        } => {
+            let replace_note = if *replaced {
+                " (replaced existing)"
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                out,
+                "{cyan}📋 Imported {imported_count} task(s) from {source}{replace_note} ({total} total):{reset}"
+            );
+            render_full_queue(&mut out, true);
+        }
+        PlanUpdateKind::Loaded => {
+            let _ = writeln!(out, "{cyan}📋 Resumed session plan ({total} total):{reset}");
+            render_full_queue(&mut out, true);
+        }
+        PlanUpdateKind::Seeded => {
+            let _ = writeln!(
+                out,
+                "{cyan}📋 Seeded workflow plan gate ({total} total):{reset}"
+            );
+            render_full_queue(&mut out, true);
+        }
+        PlanUpdateKind::Listed => {
+            if tasks.is_empty() {
+                let _ = writeln!(out, "{dim}📋 Plan (0 tasks){reset}");
+            } else {
+                let _ = writeln!(out, "{cyan}📋 Plan ({total} total):{reset}");
+                render_full_queue(&mut out, true);
+            }
+        }
+        PlanUpdateKind::Added { ids } => {
+            let id_list = if ids.is_empty() {
+                "tasks".to_string()
+            } else {
+                ids.iter()
+                    .map(|id| format!("#{id}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let _ = writeln!(
+                out,
+                "{green}📋 Plan: Added {id_list} ({total} total):{reset}"
+            );
+            for (idx, t) in tasks.iter().enumerate() {
+                let is_added = ids.contains(&t.id);
+                if is_added {
+                    let _ = writeln!(out, "  {green}+ #{} {}{reset}", t.id, t.title);
+                    push_task_notes(&mut out, &t.notes, ansi);
+                } else if idx == 0 {
+                    let _ = writeln!(
+                        out,
+                        "  {cyan}{bold}▸ #{}{reset} {bold}{}{reset}",
+                        t.id, t.title
+                    );
+                } else {
+                    let _ = writeln!(out, "    #{} {}", t.id, t.title);
+                }
+            }
+        }
+        PlanUpdateKind::Updated { id } => {
+            let _ = writeln!(
+                out,
+                "{yellow}📋 Plan: Updated #{id} ({total} total):{reset}"
+            );
+            for (idx, t) in tasks.iter().enumerate() {
+                if t.id == *id {
+                    let _ = writeln!(out, "  {yellow}~ #{} {}{reset}", t.id, t.title);
+                    push_task_notes(&mut out, &t.notes, ansi);
+                } else if idx == 0 {
+                    let _ = writeln!(
+                        out,
+                        "  {cyan}{bold}▸ #{}{reset} {bold}{}{reset}",
+                        t.id, t.title
+                    );
+                } else {
+                    let _ = writeln!(out, "    #{} {}", t.id, t.title);
+                }
+            }
+        }
+        PlanUpdateKind::Removed { id, title } => {
+            let what = if title.is_empty() {
+                format!("#{id}")
+            } else {
+                format!("#{id} (\"{title}\")")
+            };
+            if tasks.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "{green}📋 Plan: Removed {what} — plan complete (0 remaining){reset}"
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "{yellow}📋 Plan: Removed {what} ({total} remaining):{reset}"
+                );
+                render_full_queue(&mut out, false);
+            }
+        }
+        PlanUpdateKind::Cleared { removed } => {
+            let count = removed.len();
+            if tasks.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "{yellow}📋 Plan: Cleared {count} task(s) (0 remaining){reset}"
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "{yellow}📋 Plan: Cleared {count} task(s) ({total} remaining):{reset}"
+                );
+            }
+            for (id, title) in removed {
+                let _ = writeln!(out, "  {red}- #{id} {title}{reset}");
+            }
+            if !tasks.is_empty() {
+                render_full_queue(&mut out, false);
+            }
+        }
+    }
+
+    out.trim_end().to_string()
 }
 
 enum TtyApprovalDecision {
@@ -1134,5 +1337,78 @@ mod tests {
         assert!(!status.is_tty_active());
         let out = String::from_utf8(buf).unwrap();
         assert_eq!(out, "Waiting for model...\nThinking...\n");
+    }
+
+    #[test]
+    fn format_plan_update_renders_import_add_update_remove_and_clear() {
+        let tasks = vec![
+            PlanTaskItem {
+                id: 1,
+                title: "Fix parser".into(),
+                notes: "Check empty input".into(),
+            },
+            PlanTaskItem {
+                id: 2,
+                title: "Add tests".into(),
+                notes: String::new(),
+            },
+        ];
+
+        let imported = format_plan_update(
+            &PlanUpdateKind::Imported {
+                source: "the clipboard".into(),
+                replaced: false,
+                imported_count: 2,
+            },
+            &tasks,
+            false,
+        );
+        assert!(imported.contains("Imported 2 task(s) from the clipboard (2 total):"));
+        assert!(imported.contains("▸ #1 Fix parser"));
+        assert!(imported.contains("Check empty input"));
+        assert!(imported.contains("#2 Add tests"));
+
+        let added = format_plan_update(&PlanUpdateKind::Added { ids: vec![2] }, &tasks, false);
+        assert!(added.contains("Plan: Added #2 (2 total):"));
+        assert!(added.contains("▸ #1 Fix parser"));
+        assert!(added.contains("+ #2 Add tests"));
+
+        let updated = format_plan_update(&PlanUpdateKind::Updated { id: 2 }, &tasks, false);
+        assert!(updated.contains("Plan: Updated #2 (2 total):"));
+        assert!(updated.contains("~ #2 Add tests"));
+
+        let removed_partial = format_plan_update(
+            &PlanUpdateKind::Removed {
+                id: 1,
+                title: "Fix parser".into(),
+            },
+            &tasks[1..],
+            false,
+        );
+        assert!(removed_partial.contains("Plan: Removed #1 (\"Fix parser\") (1 remaining):"));
+        assert!(removed_partial.contains("▸ #2 Add tests"));
+
+        let removed_done = format_plan_update(
+            &PlanUpdateKind::Removed {
+                id: 2,
+                title: "Add tests".into(),
+            },
+            &[],
+            false,
+        );
+        assert!(
+            removed_done.contains("Plan: Removed #2 (\"Add tests\") — plan complete (0 remaining)")
+        );
+
+        let cleared = format_plan_update(
+            &PlanUpdateKind::Cleared {
+                removed: vec![(1, "Fix parser".into()), (2, "Add tests".into())],
+            },
+            &[],
+            false,
+        );
+        assert!(cleared.contains("Plan: Cleared 2 task(s) (0 remaining)"));
+        assert!(cleared.contains("- #1 Fix parser"));
+        assert!(cleared.contains("- #2 Add tests"));
     }
 }

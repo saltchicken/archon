@@ -222,8 +222,9 @@ mod tests {
             &ctx,
         )
         .unwrap();
-        assert!(removed.contains("Removed todo #1."));
-        assert!(!removed.contains("Refactor markdown parser"));
+        assert!(removed.contains("Removed todo #1 (\"Refactor markdown parser\")."));
+        let remaining = removed.split("\n\n").nth(1).unwrap_or("");
+        assert!(!remaining.contains("Refactor markdown parser"));
 
         let cleared = Tool::execute(
             TodoArgs {

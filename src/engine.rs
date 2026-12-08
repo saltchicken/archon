@@ -10,8 +10,8 @@ mod workflow;
 mod workspace;
 
 pub use protocol::{
-    EngineCommand, EngineEvent, PlanSource, SessionToolsAction, SkillState, ToolExecSource,
-    TruncatedToolAction, TurnConfig,
+    EngineCommand, EngineEvent, PlanSource, PlanTaskItem, PlanUpdateKind, SessionToolsAction,
+    SkillState, ToolExecSource, TruncatedToolAction, TurnConfig,
 };
 
 use crate::attachments::ImageStaging;

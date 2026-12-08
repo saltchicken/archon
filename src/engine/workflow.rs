@@ -7,7 +7,7 @@
 //! plan autoloop (see [`super::turns`]), but generalized to switch the active
 //! skill per step and to enforce a deterministic gate + iteration cap.
 
-use super::{CoreEngine, EngineEvent, TurnConfig};
+use super::{CoreEngine, EngineEvent, PlanTaskItem, PlanUpdateKind, TurnConfig};
 use crate::session::ChatMessage;
 use crate::workflows::{self, Gate, WorkflowDefinition};
 use tracing::{info, warn};
@@ -301,12 +301,12 @@ impl CoreEngine {
         };
         let cfg = self.config.clone();
         let sid = self.session.id.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            crate::tools::tasks::execute(
+        let seeded_tasks = tokio::task::spawn_blocking(move || {
+            let res = crate::tools::tasks::execute(
                 &cfg,
                 crate::tools::tasks::ExecParams {
                     kind: crate::tools::tasks::TaskKind::Plan,
-                    scope_key: sid,
+                    scope_key: sid.clone(),
                     action: crate::tools::tasks::Action::Add,
                     id: None,
                     title: Some(title),
@@ -320,9 +320,24 @@ impl CoreEngine {
                     empty_message: "No active tasks in this session plan.",
                     noun: "task",
                 },
-            )
+            );
+            if res.is_ok() {
+                crate::tools::plan::fetch_session_plan(&cfg, &sid)
+                    .into_iter()
+                    .map(PlanTaskItem::from)
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            }
         })
-        .await;
+        .await
+        .unwrap_or_default();
+        if !seeded_tasks.is_empty() {
+            let _ = self.tx.send(EngineEvent::PlanUpdated {
+                kind: PlanUpdateKind::Seeded,
+                tasks: seeded_tasks,
+            });
+        }
     }
 
     /// After a step's turn completes with no pending tool calls, evaluate its gate

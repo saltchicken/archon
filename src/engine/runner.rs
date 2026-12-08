@@ -1,4 +1,7 @@
-use super::{CoreEngine, EngineEvent, ToolExecSource, TruncatedToolAction, TurnConfig};
+use super::{
+    CoreEngine, EngineEvent, PlanTaskItem, PlanUpdateKind, ToolExecSource, TruncatedToolAction,
+    TurnConfig,
+};
 use crate::config;
 use crate::session::ChatMessage;
 use crate::tools::{self, ToolCall, ToolExecutionOutput};
@@ -13,6 +16,71 @@ pub(super) struct PendingTruncatedTool {
     pub(super) full_cap_bytes: usize,
     pub(super) index: usize,
     pub(super) total: usize,
+}
+
+fn parse_plan_arg_id(val: Option<&serde_json::Value>) -> Option<i64> {
+    match val? {
+        serde_json::Value::Number(n) => n.as_i64(),
+        serde_json::Value::String(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+fn parse_plan_update_kind(arguments: &serde_json::Value, output: &str) -> PlanUpdateKind {
+    let action = arguments
+        .get("action")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("list")
+        .trim();
+    let first_line = output.lines().next().unwrap_or("").trim();
+
+    match action {
+        "add" => {
+            let ids = first_line
+                .strip_prefix("Added ")
+                .map(|rest| {
+                    rest.trim_end_matches('.')
+                        .split(',')
+                        .filter_map(|tok| tok.trim().strip_prefix('#')?.parse::<i64>().ok())
+                        .collect()
+                })
+                .unwrap_or_default();
+            PlanUpdateKind::Added { ids }
+        }
+        "update" => {
+            let id = parse_plan_arg_id(arguments.get("id")).unwrap_or(0);
+            PlanUpdateKind::Updated { id }
+        }
+        "remove" => {
+            let parsed = first_line.strip_prefix("Removed task #").and_then(|rest| {
+                let (id_str, title_part) = rest.split_once(" (\"")?;
+                let id = id_str.trim().parse::<i64>().ok()?;
+                let title = title_part.strip_suffix("\").")?.to_string();
+                Some((id, title))
+            });
+            let (id, title) = parsed.unwrap_or_else(|| {
+                (
+                    parse_plan_arg_id(arguments.get("id")).unwrap_or(0),
+                    String::new(),
+                )
+            });
+            PlanUpdateKind::Removed { id, title }
+        }
+        "clear" => {
+            let removed = output
+                .lines()
+                .skip(1)
+                .filter_map(|line| {
+                    let rest = line.trim_start().strip_prefix('#')?;
+                    let (id_str, title) = rest.split_once(' ')?;
+                    let id = id_str.parse::<i64>().ok()?;
+                    Some((id, title.to_string()))
+                })
+                .collect();
+            PlanUpdateKind::Cleared { removed }
+        }
+        _ => PlanUpdateKind::Listed,
+    }
 }
 
 impl CoreEngine {
@@ -205,6 +273,30 @@ impl CoreEngine {
         }
     }
 
+    async fn maybe_emit_plan_update(
+        &self,
+        tool_name: &str,
+        arguments: &serde_json::Value,
+        output: &str,
+        is_error: bool,
+    ) {
+        if is_error || tool_name != "plan" {
+            return;
+        }
+        let kind = parse_plan_update_kind(arguments, output);
+        let cfg = self.config.clone();
+        let sid = self.session.id.clone();
+        let tasks = tokio::task::spawn_blocking(move || {
+            tools::plan::fetch_session_plan(&cfg, &sid)
+                .into_iter()
+                .map(PlanTaskItem::from)
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
+        let _ = self.tx.send(EngineEvent::PlanUpdated { kind, tasks });
+    }
+
     async fn apply_tool_side_effects(
         &mut self,
         tool_name: &str,
@@ -216,6 +308,8 @@ impl CoreEngine {
             self.apply_load_tools_side_effect(arguments);
         }
         self.maybe_attach_browser_screenshot(tool_name, arguments, output, is_error)
+            .await;
+        self.maybe_emit_plan_update(tool_name, arguments, output, is_error)
             .await;
         self.sync_tool_side_effects(tool_name);
     }
@@ -1044,5 +1138,46 @@ Coder."#,
         assert_eq!(engine.session.tools.loaded, vec!["git"]);
         engine.handle_reset_chat().await;
         assert!(engine.session.tools.loaded.is_empty());
+    }
+
+    #[test]
+    fn parse_plan_update_kind_extracts_deltas() {
+        assert_eq!(
+            parse_plan_update_kind(
+                &json!({ "action": "add" }),
+                "Added #1, #2.\n\nSession plan (2 total):\n  #1 First\n  #2 Second"
+            ),
+            PlanUpdateKind::Added { ids: vec![1, 2] }
+        );
+        assert_eq!(
+            parse_plan_update_kind(
+                &json!({ "action": "update", "id": 2 }),
+                "Updated task #2 (\"Renamed\").\n\nSession plan (2 total):"
+            ),
+            PlanUpdateKind::Updated { id: 2 }
+        );
+        assert_eq!(
+            parse_plan_update_kind(
+                &json!({ "action": "remove", "id": 1 }),
+                "Removed task #1 (\"Fix parser (edge)\").\n\nSession plan (1 total):"
+            ),
+            PlanUpdateKind::Removed {
+                id: 1,
+                title: "Fix parser (edge)".into()
+            }
+        );
+        assert_eq!(
+            parse_plan_update_kind(
+                &json!({ "action": "clear" }),
+                "Cleared 2 task(s).\n  #2 Second\n  #3 Third"
+            ),
+            PlanUpdateKind::Cleared {
+                removed: vec![(2, "Second".into()), (3, "Third".into())]
+            }
+        );
+        assert_eq!(
+            parse_plan_update_kind(&json!({ "action": "list" }), "Session plan (1 total):"),
+            PlanUpdateKind::Listed
+        );
     }
 }

@@ -174,6 +174,50 @@ pub enum EngineCommand {
     TogglePreserveOnCompact(usize),
 }
 
+/// Lightweight projection of a task in the active session plan for UI/CLI display.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanTaskItem {
+    pub id: i64,
+    pub title: String,
+    pub notes: String,
+}
+
+impl From<crate::tools::tasks::TaskRow> for PlanTaskItem {
+    fn from(row: crate::tools::tasks::TaskRow) -> Self {
+        Self {
+            id: row.id,
+            title: row.title,
+            notes: row.notes,
+        }
+    }
+}
+
+/// What mutated or surfaced the session plan in [`EngineEvent::PlanUpdated`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlanUpdateKind {
+    Imported {
+        source: String,
+        replaced: bool,
+        imported_count: usize,
+    },
+    Added {
+        ids: Vec<i64>,
+    },
+    Updated {
+        id: i64,
+    },
+    Removed {
+        id: i64,
+        title: String,
+    },
+    Cleared {
+        removed: Vec<(i64, String)>,
+    },
+    Listed,
+    Seeded,
+    Loaded,
+}
+
 #[derive(Debug, Clone)]
 pub enum EngineEvent {
     AttachmentsUpdated(Vec<ImageAttachment>),
@@ -284,5 +328,10 @@ pub enum EngineEvent {
     MessagePreserveUpdated {
         msg_idx: usize,
         preserve_on_compact: bool,
+    },
+    /// Session plan was imported, loaded, seeded, inspected, or modified.
+    PlanUpdated {
+        kind: PlanUpdateKind,
+        tasks: Vec<PlanTaskItem>,
     },
 }

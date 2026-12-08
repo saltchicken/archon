@@ -196,6 +196,7 @@ impl TuiApp {
             EngineEvent::WorkflowFailed { .. } => {
                 self.active_turn_skill = None;
             }
+            EngineEvent::PlanUpdated { .. } => {}
         }
     }
 

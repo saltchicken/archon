@@ -1,5 +1,6 @@
 use super::{
-    CoreEngine, EngineEvent, PlanSource, SessionToolsAction, TurnConfig, spawn_and_flatten,
+    CoreEngine, EngineEvent, PlanSource, PlanTaskItem, PlanUpdateKind, SessionToolsAction,
+    TurnConfig, spawn_and_flatten,
 };
 use crate::config::{self, Config, Memory, MemoryScope};
 use crate::session::ChatMessage;
@@ -300,6 +301,8 @@ impl CoreEngine {
             }).collect::<Vec<_>>(),
         });
 
+        let cfg_for_list = self.config.clone();
+        let sid_for_list = self.session.id.clone();
         let res = spawn_and_flatten(move || {
             if replace {
                 <tools::plan::Tool as tools::BlockingTool>::execute(
@@ -313,7 +316,7 @@ impl CoreEngine {
                     &ctx,
                 )?;
             }
-            <tools::plan::Tool as tools::BlockingTool>::execute(
+            let out = <tools::plan::Tool as tools::BlockingTool>::execute(
                 tools::plan::PlanArgs {
                     action: tools::tasks::Action::Add,
                     id: None,
@@ -322,11 +325,17 @@ impl CoreEngine {
                     notes: None,
                 },
                 &ctx,
-            )
+            )?;
+            let plan_tasks: Vec<PlanTaskItem> =
+                tools::plan::fetch_session_plan(&cfg_for_list, &sid_for_list)
+                    .into_iter()
+                    .map(PlanTaskItem::from)
+                    .collect();
+            Ok((out, plan_tasks))
         })
         .await;
 
-        let add_result = match res {
+        let (add_result, plan_tasks) = match res {
             Ok(r) => r,
             Err(e) => {
                 self.emit_error(format!("Failed to import plan from {label}: {e}"))
@@ -352,6 +361,14 @@ impl CoreEngine {
             .push(ChatMessage::new_tool("plan", add_result, false, false));
 
         self.save_session_bg(Vec::new()).await;
+        let _ = self.tx.send(EngineEvent::PlanUpdated {
+            kind: PlanUpdateKind::Imported {
+                source: label,
+                replaced: replace,
+                imported_count: task_count,
+            },
+            tasks: plan_tasks,
+        });
         self.emit_chat();
         self.emit_estimated_token_usage();
     }
@@ -576,5 +593,54 @@ mod tests {
             tools::plan::format_active_plan_for_prompt(&engine.config, &engine.session.id, true)
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn import_plan_emits_plan_updated_before_chat_updated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plan_file = tmp.path().join("plan.md");
+        std::fs::write(&plan_file, "- [ ] Alpha\n  detail\n- [ ] Beta\n").unwrap();
+
+        let (tx, mut rx) = unbounded_channel();
+        let mut engine = CoreEngine::new("test-model".into(), test_config(&tmp), tx).unwrap();
+        engine.set_save_session(false);
+
+        engine
+            .handle_import_plan(PlanSource::File(plan_file), false)
+            .await;
+
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+
+        let plan_pos = events
+            .iter()
+            .position(|e| matches!(e, EngineEvent::PlanUpdated { .. }))
+            .expect("expected PlanUpdated event");
+        let chat_pos = events
+            .iter()
+            .position(|e| matches!(e, EngineEvent::ChatUpdated { .. }))
+            .expect("expected ChatUpdated event");
+        assert!(
+            plan_pos < chat_pos,
+            "PlanUpdated must arrive before ChatUpdated"
+        );
+
+        let EngineEvent::PlanUpdated { kind, tasks } = &events[plan_pos] else {
+            unreachable!();
+        };
+        assert!(matches!(
+            kind,
+            PlanUpdateKind::Imported {
+                replaced: false,
+                imported_count: 2,
+                ..
+            }
+        ));
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[0].title, "Alpha");
+        assert_eq!(tasks[0].notes, "detail");
+        assert_eq!(tasks[1].title, "Beta");
     }
 }
