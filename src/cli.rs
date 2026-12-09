@@ -935,7 +935,7 @@ fn format_session_banner(b: &SessionBanner<'_>, ansi: bool) -> String {
     }
 
     format!(
-        "{cyan}💬 Session:{reset} {bold}{}{reset} — \"{display_title}\"{tag_suffix}\n   {dim}{}{reset}",
+        "{cyan}Session:{reset} {bold}{}{reset} — \"{display_title}\"{tag_suffix}\n   {dim}{}{reset}",
         b.session_id,
         meta_parts.join(" · ")
     )
@@ -945,10 +945,10 @@ fn format_session_renamed(session_id: &str, new_title: &str, ansi: bool) -> Stri
     let display_title = crate::session::strip_fork_prefix(new_title);
     if ansi {
         format!(
-            "\x1b[36m💬 Session renamed:\x1b[0m \"{display_title}\" \x1b[2m({session_id})\x1b[0m"
+            "\x1b[36mSession renamed:\x1b[0m \"{display_title}\" \x1b[2m({session_id})\x1b[0m"
         )
     } else {
-        format!("💬 Session renamed: \"{display_title}\" ({session_id})")
+        format!("Session renamed: \"{display_title}\" ({session_id})")
     }
 }
 
@@ -1048,26 +1048,26 @@ fn format_plan_update(kind: &PlanUpdateKind, tasks: &[PlanTaskItem], ansi: bool)
             };
             let _ = writeln!(
                 out,
-                "{cyan}📋 Imported {imported_count} task(s) from {source}{replace_note} ({total} total):{reset}"
+                "{cyan}Imported {imported_count} task(s) from {source}{replace_note} ({total} total):{reset}"
             );
             render_full_queue(&mut out, true);
         }
         PlanUpdateKind::Loaded => {
-            let _ = writeln!(out, "{cyan}📋 Resumed session plan ({total} total):{reset}");
+            let _ = writeln!(out, "{cyan}Resumed session plan ({total} total):{reset}");
             render_full_queue(&mut out, true);
         }
         PlanUpdateKind::Seeded => {
             let _ = writeln!(
                 out,
-                "{cyan}📋 Seeded workflow plan gate ({total} total):{reset}"
+                "{cyan}Seeded workflow plan gate ({total} total):{reset}"
             );
             render_full_queue(&mut out, true);
         }
         PlanUpdateKind::Listed => {
             if tasks.is_empty() {
-                let _ = writeln!(out, "{dim}📋 Plan (0 tasks){reset}");
+                let _ = writeln!(out, "{dim}Plan (0 tasks){reset}");
             } else {
-                let _ = writeln!(out, "{cyan}📋 Plan ({total} total):{reset}");
+                let _ = writeln!(out, "{cyan}Plan ({total} total):{reset}");
                 render_full_queue(&mut out, true);
             }
         }
@@ -1082,7 +1082,7 @@ fn format_plan_update(kind: &PlanUpdateKind, tasks: &[PlanTaskItem], ansi: bool)
             };
             let _ = writeln!(
                 out,
-                "{green}📋 Plan: Added {id_list} ({total} total):{reset}"
+                "{green}Plan: Added {id_list} ({total} total):{reset}"
             );
             for (idx, t) in tasks.iter().enumerate() {
                 let is_added = ids.contains(&t.id);
@@ -1103,7 +1103,7 @@ fn format_plan_update(kind: &PlanUpdateKind, tasks: &[PlanTaskItem], ansi: bool)
         PlanUpdateKind::Updated { id } => {
             let _ = writeln!(
                 out,
-                "{yellow}📋 Plan: Updated #{id} ({total} total):{reset}"
+                "{yellow}Plan: Updated #{id} ({total} total):{reset}"
             );
             for (idx, t) in tasks.iter().enumerate() {
                 if t.id == *id {
@@ -1129,12 +1129,12 @@ fn format_plan_update(kind: &PlanUpdateKind, tasks: &[PlanTaskItem], ansi: bool)
             if tasks.is_empty() {
                 let _ = writeln!(
                     out,
-                    "{green}📋 Plan: Removed {what} — plan complete (0 remaining){reset}"
+                    "{green}Plan: Removed {what} — plan complete (0 remaining){reset}"
                 );
             } else {
                 let _ = writeln!(
                     out,
-                    "{yellow}📋 Plan: Removed {what} ({total} remaining):{reset}"
+                    "{yellow}Plan: Removed {what} ({total} remaining):{reset}"
                 );
                 render_full_queue(&mut out, false);
             }
@@ -1144,12 +1144,12 @@ fn format_plan_update(kind: &PlanUpdateKind, tasks: &[PlanTaskItem], ansi: bool)
             if tasks.is_empty() {
                 let _ = writeln!(
                     out,
-                    "{yellow}📋 Plan: Cleared {count} task(s) (0 remaining){reset}"
+                    "{yellow}Plan: Cleared {count} task(s) (0 remaining){reset}"
                 );
             } else {
                 let _ = writeln!(
                     out,
-                    "{yellow}📋 Plan: Cleared {count} task(s) ({total} remaining):{reset}"
+                    "{yellow}Plan: Cleared {count} task(s) ({total} remaining):{reset}"
                 );
             }
             for (id, title) in removed {
@@ -1607,7 +1607,7 @@ mod tests {
         );
         assert_eq!(
             normal,
-            "💬 Session: 20261207_143012_123 — \"Fix parser bug\"\n   model: gemini-2.5-pro · workspace: archon (~/dev/archon) · resume: archon --session 20261207_143012_123"
+            "Session: 20261207_143012_123 — \"Fix parser bug\"\n   model: gemini-2.5-pro · workspace: archon (~/dev/archon) · resume: archon --session 20261207_143012_123"
         );
 
         let resumed_unsaved = format_session_banner(
@@ -1624,7 +1624,7 @@ mod tests {
             false,
         );
         assert!(resumed_unsaved.contains(
-            "💬 Session: 20261207_143012_456 — \"Branched work\" [resumed, fork, pinned, unsaved]"
+            "Session: 20261207_143012_456 — \"Branched work\" [resumed, fork, pinned, unsaved]"
         ));
         assert!(resumed_unsaved.contains("model: qwen3:32b · --no-save (not persisted)"));
         assert!(!resumed_unsaved.contains("resume: archon --session"));
@@ -1632,7 +1632,7 @@ mod tests {
         let renamed = format_session_renamed("20261207_143012_123", "Renamed session", false);
         assert_eq!(
             renamed,
-            "💬 Session renamed: \"Renamed session\" (20261207_143012_123)"
+            "Session renamed: \"Renamed session\" (20261207_143012_123)"
         );
     }
 
