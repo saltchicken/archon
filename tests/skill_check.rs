@@ -549,5 +549,18 @@ fn repo_ship_skill_passes_skill_check() {
         "repo skills/ship/SKILL.md should pass strict skill check:\n{}",
         report.format_report(true)
     );
-    assert_eq!(report.results[0].step_count, 3);
+    assert_eq!(report.results[0].step_count, 4);
+}
+
+#[test]
+fn repo_git_branch_skill_passes_skill_check() {
+    let repo_skills = Path::new(env!("CARGO_MANIFEST_DIR")).join("skills");
+    let cfg = Config::default();
+    let report = check_skills_in_dir(&repo_skills, "repo", &cfg, true, Some("git-branch"));
+    assert_eq!(report.results.len(), 1);
+    assert!(
+        report.is_ok(true),
+        "repo skills/git-branch/SKILL.md should pass strict skill check:\n{}",
+        report.format_report(true)
+    );
 }

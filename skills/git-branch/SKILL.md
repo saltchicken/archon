@@ -1,0 +1,23 @@
++++
+auto_approve = [
+    "git:status",
+    "git:branch",
+    "git:switch",
+]
+command = "branch"
+description = "Ensure work is isolated on a feature branch before making changes (creates feature/<slug> from main/master, or keeps an existing non-default branch)."
+name = "git-branch"
+tools = ["git"]
++++
+Inspect the repository with `git` (`action: "status"` and `action: "branch"`).
+
+1. **Check the current branch** from `git status` (`## <branch>...`):
+   - If you are **already on a non-default branch** (anything other than `main` or `master`, and not detached `HEAD`), keep it as-is—do **not** create a nested branch. Briefly confirm the active branch name and working-tree state.
+   - If you are on **`main` or `master`**:
+     - Note whether any uncommitted or untracked changes already exist in `git status`.
+     - Derive a concise, descriptive kebab-case branch name prefixed with `feature/` from the task (e.g. `feature/add-oauth-login`), ensuring it does not collide with any existing local branch from `git branch` (append a distinguishing suffix if needed).
+     - Create and check out the branch using `git` (`action: "switch"`, `target: "<branch>"`, `create: true`).
+     - Report the new branch name—and if pre-existing uncommitted or untracked changes were carried over from `main`/`master`, explicitly list them so downstream steps know they existed beforehand.
+   - If `HEAD` is detached or the workspace is not a git repository, report the current state without forcing a branch switch.
+
+Do not edit files or create commits in this step.
