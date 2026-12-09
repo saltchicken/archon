@@ -213,7 +213,11 @@ impl TuiApp {
     ) {
         if self.is_streaming {
             let i = self.messages.len();
-            self.msg_states[i].unfolded = true;
+            // Default the live "thinking" preview to folded so long reasoning
+            // doesn't overflow the window. The final message is still shown in
+            // full once streaming completes (that state is reset when it ends).
+            self.msg_states[i].unfolded = false;
+            self.msg_states[i].collapsed = false;
 
             if self.stream_thought_dirty {
                 self.stream_thought_cache
@@ -233,6 +237,10 @@ impl TuiApp {
             } else {
                 std::mem::take(&mut self.stream_cache.lines)
             };
+            // Show only the most recent max_msg_lines lines (no ellipsis marker).
+            let tail_start = styled_stream
+                .len()
+                .saturating_sub(self.config.app.max_msg_lines);
             self.render_message_block(
                 i,
                 vec![Span::styled(
@@ -242,7 +250,7 @@ impl TuiApp {
                         .add_modifier(Modifier::BOLD),
                 )],
                 false,
-                &styled_stream,
+                &styled_stream[tail_start..],
                 lines,
                 false,
             );
