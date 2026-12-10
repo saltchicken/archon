@@ -215,4 +215,25 @@ mod tests {
             serde_json::json!({ "names": ["git", "@web"] })
         );
     }
+
+    #[test]
+    fn manual_workspace_snapshot_actions_and_default() {
+        assert_eq!(parsed_action("workspace_snapshot"), Some("tree".into()));
+        assert_eq!(
+            parsed_action("workspace_snapshot tree"),
+            Some("tree".into())
+        );
+        assert_eq!(
+            parsed_action("workspace_snapshot:tree"),
+            Some("tree".into())
+        );
+        assert_eq!(
+            parsed_action("workspace_snapshot dump"),
+            Some("dump".into())
+        );
+        assert_eq!(
+            parsed_action("workspace_snapshot:dump"),
+            Some("dump".into())
+        );
+    }
 }

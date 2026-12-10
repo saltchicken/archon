@@ -59,7 +59,7 @@ pub struct SkillHook {
     pub trigger: HookTrigger,
     /// Built-in tool name to execute (e.g. `"workspace_snapshot"`, `"repo_map"`, `"git"`).
     pub tool: String,
-    /// Tool arguments object (e.g. `{"tree_only": true}`). String values may include `{{last_response}}`, `{{args}}`, or declared `{{arg_name}}` placeholders.
+    /// Tool arguments object (e.g. `{"action": "tree"}`). String values may include `{{last_response}}`, `{{args}}`, or declared `{{arg_name}}` placeholders.
     #[serde(default = "default_hook_args")]
     pub args: Value,
 }

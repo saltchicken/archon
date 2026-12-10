@@ -13,7 +13,7 @@ tools = [
 [[hooks]]
 trigger = "on_activate"
 tool = "workspace_snapshot"
-args = { tree_only = true }
+args = { action = "tree" }
 
 [[hooks]]
 trigger = "on_activate"

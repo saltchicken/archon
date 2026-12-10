@@ -118,9 +118,9 @@ pub enum CaptureMode {
 pub enum PasteSource {
     /// Read from the system clipboard (default when `text` is omitted).
     Clipboard,
-    /// Generate a full `workspace_snapshot` in memory and paste it directly.
+    /// Generate a full `workspace_snapshot` (`action: "dump"`) in memory and paste it directly.
     WorkspaceSnapshot,
-    /// Generate a `tree_only` `workspace_snapshot` in memory and paste it directly.
+    /// Generate a tree-only `workspace_snapshot` (`action: "tree"`) in memory and paste it directly.
     WorkspaceSnapshotTree,
 }
 

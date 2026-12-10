@@ -913,6 +913,27 @@ mod tests {
         }
 
         for (provider, params) in [
+            ("ollama", find_ollama("workspace_snapshot")),
+            ("gemini", find_gemini("workspace_snapshot")),
+        ] {
+            assert_eq!(
+                params["properties"]["action"]["type"],
+                json!("string"),
+                "{provider} workspace_snapshot.action type"
+            );
+            assert_eq!(
+                params["properties"]["action"]["enum"],
+                json!(["tree", "dump"]),
+                "{provider} workspace_snapshot.action enum"
+            );
+            assert_eq!(
+                params["required"],
+                json!(["action"]),
+                "{provider} workspace_snapshot required fields"
+            );
+        }
+
+        for (provider, params) in [
             ("ollama", find_ollama("skill")),
             ("gemini", find_gemini("skill")),
         ] {

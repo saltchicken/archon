@@ -6,7 +6,7 @@ use super::{
     },
 };
 use crate::config::{archon_config_root, expand_tilde, format_tilde_path};
-use anyhow::Result;
+use anyhow::{Result, bail};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use ignore::WalkBuilder;
 use pathdiff::diff_paths;
@@ -20,11 +20,19 @@ use std::{
 
 pub struct Tool;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceSnapshotAction {
+    /// Output only the workspace directory tree without reading file contents (fast and lightweight).
+    Tree,
+    /// Output the workspace directory tree and dump file contents configured in config.toml (blocked when `workspace_snapshot.tree_only = true`).
+    Dump,
+}
+
 #[derive(Deserialize, JsonSchema)]
 pub struct WorkspaceSnapshotArgs {
-    /// If true, only output the workspace directory tree without reading or dumping file contents.
-    #[serde(default)]
-    pub tree_only: Option<bool>,
+    /// Snapshot operation to perform: `tree` (directory structure only) or `dump` (directory structure plus configured file contents).
+    pub action: WorkspaceSnapshotAction,
 }
 
 struct FileEntry {
@@ -194,15 +202,22 @@ fn validate_extra_file(
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "workspace_snapshot";
-    const DESCRIPTION: &'static str = "Generates a workspace directory tree and optionally dumps file contents as configured in config.toml (pass `tree_only: true` to only show the directory tree). For navigating medium-to-large codebases with code signatures, prefer `repo_map`.";
-    const PARAM_HINT: &'static str = "[tree_only=true]";
+    const DESCRIPTION: &'static str = "Inspect the workspace layout or dump configured files: `tree` outputs only the workspace directory structure (fast, lightweight), while `dump` also includes file contents configured in config.toml (blocked when `workspace_snapshot.tree_only = true`). For navigating medium-to-large codebases with code signatures, prefer `repo_map`.";
+    const SUBACTIONS: &'static [&'static str] = &["tree", "dump"];
+    const DEFAULT_ACTION: Option<&'static str> = Some("tree");
+    const PARAM_HINT: &'static str = "<tree|dump>";
     const SHORT_SUMMARY: &'static str =
-        "Generate a workspace directory tree and optionally dump configured file contents.";
+        "Generate a workspace directory tree (`tree`) or dump configured file contents (`dump`).";
     type Args = WorkspaceSnapshotArgs;
 
-    fn apply_positional_arg(token: &str, map: &mut serde_json::Map<String, serde_json::Value>) {
-        if matches!(token, "tree" | "tree_only") && !map.contains_key("tree_only") {
-            map.insert("tree_only".into(), serde_json::Value::Bool(true));
+    fn positional_keys(
+        token: &str,
+        map: &serde_json::Map<String, serde_json::Value>,
+    ) -> &'static [&'static str] {
+        if !map.contains_key("action") && Self::SUBACTIONS.contains(&token) {
+            &["action"]
+        } else {
+            &[]
         }
     }
 }
@@ -210,7 +225,17 @@ impl ToolMeta for Tool {
 impl BlockingTool for Tool {
     fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {
         let settings = &ctx.config.workspace_snapshot;
-        let tree_only = args.tree_only.unwrap_or(settings.tree_only);
+        let tree_only = match args.action {
+            WorkspaceSnapshotAction::Tree => true,
+            WorkspaceSnapshotAction::Dump => {
+                if settings.tree_only {
+                    bail!(
+                        "workspace_snapshot `dump` is blocked because `workspace_snapshot.tree_only = true` in config. Use `action: \"tree\"` instead, or set `tree_only = false` in config.toml / workspaces.toml."
+                    );
+                }
+                false
+            }
+        };
         let max_output_size = ctx.max_output_size;
         let (base_root, scan_root) =
             ctx.resolve_scan_roots("", "target_path escapes workspace root")?;
@@ -462,5 +487,102 @@ impl BlockingTool for Tool {
         }
 
         Ok(out.trim_end().to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn make_test_ctx(root: PathBuf, tree_only: bool) -> ToolContext {
+        let mut config = crate::config::Config::default();
+        config.workspace_snapshot.git_root = false;
+        config.workspace_snapshot.tree_only = tree_only;
+        ToolContext {
+            root,
+            max_output_size: 65_536,
+            active_skill: None,
+            session_id: None,
+            session_tools: crate::tools::SessionToolState::default(),
+            config,
+        }
+    }
+
+    #[test]
+    fn action_is_required_when_deserializing() {
+        let parsed: std::result::Result<WorkspaceSnapshotArgs, _> = serde_json::from_str("{}");
+        assert!(
+            parsed.is_err(),
+            "empty args must fail because action is required"
+        );
+
+        let tree: WorkspaceSnapshotArgs =
+            serde_json::from_str(r#"{"action":"tree"}"#).expect("tree action should parse");
+        assert_eq!(tree.action, WorkspaceSnapshotAction::Tree);
+
+        let dump: WorkspaceSnapshotArgs =
+            serde_json::from_str(r#"{"action":"dump"}"#).expect("dump action should parse");
+        assert_eq!(dump.action, WorkspaceSnapshotAction::Dump);
+    }
+
+    #[test]
+    fn tree_action_outputs_only_directory_structure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+
+        for tree_only_cfg in [false, true] {
+            let ctx = make_test_ctx(root.clone(), tree_only_cfg);
+            let out = Tool::execute(
+                WorkspaceSnapshotArgs {
+                    action: WorkspaceSnapshotAction::Tree,
+                },
+                &ctx,
+            )
+            .expect("tree action should succeed regardless of tree_only config");
+
+            assert!(out.contains("## Directory Structure"));
+            assert!(out.contains("main.rs"));
+            assert!(!out.contains("## Files"));
+            assert!(!out.contains("fn main()"));
+        }
+    }
+
+    #[test]
+    fn dump_action_includes_files_when_allowed_and_blocks_when_tree_only_true() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("src/main.rs"),
+            "fn main() { println!(\"hi\"); }\n",
+        )
+        .unwrap();
+
+        let allowed_ctx = make_test_ctx(root.clone(), false);
+        let out = Tool::execute(
+            WorkspaceSnapshotArgs {
+                action: WorkspaceSnapshotAction::Dump,
+            },
+            &allowed_ctx,
+        )
+        .expect("dump should succeed when tree_only = false");
+        assert!(out.contains("## Directory Structure"));
+        assert!(out.contains("## Files"));
+        assert!(out.contains("fn main() { println!(\"hi\"); }"));
+
+        let blocked_ctx = make_test_ctx(root, true);
+        let err = Tool::execute(
+            WorkspaceSnapshotArgs {
+                action: WorkspaceSnapshotAction::Dump,
+            },
+            &blocked_ctx,
+        )
+        .expect_err("dump must be blocked when tree_only = true");
+        let msg = err.to_string();
+        assert!(msg.contains("tree_only = true"), "unexpected error: {msg}");
+        assert!(msg.contains("tree"), "unexpected error: {msg}");
     }
 }

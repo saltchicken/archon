@@ -448,7 +448,8 @@ impl AsyncTool for Tool {
                             use super::BlockingTool;
                             super::workspace_snapshot::Tool::execute(
                                 super::workspace_snapshot::WorkspaceSnapshotArgs {
-                                    tree_only: Some(false),
+                                    action:
+                                        super::workspace_snapshot::WorkspaceSnapshotAction::Dump,
                                 },
                                 &ctx_clone,
                             )
@@ -463,7 +464,8 @@ impl AsyncTool for Tool {
                             use super::BlockingTool;
                             super::workspace_snapshot::Tool::execute(
                                 super::workspace_snapshot::WorkspaceSnapshotArgs {
-                                    tree_only: Some(true),
+                                    action:
+                                        super::workspace_snapshot::WorkspaceSnapshotAction::Tree,
                                 },
                                 &ctx_clone,
                             )

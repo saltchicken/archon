@@ -170,7 +170,7 @@ impl LoopGuard {
         }
 
         let guidance = if name == "read_file" {
-            "Stop repeating the same failing `read_file` call: verify the path with `search` or `workspace_snapshot`, or proceed to a different step."
+            "Stop repeating the same failing `read_file` call: verify the path with `search` or `workspace_snapshot` (`action: \"tree\"`), or proceed to a different step."
         } else {
             "Stop guessing parameters: call `read_file` with a targeted `[start_line, end_line]` \
              around the exact region first, apply smaller single-hunk edits with exact text, \

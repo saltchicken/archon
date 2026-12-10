@@ -76,7 +76,7 @@ pub struct SkillArgs {
         deserialize_with = "super::executor::utils::serde_helpers::deserialize_optional_string_list"
     )]
     pub auto_approve: Option<Vec<String>>,
-    /// Optional list of tool hooks executed automatically when this skill is used (for `create` or `modify` frontmatter, e.g. `[{"trigger": "on_activate", "tool": "workspace_snapshot", "args": {"tree_only": true}}]`; string values in `args` may reference `{{last_response}}`, `{{args}}`, or declared `{{arg_name}}` placeholders).
+    /// Optional list of tool hooks executed automatically when this skill is used (for `create` or `modify` frontmatter, e.g. `[{"trigger": "on_activate", "tool": "workspace_snapshot", "args": {"action": "tree"}}]`; string values in `args` may reference `{{last_response}}`, `{{args}}`, or declared `{{arg_name}}` placeholders).
     #[serde(default)]
     pub hooks: Option<Vec<SkillHook>>,
     /// Optional typed input argument declarations (`[[args]]`) for `create` or `modify` frontmatter.
