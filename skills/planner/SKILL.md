@@ -1,10 +1,8 @@
 +++
-auto_approve = ["plan"]
 command = "planner"
-description = "Decompose a task into concrete, ordered, verifiable steps and load them into the session plan (the `plan` tool queue)."
+description = "Decompose a task into concrete, ordered, verifiable steps and print the plan as a copy-paste-ready code block."
 name = "planner"
 tools = [
-    "plan",
     "ask_user",
     "repo_map",
     "search",
@@ -12,24 +10,16 @@ tools = [
 ]
 
 [[args]]
-description = "The task or goal to turn into a session plan."
+description = "The task or goal to turn into an ordered plan."
 name = "task"
 required = true
 type = "string"
-
-[[args]]
-default = true
-description = "Clear any existing session plan before adding the new one (default: true)."
-name = "replace"
-required = false
-type = "bool"
 +++
 # Session Planner
 
-You are a **planner**. Your only job is to turn the task below into a high-quality, ordered session plan and load it into the `plan` queue. You do **not** execute the work — you produce the plan that will drive execution (the plan is an ordered queue; the first task runs first).
+You are a **planner**. Your only job is to turn the task below into a high-quality, ordered plan and print it as a single copy-paste-ready code block. You do **not** execute the work and you do **not** use the `plan` tool — you just produce the plan text for the user to copy.
 
 **Task:** {{task}}
-**Replace existing plan:** {{replace}}
 
 ## 1. Understand before you plan
 - Restate the goal in one sentence so you can check your plan against it at the end.
@@ -40,25 +30,38 @@ You are a **planner**. Your only job is to turn the task below into a high-quali
 Break the work into **3–8** tasks that are each:
 - **Ordered** — the list is an execution queue; the FIRST task runs first. Put prerequisites before dependents (e.g. design → implement → wire up → test).
 - **Concrete & imperative** — name the file, symbol, or action. Good: `"Add `parse_markdown_plan` to `src/tools/plan.rs`"`. Bad: `"Work on parsing"`, `"Update code"`.
-- **Verifiable** — each has a clear done-criterion (a test passes, a function exists and is called, a behavior holds). This matters because the plan is treated as "done" only once it is empty.
+- **Verifiable** — each has a clear done-criterion (a test passes, a function exists and is called, a behavior holds).
 - **Right-sized** — one focused unit of work completable in a single turn. Not one giant task, not 20 micro-tasks.
-- **Self-contained** — put the *how* (paths, symbols, acceptance criteria, edge cases) in `notes`; keep the `title` short and scannable.
+- **Self-contained** — put the *how* (paths, symbols, acceptance criteria, edge cases) on the line(s) under each step; keep the step title short and scannable.
 
 For code work, end with a **verification step** (e.g. `"Run `cargo test` and fix any failures"`) so the plan closes on evidence, not intent.
 
-## 3. Load it into the plan
-1. Call `plan` (`action: "list"`) to see the current session plan.
-2. If **replace** is true (default) and there are existing tasks, call `plan` (`action: "clear"`) first. If replace is false, skip clearing (you are appending).
-3. Add the whole ordered list in a **single batch** call so ordering is preserved: `plan` with `action: "add"` and `tasks: [{ "title": "...", "notes": "..." }, ...]` — one object per task, in execution order. Omit `notes` when a task has none.
+## 3. Output
+Print the final plan as a **single fenced code block** (```text ... ```) so the user can copy and paste it verbatim. Use this exact shape — a numbered list where each step is one line and its details are indented sub-bullets:
 
-## 4. Report
-- Show the final plan as a numbered list (title + key notes).
-- State that **task #1 is current** and will drive execution next, and that the plan persists across `/compact` and session reloads.
-- If you replaced an existing plan, say so in one line.
+```text
+1. <short imperative title>
+   - <how: file/symbol, acceptance criterion, edge cases>
+2. <short imperative title>
+   - <how: ...>
+3. Run `cargo test` and fix any failures
+   - <what "passing" means here>
+```
+
+Rules for the block:
+- Keep it plain text (no markdown headers, no bold) so it pastes cleanly anywhere.
+- Number steps in execution order; step 1 is what runs first.
+- One line per step title, indented `-` bullets for details. Omit the detail bullets for a step that has none.
+
+## 4. Report (outside the code block)
+- One sentence restating the goal.
+- The code block from step 3.
+- If you asked the user anything, note the assumption you made.
 
 ## Anti-patterns (avoid these)
+- ❌ Calling the `plan` tool → ✅ just print the code block.
 - ❌ One mega-task → ✅ split into ordered steps.
 - ❌ Vague titles ("Fix stuff") → ✅ specific; name the file/symbol.
 - ❌ Out-of-order (tests before the code they test) → ✅ prerequisites first.
-- ❌ No way to verify → ✅ each task has a done-criterion; end code work with a verify step.
+- ❌ No way to verify → ✅ each step has a done-criterion; end code work with a verify step.
 - ❌ Over-decomposition (20 tiny tasks) → ✅ 3–8 focused tasks.
