@@ -556,13 +556,20 @@ impl CoreEngine {
         if reported_tokens > 0 {
             self.emit_exact_token_usage(reported_tokens);
         }
-        let ask_user_enabled = tools::is_tool_enabled_for_turn(
-            tools::ASK_USER_NAME,
-            &self.config,
-            &self.session.tools,
-            self.active_turn_skill(),
-        );
-        let prompt = thoughts_only_nudge_prompt(ask_user_enabled);
+        let prompt = if let Some(handoff) = self.active_workflow_always_handoff() {
+            format!(
+                "You returned only internal reasoning with no visible response. If workflow step '{}' ({}/{}) is complete, reply with a brief summary (no tool calls) so the workflow advances to the next step ('{}'); otherwise finish this step.",
+                handoff.step_label, handoff.step_index, handoff.total_steps, handoff.next_label,
+            )
+        } else {
+            let ask_user_enabled = tools::is_tool_enabled_for_turn(
+                tools::ASK_USER_NAME,
+                &self.config,
+                &self.session.tools,
+                self.active_turn_skill(),
+            );
+            thoughts_only_nudge_prompt(ask_user_enabled).to_string()
+        };
         self.session.messages.push(ChatMessage::new("user", prompt));
         self.save_and_emit_chat(Vec::new()).await;
         let turn = self.turn.clone();

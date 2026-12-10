@@ -25,8 +25,9 @@ pub use resolve::{
     check_skill_activation, replace_super_placeholder, resolve_skills, resolve_skills_with_groups,
 };
 pub use steps::{
-    Gate, PLAN_GATE_DIRECTIVE, SkillStep, VERDICT_DIRECTIVE, format_completed_banner,
-    format_step_banner, normalize_steps, plan_gate_failed, render_step_args, verdict_gate_failed,
+    Gate, PLAN_GATE_DIRECTIVE, SkillStep, VERDICT_DIRECTIVE, format_always_step_directive,
+    format_completed_banner, format_step_banner, normalize_steps, plan_gate_failed,
+    render_step_args, verdict_gate_failed,
 };
 pub use template::{TemplateContext, inspect_template, render_template};
 pub use types::{

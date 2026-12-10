@@ -5,7 +5,7 @@ max_iterations = 5
 name = "ship"
 
 [[steps]]
-args = "Ensure work is on a feature branch before starting implementation. {{task}}"
+args = "Ensure work is on a feature branch (branch setup only — do not implement changes; use any task description solely to derive the branch name). {{task}}"
 label = "branch"
 skill = "git-branch"
 

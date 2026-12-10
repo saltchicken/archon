@@ -944,9 +944,7 @@ fn format_session_banner(b: &SessionBanner<'_>, ansi: bool) -> String {
 fn format_session_renamed(session_id: &str, new_title: &str, ansi: bool) -> String {
     let display_title = crate::session::strip_fork_prefix(new_title);
     if ansi {
-        format!(
-            "\x1b[36mSession renamed:\x1b[0m \"{display_title}\" \x1b[2m({session_id})\x1b[0m"
-        )
+        format!("\x1b[36mSession renamed:\x1b[0m \"{display_title}\" \x1b[2m({session_id})\x1b[0m")
     } else {
         format!("Session renamed: \"{display_title}\" ({session_id})")
     }
@@ -1080,10 +1078,7 @@ fn format_plan_update(kind: &PlanUpdateKind, tasks: &[PlanTaskItem], ansi: bool)
                     .collect::<Vec<_>>()
                     .join(", ")
             };
-            let _ = writeln!(
-                out,
-                "{green}Plan: Added {id_list} ({total} total):{reset}"
-            );
+            let _ = writeln!(out, "{green}Plan: Added {id_list} ({total} total):{reset}");
             for (idx, t) in tasks.iter().enumerate() {
                 let is_added = ids.contains(&t.id);
                 if is_added {
@@ -1101,10 +1096,7 @@ fn format_plan_update(kind: &PlanUpdateKind, tasks: &[PlanTaskItem], ansi: bool)
             }
         }
         PlanUpdateKind::Updated { id } => {
-            let _ = writeln!(
-                out,
-                "{yellow}Plan: Updated #{id} ({total} total):{reset}"
-            );
+            let _ = writeln!(out, "{yellow}Plan: Updated #{id} ({total} total):{reset}");
             for (idx, t) in tasks.iter().enumerate() {
                 if t.id == *id {
                     let _ = writeln!(out, "  {yellow}~ #{} {}{reset}", t.id, t.title);

@@ -1830,7 +1830,10 @@ mod tests {
         assert_eq!(first, "  Hello \x1b[1mworld\x1b[0m\n");
         let tail = r.finish();
         assert_eq!(tail, "  partial");
-        assert_eq!(format!("{first}{tail}"), "  Hello \x1b[1mworld\x1b[0m\n  partial");
+        assert_eq!(
+            format!("{first}{tail}"),
+            "  Hello \x1b[1mworld\x1b[0m\n  partial"
+        );
 
         // Multi-chunk streaming preserves newlines between chunks and blank lines.
         let mut r2 = AnsiMarkdownRenderer::new(80, false);

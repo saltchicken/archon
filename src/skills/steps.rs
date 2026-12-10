@@ -159,6 +159,34 @@ pub const VERDICT_DIRECTIVE: &str = "\n\n[WORKFLOW GATE] When you finish your re
 /// "done" signal (advance only once the plan is empty, via the plan autoloop).
 pub const PLAN_GATE_DIRECTIVE: &str = "\n\n[WORKFLOW GATE] This step is plan-gated: it is only complete once `<plan>` is empty. A task is queued in `<plan>` — if the work has multiple parts and `<plan>` only has a single baseline item, break it down into concrete ordered tasks with `plan` (`action: \"add\"` / `remove`), otherwise work through `<plan>` top-to-bottom, removing each task with `plan` (`action: \"remove\"`) as soon as it is done. Keep going until `<plan>` is empty — do not stop early.";
 
+/// Formats the step-boundary directive appended to a `Gate::Always` step's user
+/// message so the model knows it is inside a bounded workflow step and that
+/// ending its turn with a brief text response (no further tool calls) advances
+/// to the next step (which activates its own skill and tools).
+pub fn format_always_step_directive(
+    wf_name: &str,
+    step: &SkillStep,
+    index: usize,
+    total: usize,
+    next_step: Option<&SkillStep>,
+) -> String {
+    match next_step {
+        Some(next) => format!(
+            "\n\n[WORKFLOW STEP {index}/{total}: `{label}` in `{wf_name}`] Focus ONLY on this step (`@{skill}`). Do NOT start later steps — as soon as you finish this step and respond with a brief status summary (no further tool calls), the workflow will automatically advance to step {next_idx}/{total} (`{next_label}`, `@{next_skill}`) with its own skill and tools.",
+            label = step.label,
+            skill = step.skill,
+            next_idx = index + 1,
+            next_label = next.label,
+            next_skill = next.skill,
+        ),
+        None => format!(
+            "\n\n[WORKFLOW STEP {index}/{total}: `{label}` in `{wf_name}`] This is the final step (`@{skill}`). Complete this step and respond with a concise summary to finish the workflow.",
+            label = step.label,
+            skill = step.skill,
+        ),
+    }
+}
+
 /// Returns `true` when a `verdict` gate should be treated as failed.
 ///
 /// A missing verdict is treated as a failure: we never advance past a review
@@ -439,5 +467,46 @@ skill = "review"
             format_completed_banner("ship", 2),
             "✔ workflow `ship` completed after 2 iteration(s)"
         );
+    }
+
+    #[test]
+    fn always_step_directive_mentions_handoff_or_final_step() {
+        let branch = SkillStep {
+            label: "branch".into(),
+            skill: "git-branch".into(),
+            args: String::new(),
+            gate: Gate::Always,
+            loop_to: None,
+        };
+        let implement = SkillStep {
+            label: "implement".into(),
+            skill: "coder".into(),
+            args: String::new(),
+            gate: Gate::Plan,
+            loop_to: None,
+        };
+        let commit = SkillStep {
+            label: "commit".into(),
+            skill: "git-commit".into(),
+            args: String::new(),
+            gate: Gate::Always,
+            loop_to: None,
+        };
+
+        let mid = format_always_step_directive("ship", &branch, 1, 4, Some(&implement));
+        assert!(
+            mid.contains("WORKFLOW STEP 1/4: `branch` in `ship`"),
+            "{mid}"
+        );
+        assert!(mid.contains("@git-branch"), "{mid}");
+        assert!(mid.contains("Do NOT start later steps"), "{mid}");
+        assert!(mid.contains("step 2/4 (`implement`, `@coder`)"), "{mid}");
+
+        let fin = format_always_step_directive("ship", &commit, 4, 4, None);
+        assert!(
+            fin.contains("WORKFLOW STEP 4/4: `commit` in `ship`"),
+            "{fin}"
+        );
+        assert!(fin.contains("final step (`@git-commit`)"), "{fin}");
     }
 }

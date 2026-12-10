@@ -20,4 +20,4 @@ Inspect the repository with `git` (`action: "status"` and `action: "branch"`).
      - Report the new branch name—and if pre-existing uncommitted or untracked changes were carried over from `main`/`master`, explicitly list them so downstream steps know they existed beforehand.
    - If `HEAD` is detached or the workspace is not a git repository, report the current state without forcing a branch switch.
 
-Do not edit files or create commits in this step.
+Do not edit files, start implementation, or create commits in this step — once the branch is ready, report the branch status and stop.

@@ -13,6 +13,17 @@ use crate::session::ChatMessage;
 use crate::skills::{self, Gate, SkillDefinition};
 use tracing::{info, warn};
 
+/// Handoff metadata when the active workflow is currently on a `Gate::Always`
+/// step that has a subsequent step waiting to run.
+pub(super) struct WorkflowAlwaysHandoff {
+    pub wf_name: String,
+    pub step_label: String,
+    pub step_index: usize,
+    pub total_steps: usize,
+    pub next_label: String,
+    pub next_skill: String,
+}
+
 impl CoreEngine {
     /// Starts a multi-step skill run: validates every step's skill up-front,
     /// initializes the session's workflow state, and launches step 0.
@@ -189,10 +200,16 @@ impl CoreEngine {
         let rendered =
             skills::render_step_args(&step.args, &self.session.workflow.task, &last_response);
         let rendered = rendered.trim();
-        let gate_directive = match step.gate {
-            Gate::Verdict => Some(skills::VERDICT_DIRECTIVE),
-            Gate::Plan => Some(skills::PLAN_GATE_DIRECTIVE),
-            Gate::Always => None,
+        let step_directive = match step.gate {
+            Gate::Verdict => skills::VERDICT_DIRECTIVE.to_string(),
+            Gate::Plan => skills::PLAN_GATE_DIRECTIVE.to_string(),
+            Gate::Always => skills::format_always_step_directive(
+                &wf.name,
+                step,
+                step_idx + 1,
+                total,
+                wf.steps.get(step_idx + 1),
+            ),
         };
 
         match skills::activate_skill_for_turn(&step.skill, rendered, &[], &mut turn, &self.config) {
@@ -209,9 +226,7 @@ impl CoreEngine {
                 } else {
                     prompt
                 };
-                if let Some(directive) = gate_directive {
-                    user_text.push_str(directive);
-                }
+                user_text.push_str(&step_directive);
                 let banner = skills::format_step_banner(
                     &wf.name,
                     &step.label,
@@ -506,6 +521,27 @@ impl CoreEngine {
         };
 
         self.terminate_workflow(&wf, &reason).await;
+    }
+
+    /// Returns handoff metadata when an active workflow is currently on a
+    /// `Gate::Always` step with a subsequent step waiting to run.
+    pub(super) fn active_workflow_always_handoff(&self) -> Option<WorkflowAlwaysHandoff> {
+        let wf_name = self.session.workflow.name.as_deref()?;
+        let wf = skills::find_skill(&self.config, wf_name).filter(|s| s.is_multi_step())?;
+        let idx = self.session.workflow.step_index;
+        let step = wf.steps.get(idx)?;
+        if step.gate != Gate::Always {
+            return None;
+        }
+        let next = wf.steps.get(idx + 1)?;
+        Some(WorkflowAlwaysHandoff {
+            wf_name: wf.name.clone(),
+            step_label: step.label.clone(),
+            step_index: idx + 1,
+            total_steps: wf.steps.len(),
+            next_label: next.label.clone(),
+            next_skill: next.skill.clone(),
+        })
     }
 
     /// Marks the workflow complete and clears its state.
@@ -1426,6 +1462,119 @@ skill = "coder"
                 .as_ref()
                 .is_err_and(|e| e.contains("multi-step skill")),
             "expected multi-step skill to be rejected for compaction, got {compact_res:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn always_step_emits_handoff_directive_and_workflow_aware_thoughts_nudge() {
+        let md = r#"+++
+name = "ship"
+command = "ship"
+
+[[steps]]
+label = "branch"
+skill = "git-branch"
+args = "Ensure feature branch. {{task}}"
+
+[[steps]]
+label = "implement"
+skill = "coder"
+gate = "plan"
++++"#;
+        let (tmp, _cfg, mut engine, _rx) = setup(md);
+        engine.set_save_session(false);
+        write_test_skill(
+            &tmp,
+            "git-branch",
+            "+++\nname = \"git-branch\"\ncommand = \"branch\"\ntools = [\"git\"]\n+++\nBranch",
+        );
+        write_test_skill(
+            &tmp,
+            "coder",
+            "+++\nname = \"coder\"\ncommand = \"coder\"\ntools = [\"edit_file\", \"plan\"]\n+++\nCoder",
+        );
+        engine.refresh_skills();
+        engine.config.app.plan_autoloop = true;
+
+        let wf = skills::find_skill(&engine.config, "ship").unwrap().clone();
+        engine.session.workflow = super::super::WorkflowState {
+            name: Some("ship".into()),
+            step_index: 0,
+            iteration: 0,
+            task: "Implement this".into(),
+        };
+
+        engine.start_workflow_step(&wf, 0).await;
+        engine.finish_active_task();
+
+        let step_user_msg = engine
+            .session
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == "user")
+            .expect("expected step 1 user message");
+        assert!(
+            step_user_msg
+                .content
+                .contains("WORKFLOW STEP 1/2: `branch` in `ship`"),
+            "expected step boundary directive, got: {}",
+            step_user_msg.content
+        );
+        assert!(
+            step_user_msg
+                .content
+                .contains("step 2/2 (`implement`, `@coder`)"),
+            "expected next-step handoff hint, got: {}",
+            step_user_msg.content
+        );
+
+        // If the model returns thoughts-only on step 1, the retry nudge must tell
+        // it to summarize and hand off rather than "take the next action".
+        let thoughts = vec![crate::session::ThoughtPart {
+            text: Some("Created branch.".into()),
+            thought_signature: None,
+        }];
+        engine
+            .on_stream_done(
+                EngineEvent::StreamDone {
+                    prompt_tokens: 20,
+                    eval_tokens: 10,
+                    tool_calls: Vec::new(),
+                    thoughts: thoughts.clone(),
+                },
+                20,
+                10,
+                Vec::new(),
+                thoughts,
+            )
+            .await;
+        engine.finish_active_task();
+
+        let nudge_msg = engine
+            .session
+            .messages
+            .last()
+            .expect("expected thoughts-only nudge message");
+        assert_eq!(nudge_msg.role, "user");
+        assert!(
+            nudge_msg
+                .content
+                .contains("workflow step 'branch' (1/2) is complete"),
+            "expected workflow-aware nudge, got: {}",
+            nudge_msg.content
+        );
+        assert!(
+            nudge_msg
+                .content
+                .contains("advances to the next step ('implement')"),
+            "expected next step name in nudge, got: {}",
+            nudge_msg.content
+        );
+        assert!(
+            !nudge_msg.content.contains("take the next action"),
+            "generic nudge should not be used on a Gate::Always handoff step: {}",
+            nudge_msg.content
         );
     }
 }

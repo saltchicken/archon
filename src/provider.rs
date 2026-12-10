@@ -647,13 +647,22 @@ pub(crate) fn active_plan_block_for_turn(
     session_tools: &tools::SessionToolState,
 ) -> Option<String> {
     let sid = session_id?;
-    let ask_user_enabled = turn.enable_tools
-        && tools::is_tool_enabled_for_turn(
-            tools::ASK_USER_NAME,
+    if !turn.enable_tools
+        || !tools::is_tool_enabled_for_turn(
+            "plan",
             config,
             session_tools,
             turn.skill.name.as_deref(),
-        );
+        )
+    {
+        return None;
+    }
+    let ask_user_enabled = tools::is_tool_enabled_for_turn(
+        tools::ASK_USER_NAME,
+        config,
+        session_tools,
+        turn.skill.name.as_deref(),
+    );
     tools::plan::format_active_plan_for_prompt(config, sid, ask_user_enabled)
 }
 
@@ -1376,6 +1385,92 @@ mod tests {
             canonical_prefix(&g_base),
             canonical_prefix(&g_mut),
             "memory edit unexpectedly left the Gemini KV prefix unchanged"
+        );
+    }
+
+    #[test]
+    fn active_plan_block_is_omitted_when_plan_tool_is_unavailable_for_turn() {
+        let mut fx = prefix_fixture();
+        // Add a restricted skill (like `git-branch`) that excludes `plan`,
+        // and a skill that includes `plan`.
+        fx.cfg.skills.push(crate::skills::SkillDefinition {
+            name: "git-branch".into(),
+            description: "branch only".into(),
+            command: "branch".into(),
+            tools: vec!["git".into()],
+            tools_restricted: true,
+            ..Default::default()
+        });
+        fx.cfg.skills.push(crate::skills::SkillDefinition {
+            name: "coder".into(),
+            description: "coder".into(),
+            command: "coder".into(),
+            tools: vec!["plan".into(), "edit_file".into()],
+            tools_restricted: true,
+            ..Default::default()
+        });
+
+        let st = tools::SessionToolState::default();
+
+        // Seed an active plan task for this session.
+        let ctx = tools::ToolContext {
+            root: fx.tmp.path().to_path_buf(),
+            max_output_size: 4096,
+            active_skill: None,
+            session_id: Some(fx.session_id.clone()),
+            session_tools: st.clone(),
+            config: fx.cfg.clone(),
+        };
+        <tools::plan::Tool as tools::BlockingTool>::execute(
+            tools::plan::PlanArgs {
+                action: tools::tasks::Action::Add,
+                id: None,
+                title: Some("Implement feature".into()),
+                tasks: vec![],
+                notes: None,
+            },
+            &ctx,
+        )
+        .unwrap();
+
+        // Normal turn (no skill) -> `<plan>` is injected.
+        assert!(
+            active_plan_block_for_turn(&fx.cfg, &fx.turn, Some(&fx.session_id), &st).is_some(),
+            "normal turn with plan enabled should include <plan>"
+        );
+
+        // Skill that allows `plan` -> `<plan>` is injected.
+        let mut coder_turn = fx.turn.clone();
+        coder_turn.skill.name = Some("coder".into());
+        assert!(
+            active_plan_block_for_turn(&fx.cfg, &coder_turn, Some(&fx.session_id), &st).is_some(),
+            "skill allowing `plan` should include <plan>"
+        );
+
+        // Restricted skill excluding `plan` (e.g. `git-branch` during `@ship` step 1) -> omitted.
+        let mut branch_turn = fx.turn.clone();
+        branch_turn.skill.name = Some("git-branch".into());
+        assert!(
+            active_plan_block_for_turn(&fx.cfg, &branch_turn, Some(&fx.session_id), &st).is_none(),
+            "skill excluding `plan` must not inject <plan>"
+        );
+
+        // Tools disabled globally for turn -> omitted.
+        let mut no_tools_turn = fx.turn.clone();
+        no_tools_turn.enable_tools = false;
+        assert!(
+            active_plan_block_for_turn(&fx.cfg, &no_tools_turn, Some(&fx.session_id), &st)
+                .is_none(),
+            "turn with enable_tools = false must not inject <plan>"
+        );
+
+        // `plan` force-disabled in session -> omitted.
+        let mut st_no_plan = st.clone();
+        st_no_plan.disable_tools(&["plan".into()]);
+        assert!(
+            active_plan_block_for_turn(&fx.cfg, &fx.turn, Some(&fx.session_id), &st_no_plan)
+                .is_none(),
+            "turn with session-disabled `plan` must not inject <plan>"
         );
     }
 }

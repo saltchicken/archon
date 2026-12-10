@@ -523,6 +523,52 @@ impl CoreEngine {
         });
     }
 
+    fn format_unavailable_tool_error(&self, tool_name: &str) -> String {
+        let is_known =
+            tool_name == tools::LOAD_TOOLS_NAME || tools::ALL_TOOL_NAMES.contains(&tool_name);
+        let active_skill = self.active_turn_skill();
+        let mut msg = if is_known {
+            if let Some(skill_name) = active_skill
+                && tools::is_tool_session_enabled(tool_name, &self.config, &self.session.tools)
+            {
+                format!(
+                    "Error: Tool '{tool_name}' is not available in the active skill '@{skill_name}'."
+                )
+            } else {
+                format!("Error: Tool '{tool_name}' is disabled for this turn.")
+            }
+        } else {
+            format!("Error: Unknown tool '{tool_name}'.")
+        };
+
+        let available =
+            tools::TurnToolSet::new(&self.config, &self.session.tools, active_skill).schema_names();
+        if available.is_empty() {
+            msg.push_str(" No tools are enabled for this turn.");
+        } else {
+            msg.push_str(&format!(
+                " Available tools for this turn: {}.",
+                available.join(", ")
+            ));
+        }
+
+        if let Some(handoff) = self.active_workflow_always_handoff() {
+            msg.push_str(&format!(
+                " You are currently on workflow step {}/{} ('{}') of '{}'. Finish this step with a brief text response (no further tool calls) so the workflow can advance to step {}/{} ('{}'), which activates '@{}' and its tools.",
+                handoff.step_index,
+                handoff.total_steps,
+                handoff.step_label,
+                handoff.wf_name,
+                handoff.step_index + 1,
+                handoff.total_steps,
+                handoff.next_label,
+                handoff.next_skill,
+            ));
+        }
+
+        msg
+    }
+
     pub(super) async fn process_pending_tools(&mut self) {
         // Ensure any in-flight background session save has completed before
         // spawning the next tool, to avoid concurrent WAL write-lock contention.
@@ -617,7 +663,7 @@ impl CoreEngine {
                     "Rejecting disabled tool call '{}' without prompting",
                     call.function.name
                 );
-                let err_msg = format!("Error: Unknown tool: '{}'", call.function.name);
+                let err_msg = self.format_unavailable_tool_error(&call.function.name);
                 self.session.messages.push(ChatMessage::new_tool(
                     &call.function.name,
                     err_msg,
@@ -1476,6 +1522,94 @@ Coder."#,
                 EngineEvent::Error(msg) if msg.contains("LoopGuard aborted turn")
             )),
             "expected LoopGuard abort for a repeated disabled tool call, got {events:?}"
+        );
+    }
+
+    #[test]
+    fn unavailable_tool_error_lists_available_tools_and_workflow_handoff() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = config::Config::default();
+        cfg.app.history_dir = tmp.path().to_string_lossy().into_owned();
+        cfg.skills.push(crate::skills::SkillDefinition {
+            name: "git-branch".into(),
+            description: "branch".into(),
+            command: "branch".into(),
+            tools: vec!["git".into()],
+            tools_restricted: true,
+            ..Default::default()
+        });
+        cfg.skills.push(crate::skills::SkillDefinition {
+            name: "coder".into(),
+            description: "coder".into(),
+            command: "coder".into(),
+            tools: vec!["edit_file".into(), "create_file".into(), "plan".into()],
+            tools_restricted: true,
+            ..Default::default()
+        });
+        cfg.skills.push(crate::skills::SkillDefinition {
+            name: "ship".into(),
+            description: "ship".into(),
+            command: "ship".into(),
+            steps: vec![
+                crate::skills::SkillStep {
+                    label: "branch".into(),
+                    skill: "git-branch".into(),
+                    args: String::new(),
+                    gate: crate::skills::Gate::Always,
+                    loop_to: None,
+                },
+                crate::skills::SkillStep {
+                    label: "implement".into(),
+                    skill: "coder".into(),
+                    args: String::new(),
+                    gate: crate::skills::Gate::Plan,
+                    loop_to: None,
+                },
+            ],
+            ..Default::default()
+        });
+
+        let (tx, _rx) = unbounded_channel();
+        let mut engine = CoreEngine::new("test-model".to_string(), cfg, tx).unwrap();
+
+        // Step 1 (`branch`, Gate::Always): calling `create_file` explains the skill
+        // restriction, lists `git`, and instructs the model to finish so step 2 runs.
+        engine.turn.skill.name = Some("git-branch".into());
+        engine.session.workflow = crate::engine::WorkflowState {
+            name: Some("ship".into()),
+            step_index: 0,
+            iteration: 0,
+            task: "add shapes".into(),
+        };
+        let err1 = engine.format_unavailable_tool_error("create_file");
+        assert!(
+            err1.contains("not available in the active skill '@git-branch'"),
+            "{err1}"
+        );
+        assert!(
+            err1.contains("Available tools for this turn: git."),
+            "{err1}"
+        );
+        assert!(
+            err1.contains("workflow step 1/2 ('branch') of 'ship'"),
+            "{err1}"
+        );
+        assert!(
+            err1.contains("step 2/2 ('implement'), which activates '@coder'"),
+            "{err1}"
+        );
+
+        // Step 2 (`implement`, Gate::Plan): hallucinating `edit` reports unknown tool
+        // and lists real tools (`create_file`, `edit_file`) without a handoff hint.
+        engine.turn.skill.name = Some("coder".into());
+        engine.session.workflow.step_index = 1;
+        let err2 = engine.format_unavailable_tool_error("edit");
+        assert!(err2.contains("Unknown tool 'edit'"), "{err2}");
+        assert!(err2.contains("edit_file"), "{err2}");
+        assert!(err2.contains("create_file"), "{err2}");
+        assert!(
+            !err2.contains("Finish this step"),
+            "plan-gated step must not tell model to stop early: {err2}"
         );
     }
 }
