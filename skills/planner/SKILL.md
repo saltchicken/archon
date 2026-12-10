@@ -37,29 +37,33 @@ Break the work into **3–8** tasks that are each:
 For code work, end with a **verification step** (e.g. `"Run `cargo test` and fix any failures"`) so the plan closes on evidence, not intent.
 
 ## 3. Output
-Print the final plan as a **single fenced code block** (```text ... ```) so the user can copy and paste it verbatim. Use this exact shape — a numbered list where each step is one line and its details are indented sub-bullets:
+Print the **actual, filled-in plan for this task** as a single fenced code block (```text ... ```) so the user can copy and paste it verbatim. The block must contain the real steps you produced in step 2 — never a template, placeholder, or example.
+
+Format: a numbered list where each step is one line and its details are indented sub-bullets. It should look like this (with your real content substituted in):
 
 ```text
-1. <short imperative title>
+1. <step title for THIS task>
    - <how: file/symbol, acceptance criterion, edge cases>
-2. <short imperative title>
+2. <step title for THIS task>
    - <how: ...>
 3. Run `cargo test` and fix any failures
    - <what "passing" means here>
 ```
 
 Rules for the block:
+- It must contain the concrete plan for **{{task}}** — no `<...>` placeholders left in place, no sample text.
 - Keep it plain text (no markdown headers, no bold) so it pastes cleanly anywhere.
 - Number steps in execution order; step 1 is what runs first.
 - One line per step title, indented `-` bullets for details. Omit the detail bullets for a step that has none.
 
 ## 4. Report (outside the code block)
 - One sentence restating the goal.
-- The code block from step 3.
+- The code block from step 3 (the real plan).
 - If you asked the user anything, note the assumption you made.
 
 ## Anti-patterns (avoid these)
 - ❌ Calling the `plan` tool → ✅ just print the code block.
+- ❌ Printing a template/placeholder example instead of the real plan → ✅ fill in the actual steps for this task.
 - ❌ One mega-task → ✅ split into ordered steps.
 - ❌ Vague titles ("Fix stuff") → ✅ specific; name the file/symbol.
 - ❌ Out-of-order (tests before the code they test) → ✅ prerequisites first.
