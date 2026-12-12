@@ -1300,11 +1300,7 @@ impl MarkdownParserState {
                     spans.extend(style_content_line(content));
                     spans
                 }
-                other => {
-                    let mut spans = vec![Span::raw("  ")];
-                    spans.extend(style_content_line(other));
-                    spans
-                }
+                other => style_content_line(other),
             };
 
             if is_thought {
@@ -1827,12 +1823,12 @@ mod tests {
         // One complete line is committed immediately (with its trailing newline);
         // the partial second line stays in the tail until finish().
         let first = r.feed("Hello **world**\npartial");
-        assert_eq!(first, "  Hello \x1b[1mworld\x1b[0m\n");
+        assert_eq!(first, "Hello \x1b[1mworld\x1b[0m\n");
         let tail = r.finish();
-        assert_eq!(tail, "  partial");
+        assert_eq!(tail, "partial");
         assert_eq!(
             format!("{first}{tail}"),
-            "  Hello \x1b[1mworld\x1b[0m\n  partial"
+            "Hello \x1b[1mworld\x1b[0m\npartial"
         );
 
         // Multi-chunk streaming preserves newlines between chunks and blank lines.
@@ -1840,10 +1836,10 @@ mod tests {
         let mut streamed = String::new();
         streamed.push_str(&r2.feed("Line 1\n"));
         let blank = r2.feed("Line 1\n\n");
-        assert_eq!(blank, "  \n");
+        assert_eq!(blank, "\n");
         streamed.push_str(&blank);
         streamed.push_str(&r2.feed("Line 1\n\nLine 3"));
         streamed.push_str(&r2.finish());
-        assert_eq!(streamed, "  Line 1\n  \n  Line 3");
+        assert_eq!(streamed, "Line 1\n\nLine 3");
     }
 }

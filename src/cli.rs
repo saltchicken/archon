@@ -1377,9 +1377,6 @@ impl CliStatus {
         self.tick_idx = 0;
         if self.is_tty {
             self.render_tty_line(err);
-        } else {
-            let _ = writeln!(err, "Waiting for model...");
-            let _ = err.flush();
         }
     }
 
@@ -1394,9 +1391,6 @@ impl CliStatus {
         self.phase = Some(StatusPhase::Thinking);
         if self.is_tty {
             self.render_tty_line(err);
-        } else {
-            let _ = writeln!(err, "Thinking...");
-            let _ = err.flush();
         }
     }
 
@@ -1587,7 +1581,7 @@ mod tests {
 
         assert!(!status.is_tty_active());
         let out = String::from_utf8(buf).unwrap();
-        assert_eq!(out, "Waiting for model...\nThinking...\n");
+        assert_eq!(out, "");
     }
 
     #[test]
