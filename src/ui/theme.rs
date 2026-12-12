@@ -26,6 +26,9 @@ pub const BADGE_PRESERVE: Color = Color::Cyan;
 pub const BADGE_PRESERVE_ACTIVE: Color = Color::Green;
 pub const BADGE_CODE_COPY: Color = Color::Yellow;
 pub const BADGE_FLASH_SUCCESS: Color = Color::Green;
+/// Animated "Thinking…" processing indicator shown while the model reasons
+/// before any visible text streams in.
+pub const STREAMING_THINKING: Color = Color::LightCyan;
 
 // ─── Status Modal ─────────────────────────────────────────────────────────────
 pub const STATUS_DIR: Color = Color::Cyan;

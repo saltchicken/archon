@@ -36,14 +36,11 @@ impl TuiApp {
             EngineEvent::StreamThoughtChunk(c) => {
                 if self.streaming_text.is_empty() {
                     self.streaming_thought.push_str(&c);
-                    self.stream_thought_dirty = true;
                 }
             }
             EngineEvent::StreamChunk(c) => {
                 if self.streaming_text.is_empty() && !c.is_empty() {
                     self.streaming_thought.clear();
-                    self.stream_thought_cache.clear();
-                    self.stream_thought_dirty = false;
                 }
                 self.streaming_text.push_str(&c);
                 self.stream_dirty = true;
@@ -274,22 +271,9 @@ impl TuiApp {
         for (i, m) in self.messages.iter().enumerate().skip(prev_msg_count) {
             if matches!(m.role.as_str(), "tool" | "hook") {
                 self.msg_states[i].collapsed = true;
-            } else if m.role == "error"
-                || (!is_reset_or_reload && matches!(m.role.as_str(), "assistant" | "local"))
-            {
-                self.msg_states[i].unfolded = true;
             }
         }
-        if is_reset_or_reload {
-            if let Some(last_idx) = self
-                .messages
-                .iter()
-                .rposition(|m| matches!(m.role.as_str(), "assistant" | "local" | "error"))
-            {
-                self.msg_states[last_idx].unfolded = true;
-            }
-            self.scroll_to_bottom();
-        } else if self.messages.last().is_some_and(|m| m.role == "error") {
+        if is_reset_or_reload || self.messages.last().is_some_and(|m| m.role == "error") {
             self.scroll_to_bottom();
         }
     }
@@ -300,9 +284,8 @@ impl TuiApp {
         self.streaming_text.clear();
         self.streaming_thought.clear();
         self.stream_cache.clear();
-        self.stream_thought_cache.clear();
         self.stream_dirty = true;
-        self.stream_thought_dirty = true;
+        self.spinner_frame = 0;
         self.scroll_to_bottom();
     }
 
@@ -361,18 +344,13 @@ impl TuiApp {
         self.is_streaming = false;
         self.active_tool_status = None;
         self.stream_cache.clear();
-        self.stream_thought_cache.clear();
         self.stream_dirty = false;
-        self.stream_thought_dirty = false;
     }
 
     pub(super) fn push_error_message(&mut self, err: String) {
         self.messages.push(ChatMessage::new("error", err));
         let total_slots = self.messages.len() + 1 + self.queued_messages.len();
         self.msg_states.resize(total_slots, MsgUiState::default());
-        if let Some(last_idx) = self.messages.len().checked_sub(1) {
-            self.msg_states[last_idx].unfolded = true;
-        }
         self.scroll_to_bottom();
     }
 
@@ -384,9 +362,6 @@ impl TuiApp {
         });
         let total_slots = self.messages.len() + 1 + self.queued_messages.len();
         self.msg_states.resize(total_slots, MsgUiState::default());
-        if let Some(last_idx) = self.messages.len().checked_sub(1) {
-            self.msg_states[last_idx].unfolded = true;
-        }
         self.scroll_to_bottom();
     }
 

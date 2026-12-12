@@ -124,10 +124,12 @@ impl StatusView {
     }
 }
 
+/// Per-message display state. A message is either shown in **full** (all of
+/// its content lines) or **collapsed** (header only, with a `+N` badge showing
+/// how many lines are hidden). There is no intermediate "folded"/scrollable
+/// state.
 #[derive(Default, Clone, Copy)]
 pub(super) struct MsgUiState {
-    pub scroll: usize,
-    pub unfolded: bool,
     pub collapsed: bool,
 }
 
@@ -219,9 +221,10 @@ pub struct TuiApp {
     pub(super) queued_messages: Vec<ChatMessage>,
     pub(super) styled_messages: Vec<Vec<Line<'static>>>,
     pub(super) stream_cache: markdown::MarkdownStreamCache,
-    pub(super) stream_thought_cache: markdown::MarkdownStreamCache,
     pub(super) stream_dirty: bool,
-    pub(super) stream_thought_dirty: bool,
+    /// Frame index for the animated "Thinking…" spinner shown while the model
+    /// is producing thoughts before any visible text arrives.
+    pub(super) spinner_frame: usize,
     pub(super) last_wrap_width: usize,
     pub(super) streaming_text: String,
     pub(super) streaming_thought: String,
@@ -252,7 +255,7 @@ pub struct TuiApp {
 
     pub(super) term_area: Rect,
     pub(super) chat_area: Rect,
-    pub(super) msg_visual_ranges: Vec<(usize, usize, usize, bool)>,
+    pub(super) msg_visual_ranges: Vec<(usize, usize, usize)>,
     pub(super) code_copy_buttons: Vec<CodeCopyButton>,
     pub(super) copied_code_flash: Option<((usize, usize), std::time::Instant)>,
     pub(super) fork_buttons: Vec<ForkButton>,
@@ -363,9 +366,8 @@ impl TuiApp {
             queued_messages: Vec::new(),
             styled_messages: Vec::new(),
             stream_cache: markdown::MarkdownStreamCache::default(),
-            stream_thought_cache: markdown::MarkdownStreamCache::default(),
             stream_dirty: false,
-            stream_thought_dirty: false,
+            spinner_frame: 0,
             last_wrap_width: 0,
             streaming_text: String::new(),
             streaming_thought: String::new(),
@@ -567,7 +569,14 @@ impl TuiApp {
             }
 
             tokio::select! {
-                _ = render_tick.tick() => {}
+                _ = render_tick.tick() => {
+                    // Animate the "Thinking…" spinner while the model is still
+                    // reasoning (streaming, no visible text yet).
+                    if self.is_streaming && self.streaming_text.is_empty() {
+                        self.spinner_frame = self.spinner_frame.wrapping_add(1);
+                        dirty = true;
+                    }
+                }
                 _ = blink_tick.tick() => {
                     if self.term_focused {
                         self.cursor_blink_on = !self.cursor_blink_on;

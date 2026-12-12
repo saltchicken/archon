@@ -10,11 +10,11 @@ use ratatui::layout::Position;
 use std::path::PathBuf;
 
 impl TuiApp {
-    fn find_msg_at(&self, visual_y: usize) -> Option<(usize, usize, bool)> {
+    fn find_msg_at(&self, visual_y: usize) -> Option<(usize, usize)> {
         self.msg_visual_ranges
             .iter()
-            .find(|(_, start, end, _)| (*start..*end).contains(&visual_y))
-            .map(|&(i, start, _, truncated)| (i, start, truncated))
+            .find(|(_, start, end)| (*start..*end).contains(&visual_y))
+            .map(|&(i, start, _)| (i, start))
     }
 
     fn find_sticky_header_msg(&self) -> Option<usize> {
@@ -24,18 +24,16 @@ impl TuiApp {
         let first_is_body = self
             .msg_visual_ranges
             .iter()
-            .find(|(_, start, end, _)| (*start..*end).contains(&self.chat_scroll))
-            .is_some_and(|&(_, start, end, _)| {
-                self.chat_scroll > start && self.chat_scroll + 1 < end
-            });
+            .find(|(_, start, end)| (*start..*end).contains(&self.chat_scroll))
+            .is_some_and(|&(_, start, end)| self.chat_scroll > start && self.chat_scroll + 1 < end);
         if !first_is_body {
             return None;
         }
         self.msg_visual_ranges
             .iter()
             .rev()
-            .find(|(_, start, _, _)| *start < self.chat_scroll)
-            .map(|&(i, _, _, _)| i)
+            .find(|(_, start, _)| *start < self.chat_scroll)
+            .map(|&(i, _, _)| i)
     }
 
     fn scroll_chat(&mut self, delta: isize) {
@@ -89,9 +87,9 @@ impl TuiApp {
 
         if inner.contains(pos) && inner_y == 0 {
             self.find_sticky_header_msg()
-                .or_else(|| self.find_msg_at(visual_y).map(|(i, _, _)| i))
+                .or_else(|| self.find_msg_at(visual_y).map(|(i, _)| i))
         } else {
-            self.find_msg_at(visual_y).map(|(i, _, _)| i)
+            self.find_msg_at(visual_y).map(|(i, _)| i)
         }
     }
 
@@ -198,7 +196,7 @@ impl TuiApp {
             && let Some(sticky_idx) = self.find_sticky_header_msg()
         {
             sticky_idx
-        } else if let Some((i, start_y, _)) = self.find_msg_at(visual_y)
+        } else if let Some((i, start_y)) = self.find_msg_at(visual_y)
             && visual_y == start_y
         {
             i
@@ -366,17 +364,6 @@ impl TuiApp {
         match mouse.kind {
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                 let is_up = mouse.kind == MouseEventKind::ScrollUp;
-                if !is_on_scrollbar
-                    && let Some((i, _, true)) = self.find_msg_at(visual_y)
-                    && let Some(state) = self.msg_states.get_mut(i)
-                {
-                    state.scroll = if is_up {
-                        state.scroll.saturating_sub(3)
-                    } else {
-                        state.scroll.saturating_add(3)
-                    };
-                    return;
-                }
                 self.scroll_chat(if is_up { -3 } else { 3 });
             }
             MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Drag(MouseButton::Left)
@@ -443,14 +430,10 @@ impl TuiApp {
                             self.push_error_message(format!("Failed to copy to clipboard: {e}"));
                         }
                     }
-                } else if let Some((i, start_y, _)) = self.find_msg_at(visual_y)
+                } else if let Some((i, _start_y)) = self.find_msg_at(visual_y)
                     && let Some(state) = self.msg_states.get_mut(i)
                 {
-                    if visual_y == start_y {
-                        state.collapsed = !state.collapsed;
-                    } else if !state.collapsed {
-                        state.unfolded = !state.unfolded;
-                    }
+                    state.collapsed = !state.collapsed;
                 }
             }
             _ => {}

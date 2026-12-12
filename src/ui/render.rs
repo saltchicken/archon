@@ -173,9 +173,7 @@ impl TuiApp {
         if self.last_wrap_width != available_width {
             self.styled_messages.clear();
             self.stream_cache.clear();
-            self.stream_thought_cache.clear();
             self.stream_dirty = true;
-            self.stream_thought_dirty = true;
             self.last_wrap_width = available_width;
         }
 
@@ -213,17 +211,6 @@ impl TuiApp {
     ) {
         if self.is_streaming {
             let i = self.messages.len();
-            // Default the live "thinking" preview to folded so long reasoning
-            // doesn't overflow the window. The final message is still shown in
-            // full once streaming completes (that state is reset when it ends).
-            self.msg_states[i].unfolded = false;
-            self.msg_states[i].collapsed = false;
-
-            if self.stream_thought_dirty {
-                self.stream_thought_cache
-                    .update(&self.streaming_thought, options, true);
-                self.stream_thought_dirty = false;
-            }
 
             if self.stream_dirty {
                 self.stream_cache
@@ -231,16 +218,21 @@ impl TuiApp {
                 self.stream_dirty = false;
             }
 
-            let use_thought = self.streaming_text.is_empty();
-            let styled_stream = if use_thought {
-                std::mem::take(&mut self.stream_thought_cache.lines)
+            // While the model is still thinking (no visible text yet), show an
+            // animated "Thinking…" processing indicator instead of the raw
+            // reasoning. Once real text starts streaming, render it in full.
+            let thinking = self.streaming_text.is_empty();
+            let styled_stream: Vec<Line<'static>> = if thinking {
+                vec![Line::from(Span::styled(
+                    format!("{} Thinking…", Self::thinking_spinner(self.spinner_frame)),
+                    Style::default()
+                        .fg(theme::STREAMING_THINKING)
+                        .add_modifier(Modifier::ITALIC),
+                ))]
             } else {
                 std::mem::take(&mut self.stream_cache.lines)
             };
-            // Show only the most recent max_msg_lines lines (no ellipsis marker).
-            let tail_start = styled_stream
-                .len()
-                .saturating_sub(self.config.app.max_msg_lines);
+
             self.render_message_block(
                 i,
                 vec![Span::styled(
@@ -250,13 +242,12 @@ impl TuiApp {
                         .add_modifier(Modifier::BOLD),
                 )],
                 false,
-                &styled_stream[tail_start..],
+                &styled_stream,
                 lines,
                 false,
             );
-            if use_thought {
-                self.stream_thought_cache.lines = styled_stream;
-            } else {
+
+            if !thinking {
                 self.stream_cache.lines = styled_stream;
             }
         } else if let Some(ref tool_status) = self.active_tool_status {
@@ -270,9 +261,14 @@ impl TuiApp {
             )]));
             lines.push(Line::from(""));
             lines.push(Line::from(""));
-            self.msg_visual_ranges
-                .push((i, start_visual, lines.len(), false));
+            self.msg_visual_ranges.push((i, start_visual, lines.len()));
         }
+    }
+
+    /// Returns the current spinner glyph for the "Thinking…" indicator.
+    fn thinking_spinner(frame: usize) -> &'static str {
+        const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+        FRAMES[frame % FRAMES.len()]
     }
 
     fn update_fork_badges(&mut self, lines: &mut [Line<'static>]) {
@@ -281,7 +277,7 @@ impl TuiApp {
             .fork_flash
             .filter(|&(_, exp)| std::time::Instant::now() < exp)
             .map(|(target_idx, _)| target_idx);
-        for &(idx, start_visual, _, _) in &self.msg_visual_ranges {
+        for &(idx, start_visual, _) in &self.msg_visual_ranges {
             if !self.messages.get(idx).is_some_and(ChatMessage::is_forkable) {
                 continue;
             }
@@ -318,7 +314,7 @@ impl TuiApp {
             .preserve_flash
             .filter(|&(_, exp)| std::time::Instant::now() < exp)
             .map(|(target_idx, _)| target_idx);
-        for &(idx, start_visual, _, _) in &self.msg_visual_ranges {
+        for &(idx, start_visual, _) in &self.msg_visual_ranges {
             let Some(msg) = self.messages.get(idx) else {
                 continue;
             };
@@ -532,13 +528,8 @@ impl TuiApp {
         compact: bool,
     ) {
         let start_visual = lines.len();
-        let state = &mut self.msg_states[idx];
+        let state = &self.msg_states[idx];
         let total_content = styled_content.len();
-        let max_lines = if state.unfolded {
-            usize::MAX
-        } else {
-            self.config.app.max_msg_lines
-        };
         if truncated {
             header_spans.push(Span::styled(
                 "⚠ TRUNCATED ",
@@ -557,35 +548,15 @@ impl TuiApp {
         }
         lines.push(Line::from(header_spans));
 
-        let is_truncated = !state.collapsed && total_content > max_lines;
-
         if !state.collapsed {
-            let (slice_start, slice_end) = if is_truncated {
-                state.scroll = state.scroll.min(total_content.saturating_sub(max_lines));
-                let start = state.scroll;
-                let end = (start + max_lines).min(total_content);
-
-                if start > 0 {
-                    lines.push(Line::from(Span::styled(
-                        format!("    ... ({start}) ..."),
-                        Style::default().fg(theme::SCROLL_ELLIPSIS),
-                    )));
-                } else {
-                    lines.push(Line::from(""));
-                }
-                (start, end)
-            } else {
-                lines.push(Line::from(""));
-                (0, total_content)
-            };
+            lines.push(Line::from(""));
 
             let flash_target = self
                 .copied_code_flash
                 .filter(|&(_, exp)| std::time::Instant::now() < exp)
                 .map(|(target, _)| target);
 
-            for (rel_idx, line) in styled_content[slice_start..slice_end].iter().enumerate() {
-                let content_idx = slice_start + rel_idx;
+            for (content_idx, line) in styled_content.iter().enumerate() {
                 let visual_y = lines.len();
                 if is_opening_code_fence(line) {
                     let is_flashed = flash_target == Some((idx, content_idx));
@@ -617,13 +588,6 @@ impl TuiApp {
                     lines.push(line.clone());
                 }
             }
-
-            if is_truncated && slice_end < total_content {
-                lines.push(Line::from(Span::styled(
-                    format!("    ... ({}) ...", total_content - slice_end),
-                    Style::default().fg(theme::SCROLL_ELLIPSIS),
-                )));
-            }
         } else {
             lines.push(Line::from(""));
         }
@@ -637,7 +601,7 @@ impl TuiApp {
             lines.push(Line::from(""));
         }
         self.msg_visual_ranges
-            .push((idx, start_visual, lines.len(), is_truncated));
+            .push((idx, start_visual, lines.len()));
     }
 
     pub(super) fn draw(&mut self, f: &mut Frame) {
@@ -1008,7 +972,6 @@ impl TuiApp {
 
         for q_idx in 0..self.queued_messages.len() {
             let block_idx = self.messages.len() + 1 + q_idx;
-            self.msg_states[block_idx].unfolded = true;
             let qm = &self.queued_messages[q_idx];
             let header = format!("USER{} (QUEUED — Esc to send now)", image_badge(qm));
             let styled_queued = render_markdown(&sanitize_line(&qm.content), &options);
