@@ -1036,12 +1036,7 @@ impl TuiApp {
         if !self.pinned_pages.is_empty() {
             badges.push_str(&format!(" [{} pinned]", self.pinned_pages.len()));
         }
-        let idle_hint = if self.modal == ActiveModal::None && !self.is_streaming {
-            "  ·  Tab to type"
-        } else {
-            ""
-        };
-        let chat_title = format!("{badges}{idle_hint}");
+        let chat_title = badges;
         f.render_widget(
             Paragraph::new(visible_lines).block(self.chat_area_block(chat_title)),
             area,
