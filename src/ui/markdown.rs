@@ -946,6 +946,10 @@ struct MarkdownParserState {
     in_params_block: bool,
     in_code_block: bool,
     code_fence_width: usize,
+    /// Whether to emit the clickable copy badge (󰆏) on opening code fences.
+    /// On by default (interactive TUI); the headless CLI turns it off since the
+    /// glyph has no handler there.
+    show_copy_badge: bool,
 }
 
 impl Default for MarkdownParserState {
@@ -960,6 +964,7 @@ impl Default for MarkdownParserState {
             in_params_block: false,
             in_code_block: false,
             code_fence_width: 7,
+            show_copy_badge: true,
         }
     }
 }
@@ -1238,21 +1243,14 @@ impl MarkdownParserState {
                 WrappedLine::CodeFence(lang) => {
                     let spans = if !self.in_code_block {
                         let lang = lang.trim();
-                        let copy_badge = Span::styled(
-                            "󰆏",
-                            Style::default()
-                                .fg(theme::BADGE_CODE_COPY)
-                                .add_modifier(Modifier::BOLD),
-                        );
-                        if lang.is_empty() {
+                        let mut border_spans: Vec<Span<'static>> = if lang.is_empty() {
                             self.code_fence_width = 7;
                             vec![
                                 Span::raw("  "),
                                 Span::styled(
-                                    format!("╭{} ", "─".repeat(self.code_fence_width)),
+                                    format!("╭{}", "─".repeat(self.code_fence_width)),
                                     border_style,
                                 ),
-                                copy_badge,
                             ]
                         } else {
                             self.code_fence_width = display_width(lang) + 6;
@@ -1263,10 +1261,22 @@ impl MarkdownParserState {
                                     lang.to_string(),
                                     border_style.add_modifier(Modifier::BOLD),
                                 ),
-                                Span::styled(" ─── ", border_style),
-                                copy_badge,
+                                Span::styled(" ───", border_style),
                             ]
+                        };
+                        // The copy badge is a TUI affordance (clickable in the
+                        // interactive app). Headless CLI output omits it because
+                        // the glyph has no handler there.
+                        if self.show_copy_badge {
+                            border_spans.push(Span::raw(" "));
+                            border_spans.push(Span::styled(
+                                "󰆏",
+                                Style::default()
+                                    .fg(theme::BADGE_CODE_COPY)
+                                    .add_modifier(Modifier::BOLD),
+                            ));
                         }
+                        border_spans
                     } else {
                         vec![
                             Span::raw("  "),
@@ -1673,8 +1683,12 @@ pub struct AnsiMarkdownRenderer {
 
 impl AnsiMarkdownRenderer {
     pub fn new(width: usize, ansi: bool) -> Self {
+        let mut cache = MarkdownStreamCache::default();
+        // The copy badge (󰆏) is a TUI affordance; headless CLI output has no
+        // click handler for it, so suppress the inert glyph.
+        cache.state.show_copy_badge = false;
         Self {
-            cache: MarkdownStreamCache::default(),
+            cache,
             options: textwrap::Options::new(width.max(1)),
             ansi,
             emitted_lines: 0,
@@ -1815,6 +1829,22 @@ mod tests {
         let mut cache = MarkdownStreamCache::default();
         cache.update(md, &opts, false);
         assert_eq!(cache.lines, lines);
+    }
+
+    #[test]
+    fn cli_renderer_omits_inert_copy_badge_but_tui_keeps_it() {
+        let md = "```rust\nlet x = 1;\n```\n";
+        let opts = textwrap::Options::new(80);
+
+        // TUI path keeps the clickable copy badge on the opening fence.
+        let tui_lines = render_markdown(md, &opts);
+        assert!(is_opening_code_fence(&tui_lines[0]));
+        assert!(tui_lines[0].spans.iter().any(|s| s.content.as_ref() == "󰆏"));
+
+        // Headless CLI path omits the inert glyph entirely.
+        let mut cli = AnsiMarkdownRenderer::new(80, false);
+        let out = format!("{}{}", cli.feed(md), cli.finish());
+        assert!(!out.contains('󰆏'));
     }
 
     #[test]
