@@ -990,6 +990,17 @@ impl TuiApp {
             );
         }
 
+        // Empty state: show a subtle hint when there are no messages at all.
+        if lines.is_empty() {
+            let hint = " Press Tab to start a conversation ";
+            let width = usize::from(self.chat_inner_area().width);
+            let pad = (width.saturating_sub(display_width(hint))) / 2;
+            lines.push(Line::from(Span::styled(
+                format!("{}{}", " ".repeat(pad), hint),
+                Style::default().fg(theme::MODAL_MUTED),
+            )));
+        }
+
         self.total_chat_lines = lines.len();
         let max_scroll = self.max_chat_scroll();
         self.chat_scroll = if self.follow_tail {
