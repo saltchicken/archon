@@ -10,10 +10,7 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{
-        Clear, List, ListItem, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Widget,
-        Wrap,
-    },
+    widgets::{Clear, List, ListItem, Paragraph, Widget, Wrap},
 };
 
 fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
@@ -753,14 +750,6 @@ impl TuiApp {
                     .take(inner_h)
                     .collect();
                 f.render_widget(Paragraph::new(visible).block(block), chunks[1]);
-                if max_scroll > 0 {
-                    let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
-                        .begin_symbol(Some("▲"))
-                        .end_symbol(Some("▼"));
-                    let mut sb_state =
-                        ScrollbarState::new(max_scroll).position(self.status_tools_scroll);
-                    f.render_stateful_widget(scrollbar, chunks[1], &mut sb_state);
-                }
             }
             StatusView::PinnedPages => {
                 let items: Vec<ListItem> = if self.pinned_pages.is_empty() {

@@ -900,7 +900,6 @@ struct SessionBanner<'a> {
     no_save: bool,
 }
 
-
 fn format_session_banner(b: &SessionBanner<'_>, ansi: bool) -> String {
     let (cyan, bold, yellow, reset) = if ansi {
         ("\x1b[36m", "\x1b[1m", "\x1b[33m", "\x1b[0m")
@@ -1626,10 +1625,7 @@ mod tests {
             },
             false,
         );
-        assert_eq!(
-            normal,
-            "Session: 20261207_143012_123 — \"Fix parser bug\""
-        );
+        assert_eq!(normal, "Session: 20261207_143012_123 — \"Fix parser bug\"");
 
         let resumed_unsaved = format_session_banner(
             &SessionBanner {

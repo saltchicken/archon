@@ -15,7 +15,7 @@ use ratatui::{
     layout::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState},
+    widgets::Paragraph,
 };
 use textwrap::core::display_width;
 
@@ -1041,12 +1041,6 @@ impl TuiApp {
             Paragraph::new(visible_lines).block(self.chat_area_block(chat_title)),
             area,
         );
-
-        let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
-            .begin_symbol(Some("▲"))
-            .end_symbol(Some("▼"));
-        let mut scrollbar_state = ScrollbarState::new(max_scroll).position(self.chat_scroll);
-        f.render_stateful_widget(scrollbar, area, &mut scrollbar_state);
     }
 }
 

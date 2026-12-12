@@ -356,7 +356,6 @@ impl TuiApp {
             return;
         }
 
-        let is_on_scrollbar = x >= self.chat_area.x + self.chat_area.width.saturating_sub(2);
         let inner = self.chat_inner_area();
         let inner_y = usize::from(y.saturating_sub(inner.y));
         let visual_y = inner_y + self.chat_scroll;
@@ -366,18 +365,7 @@ impl TuiApp {
                 let is_up = mouse.kind == MouseEventKind::ScrollUp;
                 self.scroll_chat(if is_up { -3 } else { 3 });
             }
-            MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Drag(MouseButton::Left)
-                if is_on_scrollbar =>
-            {
-                let view_height = self.chat_view_height();
-                let max_scroll = self.max_chat_scroll();
-                if max_scroll > 0 && view_height > 1 {
-                    let track_height = view_height.saturating_sub(1);
-                    let fraction = (inner_y.min(track_height) as f64) / (track_height as f64);
-                    self.chat_scroll = (fraction * (max_scroll as f64)).round() as usize;
-                    self.follow_tail = self.chat_scroll >= max_scroll;
-                }
-            }
+
             MouseEventKind::Down(MouseButton::Left) if inner.contains(pos) => {
                 let inner_x = usize::from(x.saturating_sub(inner.x));
                 if inner_y == 0
