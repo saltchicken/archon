@@ -1698,6 +1698,9 @@ impl AnsiMarkdownRenderer {
     /// Feed the full accumulated text and return ANSI for newly-committed lines.
     pub fn feed(&mut self, full_text: &str) -> String {
         self.cache.update(full_text, &self.options, false);
+        // Guard: update() may call clear() (resetting state to default which
+        // sets show_copy_badge back to true). Re-assert the CLI intent.
+        self.cache.state.show_copy_badge = false;
         let committed = self.cache.committed_line_count;
         if committed > self.emitted_lines {
             let slice = &self.cache.lines[self.emitted_lines..committed];
@@ -1716,6 +1719,8 @@ impl AnsiMarkdownRenderer {
         let out = lines_to_ansi(slice, self.ansi);
         self.emitted_lines = 0;
         self.cache.clear();
+        // clear() resets state to default (show_copy_badge = true); re-assert.
+        self.cache.state.show_copy_badge = false;
         out
     }
 }
