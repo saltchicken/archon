@@ -386,7 +386,8 @@ impl TuiApp {
             session_tools: SessionToolState::default(),
             term_focused: true,
             cursor_blink_on: true,
-            modal: ActiveModal::None,
+            // The prompt input is shown immediately on first open.
+            modal: ActiveModal::Prompt,
             context_menu: None,
             file_path_input: String::new(),
             sessions: Vec::new(),
@@ -404,12 +405,16 @@ impl TuiApp {
     }
 
     pub(super) fn chat_area_block<'a>(&self, title: impl Into<Line<'a>>) -> Block<'a> {
-        titled_block(title).padding(Padding::new(
-            self.config.ui.chat_padding_left,
-            self.config.ui.chat_padding_right,
-            1,
-            1,
-        ))
+        // The conversation window is borderless — only the title bar and inner
+        // padding remain so messages read edge-to-edge.
+        Block::default()
+            .padding(Padding::new(
+                self.config.ui.chat_padding_left,
+                self.config.ui.chat_padding_right,
+                1,
+                1,
+            ))
+            .title(title)
     }
 
     pub(super) fn chat_inner_area(&self) -> Rect {

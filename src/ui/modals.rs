@@ -56,14 +56,9 @@ fn top_right_rect(
     Rect::new(x, y, width, height)
 }
 
-/// Bottom-anchored, near-full-width rect for the toggleable prompt overlay.
+/// Centered rect for the toggleable prompt overlay.
 fn prompt_modal_rect(r: Rect) -> Rect {
-    let margin_x = 2u16.min(r.width / 10);
-    let height = 12u16.min(r.height).max(4);
-    let width = r.width.saturating_sub(margin_x * 2).max(20);
-    let x = r.x + margin_x;
-    let y = (r.y + r.height).saturating_sub(height).max(r.y);
-    Rect::new(x, y, width, height)
+    centered_rect(65, 30, r)
 }
 
 fn render_modal_at<W: Widget>(f: &mut Frame, area: Rect, widget: W) {
