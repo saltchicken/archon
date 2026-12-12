@@ -61,6 +61,8 @@ pub fn restore_terminal<W: io::Write>(out: &mut W, keyboard_enhanced: bool) {
 #[derive(PartialEq, Clone, Copy)]
 pub(super) enum ActiveModal {
     None,
+    /// The prompt input, shown as a toggleable overlay (Tab to open, Esc to close).
+    Prompt,
     AddFile,
     Sessions,
     ToolApproval,
@@ -227,7 +229,6 @@ pub struct TuiApp {
 
     pub(super) term_area: Rect,
     pub(super) chat_area: Rect,
-    pub(super) prompt_area: Rect,
     pub(super) msg_visual_ranges: Vec<(usize, usize, usize, bool)>,
     pub(super) code_copy_buttons: Vec<CodeCopyButton>,
     pub(super) copied_code_flash: Option<((usize, usize), std::time::Instant)>,
@@ -369,7 +370,6 @@ impl TuiApp {
             msg_states: Vec::new(),
             term_area: Rect::default(),
             chat_area: Rect::default(),
-            prompt_area: Rect::default(),
             msg_visual_ranges: Vec::new(),
             code_copy_buttons: Vec::new(),
             copied_code_flash: None,
@@ -477,11 +477,11 @@ impl TuiApp {
                     ActiveModal::Memory => {
                         self.memory_area.insert_str(text.replace('\r', ""));
                     }
-                    ActiveModal::None => {
+                    ActiveModal::Prompt => {
                         self.prompt_history_idx = None;
                         self.text_area.insert_str(text.replace('\r', ""));
                     }
-                    ActiveModal::Sessions | ActiveModal::ModelSelect => {}
+                    ActiveModal::None | ActiveModal::Sessions | ActiveModal::ModelSelect => {}
                 }
             }
             Event::FocusGained => {

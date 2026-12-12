@@ -127,17 +127,11 @@ impl TuiApp {
                     .map(|m| m.name.clone())
                     .unwrap_or_default();
             }
+            ActiveModal::Prompt => return self.text_area.lines().join("\n"),
             ActiveModal::None => {}
         }
 
         let pos = Position::new(x, y);
-        if self.prompt_area.contains(pos) {
-            let prompt_text = self.text_area.lines().join("\n");
-            if !prompt_text.is_empty() {
-                return prompt_text;
-            }
-        }
-
         if self.chat_area.contains(pos) {
             let inner = self.chat_inner_area();
             let inner_x = usize::from(x.saturating_sub(inner.x));
@@ -337,6 +331,9 @@ impl TuiApp {
                 }
                 return;
             }
+            // The prompt overlay is keyboard-driven; ignore pointer events so they
+            // don't fall through to the chat-area hit-testing beneath it.
+            ActiveModal::Prompt => return,
             _ => {}
         }
 
@@ -469,13 +466,14 @@ impl TuiApp {
         }
 
         match self.modal {
+            ActiveModal::Prompt => return self.handle_prompt_modal_key(key, ctrl, shift),
             ActiveModal::AddFile => self.handle_add_file_key(key.code),
             ActiveModal::Sessions => self.handle_sessions_key(key.code, ctrl),
             ActiveModal::ToolApproval => self.handle_tool_approval_key(key.code, ctrl, shift),
             ActiveModal::TruncatedTool => self.handle_truncated_tool_key(key.code, ctrl, shift),
             ActiveModal::ModelSelect => self.handle_model_select_key(key.code),
             ActiveModal::Memory => self.handle_memory_key(key, ctrl, shift),
-            ActiveModal::None => return self.handle_main_key(key, ctrl),
+            ActiveModal::None => return self.handle_reading_mode_key(key, ctrl),
         }
         false
     }
@@ -716,12 +714,77 @@ impl TuiApp {
         }
     }
 
-    fn handle_main_key(&mut self, key: KeyEvent, ctrl: bool) -> bool {
+    /// Handles mode-independent global shortcuts (open other modals / toggle state).
+    /// Returns `true` if the key was consumed.
+    fn handle_global_shortcut(&mut self, code: KeyCode) -> bool {
+        match code {
+            KeyCode::Char('v') => {
+                let _ = self.cmd_tx.send(EngineCommand::PasteClipboard);
+                true
+            }
+            KeyCode::Char('f') => {
+                self.file_path_input.clear();
+                self.modal = ActiveModal::AddFile;
+                true
+            }
+            KeyCode::Char('x') => {
+                let _ = self.cmd_tx.send(EngineCommand::ClearImages);
+                true
+            }
+            KeyCode::Char('s') => {
+                self.sessions_modal_just_opened = true;
+                let _ = self.cmd_tx.send(EngineCommand::RefreshSessions);
+                self.modal = ActiveModal::Sessions;
+                true
+            }
+            KeyCode::Char('n') => {
+                if self.config.models.is_empty() {
+                    self.push_error_message(
+                        "No model presets configured in config.toml (`[[models]]`).".into(),
+                    );
+                } else {
+                    if let Some(idx) = self.config.models.iter().position(|m| m.name == self.model)
+                    {
+                        self.model_idx = idx;
+                    }
+                    self.modal = ActiveModal::ModelSelect;
+                }
+                true
+            }
+            KeyCode::Char('r') => {
+                let _ = self.cmd_tx.send(EngineCommand::ResetChat);
+                true
+            }
+            KeyCode::Char('t') => {
+                self.enable_tools = !self.enable_tools;
+                true
+            }
+            KeyCode::Char('b') => {
+                self.sidebar_expanded = !self.sidebar_expanded;
+                true
+            }
+            KeyCode::Char('p') => {
+                self.open_memory_modal();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Reading mode (no modal open): scroll the conversation and open the prompt.
+    fn handle_reading_mode_key(&mut self, key: KeyEvent, ctrl: bool) -> bool {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         let page_step = self.chat_view_height().saturating_sub(2).max(3) as isize;
 
+        // Global shortcuts (open other modals / toggle state) work in reading mode too.
+        if ctrl && self.handle_global_shortcut(key.code) {
+            return false;
+        }
+
         match key.code {
+            // Escape cancels an in-flight stream/tool/queue. When idle it is a no-op —
+            // Tab is the key that opens the prompt overlay.
             KeyCode::Esc
                 if self.is_streaming
                     || self.active_tool_status.is_some()
@@ -730,10 +793,55 @@ impl TuiApp {
                 self.active_turn_skill = None;
                 let _ = self.cmd_tx.send(EngineCommand::CancelStream);
             }
+            // Tab opens the prompt overlay (works even mid-stream to allow interjections).
+            KeyCode::Tab if !ctrl && !shift && !alt => {
+                self.modal = ActiveModal::Prompt;
+            }
             KeyCode::PageUp => self.scroll_chat(-page_step),
             KeyCode::PageDown => self.scroll_chat(page_step),
             KeyCode::Up if alt => self.scroll_chat(-3),
             KeyCode::Down if alt => self.scroll_chat(3),
+            KeyCode::Home if ctrl => self.scroll_chat(isize::MIN),
+            KeyCode::End if ctrl => self.scroll_to_bottom(),
+            _ => {}
+        }
+        false
+    }
+
+    /// Prompt modal (composing): text input, history, completion, and submit.
+    fn handle_prompt_modal_key(&mut self, key: KeyEvent, ctrl: bool, shift: bool) -> bool {
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+
+        // Escape closes the prompt (consistent with every other modal).
+        if key.code == KeyCode::Esc {
+            self.modal = ActiveModal::None;
+            return false;
+        }
+
+        // Global shortcuts still work while composing (e.g. ^S for sessions).
+        if ctrl && self.handle_global_shortcut(key.code) {
+            return false;
+        }
+
+        match key.code {
+            KeyCode::Tab if !ctrl && !shift && !alt => {
+                if !self.try_tab_complete_prompt() {
+                    self.prompt_history_idx = None;
+                    self.text_area.input(key);
+                }
+            }
+            KeyCode::Enter if shift => {
+                self.prompt_history_idx = None;
+                self.text_area.insert_newline();
+            }
+            KeyCode::Enter => {
+                let should_exit = self.submit_prompt();
+                // Return to reading mode unless a slash command opened another modal.
+                if !should_exit && self.modal == ActiveModal::Prompt {
+                    self.modal = ActiveModal::None;
+                }
+                return should_exit;
+            }
             KeyCode::Up if !ctrl && !shift => {
                 if self.is_prompt_empty() {
                     if let Some(idx) = self.prompt_history.len().checked_sub(1) {
@@ -765,57 +873,8 @@ impl TuiApp {
                     self.text_area.input(key);
                 }
             }
-            KeyCode::Home if ctrl => self.scroll_chat(isize::MIN),
-            KeyCode::End if ctrl => self.scroll_to_bottom(),
-            KeyCode::Tab if !ctrl && !shift && !alt => {
-                if !self.try_tab_complete_prompt() {
-                    self.prompt_history_idx = None;
-                    self.text_area.input(key);
-                }
-            }
-            KeyCode::Enter if shift => {
-                self.prompt_history_idx = None;
-                self.text_area.insert_newline();
-            }
-            KeyCode::Enter => return self.submit_prompt(),
             KeyCode::Char('c') if ctrl => {
                 self.text_area = super::create_text_area();
-            }
-            KeyCode::Char('v') if ctrl => {
-                let _ = self.cmd_tx.send(EngineCommand::PasteClipboard);
-            }
-            KeyCode::Char('f') if ctrl => {
-                self.file_path_input.clear();
-                self.modal = ActiveModal::AddFile;
-            }
-            KeyCode::Char('x') if ctrl => {
-                let _ = self.cmd_tx.send(EngineCommand::ClearImages);
-            }
-            KeyCode::Char('s') if ctrl => {
-                self.sessions_modal_just_opened = true;
-                let _ = self.cmd_tx.send(EngineCommand::RefreshSessions);
-                self.modal = ActiveModal::Sessions;
-            }
-            KeyCode::Char('n') if ctrl => {
-                if self.config.models.is_empty() {
-                    self.push_error_message(
-                        "No model presets configured in config.toml (`[[models]]`).".into(),
-                    );
-                } else {
-                    if let Some(idx) = self.config.models.iter().position(|m| m.name == self.model)
-                    {
-                        self.model_idx = idx;
-                    }
-                    self.modal = ActiveModal::ModelSelect;
-                }
-            }
-            KeyCode::Char('r') if ctrl => {
-                let _ = self.cmd_tx.send(EngineCommand::ResetChat);
-            }
-            KeyCode::Char('t') if ctrl => self.enable_tools = !self.enable_tools,
-            KeyCode::Char('b') if ctrl => self.sidebar_expanded = !self.sidebar_expanded,
-            KeyCode::Char('p') if ctrl => {
-                self.open_memory_modal();
             }
             _ => {
                 self.prompt_history_idx = None;

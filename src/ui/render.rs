@@ -372,7 +372,7 @@ impl TuiApp {
         }
     }
 
-    fn prompt_hint_title(&self) -> Option<String> {
+    pub(super) fn prompt_hint_title(&self) -> Option<String> {
         let first_trimmed = self
             .text_area
             .lines()
@@ -657,6 +657,7 @@ impl TuiApp {
         self.draw_chat_area(f, main_panes[1]);
 
         match self.modal {
+            ActiveModal::Prompt => self.draw_prompt_modal(f),
             ActiveModal::AddFile => self.draw_file_modal(f),
             ActiveModal::Sessions => self.draw_sessions_modal(f),
             ActiveModal::ToolApproval => self.draw_tool_modal(f),
@@ -1064,13 +1065,9 @@ impl TuiApp {
     }
 
     fn draw_chat_area(&mut self, f: &mut Frame, area: Rect) {
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Min(8), Constraint::Length(8)])
-            .split(area);
-
-        self.chat_area = chunks[0];
-        self.prompt_area = chunks[1];
+        // The prompt is now a toggleable overlay (see `draw_prompt_modal`), so the
+        // conversation fills the entire pane instead of reserving a fixed input row.
+        self.chat_area = area;
         let available_width = usize::from(self.chat_inner_area().width)
             .saturating_sub(MESSAGE_BODY_INDENT_WIDTH)
             .max(1);
@@ -1181,33 +1178,22 @@ impl TuiApp {
         if !self.pinned_pages.is_empty() {
             badges.push_str(&format!(" [{} pinned]", self.pinned_pages.len()));
         }
-        let chat_title = format!(" Conversation [{}]{badges} ", self.model);
+        let idle_hint = if self.modal == ActiveModal::None && !self.is_streaming {
+            "  ·  Tab to type"
+        } else {
+            ""
+        };
+        let chat_title = format!(" Conversation [{}]{badges}{idle_hint} ", self.model);
         f.render_widget(
             Paragraph::new(visible_lines).block(self.chat_area_block(chat_title)),
-            chunks[0],
+            area,
         );
 
         let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
             .begin_symbol(Some("▲"))
             .end_symbol(Some("▼"));
         let mut scrollbar_state = ScrollbarState::new(max_scroll).position(self.chat_scroll);
-        f.render_stateful_widget(scrollbar, chunks[0], &mut scrollbar_state);
-
-        if let Some(title) = self.prompt_hint_title() {
-            self.text_area.set_block(
-                titled_block(title).border_style(Style::default().fg(theme::BORDER_PROMPT_HINT)),
-            );
-        } else {
-            self.text_area.set_block(
-                titled_block(" Prompt ").border_style(Style::default().fg(theme::BORDER_PROMPT)),
-            );
-        }
-
-        let prompt_cursor_visible =
-            self.term_focused && self.modal == ActiveModal::None && self.cursor_blink_on;
-        self.text_area
-            .set_cursor_style(super::cursor_style(prompt_cursor_visible));
-        f.render_widget(&self.text_area, chunks[1]);
+        f.render_stateful_widget(scrollbar, area, &mut scrollbar_state);
     }
 }
 

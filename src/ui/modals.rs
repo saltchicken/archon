@@ -56,6 +56,16 @@ fn top_right_rect(
     Rect::new(x, y, width, height)
 }
 
+/// Bottom-anchored, near-full-width rect for the toggleable prompt overlay.
+fn prompt_modal_rect(r: Rect) -> Rect {
+    let margin_x = 2u16.min(r.width / 10);
+    let height = 12u16.min(r.height).max(4);
+    let width = r.width.saturating_sub(margin_x * 2).max(20);
+    let x = r.x + margin_x;
+    let y = (r.y + r.height).saturating_sub(height).max(r.y);
+    Rect::new(x, y, width, height)
+}
+
 fn render_modal_at<W: Widget>(f: &mut Frame, area: Rect, widget: W) {
     f.render_widget(Clear, area);
     f.render_widget(widget, area);
@@ -273,6 +283,39 @@ impl TuiApp {
         ))
         .block(chat_block(" Add Image File "));
         render_modal(f, 60, 20, widget);
+    }
+
+    /// Renders the toggleable prompt input as a bottom-anchored overlay.
+    pub(super) fn draw_prompt_modal(&mut self, f: &mut Frame) {
+        let area = prompt_modal_rect(f.area());
+        f.render_widget(Clear, area);
+
+        let footer_lines = vec![hint_line(
+            " [⏎] Send   [⇧⏎] Newline   [↑/↓] History   [Tab] Complete   [Esc] Close",
+        )];
+
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Fill(1), Constraint::Length(1)])
+            .split(area);
+
+        if let Some(title) = self.prompt_hint_title() {
+            self.text_area.set_block(
+                titled_block(title).border_style(Style::default().fg(theme::BORDER_PROMPT_HINT)),
+            );
+        } else {
+            self.text_area.set_block(
+                titled_block(" Prompt ").border_style(Style::default().fg(theme::BORDER_PROMPT)),
+            );
+        }
+
+        let prompt_cursor_visible =
+            self.term_focused && self.modal == ActiveModal::Prompt && self.cursor_blink_on;
+        self.text_area
+            .set_cursor_style(super::cursor_style(prompt_cursor_visible));
+
+        f.render_widget(&self.text_area, chunks[0]);
+        f.render_widget(Paragraph::new(footer_lines), chunks[1]);
     }
 
     pub(super) fn draw_sessions_modal(&self, f: &mut Frame) {
