@@ -6,7 +6,7 @@ use crate::engine::{
 use crate::skills;
 use crate::ui::markdown::AnsiMarkdownRenderer;
 use anyhow::{Result, bail};
-use clap::{ArgAction, Args, Parser, Subcommand};
+use clap::{ArgAction, Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use std::{
     collections::BTreeMap,
     env,
@@ -117,6 +117,12 @@ pub struct CliArgs {
     #[arg(long = "session", num_args = 0..=1)]
     pub session_id: Option<String>,
 
+    /// Set when the `--session` flag was present at all (bare or with an ID).
+    /// clap collapses a bare `--session` to `session_id == None`, so we track
+    /// flag presence separately to distinguish "resume latest" from "no resume".
+    #[arg(skip)]
+    pub session_specified: bool,
+
     /// Attach an image file (repeatable)
     #[arg(short = 'i', long = "image")]
     pub images: Vec<PathBuf>,
@@ -203,7 +209,15 @@ impl CliArgs {
         I: IntoIterator<Item = String>,
     {
         let full: Vec<String> = std::iter::once("archon".to_string()).chain(args).collect();
-        let mut cli = CliArgs::try_parse_from(full).map_err(|e| anyhow::anyhow!("{e}"))?;
+        // Parse via `ArgMatches` so we can detect whether `--session` was present at
+        // all. clap collapses a bare `--session` (num_args 0..=1) to `session_id == None`,
+        // which is indistinguishable from omitting the flag — `contains_id` recovers it.
+        let matches = CliArgs::command()
+            .try_get_matches_from(full)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let session_specified = matches.contains_id("session_id");
+        let mut cli = CliArgs::from_arg_matches(&matches).map_err(|e| anyhow::anyhow!("{e}"))?;
+        cli.session_specified = session_specified;
 
         // Backwards-compatible positional handling: a single positional that looks like a
         // prompt (has whitespace or starts with `@`) becomes the prompt; otherwise it is
@@ -394,7 +408,6 @@ impl CliApp {
         let mut stderr = io::stderr();
         let use_ansi = stderr.is_terminal();
         let workspace_label = format_workspace_label(&self.config);
-        let resumed = self.args.session_id.is_some();
         let mut active_model = self.model.clone();
         let mut printed_session: Option<(String, String)> = None;
         let mut deferred_plan: Option<(PlanUpdateKind, Vec<PlanTaskItem>)> = None;
@@ -402,8 +415,8 @@ impl CliApp {
         // 1. Load existing session if requested
         let effective_session_id = match self.args.session_id.as_deref() {
             Some(id) if !id.is_empty() => id.to_string(),
-            Some(_) => {
-                // Bare `--session` with no ID: resolve the most recent session.
+            // `--session` present but no ID given: resume the most recent session.
+            _ if self.args.session_specified => {
                 let mgr = crate::session::SessionManager::new(
                     &self.config.app.history_dir,
                     self.config.workspace.as_deref(),
@@ -415,11 +428,14 @@ impl CliApp {
                     None => bail!("No previous sessions found to resume."),
                 }
             }
-            None => {
+            _ => {
                 // No --session flag at all; skip session loading.
                 String::new()
             }
         };
+
+        // Whether we actually resumed an existing session (drives the banner tag).
+        let resumed = !effective_session_id.is_empty();
 
         if !effective_session_id.is_empty() {
             let session_id = effective_session_id;
@@ -1454,6 +1470,49 @@ fn truncate_status_label(raw: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_flag_presence_is_distinguishable_from_absent() {
+        // Bare `--session` must be distinguishable from omitting the flag entirely,
+        // even though clap collapses both to `session_id == None`.
+        let bare: Vec<String> = ["--session", "-p", "My prompt"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let cli = CliArgs::parse_from(bare, None).unwrap();
+        assert_eq!(cli.session_id, None);
+        assert!(
+            cli.session_specified,
+            "bare --session must set session_specified"
+        );
+
+        // `--session <id>` keeps the explicit ID and also marks the flag present.
+        let with_id: Vec<String> = ["--session", "abc123", "-p", "My prompt"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let cli = CliArgs::parse_from(with_id, None).unwrap();
+        assert_eq!(cli.session_id.as_deref(), Some("abc123"));
+        assert!(cli.session_specified);
+
+        // `--session=<id>` (equals form) also carries the ID.
+        let equals: Vec<String> = ["--session=abc123", "-p", "My prompt"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let cli = CliArgs::parse_from(equals, None).unwrap();
+        assert_eq!(cli.session_id.as_deref(), Some("abc123"));
+        assert!(cli.session_specified);
+
+        // No flag at all: neither ID nor presence.
+        let none: Vec<String> = ["-p", "My prompt"].iter().map(|s| s.to_string()).collect();
+        let cli = CliArgs::parse_from(none, None).unwrap();
+        assert_eq!(cli.session_id, None);
+        assert!(
+            !cli.session_specified,
+            "absence of --session must leave session_specified false"
+        );
+    }
 
     #[test]
     fn format_elapsed_sub_minute_and_minute_plus() {
