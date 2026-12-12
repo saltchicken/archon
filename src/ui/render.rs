@@ -1078,7 +1078,7 @@ impl TuiApp {
         } else {
             ""
         };
-        let chat_title = format!(" Conversation [{}]{badges}{idle_hint} ", self.model);
+        let chat_title = format!("{badges}{idle_hint}");
         f.render_widget(
             Paragraph::new(visible_lines).block(self.chat_area_block(chat_title)),
             area,
