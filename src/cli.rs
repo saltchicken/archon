@@ -113,8 +113,8 @@ pub struct CliArgs {
     #[arg(long = "arg")]
     raw_skill_args: Vec<String>,
 
-    /// Resume an existing session ID
-    #[arg(long = "session")]
+    /// Resume an existing session (optionally specify an ID; bare `--session` resumes the most recent)
+    #[arg(long = "session", num_args = 0..=1)]
     pub session_id: Option<String>,
 
     /// Attach an image file (repeatable)
@@ -400,7 +400,29 @@ impl CliApp {
         let mut deferred_plan: Option<(PlanUpdateKind, Vec<PlanTaskItem>)> = None;
 
         // 1. Load existing session if requested
-        if let Some(ref session_id) = self.args.session_id {
+        let effective_session_id = match self.args.session_id.as_deref() {
+            Some(id) if !id.is_empty() => id.to_string(),
+            Some(_) => {
+                // Bare `--session` with no ID: resolve the most recent session.
+                let mgr = crate::session::SessionManager::new(
+                    &self.config.app.history_dir,
+                    self.config.workspace.as_deref(),
+                )
+                .map_err(|e| anyhow::anyhow!("Failed to open session database: {e}"))?;
+                let sessions = mgr.list();
+                match sessions.first() {
+                    Some(s) => s.id.clone(),
+                    None => bail!("No previous sessions found to resume."),
+                }
+            }
+            None => {
+                // No --session flag at all; skip session loading.
+                String::new()
+            }
+        };
+
+        if !effective_session_id.is_empty() {
+            let session_id = effective_session_id;
             self.cmd_tx
                 .send(EngineCommand::LoadSession(session_id.clone()))?;
             let mut loaded_plan: Option<(PlanUpdateKind, Vec<PlanTaskItem>)> = None;
