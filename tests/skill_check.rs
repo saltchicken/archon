@@ -538,15 +538,15 @@ Unused prompt body."#,
 }
 
 #[test]
-fn repo_ship_skill_passes_skill_check() {
+fn repo_feature_skill_passes_skill_check() {
     let repo_skills = Path::new(env!("CARGO_MANIFEST_DIR")).join("skills");
     let mut cfg = Config::default();
     cfg.app.plan_autoloop = true;
-    let report = check_skills_in_dir(&repo_skills, "repo", &cfg, true, Some("ship"));
+    let report = check_skills_in_dir(&repo_skills, "repo", &cfg, true, Some("feature"));
     assert_eq!(report.results.len(), 1);
     assert!(
         report.is_ok(true),
-        "repo skills/ship/SKILL.md should pass strict skill check:\n{}",
+        "repo 'feature' skill should pass strict skill check:\n{}",
         report.format_report(true)
     );
     assert_eq!(report.results[0].step_count, 4);

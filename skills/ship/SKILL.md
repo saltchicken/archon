@@ -1,8 +1,8 @@
 +++
-command = "ship"
+command = "feature"
 description = "Create a feature branch when on main/master, implement a change, review it until clean (no medium+ findings), then commit."
 max_iterations = 5
-name = "ship"
+name = "feature"
 
 [[steps]]
 args = "Ensure work is on a feature branch (branch setup only — do not implement changes; use any task description solely to derive the branch name). {{task}}"
