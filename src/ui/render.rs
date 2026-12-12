@@ -990,8 +990,9 @@ impl TuiApp {
             );
         }
 
-        // Empty state: show a subtle hint when there are no messages at all.
-        if lines.is_empty() {
+        // Empty state: show a subtle hint only when the prompt box is closed
+        // (no modal open) and there are no messages at all yet.
+        if self.modal == ActiveModal::None && lines.is_empty() {
             let hint = " Press Tab to start a conversation ";
             let width = usize::from(self.chat_inner_area().width);
             let pad = (width.saturating_sub(display_width(hint))) / 2;
