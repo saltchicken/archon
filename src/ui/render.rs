@@ -3,7 +3,7 @@ use super::{
     markdown::{
         extract_code_block_from, is_opening_code_fence, render_markdown, spans_display_width,
     },
-    theme, titled_block,
+    theme,
 };
 use crate::{
     session::{ChatMessage, truncate_str},
@@ -12,10 +12,10 @@ use crate::{
 };
 use ratatui::{
     Frame,
-    layout::{Constraint, Direction, Layout, Rect},
+    layout::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{List, ListItem, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState},
+    widgets::{Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState},
 };
 use textwrap::core::display_width;
 
@@ -642,19 +642,9 @@ impl TuiApp {
 
     pub(super) fn draw(&mut self, f: &mut Frame) {
         self.term_area = f.area();
-        let sidebar_width = if self.sidebar_expanded { 38 } else { 0 };
-        let main_panes = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Length(sidebar_width), Constraint::Min(40)])
-            .split(self.term_area);
-
-        if self.sidebar_expanded {
-            self.sidebar_area = main_panes[0];
-            self.draw_sidebar(f, main_panes[0]);
-        } else {
-            self.sidebar_area = Rect::default();
-        }
-        self.draw_chat_area(f, main_panes[1]);
+        // The conversation fills the whole terminal; every other "window"
+        // (config, tools, pinned pages, images) is a floating modal now.
+        self.draw_chat_area(f, self.term_area);
 
         match self.modal {
             ActiveModal::Prompt => self.draw_prompt_modal(f),
@@ -664,6 +654,7 @@ impl TuiApp {
             ActiveModal::TruncatedTool => self.draw_truncated_tool_modal(f),
             ActiveModal::ModelSelect => self.draw_model_modal(f),
             ActiveModal::Memory => self.draw_memory_modal(f),
+            ActiveModal::Status => self.draw_status_modal(f),
             ActiveModal::None => {}
         }
 
@@ -672,7 +663,7 @@ impl TuiApp {
         }
     }
 
-    fn effective_sidebar_skill(&self) -> Option<&SkillDefinition> {
+    fn effective_status_skill(&self) -> Option<&SkillDefinition> {
         let first_trimmed = self
             .text_area
             .lines()
@@ -694,7 +685,7 @@ impl TuiApp {
         None
     }
 
-    fn build_sidebar_config_lines(&self) -> (String, Vec<Line<'static>>) {
+    pub(super) fn build_status_config_lines(&self) -> (String, Vec<Line<'static>>) {
         let config_title = " Config ".to_string();
 
         let pct = (self.used_tokens as f64 / f64::from(self.num_ctx.max(1))) * 100.0;
@@ -801,14 +792,14 @@ impl TuiApp {
                 Span::raw("Dir:     "),
                 Span::styled(
                     truncate_str(&dir, 22),
-                    Style::default().fg(theme::SIDEBAR_DIR),
+                    Style::default().fg(theme::STATUS_DIR),
                 ),
             ]),
             Line::from(vec![
                 Span::raw("Model:   "),
                 Span::styled(
                     truncate_str(&self.model, 14),
-                    Style::default().fg(theme::SIDEBAR_MODEL),
+                    Style::default().fg(theme::STATUS_MODEL),
                 ),
                 model_src_span,
                 Span::raw(" (^N)"),
@@ -868,8 +859,8 @@ impl TuiApp {
         (config_title, lines)
     }
 
-    fn build_sidebar_tool_lines(&self) -> (String, Vec<Line<'static>>) {
-        let active_skill = self.effective_sidebar_skill();
+    pub(super) fn build_status_tool_lines(&self) -> (String, Vec<Line<'static>>) {
+        let active_skill = self.effective_status_skill();
         let active_skill_name = active_skill.map(|s| s.name.as_str());
         let total_tools = tools::ALL_TOOL_NAMES.len();
 
@@ -966,102 +957,6 @@ impl TuiApp {
             .collect();
 
         (title, lines)
-    }
-
-    fn draw_sidebar(&mut self, f: &mut Frame, area: Rect) {
-        let (config_title, settings_text) = self.build_sidebar_config_lines();
-        let (tools_title, tool_lines) = self.build_sidebar_tool_lines();
-
-        let config_h = (settings_text.len() as u16 + 2).min(area.height.saturating_sub(6).max(5));
-        let pins_h = if self.pinned_pages.is_empty() {
-            0
-        } else {
-            (self.pinned_pages.len().clamp(1, 4) as u16) + 2
-        };
-        let images_h = (self.attachments.len().clamp(1, 4) as u16) + 2;
-
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(config_h),
-                Constraint::Fill(1),
-                Constraint::Length(pins_h),
-                Constraint::Length(images_h),
-            ])
-            .split(area);
-
-        f.render_widget(
-            Paragraph::new(settings_text).block(titled_block(config_title)),
-            chunks[0],
-        );
-
-        let tools_inner_h = usize::from(chunks[1].height.saturating_sub(2)).max(1);
-        let max_tools_scroll = tool_lines.len().saturating_sub(tools_inner_h);
-        self.sidebar_scroll = self.sidebar_scroll.min(max_tools_scroll);
-        let visible_tools: Vec<Line<'static>> = tool_lines
-            .into_iter()
-            .skip(self.sidebar_scroll)
-            .take(tools_inner_h)
-            .collect();
-
-        f.render_widget(
-            Paragraph::new(visible_tools).block(titled_block(tools_title)),
-            chunks[1],
-        );
-        if max_tools_scroll > 0 {
-            let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
-                .begin_symbol(Some("▲"))
-                .end_symbol(Some("▼"));
-            let mut sb_state = ScrollbarState::new(max_tools_scroll).position(self.sidebar_scroll);
-            f.render_stateful_widget(scrollbar, chunks[1], &mut sb_state);
-        }
-
-        if pins_h > 0 {
-            let pin_items: Vec<ListItem> = self
-                .pinned_pages
-                .iter()
-                .map(|p| {
-                    let tok = p.content.len().div_ceil(4);
-                    ListItem::new(format!(
-                        "[{}] {} (~{}t)",
-                        p.id,
-                        truncate_str(&p.title, 20),
-                        tok
-                    ))
-                })
-                .collect();
-            f.render_widget(
-                List::new(pin_items).block(titled_block(format!(
-                    " Pinned Pages ({}) ",
-                    self.pinned_pages.len()
-                ))),
-                chunks[2],
-            );
-        }
-
-        let items: Vec<ListItem> = if self.attachments.is_empty() {
-            vec![
-                ListItem::new("No images attached")
-                    .style(Style::default().fg(theme::SIDEBAR_EMPTY_IMAGES)),
-            ]
-        } else {
-            self.attachments
-                .iter()
-                .map(|a| {
-                    ListItem::new(format!(
-                        "• {} ({}x{}, {}KB)",
-                        a.name, a.dimensions.0, a.dimensions.1, a.size_kb
-                    ))
-                })
-                .collect()
-        };
-        f.render_widget(
-            List::new(items).block(titled_block(format!(
-                " Images ({}) ",
-                self.attachments.len()
-            ))),
-            chunks[3],
-        );
     }
 
     fn draw_chat_area(&mut self, f: &mut Frame, area: Rect) {

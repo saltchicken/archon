@@ -1,16 +1,19 @@
 use super::{
-    ActiveModal, SessionView, TuiApp, chat_block, create_memory_area, render::sanitize_line, theme,
-    titled_block,
+    ActiveModal, SessionView, StatusView, TuiApp, chat_block, create_memory_area,
+    render::sanitize_line, theme, titled_block,
 };
 use crate::config::{Memory, MemoryScope, load_scoped_memory};
 use crate::engine::{EngineCommand, TruncatedToolAction};
-use crate::session::SessionSummary;
+use crate::session::{SessionSummary, truncate_str};
 use ratatui::{
     Frame,
     layout::{Constraint, Direction, Layout, Rect},
-    style::{Modifier, Style},
+    style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Clear, List, ListItem, Paragraph, Widget, Wrap},
+    widgets::{
+        Clear, List, ListItem, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Widget,
+        Wrap,
+    },
 };
 
 fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
@@ -92,6 +95,17 @@ fn tab_styles(
         (active(first_color), inactive)
     } else {
         (inactive, active(second_color))
+    }
+}
+
+/// Style for a single tab in the `Status` modal header (active = bold + underline).
+fn status_tab_style(active: bool, color: Color) -> Style {
+    if active {
+        Style::default()
+            .fg(color)
+            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+    } else {
+        Style::default().fg(theme::TAB_INACTIVE)
     }
 }
 
@@ -670,6 +684,140 @@ impl TuiApp {
             &self.memory_area,
             " [Tab/^S] Toggle Scope (Global/Workspace)\n [^E] Toggle ON/OFF\n [^X] Clear\n [⇧⏎] Newline\n [⏎] Save & Persist\n [Esc] Cancel",
         );
+    }
+
+    /// Renders the floating status panel that replaces the old sidebar: a single
+    /// modal with four switchable views (Config / Tools / Pinned / Images).
+    pub(super) fn draw_status_modal(&mut self, f: &mut Frame) {
+        let area = centered_rect(72, 62, f.area());
+        f.render_widget(Clear, area);
+
+        let active_idx = match self.status_view {
+            StatusView::Config => 0,
+            StatusView::Tools => 1,
+            StatusView::PinnedPages => 2,
+            StatusView::Images => 3,
+        };
+        let tab = |i: u8| status_tab_style(i == active_idx, theme::MODAL_TITLE_ACCENT);
+
+        let header = Line::from(vec![
+            Span::styled("Status ", Style::default().fg(theme::MODAL_TITLE_ACCENT)),
+            Span::raw("│ View: ["),
+            Span::styled("Config", tab(0)),
+            Span::raw(" | "),
+            Span::styled("Tools", tab(1)),
+            Span::raw(" | "),
+            Span::styled("Pinned", tab(2)),
+            Span::raw(" | "),
+            Span::styled("Images", tab(3)),
+            Span::raw("]"),
+        ]);
+
+        let footer_lines = vec![hint_line(
+            " [Tab/←/→] Switch View   [↑/↓] Scroll (Tools)   [Esc] Close",
+        )];
+
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(3),
+                Constraint::Fill(1),
+                Constraint::Length(1),
+            ])
+            .split(area);
+
+        f.render_widget(
+            Paragraph::new(header).block(titled_block(" Status (^B) ")),
+            chunks[0],
+        );
+
+        let accent = Style::default().fg(theme::BORDER_MODAL_ACCENT);
+
+        match self.status_view {
+            StatusView::Config => {
+                let (title, lines) = self.build_status_config_lines();
+                f.render_widget(
+                    Paragraph::new(lines).block(chat_block(title).border_style(accent)),
+                    chunks[1],
+                );
+            }
+            StatusView::Tools => {
+                let (title, tool_lines) = self.build_status_tool_lines();
+                let block = chat_block(title).border_style(accent);
+                let inner_h = usize::from(block.inner(chunks[1]).height).max(1);
+                let max_scroll = tool_lines.len().saturating_sub(inner_h);
+                self.status_tools_scroll = self.status_tools_scroll.min(max_scroll);
+                let visible: Vec<Line<'static>> = tool_lines
+                    .into_iter()
+                    .skip(self.status_tools_scroll)
+                    .take(inner_h)
+                    .collect();
+                f.render_widget(Paragraph::new(visible).block(block), chunks[1]);
+                if max_scroll > 0 {
+                    let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                        .begin_symbol(Some("▲"))
+                        .end_symbol(Some("▼"));
+                    let mut sb_state =
+                        ScrollbarState::new(max_scroll).position(self.status_tools_scroll);
+                    f.render_stateful_widget(scrollbar, chunks[1], &mut sb_state);
+                }
+            }
+            StatusView::PinnedPages => {
+                let items: Vec<ListItem> = if self.pinned_pages.is_empty() {
+                    vec![
+                        ListItem::new("No pinned pages yet — run /pin <url>.")
+                            .style(Style::default().fg(theme::MODAL_MUTED)),
+                    ]
+                } else {
+                    self.pinned_pages
+                        .iter()
+                        .map(|p| {
+                            let tok = p.content.len().div_ceil(4);
+                            ListItem::new(format!(
+                                "[{}] {} (~{}t)",
+                                p.id,
+                                truncate_str(&p.title, 20),
+                                tok
+                            ))
+                        })
+                        .collect()
+                };
+                f.render_widget(
+                    List::new(items).block(
+                        chat_block(format!(" Pinned Pages ({}) ", self.pinned_pages.len()))
+                            .border_style(accent),
+                    ),
+                    chunks[1],
+                );
+            }
+            StatusView::Images => {
+                let items: Vec<ListItem> = if self.attachments.is_empty() {
+                    vec![
+                        ListItem::new("No images attached")
+                            .style(Style::default().fg(theme::STATUS_EMPTY_IMAGES)),
+                    ]
+                } else {
+                    self.attachments
+                        .iter()
+                        .map(|a| {
+                            ListItem::new(format!(
+                                "• {} ({}x{}, {}KB)",
+                                a.name, a.dimensions.0, a.dimensions.1, a.size_kb
+                            ))
+                        })
+                        .collect()
+                };
+                f.render_widget(
+                    List::new(items).block(
+                        chat_block(format!(" Images ({}) ", self.attachments.len()))
+                            .border_style(accent),
+                    ),
+                    chunks[1],
+                );
+            }
+        }
+
+        f.render_widget(Paragraph::new(footer_lines), chunks[2]);
     }
 
     pub(super) fn draw_context_menu(&self, f: &mut Frame, menu: &super::ContextMenu) {

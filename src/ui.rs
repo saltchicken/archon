@@ -69,6 +69,8 @@ pub(super) enum ActiveModal {
     TruncatedTool,
     ModelSelect,
     Memory,
+    /// Floating status panel (Config / Tools / Pinned / Images) — replaces the old sidebar.
+    Status,
 }
 
 pub(super) struct PendingTruncatedUi {
@@ -97,6 +99,27 @@ impl SessionView {
         match self {
             Self::Recent => Self::Pinned,
             Self::Pinned => Self::Recent,
+        }
+    }
+}
+
+/// The active tab/view inside the floating `Status` modal (formerly the sidebar).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum StatusView {
+    #[default]
+    Config,
+    Tools,
+    PinnedPages,
+    Images,
+}
+
+impl StatusView {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Config => Self::Tools,
+            Self::Tools => Self::PinnedPages,
+            Self::PinnedPages => Self::Images,
+            Self::Images => Self::Config,
         }
     }
 }
@@ -239,9 +262,8 @@ pub struct TuiApp {
     pub(super) last_mouse_pos: Option<Position>,
     pub(super) hovered_header_msg: Option<usize>,
 
-    pub(super) sidebar_expanded: bool,
-    pub(super) sidebar_area: Rect,
-    pub(super) sidebar_scroll: usize,
+    pub(super) status_view: StatusView,
+    pub(super) status_tools_scroll: usize,
     pub(super) active_turn_skill: Option<String>,
     pub(super) session_tools: SessionToolState,
     pub(super) term_focused: bool,
@@ -379,9 +401,8 @@ impl TuiApp {
             preserve_flash: None,
             last_mouse_pos: None,
             hovered_header_msg: None,
-            sidebar_expanded: false,
-            sidebar_area: Rect::default(),
-            sidebar_scroll: 0,
+            status_view: StatusView::default(),
+            status_tools_scroll: 0,
             active_turn_skill: None,
             session_tools: SessionToolState::default(),
             term_focused: true,
@@ -486,7 +507,10 @@ impl TuiApp {
                         self.prompt_history_idx = None;
                         self.text_area.insert_str(text.replace('\r', ""));
                     }
-                    ActiveModal::None | ActiveModal::Sessions | ActiveModal::ModelSelect => {}
+                    ActiveModal::None
+                    | ActiveModal::Sessions
+                    | ActiveModal::ModelSelect
+                    | ActiveModal::Status => {}
                 }
             }
             Event::FocusGained => {

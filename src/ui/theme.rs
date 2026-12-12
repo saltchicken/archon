@@ -27,11 +27,11 @@ pub const BADGE_PRESERVE_ACTIVE: Color = Color::Green;
 pub const BADGE_CODE_COPY: Color = Color::Yellow;
 pub const BADGE_FLASH_SUCCESS: Color = Color::Green;
 
-// ─── Sidebar ─────────────────────────────────────────────────────────────────
-pub const SIDEBAR_DIR: Color = Color::Cyan;
+// ─── Status Modal ─────────────────────────────────────────────────────────────
+pub const STATUS_DIR: Color = Color::Cyan;
 pub const TOOL_PATH_LABEL: Color = Color::LightBlue;
-pub const SIDEBAR_MODEL: Color = Color::Green;
-pub const SIDEBAR_EMPTY_IMAGES: Color = Color::LightGreen;
+pub const STATUS_MODEL: Color = Color::Green;
+pub const STATUS_EMPTY_IMAGES: Color = Color::LightGreen;
 
 pub const CTX_USAGE_OK: Color = Color::Cyan;
 pub const CTX_USAGE_WARN: Color = Color::Yellow;

@@ -1971,7 +1971,7 @@ mod tests {
         );
         assert!(!sys_no_tools.contains("<deferred_tools>"));
 
-        // After loading `git`, `deferred_tool_names_for_turn` (used by sidebar / `/tools`)
+        // After loading `git`, `deferred_tool_names_for_turn` (used by status modal / `/tools`)
         // removes `git`, while the system prompt stays byte-identical for prompt-cache stability.
         st.apply_loaded(&["git".into()], 1, cfg.app.max_loaded_tools);
         assert_eq!(

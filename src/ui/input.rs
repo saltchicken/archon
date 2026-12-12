@@ -1,5 +1,6 @@
 use super::{
-    ActiveModal, ContextMenu, ContextMenuAction, TuiApp, render::format_assistant_display,
+    ActiveModal, ContextMenu, ContextMenuAction, StatusView, TuiApp,
+    render::format_assistant_display,
 };
 use crate::attachments::copy_text_to_clipboard;
 use crate::engine::{EngineCommand, TruncatedToolAction};
@@ -128,6 +129,7 @@ impl TuiApp {
                     .unwrap_or_default();
             }
             ActiveModal::Prompt => return self.text_area.lines().join("\n"),
+            ActiveModal::Status => return String::new(),
             ActiveModal::None => {}
         }
 
@@ -334,22 +336,24 @@ impl TuiApp {
             // The prompt overlay is keyboard-driven; ignore pointer events so they
             // don't fall through to the chat-area hit-testing beneath it.
             ActiveModal::Prompt => return,
+            ActiveModal::Status => {
+                if self.status_view == StatusView::Tools {
+                    match mouse.kind {
+                        MouseEventKind::ScrollUp => {
+                            self.status_tools_scroll = self.status_tools_scroll.saturating_sub(1);
+                        }
+                        MouseEventKind::ScrollDown => {
+                            self.status_tools_scroll = self.status_tools_scroll.saturating_add(1);
+                        }
+                        _ => {}
+                    }
+                }
+                return;
+            }
             _ => {}
         }
 
         let pos = Position::new(x, y);
-        if self.sidebar_expanded && self.sidebar_area.contains(pos) {
-            match mouse.kind {
-                MouseEventKind::ScrollUp => {
-                    self.sidebar_scroll = self.sidebar_scroll.saturating_sub(1);
-                }
-                MouseEventKind::ScrollDown => {
-                    self.sidebar_scroll = self.sidebar_scroll.saturating_add(1);
-                }
-                _ => {}
-            }
-            return;
-        }
         if !self.chat_area.contains(pos) {
             return;
         }
@@ -473,6 +477,7 @@ impl TuiApp {
             ActiveModal::TruncatedTool => self.handle_truncated_tool_key(key.code, ctrl, shift),
             ActiveModal::ModelSelect => self.handle_model_select_key(key.code),
             ActiveModal::Memory => self.handle_memory_key(key, ctrl, shift),
+            ActiveModal::Status => self.handle_status_key(key.code, ctrl),
             ActiveModal::None => return self.handle_reading_mode_key(key, ctrl),
         }
         false
@@ -714,6 +719,32 @@ impl TuiApp {
         }
     }
 
+    /// Status modal (formerly the sidebar): switch views and scroll the tools list.
+    fn handle_status_key(&mut self, code: KeyCode, ctrl: bool) {
+        match code {
+            KeyCode::Esc => self.modal = ActiveModal::None,
+            KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right => {
+                self.status_view = self.status_view.next();
+            }
+            KeyCode::Char('s') | KeyCode::Char('t') if ctrl => {
+                self.status_view = self.status_view.next();
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.status_tools_scroll = self.status_tools_scroll.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.status_tools_scroll = self.status_tools_scroll.saturating_add(1);
+            }
+            KeyCode::PageUp => {
+                self.status_tools_scroll = self.status_tools_scroll.saturating_sub(10)
+            }
+            KeyCode::PageDown => {
+                self.status_tools_scroll = self.status_tools_scroll.saturating_add(10)
+            }
+            _ => {}
+        }
+    }
+
     /// Handles mode-independent global shortcuts (open other modals / toggle state).
     /// Returns `true` if the key was consumed.
     fn handle_global_shortcut(&mut self, code: KeyCode) -> bool {
@@ -760,7 +791,7 @@ impl TuiApp {
                 true
             }
             KeyCode::Char('b') => {
-                self.sidebar_expanded = !self.sidebar_expanded;
+                self.modal = ActiveModal::Status;
                 true
             }
             KeyCode::Char('p') => {
