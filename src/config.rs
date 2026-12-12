@@ -222,7 +222,7 @@ pub struct AppSettings {
     pub compact_skill: Option<String>,
     /// When `true`, automatically compact conversation history before sending a
     /// model turn whose estimated pre-flight context usage meets or exceeds
-    /// `auto_compact_threshold * num_ctx`. Default is `false`.
+    /// `auto_compact_threshold * num_ctx`. Default is `true`.
     pub auto_compact: bool,
     /// Fraction of `num_ctx` at which pre-flight auto-compaction triggers
     /// (clamped to `0.10..=0.98`). Default is `0.75`.
@@ -408,7 +408,7 @@ impl Default for AppSettings {
             history_dir: "~/.local/share/archon/sessions".into(),
             skills_dir: "~/.config/archon/skills".into(),
             compact_skill: None,
-            auto_compact: false,
+            auto_compact: true,
             auto_compact_threshold: 0.75,
             auto_compact_cooldown_turns: 5,
             compact_preserve_tool_results: true,
@@ -1464,7 +1464,7 @@ mod tests {
     #[test]
     fn auto_compact_settings_defaults_and_clamping() {
         let mut settings = AppSettings::default();
-        assert!(!settings.auto_compact);
+        assert!(settings.auto_compact);
         assert!((settings.auto_compact_threshold - 0.75).abs() < 1e-9);
         assert_eq!(settings.auto_compact_cooldown_turns, 5);
         assert!((settings.effective_auto_compact_threshold() - 0.75).abs() < 1e-9);
