@@ -2,7 +2,3 @@
 
 __pycache__
 .env
-
-TODO.txt
-pty_capture.log
-pty_capture.raw

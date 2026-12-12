@@ -407,8 +407,6 @@ impl CliApp {
         let mut stdout = io::stdout();
         let mut stderr = io::stderr();
         let use_ansi = stderr.is_terminal();
-        let workspace_label = format_workspace_label(&self.config);
-        let mut active_model = self.model.clone();
         let mut printed_session: Option<(String, String)> = None;
         let mut deferred_plan: Option<(PlanUpdateKind, Vec<PlanTaskItem>)> = None;
 
@@ -444,9 +442,7 @@ impl CliApp {
             let mut loaded_plan: Option<(PlanUpdateKind, Vec<PlanTaskItem>)> = None;
             while let Some(ev) = ev_rx.recv().await {
                 match ev {
-                    EngineEvent::ModelConfigUpdated { model, .. } => {
-                        active_model = model;
-                    }
+                    EngineEvent::ModelConfigUpdated { .. } => {}
                     EngineEvent::PlanUpdated { kind, tasks } => {
                         loaded_plan = Some((kind, tasks));
                     }
@@ -462,8 +458,6 @@ impl CliApp {
                             &SessionBanner {
                                 session_id: &session_id,
                                 session_title: &session_title,
-                                model: &active_model,
-                                workspace: workspace_label.as_deref(),
                                 resumed,
                                 is_fork,
                                 is_pinned,
@@ -781,9 +775,7 @@ impl CliApp {
                     );
                     bail!("{err}");
                 }
-                EngineEvent::ModelConfigUpdated { model, .. } => {
-                    active_model = model;
-                }
+                EngineEvent::ModelConfigUpdated { .. } => {}
                 EngineEvent::ChatUpdated {
                     session_id,
                     session_title,
@@ -808,8 +800,6 @@ impl CliApp {
                             &SessionBanner {
                                 session_id: &session_id,
                                 session_title: &session_title,
-                                model: &active_model,
-                                workspace: workspace_label.as_deref(),
                                 resumed,
                                 is_fork,
                                 is_pinned,
@@ -904,41 +894,18 @@ impl CliApp {
 struct SessionBanner<'a> {
     session_id: &'a str,
     session_title: &'a str,
-    model: &'a str,
-    workspace: Option<&'a str>,
     resumed: bool,
     is_fork: bool,
     is_pinned: bool,
     no_save: bool,
 }
 
-fn format_workspace_label(config: &Config) -> Option<String> {
-    let raw_path = config
-        .workspace
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(crate::config::expand_tilde)
-        .or_else(|| env::current_dir().ok());
-    let path_str = raw_path.map(|p| crate::config::format_tilde_path(&p));
-    let name = config
-        .workspace_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    match (name, path_str) {
-        (Some(n), Some(p)) if n != p => Some(format!("{n} ({p})")),
-        (Some(n), _) => Some(n.to_string()),
-        (None, Some(p)) => Some(p),
-        (None, None) => None,
-    }
-}
 
 fn format_session_banner(b: &SessionBanner<'_>, ansi: bool) -> String {
-    let (cyan, dim, bold, yellow, reset) = if ansi {
-        ("\x1b[36m", "\x1b[2m", "\x1b[1m", "\x1b[33m", "\x1b[0m")
+    let (cyan, bold, yellow, reset) = if ansi {
+        ("\x1b[36m", "\x1b[1m", "\x1b[33m", "\x1b[0m")
     } else {
-        ("", "", "", "", "")
+        ("", "", "", "")
     };
 
     let display_title = crate::session::strip_fork_prefix(b.session_title);
@@ -962,20 +929,9 @@ fn format_session_banner(b: &SessionBanner<'_>, ansi: bool) -> String {
         format!(" {yellow}[{}]{reset}", tags.join(", "))
     };
 
-    let mut meta_parts = vec![format!("model: {}", b.model)];
-    if let Some(ws) = b.workspace {
-        meta_parts.push(format!("workspace: {ws}"));
-    }
-    if b.no_save {
-        meta_parts.push("--no-save (not persisted)".to_string());
-    } else {
-        meta_parts.push(format!("resume: archon --session {}", b.session_id));
-    }
-
     format!(
-        "{cyan}Session:{reset} {bold}{}{reset} — \"{display_title}\"{tag_suffix}\n   {dim}{}{reset}",
-        b.session_id,
-        meta_parts.join(" · ")
+        "{cyan}Session:{reset} {bold}{}{reset} — \"{display_title}\"{tag_suffix}",
+        b.session_id
     )
 }
 
@@ -1663,8 +1619,6 @@ mod tests {
             &SessionBanner {
                 session_id: "20261207_143012_123",
                 session_title: "Fix parser bug",
-                model: "gemini-2.5-pro",
-                workspace: Some("archon (~/dev/archon)"),
                 resumed: false,
                 is_fork: false,
                 is_pinned: false,
@@ -1674,15 +1628,13 @@ mod tests {
         );
         assert_eq!(
             normal,
-            "Session: 20261207_143012_123 — \"Fix parser bug\"\n   model: gemini-2.5-pro · workspace: archon (~/dev/archon) · resume: archon --session 20261207_143012_123"
+            "Session: 20261207_143012_123 — \"Fix parser bug\""
         );
 
         let resumed_unsaved = format_session_banner(
             &SessionBanner {
                 session_id: "20261207_143012_456",
                 session_title: "󰘬 Branched work",
-                model: "qwen3:32b",
-                workspace: None,
                 resumed: true,
                 is_fork: true,
                 is_pinned: true,
@@ -1693,32 +1645,11 @@ mod tests {
         assert!(resumed_unsaved.contains(
             "Session: 20261207_143012_456 — \"Branched work\" [resumed, fork, pinned, unsaved]"
         ));
-        assert!(resumed_unsaved.contains("model: qwen3:32b · --no-save (not persisted)"));
-        assert!(!resumed_unsaved.contains("resume: archon --session"));
 
         let renamed = format_session_renamed("20261207_143012_123", "Renamed session", false);
         assert_eq!(
             renamed,
             "Session renamed: \"Renamed session\" (20261207_143012_123)"
-        );
-    }
-
-    #[test]
-    fn format_workspace_label_uses_name_and_tilde_path() {
-        let mut cfg = Config {
-            workspace: Some("/tmp/my-repo".into()),
-            workspace_name: Some("my-repo".into()),
-            ..Default::default()
-        };
-        assert_eq!(
-            format_workspace_label(&cfg).as_deref(),
-            Some("my-repo (/tmp/my-repo)")
-        );
-
-        cfg.workspace_name = None;
-        assert_eq!(
-            format_workspace_label(&cfg).as_deref(),
-            Some("/tmp/my-repo")
         );
     }
 }
