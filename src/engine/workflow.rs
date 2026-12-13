@@ -9,9 +9,99 @@
 //! enforce a deterministic gate + iteration cap.
 
 use super::{CoreEngine, EngineEvent, PlanTaskItem, PlanUpdateKind, TurnConfig};
+use crate::config::Config;
+use crate::provider::Provider;
 use crate::session::ChatMessage;
-use crate::skills::{self, Gate, SkillDefinition};
+use crate::skills::{self, Gate, SkillDefinition, StepContext};
+use crate::tools::review_verdict::ReviewVerdict;
+use std::collections::HashSet;
 use tracing::{info, warn};
+
+const VERDICT_EXTRACTION_SYSTEM_PROMPT: &str = "You extract structured severity counts from a code review report. \
+Respond with ONLY a single JSON object containing integer counts for: \
+{\"critical\":0,\"high\":0,\"medium\":0,\"low\":0,\"nit\":0}. \
+Do not include markdown, prose, or extra keys. Count only findings reported in the review text.";
+
+/// Parses a `ReviewVerdict` from a `gate_model` response, tolerating optional
+/// markdown code fences or surrounding prose around the JSON object.
+///
+/// Requires at least one of the five known severity keys (`critical`, `high`,
+/// `medium`, `low`, `nit`) with an integer value so empty `{}` or unrelated
+/// error JSON objects are never misclassified as a clean 0-finding pass.
+fn parse_verdict_json(raw: &str) -> Option<ReviewVerdict> {
+    let trimmed = raw.trim();
+    let candidate = if let Some(start) = trimmed.find('{')
+        && let Some(end) = trimmed.rfind('}')
+        && start <= end
+    {
+        &trimmed[start..=end]
+    } else {
+        trimmed
+    };
+    let obj: serde_json::Map<String, serde_json::Value> = serde_json::from_str(candidate).ok()?;
+    let has_known_key = ["critical", "high", "medium", "low", "nit"]
+        .iter()
+        .any(|k| obj.get(*k).and_then(serde_json::Value::as_i64).is_some());
+    if !has_known_key {
+        return None;
+    }
+    let count = |key: &str| -> Option<i64> {
+        match obj.get(key) {
+            None => Some(0),
+            Some(v) => v.as_i64().map(|n| n.max(0)),
+        }
+    };
+    Some(ReviewVerdict {
+        critical: count("critical")?,
+        high: count("high")?,
+        medium: count("medium")?,
+        low: count("low")?,
+        nit: count("nit")?,
+    })
+}
+
+async fn evaluate_verdict_with_model(
+    config: &Config,
+    session_id: &str,
+    gate_model: &str,
+    review_text: &str,
+) -> Result<ReviewVerdict, String> {
+    if review_text.trim().is_empty() {
+        return Err("review step produced no text for gate_model evaluation".into());
+    }
+    let provider = Provider::from_model(gate_model);
+    let client = provider
+        .build_client(config)
+        .map_err(|e| format!("failed to build client for gate_model '{gate_model}': {e}"))?;
+    let num_ctx = config.context_for_model(gate_model);
+    let prompt = format!(
+        "Extract the finding counts by severity from this code review report:\n\n{review_text}"
+    );
+    let (raw, _, _) = provider
+        .complete_oneshot(
+            client,
+            gate_model.to_string(),
+            config.clone(),
+            num_ctx,
+            VERDICT_EXTRACTION_SYSTEM_PROMPT,
+            prompt,
+        )
+        .await
+        .map_err(|e| format!("gate_model '{gate_model}' verdict evaluation failed: {e}"))?;
+    let Some(verdict) = parse_verdict_json(&raw) else {
+        warn!("gate_model '{gate_model}' returned unparseable verdict JSON: {raw}");
+        return Err(format!(
+            "gate_model '{gate_model}' returned unparseable verdict JSON"
+        ));
+    };
+    let cfg_clone = config.clone();
+    let sid = session_id.to_string();
+    let _ = tokio::task::spawn_blocking(move || {
+        crate::tools::review_verdict::store_verdict(&cfg_clone, &sid, &verdict)
+    })
+    .await;
+    Ok(verdict)
+}
 
 /// Handoff metadata when the active workflow is currently on a `Gate::Always`
 /// step that has a subsequent step waiting to run.
@@ -131,30 +221,62 @@ impl CoreEngine {
                     }
                 }
                 Gate::Verdict => {
-                    if let Some(skill) = skills::find_skill(&self.config, &step.skill)
-                        && !skill.allows_tool("review_verdict")
-                    {
-                        self.emit_error(format!(
-                            "Multi-step skill '{}' step '{}' uses gate = \"verdict\", but skill '@{}' does not allow the `review_verdict` tool (add it to the skill's `tools`).",
-                            wf.name, step.label, step.skill
-                        ))
-                        .await;
-                        return;
-                    }
-                    if !crate::tools::is_tool_enabled_for_turn(
-                        "review_verdict",
-                        &self.config,
-                        &self.session.tools,
-                        Some(&step.skill),
-                    ) {
-                        self.emit_error(format!(
-                            "Multi-step skill '{}' step '{}' uses gate = \"verdict\", but the `review_verdict` tool is disabled in config.toml or via `/tools`.",
-                            wf.name, step.label
-                        ))
-                        .await;
-                        return;
+                    if step.gate_model.is_none() {
+                        if let Some(skill) = skills::find_skill(&self.config, &step.skill)
+                            && !skill.allows_tool("review_verdict")
+                        {
+                            self.emit_error(format!(
+                                "Multi-step skill '{}' step '{}' uses gate = \"verdict\", but skill '@{}' does not allow the `review_verdict` tool (add it to the skill's `tools` or set `gate_model`).",
+                                wf.name, step.label, step.skill
+                            ))
+                            .await;
+                            return;
+                        }
+                        if !crate::tools::is_tool_enabled_for_turn(
+                            "review_verdict",
+                            &self.config,
+                            &self.session.tools,
+                            Some(&step.skill),
+                        ) {
+                            self.emit_error(format!(
+                                "Multi-step skill '{}' step '{}' uses gate = \"verdict\", but the `review_verdict` tool is disabled in config.toml or via `/tools`.",
+                                wf.name, step.label
+                            ))
+                            .await;
+                            return;
+                        }
                     }
                 }
+            }
+        }
+
+        // Fail fast: preflight every distinct model referenced by the workflow
+        // (step overrides, leaf-skill defaults, and gate models) before step 0.
+        let mut models_to_preflight: HashSet<String> = HashSet::new();
+        for step in &wf.steps {
+            if let Some(ref m) = step.model {
+                models_to_preflight.insert(m.clone());
+            } else if let Some(target) = skills::find_skill(&self.config, &step.skill)
+                && let Some(ref m) = target.model
+            {
+                models_to_preflight.insert(m.clone());
+            }
+            if let Some(ref gm) = step.gate_model {
+                models_to_preflight.insert(gm.clone());
+            }
+        }
+        for model in models_to_preflight {
+            if model == self.model {
+                continue;
+            }
+            let provider = Provider::from_model(&model);
+            if let Err(e) = provider.run_preflight(&model, &self.config).await {
+                self.emit_error(format!(
+                    "Multi-step skill '{}' model '{model}' failed preflight: {e}",
+                    wf.name
+                ))
+                .await;
+                return;
             }
         }
 
@@ -164,6 +286,8 @@ impl CoreEngine {
             step_index: 0,
             iteration: 0,
             task: args,
+            original_model: Some(self.model.clone()),
+            context_start_idx: None,
         };
 
         info!(
@@ -179,11 +303,46 @@ impl CoreEngine {
         self.start_workflow_step(&wf, 0).await;
     }
 
+    /// Resolves the model to use for `step`: `step.model` -> `target_skill.model`
+    /// -> `workflow.original_model` -> current `self.model`.
+    fn resolve_step_model(&self, step: &skills::SkillStep) -> String {
+        step.model
+            .clone()
+            .or_else(|| skills::find_skill(&self.config, &step.skill).and_then(|s| s.model.clone()))
+            .or_else(|| self.session.workflow.original_model.clone())
+            .unwrap_or_else(|| self.model.clone())
+    }
+
+    fn restore_workflow_model(&mut self, original_model: Option<String>) {
+        if let Some(orig) = original_model
+            && orig != self.model
+            && let Err(e) = self.switch_model_internal(&orig)
+        {
+            warn!("Failed to restore workflow original model '{orig}': {e}");
+        }
+    }
+
     /// Launches a single step as a leaf-skill turn.
     pub(super) async fn start_workflow_step(&mut self, wf: &SkillDefinition, step_idx: usize) {
         let step = &wf.steps[step_idx];
         let total = wf.steps.len();
         let iteration = self.session.workflow.iteration;
+
+        self.inflight.flags.restore_model_after_turn = None;
+        let desired_model = self.resolve_step_model(step);
+        if desired_model != self.model
+            && let Err(e) = self.switch_model_internal(&desired_model)
+        {
+            self.terminate_workflow(
+                wf,
+                &format!(
+                    "step '{}' failed to switch to model '{desired_model}': {e}",
+                    step.label
+                ),
+            )
+            .await;
+            return;
+        }
 
         let mut turn = self.turn.clone();
         turn.enable_tools = true;
@@ -195,13 +354,20 @@ impl CoreEngine {
 
         self.flush_save_task().await;
 
-        // Render the step's args template before starting the turn.
+        // Render the step's args template before starting the turn (reads from
+        // full history so `{{last_response}}` works even for isolated steps).
         let last_response = self.last_assistant_text();
         let rendered =
             skills::render_step_args(&step.args, &self.session.workflow.task, &last_response);
         let rendered = rendered.trim();
         let step_directive = match step.gate {
-            Gate::Verdict => skills::VERDICT_DIRECTIVE.to_string(),
+            Gate::Verdict => {
+                if step.gate_model.is_some() {
+                    String::new()
+                } else {
+                    skills::VERDICT_DIRECTIVE.to_string()
+                }
+            }
             Gate::Plan => skills::PLAN_GATE_DIRECTIVE.to_string(),
             Gate::Always => skills::format_always_step_directive(
                 &wf.name,
@@ -215,6 +381,10 @@ impl CoreEngine {
         match skills::activate_skill_for_turn(&step.skill, rendered, &[], &mut turn, &self.config) {
             Ok(prompt) => {
                 self.turn = turn.clone();
+                self.session.workflow.context_start_idx = match step.context {
+                    StepContext::Isolated => Some(self.session.messages.len()),
+                    StepContext::Shared => None,
+                };
                 let mut user_text = if prompt.trim().is_empty() {
                     format!(
                         "[workflow:{name}] Step '{label}' ({idx}/{total}): proceed.",
@@ -379,13 +549,19 @@ impl CoreEngine {
             .filter(|s| s.is_multi_step())
             .cloned()
         else {
+            let original_model = self.session.workflow.original_model.take();
             self.session.workflow.clear();
+            self.restore_workflow_model(original_model);
+            self.emit_estimated_token_usage();
             return false;
         };
 
         let step_idx = self.session.workflow.step_index;
         if step_idx >= wf.steps.len() {
+            let original_model = self.session.workflow.original_model.take();
             self.session.workflow.clear();
+            self.restore_workflow_model(original_model);
+            self.emit_estimated_token_usage();
             return false;
         }
         let step = &wf.steps[step_idx];
@@ -418,11 +594,43 @@ impl CoreEngine {
             Gate::Verdict => {
                 let cfg = self.config.clone();
                 let sid = self.session.id.clone();
-                let verdict = tokio::task::spawn_blocking(move || {
+                let mut verdict = tokio::task::spawn_blocking(move || {
                     crate::tools::review_verdict::load_verdict(&cfg, &sid)
                 })
                 .await
                 .unwrap_or(None);
+
+                if verdict.is_none()
+                    && let Some(ref gate_model) = step.gate_model
+                {
+                    let _ = self.tx.send(EngineEvent::ToolStarted {
+                        summary: format!("evaluating verdict ({gate_model})"),
+                        label: None,
+                        index: 1,
+                        total: 1,
+                    });
+                    let review_text = self.last_assistant_text();
+                    let eval_res = evaluate_verdict_with_model(
+                        &self.config,
+                        &self.session.id,
+                        gate_model,
+                        &review_text,
+                    )
+                    .await;
+                    let _ = self.tx.send(EngineEvent::ToolCompleted);
+                    match eval_res {
+                        Ok(v) => verdict = Some(v),
+                        Err(reason) => {
+                            let reported = prompt_tokens.saturating_add(eval_tokens);
+                            if reported > 0 {
+                                self.emit_exact_token_usage(reported);
+                            }
+                            self.terminate_workflow(&wf, &reason).await;
+                            return true;
+                        }
+                    }
+                }
+
                 skills::verdict_gate_failed(verdict.as_ref())
             }
         };
@@ -547,7 +755,9 @@ impl CoreEngine {
     /// Marks the workflow complete and clears its state.
     async fn complete_workflow(&mut self, wf: &SkillDefinition) {
         let iterations = self.session.workflow.iteration;
+        let original_model = self.session.workflow.original_model.take();
         self.session.workflow.clear();
+        self.restore_workflow_model(original_model);
         self.session.auto_plan_turns = 0;
         self.inflight.flags.user_declined_tool_in_turn = false;
         info!(
@@ -561,6 +771,7 @@ impl CoreEngine {
             ..ChatMessage::new("local", banner)
         });
         self.save_and_emit_chat(Vec::new()).await;
+        self.emit_estimated_token_usage();
         let _ = self.tx.send(EngineEvent::WorkflowCompleted {
             name: wf.name.clone(),
             iterations,
@@ -569,7 +780,9 @@ impl CoreEngine {
 
     /// Terminates the workflow early, surfacing a reason to the user.
     async fn terminate_workflow(&mut self, wf: &SkillDefinition, reason: &str) {
+        let original_model = self.session.workflow.original_model.take();
         self.session.workflow.clear();
+        self.restore_workflow_model(original_model);
         self.session.auto_plan_turns = 0;
         self.inflight.flags.user_declined_tool_in_turn = false;
         warn!("Workflow '{}' terminated: {reason}", wf.name);
@@ -581,6 +794,7 @@ impl CoreEngine {
             .messages
             .push(ChatMessage::new("error", msg.clone()));
         self.save_and_emit_chat(Vec::new()).await;
+        self.emit_estimated_token_usage();
         let _ = self.tx.send(EngineEvent::WorkflowFailed {
             name: wf.name.clone(),
             reason: msg,
@@ -594,13 +808,16 @@ impl CoreEngine {
             return;
         }
         let name = self.session.workflow.name.clone().unwrap_or_default();
+        let original_model = self.session.workflow.original_model.take();
         self.session.workflow.clear();
+        self.restore_workflow_model(original_model);
         self.session.auto_plan_turns = 0;
         self.inflight.flags.user_declined_tool_in_turn = false;
         warn!("Workflow '{name}' aborted: {reason}");
         let msg = format!("Workflow '{name}' aborted: {reason}.");
         self.session.messages.push(ChatMessage::new("error", msg));
         self.save_and_emit_chat(Vec::new()).await;
+        self.emit_estimated_token_usage();
         let _ = self.tx.send(EngineEvent::WorkflowFailed {
             name,
             reason: format!("aborted: {reason}"),
@@ -1501,6 +1718,7 @@ gate = "plan"
             step_index: 0,
             iteration: 0,
             task: "Implement this".into(),
+            ..Default::default()
         };
 
         engine.start_workflow_step(&wf, 0).await;
@@ -1574,6 +1792,253 @@ gate = "plan"
             !nudge_msg.content.contains("take the next action"),
             "generic nudge should not be used on a Gate::Always handoff step: {}",
             nudge_msg.content
+        );
+    }
+
+    #[test]
+    fn parse_verdict_json_handles_raw_fenced_and_invalid() {
+        let raw = r#"{"critical":0,"high":1,"medium":2,"low":3,"nit":4}"#;
+        let v = parse_verdict_json(raw).expect("raw json");
+        assert_eq!(v.high, 1);
+        assert_eq!(v.medium, 2);
+        assert!(!v.is_clean());
+
+        let fenced = "```json\n{\"critical\":0,\"high\":0,\"medium\":0,\"low\":1,\"nit\":0}\n```";
+        let v2 = parse_verdict_json(fenced).expect("fenced json");
+        assert!(v2.is_clean());
+        assert_eq!(v2.low, 1);
+
+        // Extra keys (common in LLM output) must not break parsing — only the
+        // five known counts matter.
+        let extra =
+            r#"{"critical":0,"high":1,"medium":0,"low":0,"nit":0,"summary":"1 high finding"}"#;
+        let v3 = parse_verdict_json(extra).expect("extra keys tolerated");
+        assert_eq!(v3.high, 1);
+        assert!(!v3.is_clean());
+
+        assert!(parse_verdict_json("not json at all").is_none());
+        assert!(parse_verdict_json("{}").is_none());
+        assert!(parse_verdict_json(r#"{"error":"failed to parse"}"#).is_none());
+        assert!(parse_verdict_json(r#"{"critical":"zero"}"#).is_none());
+
+        // Partial verdict with only one known severity key is accepted.
+        let partial = parse_verdict_json(r#"{"high":2}"#).expect("partial verdict");
+        assert_eq!(partial.high, 2);
+        assert_eq!(partial.critical, 0);
+        assert!(!partial.is_clean());
+    }
+
+    #[test]
+    fn active_context_messages_slices_for_isolated_steps() {
+        let (_tmp, _cfg, mut engine, _rx) = setup(
+            r#"+++
+name = "wf"
+command = "wf"
+
+[[steps]]
+label = "s"
+skill = "coder"
+context = "isolated"
++++"#,
+        );
+
+        // Seed some shared history.
+        engine
+            .session
+            .messages
+            .push(ChatMessage::new("user", "earlier question"));
+        engine
+            .session
+            .messages
+            .push(ChatMessage::new("assistant", "earlier answer"));
+
+        // No isolation → the full history is visible.
+        engine.session.workflow.context_start_idx = None;
+        assert_eq!(engine.active_context_messages().len(), 2);
+
+        // Isolated from index 1 → only the trailing message is exposed.
+        engine.session.workflow.context_start_idx = Some(1);
+        let sliced = engine.active_context_messages();
+        assert_eq!(sliced.len(), 1);
+        assert_eq!(sliced[0].content, "earlier answer");
+
+        // An index beyond the end clamps to an empty slice (no panic).
+        engine.session.workflow.context_start_idx = Some(99);
+        assert!(engine.active_context_messages().is_empty());
+    }
+
+    #[test]
+    fn switch_model_internal_and_restore_roundtrip() {
+        let (_tmp, _cfg, mut engine, _rx) = setup(
+            r#"+++
+name = "wf"
+command = "wf"
+
+[[steps]]
+label = "s"
+skill = "coder"
++++"#,
+        );
+
+        let original = engine.model.clone();
+
+        // Switch to a different (cross-provider) model.
+        assert!(engine.switch_model_internal("gemini-4-carbon").is_ok());
+        assert_eq!(engine.model, "gemini-4-carbon");
+
+        // Restore via the turn flag (standalone leaf-skill path).
+        engine.inflight.flags.restore_model_after_turn = Some(original.clone());
+        engine.restore_turn_model_if_needed();
+        assert_eq!(engine.model, original);
+        assert!(engine.inflight.flags.restore_model_after_turn.is_none());
+
+        // Switching to the already-active model is a no-op.
+        assert!(engine.switch_model_internal(&original).is_ok());
+        assert_eq!(engine.model, original);
+    }
+
+    #[tokio::test]
+    async fn resolve_step_model_precedence_isolation_and_exit_restoration() {
+        let md = r#"+++
+name = "wf"
+command = "wf"
+
+[[steps]]
+label = "step0"
+skill = "plain"
+model = "step-model"
+context = "isolated"
+
+[[steps]]
+label = "step1"
+skill = "leaf"
+context = "shared"
+
+[[steps]]
+label = "step2"
+skill = "plain"
+context = "isolated"
++++"#;
+        let (tmp, _cfg, mut engine, _rx) = setup(md);
+        engine.set_save_session(false);
+
+        write_test_skill(&tmp, "plain", "+++\nname = \"plain\"\n+++\nPlain.");
+        write_test_skill(
+            &tmp,
+            "leaf",
+            "+++\nname = \"leaf\"\nmodel = \"gemini-4-carbon\"\n+++\nLeaf.",
+        );
+        engine.refresh_skills();
+
+        // Seed shared conversation prior to the workflow.
+        engine
+            .session
+            .messages
+            .push(ChatMessage::new("user", "prior shared prompt"));
+        engine
+            .session
+            .messages
+            .push(ChatMessage::new("assistant", "prior shared reply"));
+
+        let wf = crate::skills::find_skill(&engine.config, "wf")
+            .cloned()
+            .unwrap();
+        engine.session.workflow = crate::engine::WorkflowState {
+            name: Some("wf".into()),
+            step_index: 0,
+            iteration: 0,
+            task: "test task".into(),
+            original_model: Some("qwen3.8:27b".into()),
+            context_start_idx: None,
+        };
+
+        // Precedence check: step.model > leaf.model > original_model.
+        assert_eq!(engine.resolve_step_model(&wf.steps[0]), "step-model");
+        assert_eq!(engine.resolve_step_model(&wf.steps[1]), "gemini-4-carbon");
+        assert_eq!(engine.resolve_step_model(&wf.steps[2]), "qwen3.8:27b");
+
+        // Start step 0 (isolated + step-model).
+        engine.start_workflow_step(&wf, 0).await;
+        assert_eq!(engine.model, "step-model");
+        assert_eq!(engine.session.workflow.context_start_idx, Some(2));
+        assert!(
+            engine
+                .active_context_messages()
+                .iter()
+                .all(|m| m.content != "prior shared prompt")
+        );
+        engine.finish_active_task();
+
+        // Start step 1 (shared + leaf model gemini-4-carbon).
+        engine.session.workflow.step_index = 1;
+        engine.start_workflow_step(&wf, 1).await;
+        assert_eq!(engine.model, "gemini-4-carbon");
+        assert_eq!(engine.session.workflow.context_start_idx, None);
+        assert!(
+            engine
+                .active_context_messages()
+                .iter()
+                .any(|m| m.content == "prior shared prompt")
+        );
+        engine.finish_active_task();
+
+        // Start step 2 (isolated + falls back to original_model qwen3.8:27b).
+        engine.session.workflow.step_index = 2;
+        engine.start_workflow_step(&wf, 2).await;
+        assert_eq!(engine.model, "qwen3.8:27b");
+        assert!(engine.session.workflow.context_start_idx.is_some());
+        engine.finish_active_task();
+
+        // Switch away again to ensure abort_workflow_if_active restores original_model and clears isolation.
+        assert!(engine.switch_model_internal("gemini-4-carbon").is_ok());
+        engine.abort_workflow_if_active("test abort").await;
+        assert_eq!(engine.model, "qwen3.8:27b");
+        assert_eq!(engine.session.workflow.context_start_idx, None);
+        assert!(!engine.session.workflow.is_active());
+    }
+
+    #[tokio::test]
+    async fn gate_model_failure_terminates_workflow_instead_of_looping() {
+        let md = r#"+++
+name = "wf"
+command = "wf"
+
+[[steps]]
+label = "implement"
+skill = "coder"
+
+[[steps]]
+label = "review"
+skill = "review"
+gate = "verdict"
+gate_model = "gemini-4-carbon"
+loop_to = "implement"
++++"#;
+        let (_tmp, _cfg, mut engine, mut rx) = setup(md);
+        engine.set_save_session(false);
+        engine.session.workflow = crate::engine::WorkflowState {
+            name: Some("wf".into()),
+            step_index: 1,
+            iteration: 0,
+            task: "fix bug".into(),
+            original_model: Some("qwen3.8:27b".into()),
+            context_start_idx: None,
+        };
+        assert!(engine.switch_model_internal("gemini-4-carbon").is_ok());
+
+        // No assistant text at all → evaluate_verdict_with_model returns Err rather
+        // than silently looping back to `implement`.
+        let handled = engine.maybe_continue_workflow(50, 10).await;
+        assert!(handled);
+        assert!(!engine.session.workflow.is_active());
+        assert_eq!(engine.model, "qwen3.8:27b");
+        let evs = drain(&mut rx);
+        assert!(
+            evs.iter().any(|e| matches!(
+                e,
+                EngineEvent::WorkflowFailed { reason, .. } if reason.contains("gate_model")
+            )),
+            "expected WorkflowFailed mentioning gate_model, got {evs:?}"
         );
     }
 }

@@ -154,6 +154,7 @@ fn resolve_skill_at(
     let mut merged_hooks: Vec<super::types::SkillHook> = Vec::new();
     let mut merged_args: Vec<SkillArgDef> = Vec::new();
     let mut inherited_dirs: Vec<PathBuf> = Vec::new();
+    let mut inherited_model: Option<String> = None;
     let mut base_prompts: Vec<String> = Vec::new();
     let mut errors: Vec<String> = child.resolution_errors.clone();
     if child.is_multi_step() {
@@ -251,6 +252,9 @@ fn resolve_skill_at(
         }
         for arg in &parent.args {
             merge_arg_def(&mut merged_args, arg.clone());
+        }
+        if let Some(ref m) = parent.model {
+            inherited_model = Some(m.clone());
         }
         for dir in parent.all_dirs() {
             if !inherited_dirs.iter().any(|d| d == dir) {
@@ -383,6 +387,7 @@ fn resolve_skill_at(
         command: child.command.clone(),
         extends: child.extends.clone(),
         is_abstract: child.is_abstract,
+        model: child.model.clone().or(inherited_model),
         tools: merged_tools,
         excluded_tools,
         tools_restricted,

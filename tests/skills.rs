@@ -941,3 +941,32 @@ Notify with last response."#;
         "Prev: First reply"
     );
 }
+
+#[test]
+fn skill_inheritance_resolves_model_and_child_override() {
+    let parent = parse_skill_markdown(
+        "+++\nname = \"base\"\nabstract = true\nmodel = \"parent-model\"\n+++\nBase.",
+        Path::new("/tmp/base"),
+    )
+    .unwrap();
+    let child_inherits = parse_skill_markdown(
+        "+++\nname = \"child-inherit\"\nextends = \"base\"\n+++\nChild.",
+        Path::new("/tmp/child-inherit"),
+    )
+    .unwrap();
+    let child_overrides = parse_skill_markdown(
+        "+++\nname = \"child-override\"\nextends = \"base\"\nmodel = \"child-model\"\n+++\nChild.",
+        Path::new("/tmp/child-override"),
+    )
+    .unwrap();
+
+    let resolved = resolve_skills(vec![parent, child_inherits, child_overrides]);
+    let inherited = resolved.iter().find(|s| s.name == "child-inherit").unwrap();
+    let overridden = resolved
+        .iter()
+        .find(|s| s.name == "child-override")
+        .unwrap();
+
+    assert_eq!(inherited.model.as_deref(), Some("parent-model"));
+    assert_eq!(overridden.model.as_deref(), Some("child-model"));
+}

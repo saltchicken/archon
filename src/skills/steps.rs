@@ -46,6 +46,31 @@ fn is_default_gate(gate: &Gate) -> bool {
     *gate == Gate::Always
 }
 
+/// Context visibility mode for a workflow step.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StepContext {
+    /// Step sees the full session conversation history (default).
+    #[default]
+    Shared,
+    /// Step sees only messages produced during this step (view-sliced; full
+    /// session history is preserved in the TUI and SQLite).
+    Isolated,
+}
+
+impl StepContext {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Shared => "shared",
+            Self::Isolated => "isolated",
+        }
+    }
+}
+
+fn is_default_context(ctx: &StepContext) -> bool {
+    *ctx == StepContext::Shared
+}
+
 /// A single step in a multi-step skill: run one leaf skill, then evaluate its gate.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SkillStep {
@@ -55,6 +80,17 @@ pub struct SkillStep {
     pub label: String,
     /// The leaf skill to activate for this step (e.g. `"coder"`, `"review"`).
     pub skill: String,
+    /// Optional model override for this step (takes precedence over the leaf
+    /// skill's `model` and the active session model).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Optional model used to evaluate a `verdict` gate via an isolated
+    /// one-shot call on the step's final response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_model: Option<String>,
+    /// Context visibility for this step (`shared` or `isolated`; default: `shared`).
+    #[serde(default, skip_serializing_if = "is_default_context")]
+    pub context: StepContext,
     /// Optional args passed to the skill. Supports `{{task}}` (the invocation
     /// argument) and `{{last_response}}` (the previous step's reply).
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -101,6 +137,17 @@ pub fn normalize_steps(raw_steps: &[SkillStep], skill_name: &str) -> (Vec<SkillS
         steps.push(SkillStep {
             label,
             skill,
+            model: raw_step
+                .model
+                .clone()
+                .map(|m| m.trim().to_string())
+                .filter(|m| !m.is_empty()),
+            gate_model: raw_step
+                .gate_model
+                .clone()
+                .map(|m| m.trim().to_string())
+                .filter(|m| !m.is_empty()),
+            context: raw_step.context,
             args: raw_step.args.trim().to_string(),
             gate: raw_step.gate,
             loop_to: raw_step
@@ -470,10 +517,40 @@ skill = "review"
     }
 
     #[test]
+    fn parses_step_model_gate_model_and_isolated_context() {
+        let raw = r#"+++
+name = "feature"
+
+[[steps]]
+label = "branch"
+skill = "git-branch"
+model = "qwen3.8:27b"
+context = "isolated"
+
+[[steps]]
+label = "review"
+skill = "review"
+model = "gemini-4-carbon"
+gate = "verdict"
+gate_model = "qwen3.8:27b"
++++"#;
+        let sk = parse(raw).expect("should parse");
+        assert_eq!(sk.steps[0].model.as_deref(), Some("qwen3.8:27b"));
+        assert_eq!(sk.steps[0].context, StepContext::Isolated);
+        assert_eq!(sk.steps[0].gate_model, None);
+        assert_eq!(sk.steps[1].model.as_deref(), Some("gemini-4-carbon"));
+        assert_eq!(sk.steps[1].gate_model.as_deref(), Some("qwen3.8:27b"));
+        assert_eq!(sk.steps[1].context, StepContext::Shared);
+    }
+
+    #[test]
     fn always_step_directive_mentions_handoff_or_final_step() {
         let branch = SkillStep {
             label: "branch".into(),
             skill: "git-branch".into(),
+            model: None,
+            gate_model: None,
+            context: StepContext::Shared,
             args: String::new(),
             gate: Gate::Always,
             loop_to: None,
@@ -481,6 +558,9 @@ skill = "review"
         let implement = SkillStep {
             label: "implement".into(),
             skill: "coder".into(),
+            model: None,
+            gate_model: None,
+            context: StepContext::Shared,
             args: String::new(),
             gate: Gate::Plan,
             loop_to: None,
@@ -488,6 +568,9 @@ skill = "review"
         let commit = SkillStep {
             label: "commit".into(),
             skill: "git-commit".into(),
+            model: None,
+            gate_model: None,
+            context: StepContext::Shared,
             args: String::new(),
             gate: Gate::Always,
             loop_to: None,

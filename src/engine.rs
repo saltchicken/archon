@@ -83,6 +83,11 @@ pub struct WorkflowState {
     pub iteration: usize,
     /// The workflow's invocation argument, passed to steps via `{{task}}`.
     pub task: String,
+    /// Model active before the workflow started (restored on workflow exit).
+    pub original_model: Option<String>,
+    /// Start index into `session.messages` when the active step uses
+    /// `context = "isolated"`. `None` means full shared history.
+    pub context_start_idx: Option<usize>,
 }
 
 impl WorkflowState {
@@ -184,6 +189,9 @@ struct TurnFlags {
     /// or condensation. Survives a pre-flight auto-compaction because it is only
     /// consumed at the `stream_turn` call site (after the resumed turn resumes).
     pending_payload_dump: bool,
+    /// Model to restore after a standalone leaf-skill turn with a `model`
+    /// override completes or is cancelled.
+    restore_model_after_turn: Option<String>,
 }
 
 /// Transient in-flight state for the currently active (or most recently
@@ -215,6 +223,7 @@ impl InFlightState {
         self.flags.user_declined_tool_in_turn = false;
         self.flags.loop_guard.reset();
         self.flags.pending_payload_dump = false;
+        self.flags.restore_model_after_turn = None;
     }
 }
 
@@ -356,7 +365,13 @@ impl CoreEngine {
 
     fn update_turn_preserving_skill(&mut self, new_turn: TurnConfig) {
         let old_skill = std::mem::take(&mut self.turn.skill);
+        let override_active = self.session.workflow.is_active()
+            || self.inflight.flags.restore_model_after_turn.is_some();
+        let active_num_ctx = self.turn.num_ctx;
         self.turn = new_turn;
+        if override_active {
+            self.turn.num_ctx = active_num_ctx;
+        }
         if let Some(ref name) = old_skill.name {
             let tools_ok = self.turn.enable_tools
                 || (!self.inflight.tools.pending_tools.is_empty() || self.is_turn_active());
@@ -378,10 +393,23 @@ impl CoreEngine {
         self.turn.skill.name.as_deref()
     }
 
+    /// Returns the slice of `session.messages` visible to the current turn.
+    /// During an isolated workflow step, only messages at or after
+    /// `context_start_idx` are exposed; otherwise the full session history is used.
+    pub(super) fn active_context_messages(&self) -> &[ChatMessage] {
+        match self.session.workflow.context_start_idx {
+            Some(start) => {
+                let idx = start.min(self.session.messages.len());
+                &self.session.messages[idx..]
+            }
+            None => &self.session.messages,
+        }
+    }
+
     fn estimate_context_tokens_for(&self, turn: &TurnConfig) -> (u64, u64) {
         let breakdown = context_tokens::estimate_turn_tokens(
             &self.config,
-            &self.session.messages,
+            self.active_context_messages(),
             turn,
             Some(self.session.id.as_str()),
             &self.session.tools,

@@ -648,6 +648,7 @@ impl CoreEngine {
                     if self.session.workflow.is_active() {
                         self.abort_workflow_if_active(&reason).await;
                     } else {
+                        self.restore_turn_model_if_needed();
                         self.emit_error(reason).await;
                     }
                     self.flush_queued_interjections().await;
@@ -1560,6 +1561,9 @@ Coder."#,
                 crate::skills::SkillStep {
                     label: "branch".into(),
                     skill: "git-branch".into(),
+                    model: None,
+                    gate_model: None,
+                    context: crate::skills::StepContext::Shared,
                     args: String::new(),
                     gate: crate::skills::Gate::Always,
                     loop_to: None,
@@ -1567,6 +1571,9 @@ Coder."#,
                 crate::skills::SkillStep {
                     label: "implement".into(),
                     skill: "coder".into(),
+                    model: None,
+                    gate_model: None,
+                    context: crate::skills::StepContext::Shared,
                     args: String::new(),
                     gate: crate::skills::Gate::Plan,
                     loop_to: None,
@@ -1586,6 +1593,7 @@ Coder."#,
             step_index: 0,
             iteration: 0,
             task: "add shapes".into(),
+            ..Default::default()
         };
         let err1 = engine.format_unavailable_tool_error("create_file");
         assert!(

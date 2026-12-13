@@ -561,12 +561,18 @@ impl CoreEngine {
                     let prev_count = pending.compacted_count;
                     let pre_tokens = pending.pre_tokens;
                     let preserved_data = pending.preserved_data.clone();
-                    self.session.messages = build_compacted_messages(
+                    let compacted = build_compacted_messages(
                         &summary,
                         prev_count,
                         Some((pre_tokens, pending.preserved_trailing)),
                         &preserved_data,
                     );
+                    if let Some(start) = self.session.workflow.context_start_idx {
+                        let idx = start.min(self.session.messages.len());
+                        self.session.messages.splice(idx.., compacted);
+                    } else {
+                        self.session.messages = compacted;
+                    }
                     self.save_and_emit_chat(Vec::new()).await;
                     let (_, estimated_tokens) = self.emit_estimated_token_usage_for(&pending.turn);
                     info!(
@@ -579,6 +585,7 @@ impl CoreEngine {
                     let preserved_ref: &[ChatMessage] = manual_preserved.as_deref().unwrap_or(&[]);
                     self.session.messages =
                         build_compacted_messages(&summary, prev_count, None, preserved_ref);
+                    self.session.workflow.context_start_idx = None;
                     self.save_and_emit_chat(Vec::new()).await;
                     let estimated_tokens = self.emit_estimated_token_usage();
                     info!(
@@ -1019,6 +1026,56 @@ mod tests {
             saw_stream_started,
             "expected resumed model turn to emit StreamStarted after compaction success"
         );
+
+        engine.finish_active_task();
+    }
+
+    #[tokio::test]
+    async fn auto_compact_during_isolated_step_preserves_prior_history_and_context_slice() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = test_config(true, 0.75, 5);
+        cfg.app.history_dir = tmp.path().to_string_lossy().into_owned();
+        cfg.ollama.base_url = "http://127.0.0.1:1".into();
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut engine = CoreEngine::new("qwen3.8:27b".into(), cfg, tx).unwrap();
+        engine.set_save_session(false);
+
+        // Two prior shared messages, then an isolated step starting at index 2.
+        engine.session.messages = vec![
+            ChatMessage::new("user", "shared q1"),
+            ChatMessage::new("assistant", "shared a1"),
+            ChatMessage::new("user", "isolated step prompt"),
+            ChatMessage::new("assistant", "isolated step reply"),
+            ChatMessage::new("user", "isolated follow-up"),
+        ];
+        engine.session.workflow.name = Some("wf".into());
+        engine.session.workflow.context_start_idx = Some(2);
+
+        engine.inflight.compact.pending_auto_compact = Some(PendingAutoCompact {
+            turn: test_turn(32_768),
+            preserved_trailing: vec![ChatMessage::new("user", "isolated follow-up")],
+            preserved_data: Vec::new(),
+            pre_tokens: 26_000,
+            compacted_count: 2,
+        });
+
+        engine
+            .on_chat_compacted(Ok("Isolated summary".into()), 300, 80)
+            .await;
+
+        // Shared history (indices 0..2) must remain intact.
+        assert_eq!(engine.session.messages.len(), 5);
+        assert_eq!(engine.session.messages[0].content, "shared q1");
+        assert_eq!(engine.session.messages[1].content, "shared a1");
+
+        // Isolated slice must contain the compacted checkpoint + trailing prompt, never empty.
+        assert_eq!(engine.session.workflow.context_start_idx, Some(2));
+        let active = engine.active_context_messages();
+        assert_eq!(active.len(), 3);
+        assert!(active[0].content.contains("Prior 2 messages"));
+        assert!(active[1].content.contains("Isolated summary"));
+        assert_eq!(active[2].content, "isolated follow-up");
 
         engine.finish_active_task();
     }

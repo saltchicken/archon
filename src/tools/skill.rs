@@ -1175,6 +1175,9 @@ mod tests {
                 SkillStep {
                     label: "implement".to_string(),
                     skill: "coder".to_string(),
+                    model: None,
+                    gate_model: None,
+                    context: crate::skills::StepContext::Shared,
                     args: "{{task}}".to_string(),
                     gate: Gate::Plan,
                     loop_to: None,
@@ -1182,6 +1185,9 @@ mod tests {
                 SkillStep {
                     label: "review".to_string(),
                     skill: "review".to_string(),
+                    model: None,
+                    gate_model: None,
+                    context: crate::skills::StepContext::Shared,
                     args: String::new(),
                     gate: Gate::Verdict,
                     loop_to: Some("implement".to_string()),

@@ -727,8 +727,38 @@ fn validate_steps(
             "`[[args]]` is ignored on a multi-step skill (invocation text is passed to steps via `{{task}}`)",
         ));
     }
+    if raw_skill.model.is_some() {
+        diagnostics.push(SkillDiagnostic::warning(
+            "`model` is ignored on a multi-step skill (set `model` on individual `[[steps]]` or their leaf skills)",
+        ));
+    }
 
     for step in &effective.steps {
+        if check_enabled && !config.models.is_empty() {
+            if let Some(ref m) = step.model
+                && config.find_model(m).is_none()
+            {
+                diagnostics.push(SkillDiagnostic::warning(format!(
+                    "Step '{}' references model '{m}', which is not configured under `[[models]]` in config.toml",
+                    step.label
+                )));
+            }
+            if let Some(ref gm) = step.gate_model
+                && config.find_model(gm).is_none()
+            {
+                diagnostics.push(SkillDiagnostic::warning(format!(
+                    "Step '{}' references gate_model '{gm}', which is not configured under `[[models]]` in config.toml",
+                    step.label
+                )));
+            }
+        }
+        if step.gate_model.is_some() && step.gate != Gate::Verdict {
+            diagnostics.push(SkillDiagnostic::warning(format!(
+                "Step '{}' sets `gate_model` but `gate = \"{}\"` does not use a gate model (only `gate = \"verdict\"` uses `gate_model`)",
+                step.label,
+                step.gate.as_str()
+            )));
+        }
         let target = resolved_all.iter().find(|s| {
             s.name.eq_ignore_ascii_case(&step.skill)
                 || (!s.command.is_empty() && s.command.eq_ignore_ascii_case(&step.skill))
@@ -775,17 +805,21 @@ fn validate_steps(
                             }
                         }
                         Gate::Verdict => {
-                            if !target_skill.allows_tool("review_verdict") {
-                                diagnostics.push(SkillDiagnostic::error(format!(
-                                    "Step '{}' uses `gate = \"verdict\"`, but skill '{}' does not allow the `review_verdict` tool",
-                                    step.label, target_skill.name
-                                )));
-                            }
-                            if check_enabled && !tools::is_tool_enabled("review_verdict", config) {
-                                diagnostics.push(SkillDiagnostic::warning(format!(
-                                    "Step '{}' uses `gate = \"verdict\"`, but `review_verdict` is not enabled in current config (`app.enabled_tools`)",
-                                    step.label
-                                )));
+                            if step.gate_model.is_none() {
+                                if !target_skill.allows_tool("review_verdict") {
+                                    diagnostics.push(SkillDiagnostic::error(format!(
+                                        "Step '{}' uses `gate = \"verdict\"`, but skill '{}' does not allow the `review_verdict` tool",
+                                        step.label, target_skill.name
+                                    )));
+                                }
+                                if check_enabled
+                                    && !tools::is_tool_enabled("review_verdict", config)
+                                {
+                                    diagnostics.push(SkillDiagnostic::warning(format!(
+                                        "Step '{}' uses `gate = \"verdict\"`, but `review_verdict` is not enabled in current config (`app.enabled_tools`)",
+                                        step.label
+                                    )));
+                                }
                             }
                         }
                     }
@@ -972,6 +1006,16 @@ fn check_scanned_registry(
         let effective = resolved.unwrap_or(&raw_skill);
         for err in &effective.resolution_errors {
             diagnostics.push(SkillDiagnostic::error(err.clone()));
+        }
+        if check_enabled
+            && !effective.is_multi_step()
+            && !config.models.is_empty()
+            && let Some(ref m) = effective.model
+            && config.find_model(m).is_none()
+        {
+            diagnostics.push(SkillDiagnostic::warning(format!(
+                "Skill references model '{m}', which is not configured under `[[models]]` in config.toml"
+            )));
         }
 
         // 4. Tools verification (both raw declarations including `!negations`, and resolved)

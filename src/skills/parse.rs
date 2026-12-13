@@ -49,6 +49,7 @@ struct SkillFrontmatter {
     extends: Vec<String>,
     #[serde(default, rename = "abstract")]
     is_abstract: bool,
+    model: Option<String>,
     tools: Vec<String>,
     auto_approve: Vec<String>,
     hooks: Vec<SkillHook>,
@@ -220,6 +221,11 @@ pub fn parse_skill_markdown_detailed(raw: &str, dir_path: &Path) -> DetailedSkil
         .filter(|e| !e.is_empty())
         .collect();
 
+    let model = fm
+        .model
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty());
+
     DetailedSkillParse {
         definition: Some(SkillDefinition {
             name,
@@ -227,6 +233,7 @@ pub fn parse_skill_markdown_detailed(raw: &str, dir_path: &Path) -> DetailedSkil
             command: fm.command.trim().trim_start_matches(['@', '/']).to_string(),
             extends,
             is_abstract: fm.is_abstract,
+            model,
             tools: fm.tools,
             excluded_tools: Vec::new(),
             tools_restricted: false,

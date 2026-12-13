@@ -60,6 +60,9 @@ impl CoreEngine {
         if self.inflight.queued_interjections.is_empty() {
             return false;
         }
+        if !self.session.workflow.is_active() {
+            self.restore_turn_model_if_needed();
+        }
         let skipped = self.close_unresolved_tool_calls(
             "Skipped remaining tool call to process user interjection.",
         );
@@ -97,7 +100,16 @@ impl CoreEngine {
         self.emit_estimated_token_usage();
         if has_valid_prompt {
             self.session.auto_plan_turns = 0;
-            let turn = self.turn.clone();
+            // A queued interjection is a user turn, not a workflow step: it must
+            // see the full conversation, so drop any isolation slice left over from
+            // a paused `context = "isolated"` step (the next step re-establishes it).
+            self.session.workflow.context_start_idx = None;
+            let mut turn = self.turn.clone();
+            if !self.apply_skill_model_override(&mut turn).await {
+                return true;
+            }
+            self.turn = turn.clone();
+            self.emit_estimated_token_usage();
             self.start_user_turn(&turn).await;
         }
         true
@@ -152,6 +164,7 @@ impl CoreEngine {
         // Mark this as a user-initiated turn so its payload is dumped to
         // `last_payload.json` (debug-only). Consumed once when the turn streams.
         self.inflight.flags.pending_payload_dump = true;
+        let context_msgs = self.active_context_messages().to_vec();
         let hooks = skills::collect_due_hooks(
             &self.config,
             turn.skill.name.as_deref(),
@@ -159,7 +172,7 @@ impl CoreEngine {
             turn.skill.raw_args.as_deref(),
             &turn.skill.inputs,
             &mut self.session.executed_skill_hooks,
-            &self.session.messages,
+            &context_msgs,
         );
         if hooks.is_empty() {
             self.spawn_model_turn(turn).await;
@@ -190,7 +203,7 @@ impl CoreEngine {
         );
 
         let (history_to_compact, preserved_trailing) =
-            split_messages_for_auto_compact(&self.session.messages);
+            split_messages_for_auto_compact(self.active_context_messages());
         if should_auto_compact(
             &self.config,
             calibrated_tokens,
@@ -260,7 +273,7 @@ impl CoreEngine {
 
         // Clone lightweight messages (without Base64 payloads) and hydrate Base64
         // strings directly from the SQLite database into the transient `hydrated_msgs`.
-        let mut msgs = self.session.messages.clone();
+        let mut msgs = self.active_context_messages().to_vec();
         let hydrated_msgs = tokio::task::spawn_blocking(move || {
             for msg in &mut msgs {
                 let Some(names) = &msg.image_names else {
@@ -274,7 +287,7 @@ impl CoreEngine {
             msgs
         })
         .await
-        .unwrap_or_else(|_| self.session.messages.clone());
+        .unwrap_or_else(|_| self.active_context_messages().to_vec());
 
         let _ = self.tx.send(EngineEvent::StreamStarted);
         let provider = self.provider;
@@ -364,6 +377,15 @@ impl CoreEngine {
         if skipped > 0 {
             warn!("Auto-declined {skipped} unresolved tool call(s) before new prompt");
         }
+        if !self.session.workflow.is_active() {
+            self.restore_turn_model_if_needed();
+        }
+
+        // Apply per-skill `model` override for standalone leaf skills, saving the
+        // current model so it is restored once the turn finishes or is cancelled.
+        if !self.apply_skill_model_override(&mut turn).await {
+            return;
+        }
 
         self.session.auto_plan_turns = 0;
         self.turn = turn.clone();
@@ -371,6 +393,9 @@ impl CoreEngine {
 
         self.save_and_emit_chat(new_image_blobs).await;
         self.emit_estimated_token_usage();
+        // A standalone (non-workflow) turn always uses the full shared history;
+        // clear any isolation slice left over from a prior workflow step.
+        self.session.workflow.context_start_idx = None;
         self.start_user_turn(&turn).await;
     }
 
@@ -379,6 +404,7 @@ impl CoreEngine {
         // A cancel stops any in-flight workflow so its state doesn't dangle and
         // "resume" (advance/loop) on the next turn. No-op when none is active.
         self.abort_workflow_if_active("cancelled by user").await;
+        self.restore_turn_model_if_needed();
         let had_pending_auto_compact = self.inflight.compact.pending_auto_compact.take().is_some();
         // Always clear the pending payload-dump flag on cancel (even when nothing
         // is active) so a stale dump is never written by a later turn.
@@ -461,6 +487,91 @@ impl CoreEngine {
         self.save_session_bg(Vec::new()).await;
         self.emit_model_config();
         self.emit_estimated_token_usage();
+    }
+
+    /// Internal model swap used by workflow step transitions and per-skill
+    /// overrides (skips the `is_busy()` guard and derives limits from config).
+    ///
+    /// Unlike [`Self::handle_switch_model`], this does not persist the session:
+    /// the model is engine-level state that is always restored to its prior value
+    /// on turn/workflow exit, so there is no net change worth saving here.
+    pub(super) fn switch_model_internal(&mut self, model: &str) -> Result<(), String> {
+        if model == self.model {
+            return Ok(());
+        }
+        let new_provider = Provider::from_model(model);
+        let new_client = new_provider
+            .build_client(&self.config)
+            .map_err(|e| format!("Failed to build HTTP client for '{model}': {e}"))?;
+
+        let num_ctx = self.config.context_for_model(model);
+        let max_tool_output_size = self.config.max_tool_output_for_model(model);
+        info!(
+            "Switching model internally: '{}' -> '{}' ({:?}, ctx: {}, tool_max: {})",
+            self.model, model, new_provider, num_ctx, max_tool_output_size
+        );
+
+        self.model = model.to_string();
+        self.provider = new_provider;
+        self.client = new_client;
+        self.turn.num_ctx = num_ctx.max(512);
+        self.active_max_tool_output_size = max_tool_output_size.max(1024);
+        self.token_calibration.reset();
+        self.emit_model_config();
+        Ok(())
+    }
+
+    /// Applies a standalone leaf skill's `model` override (if declared and
+    /// different from `self.model`), saving the previous model to
+    /// `restore_model_after_turn` and syncing `turn.num_ctx`. Returns `false` if
+    /// preflight or switching failed (error already emitted).
+    async fn apply_skill_model_override(&mut self, turn: &mut TurnConfig) -> bool {
+        let Some(ref skill_name) = turn.skill.name else {
+            return true;
+        };
+        let Some(skill) = skills::find_skill(&self.config, skill_name) else {
+            return true;
+        };
+        if skill.is_multi_step() {
+            return true;
+        }
+        let Some(target_model) = skill.model.clone() else {
+            return true;
+        };
+        if target_model == self.model {
+            return true;
+        }
+        let target_provider = Provider::from_model(&target_model);
+        if let Err(e) = target_provider
+            .run_preflight(&target_model, &self.config)
+            .await
+        {
+            let msg = format!(
+                "Skill '@{}' model '{target_model}' failed preflight: {e}",
+                skill.name
+            );
+            error!("{msg}");
+            self.emit_error(msg).await;
+            return false;
+        }
+        let prev_model = self.model.clone();
+        if let Err(e) = self.switch_model_internal(&target_model) {
+            error!("{e}");
+            self.emit_error(e).await;
+            return false;
+        }
+        self.inflight.flags.restore_model_after_turn = Some(prev_model);
+        turn.num_ctx = self.turn.num_ctx;
+        true
+    }
+
+    pub(super) fn restore_turn_model_if_needed(&mut self) {
+        if let Some(prev) = self.inflight.flags.restore_model_after_turn.take()
+            && prev != self.model
+            && let Err(e) = self.switch_model_internal(&prev)
+        {
+            warn!("Failed to restore previous model '{prev}': {e}");
+        }
     }
 
     /// Returns `true` if the plan autoloop continued (and already spawned the
@@ -691,6 +802,7 @@ impl CoreEngine {
                 last_response,
             );
             if after_hooks.is_empty() {
+                self.restore_turn_model_if_needed();
                 if !self.session.workflow.is_active()
                     || self.inflight.queued_interjections.is_empty()
                 {
@@ -713,6 +825,7 @@ impl CoreEngine {
                 .await;
             self.flush_queued_interjections().await;
         } else {
+            self.restore_turn_model_if_needed();
             let _ = self.tx.send(ev);
             self.flush_queued_interjections().await;
         }
@@ -727,6 +840,7 @@ impl CoreEngine {
         self.session.messages.push(ChatMessage::new("error", err));
         self.save_session_bg(Vec::new()).await;
         self.abort_workflow_if_active(&wf_reason).await;
+        self.restore_turn_model_if_needed();
         let _ = self.tx.send(ev);
         if flushed {
             self.emit_estimated_token_usage();
@@ -761,6 +875,7 @@ impl CoreEngine {
         self.finish_active_task();
         let _ = self.tx.send(EngineEvent::ToolCompleted);
         if after_turn {
+            self.restore_turn_model_if_needed();
             if let Some(done_ev) = self.inflight.tools.pending_stream_done.take() {
                 let _ = self.tx.send(done_ev);
             }
@@ -1052,5 +1167,53 @@ mod tests {
             last.role, "assistant",
             "no injected user prompt expected when the plan tool is disabled"
         );
+    }
+
+    #[tokio::test]
+    async fn standalone_skill_model_restores_on_done_error_and_cancel() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.app.history_dir = tmp.path().to_string_lossy().into_owned();
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut engine = CoreEngine::new("qwen3.8:27b".into(), cfg, tx).unwrap();
+        engine.set_save_session(false);
+        engine.turn = test_turn(32_768);
+
+        // 1. Simulate active override restored on normal stream completion.
+        assert!(engine.switch_model_internal("gemini-4-carbon").is_ok());
+        engine.inflight.flags.restore_model_after_turn = Some("qwen3.8:27b".into());
+        // Calling update_turn_preserving_skill with a stale 32K TurnConfig must NOT clobber 1M num_ctx.
+        let active_ctx = engine.turn.num_ctx;
+        assert!(active_ctx > 32_768);
+        engine.update_turn_preserving_skill(test_turn(32_768));
+        assert_eq!(engine.turn.num_ctx, active_ctx);
+
+        let done_ev = EngineEvent::StreamDone {
+            prompt_tokens: 10,
+            eval_tokens: 5,
+            tool_calls: vec![],
+            thoughts: vec![],
+        };
+        engine.inflight.buffers.stream_buffer = "Done.".into();
+        engine.on_stream_done(done_ev, 10, 5, vec![], vec![]).await;
+        assert_eq!(engine.model, "qwen3.8:27b");
+        assert!(engine.inflight.flags.restore_model_after_turn.is_none());
+
+        // 2. Restored on stream error.
+        assert!(engine.switch_model_internal("gemini-4-carbon").is_ok());
+        engine.inflight.flags.restore_model_after_turn = Some("qwen3.8:27b".into());
+        engine
+            .on_stream_error(EngineEvent::StreamError("boom".into()), "boom".into())
+            .await;
+        assert_eq!(engine.model, "qwen3.8:27b");
+        assert!(engine.inflight.flags.restore_model_after_turn.is_none());
+
+        // 3. Restored on user cancel.
+        assert!(engine.switch_model_internal("gemini-4-carbon").is_ok());
+        engine.inflight.flags.restore_model_after_turn = Some("qwen3.8:27b".into());
+        engine.handle_cancel_stream().await;
+        assert_eq!(engine.model, "qwen3.8:27b");
+        assert!(engine.inflight.flags.restore_model_after_turn.is_none());
     }
 }

@@ -470,6 +470,10 @@ impl CliApp {
                         }
                         break;
                     }
+                    EngineEvent::ModelConfigUpdated { model, num_ctx, .. } => {
+                        self.model = model;
+                        turn.num_ctx = num_ctx;
+                    }
                     EngineEvent::Error(e) => bail!("{e}"),
                     _ => {}
                 }
@@ -863,6 +867,10 @@ impl CliApp {
                     let banner = skills::format_completed_banner(&name, iterations);
                     let _ = writeln!(stderr, "\x1b[32m{banner}\x1b[0m");
                     break;
+                }
+                EngineEvent::ModelConfigUpdated { model, num_ctx, .. } => {
+                    self.model = model;
+                    turn.num_ctx = num_ctx;
                 }
                 EngineEvent::WorkflowFailed { name, reason } => {
                     status.clear(&mut stderr);

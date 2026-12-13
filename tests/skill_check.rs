@@ -564,3 +564,103 @@ fn repo_git_branch_skill_passes_skill_check() {
         report.format_report(true)
     );
 }
+
+#[test]
+fn skill_check_validates_model_and_gate_model_rules() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+
+    fs::create_dir_all(dir.join("helper")).unwrap();
+    fs::write(
+        dir.join("helper/SKILL.md"),
+        "+++\nname = \"helper\"\nmodel = \"unconfigured-leaf\"\n+++\nHelper.",
+    )
+    .unwrap();
+
+    fs::create_dir_all(dir.join("reviewer")).unwrap();
+    fs::write(
+        dir.join("reviewer/SKILL.md"),
+        "+++\nname = \"reviewer\"\ntools = [\"git\"]\n+++\nReview.",
+    )
+    .unwrap();
+
+    // Multi-step skill with:
+    // - top-level `model` (warning)
+    // - step 0 `gate_model` on `gate = "always"` + unconfigured `model` (warnings)
+    // - step 1 `gate = "verdict"` + `gate_model` (waives `review_verdict` tool requirement!)
+    fs::create_dir_all(dir.join("flow")).unwrap();
+    fs::write(
+        dir.join("flow/SKILL.md"),
+        r#"+++
+name = "flow"
+model = "ignored-top"
+
+[[steps]]
+label = "prep"
+skill = "helper"
+model = "unconfigured-step"
+gate_model = "unconfigured-gate"
+
+[[steps]]
+label = "rev"
+skill = "reviewer"
+gate = "verdict"
+gate_model = "known-model"
++++"#,
+    )
+    .unwrap();
+
+    let mut cfg = Config::default();
+    cfg.models.push(archon::config::ModelPreset {
+        name: "known-model".into(),
+        api_model: None,
+        context: 32_768,
+        max_tool_output_size: 16_384,
+        base_url: None,
+        think: None,
+        temperature: None,
+        num_predict: None,
+        num_batch: None,
+        repeat_penalty: None,
+    });
+
+    let report = check_skills_in_dir(dir, "test", &cfg, true, None);
+    let helper_res = report.results.iter().find(|r| r.name == "helper").unwrap();
+    assert!(
+        helper_res
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("unconfigured-leaf")),
+        "{:?}",
+        helper_res.diagnostics
+    );
+
+    let flow_res = report.results.iter().find(|r| r.name == "flow").unwrap();
+    let flow_msgs: Vec<&str> = flow_res
+        .diagnostics
+        .iter()
+        .map(|d| d.message.as_str())
+        .collect();
+    // Errors must be zero: `gate_model` waives `review_verdict` requirement on `reviewer`.
+    assert!(flow_res.is_ok(false), "unexpected errors: {flow_msgs:?}");
+    assert!(
+        flow_msgs
+            .iter()
+            .any(|m| m.contains("`model` is ignored on a multi-step skill")),
+        "{flow_msgs:?}"
+    );
+    assert!(
+        flow_msgs.iter().any(|m| m.contains("unconfigured-step")),
+        "{flow_msgs:?}"
+    );
+    assert!(
+        flow_msgs.iter().any(|m| m.contains("unconfigured-gate")),
+        "{flow_msgs:?}"
+    );
+    assert!(
+        flow_msgs
+            .iter()
+            .any(|m| m.contains("does not use a gate model")),
+        "{flow_msgs:?}"
+    );
+}
