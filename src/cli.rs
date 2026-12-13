@@ -442,7 +442,6 @@ impl CliApp {
             let mut loaded_plan: Option<(PlanUpdateKind, Vec<PlanTaskItem>)> = None;
             while let Some(ev) = ev_rx.recv().await {
                 match ev {
-                    EngineEvent::ModelConfigUpdated { .. } => {}
                     EngineEvent::PlanUpdated { kind, tasks } => {
                         loaded_plan = Some((kind, tasks));
                     }
@@ -527,9 +526,7 @@ impl CliApp {
         let markdown_enabled = io::stdout().is_terminal() && !self.args.no_markdown;
         let ansi_colors = env::var_os("NO_COLOR").is_none();
         let mut renderer: Option<AnsiMarkdownRenderer> = if markdown_enabled {
-            let width = crossterm::terminal::size()
-                .map(|(w, _)| w as usize)
-                .unwrap_or(80);
+            let width = crossterm::terminal::size().map_or(80, |(w, _)| w as usize);
             Some(AnsiMarkdownRenderer::new(width, ansi_colors))
         } else {
             None
@@ -574,7 +571,7 @@ impl CliApp {
                     status.tick(&mut stderr);
                     continue;
                 }
-                _ = async {
+                () = async {
                     match deadline_instant {
                         Some(instant) => time::sleep_until(instant).await,
                         None => std::future::pending::<()>().await,
@@ -645,10 +642,7 @@ impl CliApp {
                         &mut streaming_text,
                         &mut printed_text,
                     );
-                    let label_suffix = label
-                        .as_deref()
-                        .map(|l| format!(" {l}"))
-                        .unwrap_or_default();
+                    let label_suffix = label.as_deref().map_or_default(|l| format!(" {l}"));
                     let _ = writeln!(stderr, "\x1b[33m⚙ {summary}{label_suffix}\x1b[0m");
                     // In non-TTY mode the `⚙ ...` line above already serves as the
                     // single static status line for the running tool.
@@ -775,7 +769,6 @@ impl CliApp {
                     );
                     bail!("{err}");
                 }
-                EngineEvent::ModelConfigUpdated { .. } => {}
                 EngineEvent::ChatUpdated {
                     session_id,
                     session_title,

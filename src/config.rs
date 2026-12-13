@@ -370,7 +370,7 @@ pub struct ModelPreset {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
     /// The actual model ID sent to the provider API. Defaults to `name` if unset.
-    /// Useful for aliasing: e.g. name="qwen3.8:27b-local", api_model="qwen3.8:27b".
+    /// Useful for aliasing, e.g. `name = "qwen3.8:27b-local", api_model = "qwen3.8:27b"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -885,8 +885,7 @@ fn format_toml_key(key: &str) -> String {
 
 fn next_workspace_entry_key(canon: &Path, raw_toml: &str, entries: &[WorkspaceEntry]) -> String {
     let root_keys: BTreeSet<String> = toml::from_str::<toml::Table>(raw_toml)
-        .map(|t| t.into_iter().map(|(k, _)| k).collect())
-        .unwrap_or_default();
+        .map_or_default(|t| t.into_iter().map(|(k, _)| k).collect());
 
     let is_available = |candidate: &str| {
         !candidate.is_empty()
@@ -956,6 +955,7 @@ fn append_workspace_entry(
     raw: &str,
     entries: &[WorkspaceEntry],
 ) -> Result<String> {
+    use std::fmt::Write as _;
     let key = next_workspace_entry_key(canon, raw, entries);
     let header_key = format_toml_key(&key);
     let ws_value = toml::Value::String(canon.to_string_lossy().into_owned()).to_string();
@@ -968,7 +968,6 @@ fn append_workspace_entry(
             updated.push('\n');
         }
     }
-    use std::fmt::Write as _;
     writeln!(updated, "[{header_key}]").unwrap();
     writeln!(updated, "workspace = {ws_value}").unwrap();
 
@@ -1213,13 +1212,12 @@ impl Config {
             .filter(|s| !s.is_empty())
             .map(expand_tilde)
             .or_else(|| std::env::current_dir().ok())
-            .map(|p| {
+            .map_or_default(|p| {
                 dunce::canonicalize(&p)
                     .unwrap_or(p)
                     .to_string_lossy()
                     .into_owned()
             })
-            .unwrap_or_default()
     }
 
     pub fn find_model(&self, model: &str) -> Option<&ModelPreset> {
@@ -1342,8 +1340,7 @@ impl Config {
         let (global_files, global_schedules) = base_figment
             .clone()
             .extract::<Self>()
-            .map(|c| (c.workspace_snapshot.file, c.schedules))
-            .unwrap_or_default();
+            .map_or_default(|c| (c.workspace_snapshot.file, c.schedules));
         let local_schedules = ws_toml_str
             .as_deref()
             .and_then(|s| {
@@ -1352,8 +1349,7 @@ impl Config {
                     .extract::<Self>()
                     .ok()
             })
-            .map(|c| c.schedules)
-            .unwrap_or_default();
+            .map_or_default(|c| c.schedules);
 
         let mut merged_figment = base_figment;
         if let Some(ref s) = ws_toml_str {

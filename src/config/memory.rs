@@ -19,6 +19,7 @@ pub enum MemoryScope {
 }
 
 impl MemoryScope {
+    #[must_use]
     pub fn toggle(self) -> Self {
         match self {
             Self::Global => Self::Workspace,

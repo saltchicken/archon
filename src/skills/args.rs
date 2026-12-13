@@ -102,14 +102,14 @@ pub fn coerce_arg_value(def: &SkillArgDef, raw: &str) -> Result<Value, String> {
 
 pub fn validate_arg_json_value(def: &SkillArgDef, val: &Value) -> Result<Value, String> {
     match (def.arg_type, val) {
-        (SkillArgType::String, Value::String(s)) => coerce_arg_value(def, s),
-        (SkillArgType::Path, Value::String(s)) => coerce_arg_value(def, s),
-        (SkillArgType::Enum, Value::String(s)) => coerce_arg_value(def, s),
+        (SkillArgType::String, Value::String(s))
+        | (SkillArgType::Path, Value::String(s))
+        | (SkillArgType::Enum, Value::String(s)) => coerce_arg_value(def, s),
         (SkillArgType::Int, Value::Number(n)) if n.is_i64() => Ok(val.clone()),
         (SkillArgType::Int, Value::Number(n))
-            if n.as_u64().is_some_and(|u| u <= i64::MAX as u64) =>
+            if n.as_u64().is_some_and(|u| i64::try_from(u).is_ok()) =>
         {
-            Ok(Value::Number((n.as_u64().unwrap() as i64).into()))
+            Ok(Value::Number((n.as_u64().unwrap().cast_signed()).into()))
         }
         (SkillArgType::Float, Value::Number(n)) if n.as_f64().is_some_and(f64::is_finite) => {
             Ok(val.clone())

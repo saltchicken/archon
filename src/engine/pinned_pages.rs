@@ -63,8 +63,8 @@ impl CoreEngine {
 
         let (pin_id, action_word) =
             if let Some(existing) = self.session.pinned_pages.iter_mut().find(|p| p.url == url) {
-                existing.title = title.clone();
-                existing.captured_kind = captured_kind.clone();
+                existing.title.clone_from(&title);
+                existing.captured_kind.clone_from(&captured_kind);
                 existing.content = body;
                 existing.pinned_at = pinned_at;
                 (existing.id.clone(), "Updated pinned page")
@@ -110,7 +110,7 @@ impl CoreEngine {
 
     pub(super) async fn handle_unpin_page(&mut self, target: Option<String>) {
         let report = match target.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            None | Some("all") | Some("*") => {
+            None | Some("all" | "*") => {
                 let count = self.session.pinned_pages.len();
                 self.session.pinned_pages.clear();
                 if count == 0 {

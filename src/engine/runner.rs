@@ -5,6 +5,7 @@ use super::{
 use crate::config;
 use crate::session::ChatMessage;
 use crate::tools::{self, ToolCall, ToolExecutionOutput};
+use std::fmt::Write as _;
 use tracing::{debug, error, info, warn};
 
 pub(super) struct PendingTruncatedTool {
@@ -38,29 +39,30 @@ fn parse_plan_update_kind(arguments: &serde_json::Value, output: &str) -> PlanUp
         "add" => {
             let ids = first_line
                 .strip_prefix("Added ")
-                .map(|rest| {
-                    rest.trim_end_matches('.')
-                        .split(',')
-                        .filter_map(|tok| tok.trim().strip_prefix('#')?.parse::<i64>().ok())
-                        .collect()
-                })
-                .unwrap_or_else(|| {
-                    debug!(
-                        "parse_plan_update_kind: 'add' output did not match expected prefix; first_line={first_line:?}"
-                    );
-                    Vec::new()
-                });
+                .map_or_else(
+                    || {
+                        debug!(
+                            "parse_plan_update_kind: 'add' output did not match expected prefix; first_line={first_line:?}"
+                        );
+                        Vec::new()
+                    },
+                    |rest| {
+                        rest.trim_end_matches('.')
+                            .split(',')
+                            .filter_map(|tok| tok.trim().strip_prefix('#')?.parse::<i64>().ok())
+                            .collect()
+                    },
+                );
             PlanUpdateKind::Added { ids }
         }
         "update" => {
-            let id = match parse_plan_arg_id(arguments.get("id")) {
-                Some(v) => v,
-                None => {
-                    debug!(
-                        "parse_plan_update_kind: 'update' missing or invalid 'id' argument; arguments={arguments}"
-                    );
-                    0
-                }
+            let id = if let Some(v) = parse_plan_arg_id(arguments.get("id")) {
+                v
+            } else {
+                debug!(
+                    "parse_plan_update_kind: 'update' missing or invalid 'id' argument; arguments={arguments}"
+                );
+                0
             };
             PlanUpdateKind::Updated { id }
         }
@@ -105,7 +107,7 @@ impl CoreEngine {
         for m in self.session.messages.iter().rev() {
             match m.role.as_str() {
                 "tool" => resolved += 1,
-                "error" => continue,
+                "error" => {}
                 "assistant" => {
                     let Some(calls) = m.tool_calls.as_ref() else {
                         return Vec::new();
@@ -124,7 +126,7 @@ impl CoreEngine {
         Vec::new()
     }
 
-    /// Push a prominent, persisted banner announcing a LoopGuard intervention.
+    /// Push a prominent, persisted banner announcing a `LoopGuard` intervention.
     /// The nudge tool result itself is collapsed by default in the UI, so
     /// without this banner the intervention would be easy to miss in chat.
     pub(super) fn push_loop_guard_banner(&mut self, nudge: &str) {
@@ -453,8 +455,7 @@ impl CoreEngine {
             .iter()
             .rev()
             .find(|m| m.role == "user" && !m.content.trim().is_empty())
-            .map(|m| m.content.clone())
-            .unwrap_or_default();
+            .map_or_default(|m| m.content.clone());
 
         self.spawn_with_tx(move |tx| async move {
             let res = provider
@@ -546,14 +547,16 @@ impl CoreEngine {
         if available.is_empty() {
             msg.push_str(" No tools are enabled for this turn.");
         } else {
-            msg.push_str(&format!(
+            let _ = write!(
+                msg,
                 " Available tools for this turn: {}.",
                 available.join(", ")
-            ));
+            );
         }
 
         if let Some(handoff) = self.active_workflow_always_handoff() {
-            msg.push_str(&format!(
+            let _ = write!(
+                msg,
                 " You are currently on workflow step {}/{} ('{}') of '{}'. Finish this step with a brief text response (no further tool calls) so the workflow can advance to step {}/{} ('{}'), which activates '@{}' and its tools.",
                 handoff.step_index,
                 handoff.total_steps,
@@ -563,7 +566,7 @@ impl CoreEngine {
                 handoff.total_steps,
                 handoff.next_label,
                 handoff.next_skill,
-            ));
+            );
         }
 
         msg
@@ -802,7 +805,10 @@ impl CoreEngine {
             self.inflight.flags.user_declined_tool_in_turn = true;
             let mut internal_out = String::from("The user declined to run this command.");
             if !trimmed_fb.is_empty() {
-                internal_out.push_str(&format!(" User provided this reason/message: {trimmed_fb}"));
+                let _ = write!(
+                    internal_out,
+                    " User provided this reason/message: {trimmed_fb}"
+                );
             }
             self.session.messages.push(ChatMessage::new_tool(
                 call.function.name,
@@ -856,7 +862,7 @@ impl CoreEngine {
                         pending.summary, pending.raw_bytes, self.active_max_tool_output_size
                     );
                     if let Some(ref note) = guide_opt {
-                        msg.push_str(&format!("\n\n[User attached a message]: {note}"));
+                        let _ = write!(msg, "\n\n[User attached a message]: {note}");
                     }
                     self.complete_tool_exec(pending.source, msg, false, false)
                         .await;
@@ -879,7 +885,7 @@ impl CoreEngine {
         }
     }
 
-    pub(super) fn handle_run_shell_command(&mut self, raw_cmd: String, include_in_context: bool) {
+    pub(super) fn handle_run_shell_command(&mut self, raw_cmd: &str, include_in_context: bool) {
         if self.is_turn_active() {
             return;
         }

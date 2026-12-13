@@ -122,8 +122,7 @@ fn bytes_to_tokens(bytes: usize) -> u64 {
 /// Zero-allocation estimate of the compact JSON serialized byte length of `val`.
 pub fn estimate_json_bytes(val: &Value) -> usize {
     match val {
-        Value::Null => 4,
-        Value::Bool(true) => 4,
+        Value::Null | Value::Bool(true) => 4,
         Value::Bool(false) => 5,
         Value::Number(n) => {
             if let Some(i) = n.as_i64() {

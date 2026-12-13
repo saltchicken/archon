@@ -310,11 +310,7 @@ pub fn validate_value_against_schema(
     {
         let rendered: Vec<String> = enum_vals
             .iter()
-            .map(|v| {
-                v.as_str()
-                    .map(String::from)
-                    .unwrap_or_else(|| v.to_string())
-            })
+            .map(|v| v.as_str().map_or_else(|| v.to_string(), String::from))
             .collect();
         errors.push(format!(
             "{path}: invalid value {value}; expected one of: {}",

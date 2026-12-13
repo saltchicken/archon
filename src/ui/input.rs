@@ -469,7 +469,7 @@ impl TuiApp {
                     menu.selected += 1;
                 }
             }
-            KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Char('c') => {
+            KeyCode::Enter | KeyCode::Char(' ' | 'c') => {
                 if let Some(menu) = self.context_menu.take()
                     && let Some(&action) = menu.actions.get(menu.selected)
                 {
@@ -513,7 +513,7 @@ impl TuiApp {
             KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right => {
                 self.toggle_session_view();
             }
-            KeyCode::Char('s') | KeyCode::Char('t') if ctrl => {
+            KeyCode::Char('s' | 't') if ctrl => {
                 self.toggle_session_view();
             }
             KeyCode::Up | KeyCode::Char('k') => {
@@ -531,12 +531,12 @@ impl TuiApp {
                     self.modal = ActiveModal::None;
                 }
             }
-            KeyCode::Char('p') | KeyCode::Char('P') => {
+            KeyCode::Char('p' | 'P') => {
                 if let Some(id) = self.selected_session_id() {
                     let _ = self.cmd_tx.send(EngineCommand::TogglePinSession(Some(id)));
                 }
             }
-            KeyCode::Char('d') | KeyCode::Char('D') | KeyCode::Delete => {
+            KeyCode::Char('d' | 'D') | KeyCode::Delete => {
                 if let Some(id) = self.selected_session_id() {
                     let _ = self.cmd_tx.send(EngineCommand::DeleteSession(id));
                 }
@@ -669,7 +669,7 @@ impl TuiApp {
             KeyCode::Tab | KeyCode::BackTab => {
                 self.toggle_memory_scope();
             }
-            KeyCode::Char('s') | KeyCode::Char('t') if ctrl => {
+            KeyCode::Char('s' | 't') if ctrl => {
                 self.toggle_memory_scope();
             }
             KeyCode::Char('e') if ctrl => {
@@ -697,7 +697,7 @@ impl TuiApp {
             KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right => {
                 self.status_view = self.status_view.next();
             }
-            KeyCode::Char('s') | KeyCode::Char('t') if ctrl => {
+            KeyCode::Char('s' | 't') if ctrl => {
                 self.status_view = self.status_view.next();
             }
             KeyCode::Up | KeyCode::Char('k') => {

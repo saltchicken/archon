@@ -2,6 +2,7 @@ use anyhow::{Result, bail};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use std::borrow::Cow;
+use std::fmt::Write as _;
 
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct EditHunk {
@@ -98,10 +99,7 @@ fn split_line_number_prefix(line: &str) -> Option<(usize, &str)> {
     if line.len() - trimmed_start.len() > 6 {
         return None;
     }
-    let digit_len = trimmed_start
-        .bytes()
-        .take_while(|b| b.is_ascii_digit())
-        .count();
+    let digit_len = trimmed_start.bytes().take_while(u8::is_ascii_digit).count();
     if digit_len == 0 || digit_len > 6 {
         return None;
     }
@@ -255,9 +253,8 @@ fn locate_hunk_span(
     if let Some((stripped_search, inferred_line)) = strip_numbered_block(raw_search)
         && !stripped_search.is_empty()
     {
-        let stripped_replace = strip_numbered_block(raw_replace)
-            .map(|(r, _)| r)
-            .unwrap_or_else(|| raw_replace.to_string());
+        let stripped_replace =
+            strip_numbered_block(raw_replace).map_or_else(|| raw_replace.to_string(), |(r, _)| r);
         let effective_line = hunk.start_line.or(Some(inferred_line));
         if let Some(res) = try_locate_hunk_span(
             content,
@@ -384,10 +381,10 @@ fn find_canonical_match(
     start_line: Option<usize>,
 ) -> CanonicalSearchOutcome {
     let mut search_lines: Vec<String> = search.lines().map(canonical_line).collect();
-    while search_lines.first().is_some_and(|l| l.is_empty()) {
+    while search_lines.first().is_some_and(String::is_empty) {
         search_lines.remove(0);
     }
-    while search_lines.last().is_some_and(|l| l.is_empty()) {
+    while search_lines.last().is_some_and(String::is_empty) {
         search_lines.pop();
     }
     let window = search_lines.len();
@@ -498,14 +495,13 @@ fn find_nonblank_canonical_match(
 /// line-based match and centering the snippet around the mismatched (`!=`)
 /// lines rather than blindly truncating after line 8.
 fn nearest_match_hint(content: &str, search: &str) -> String {
-    let cleaned_search = strip_numbered_block(search)
-        .map(|(s, _)| s)
-        .unwrap_or_else(|| search.to_string());
+    let cleaned_search =
+        strip_numbered_block(search).map_or_else(|| search.to_string(), |(s, _)| s);
     let mut search_lines: Vec<String> = cleaned_search.lines().map(canonical_line).collect();
-    while search_lines.first().is_some_and(|l| l.is_empty()) {
+    while search_lines.first().is_some_and(String::is_empty) {
         search_lines.remove(0);
     }
-    while search_lines.last().is_some_and(|l| l.is_empty()) {
+    while search_lines.last().is_some_and(String::is_empty) {
         search_lines.pop();
     }
     let window = search_lines.len();
@@ -551,17 +547,16 @@ fn nearest_match_hint(content: &str, search: &str) -> String {
     };
 
     let mut out = String::new();
-    out.push_str(&format!(
+    let _ = write!(
+        out,
         "\n  Closest region near line {} ({} of {} line(s) matched under whitespace normalization).\n",
         best_start + 1,
         best_score,
         window
-    ));
+    );
     out.push_str("  File lines (copy the exact text, including indentation, and retry):\n");
     if slice_start > 0 {
-        out.push_str(&format!(
-            "      ... ({slice_start} matching line(s) above)\n"
-        ));
+        let _ = write!(out, "      ... ({slice_start} matching line(s) above)\n");
     }
     for (j, expected) in search_lines
         .iter()
@@ -572,18 +567,14 @@ fn nearest_match_hint(content: &str, search: &str) -> String {
         let idx = best_start + j;
         let matched = canon_lines[idx] == *expected;
         let marker = if matched { "  " } else { "!=" };
-        out.push_str(&format!(
-            "    {:>4} {} {}\n",
-            idx + 1,
-            marker,
-            raw_lines[idx]
-        ));
+        let _ = write!(out, "    {:>4} {} {}\n", idx + 1, marker, raw_lines[idx]);
     }
     if slice_end < eff_window {
-        out.push_str(&format!(
+        let _ = write!(
+            out,
             "      ... ({} more line(s) in window)\n",
             eff_window - slice_end
-        ));
+        );
     }
     out
 }
@@ -625,10 +616,11 @@ pub fn apply_hunks_to_str(content: &str, file_path: &str, edits: &[EditHunk]) ->
     if !errors.is_empty() {
         let mut msg = errors.join("\n\n");
         if total > 1 && !resolved.is_empty() && errors.len() < total {
-            msg.push_str(&format!(
+            let _ = write!(
+                msg,
                 "\n\n(Note: {}/{total} hunk(s) matched cleanly, but no changes were written because edits are atomic. Fix the failing hunk(s) and retry.)",
                 total - errors.len()
-            ));
+            );
         }
         bail!("{msg}");
     }

@@ -91,11 +91,10 @@ fn resolve_scope(
         return Ok(("global".to_string(), home));
     }
 
-    let ws_path = config
-        .workspace
-        .as_deref()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let ws_path = config.workspace.as_deref().map_or_else(
+        || env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+        PathBuf::from,
+    );
     let canon = dunce::canonicalize(&ws_path).unwrap_or(ws_path);
     if require_ws_config && !config.has_workspace_config {
         bail!(
@@ -160,7 +159,7 @@ fn validate_on_calendar(expr: &str) -> Result<()> {
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        let detail = if stderr.is_empty() { stdout } else { stderr };
         bail!("Invalid OnCalendar expression '{expr}': {detail}");
     }
     Ok(())
@@ -298,9 +297,7 @@ fn inspect_managed_unit_for_scope(
 
     let current_wd = format_workspace_header_value(working_dir);
     if ws_raw == current_wd
-        || dunce::canonicalize(Path::new(ws_raw))
-            .ok()
-            .is_some_and(|p| p == working_dir)
+        || dunce::canonicalize(Path::new(ws_raw)).is_ok_and(|p| p == working_dir)
     {
         ManagedUnitMatch::Owned
     } else {
@@ -435,7 +432,7 @@ fn sync_schedules(config: &Config, global: bool) -> Result<String> {
             continue;
         };
         if !desired_bases.contains(base) {
-            if file_name.ends_with(".timer") {
+            if file_name.to_ascii_lowercase().ends_with(".timer") {
                 let _ = run_systemctl(&["disable", "--now", file_name], true);
             }
             if fs::remove_file(&path).is_ok() {
@@ -608,7 +605,7 @@ fn clean_schedules(config: &Config, global: bool) -> Result<String> {
         let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if file_name.ends_with(".timer") {
+        if file_name.to_ascii_lowercase().ends_with(".timer") {
             let _ = run_systemctl(&["disable", "--now", file_name], true);
         }
         if fs::remove_file(&path).is_ok() {

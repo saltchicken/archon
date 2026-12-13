@@ -124,11 +124,7 @@ pub async fn run_preflight(model: &str, config: &Config) -> Result<()> {
         .any(|name| name == target || name == api_model);
 
     if !installed {
-        bail!(
-            "Model '{}' is not installed. Run: ollama pull {}",
-            api_model,
-            api_model
-        );
+        bail!("Model '{api_model}' is not installed. Run: ollama pull {api_model}");
     }
     Ok(())
 }

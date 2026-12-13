@@ -7,6 +7,7 @@ use anyhow::{Result, bail};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
+use std::fmt::Write as _;
 
 const API_BASE: &str = "https://api.github.com";
 const USER_AGENT: &str = "archon";
@@ -81,8 +82,7 @@ pub struct GithubIssuesArgs {
 fn get_token() -> Result<String> {
     let token = std::env::var("GITHUB_TOKEN")
         .or_else(|_| std::env::var("GH_TOKEN"))
-        .map(|t| t.trim().to_string())
-        .unwrap_or_default();
+        .map_or_default(|t| t.trim().to_string());
 
     if token.is_empty() {
         bail!(
@@ -146,12 +146,11 @@ fn issue_labels(issue: &Value) -> Vec<String> {
     issue
         .get("labels")
         .and_then(Value::as_array)
-        .map(|arr| {
+        .map_or_default(|arr| {
             arr.iter()
                 .filter_map(|l| l.get("name").and_then(Value::as_str).map(String::from))
                 .collect()
         })
-        .unwrap_or_default()
 }
 
 fn issue_user(issue: &Value) -> String {
@@ -179,9 +178,9 @@ fn format_issue_summary(issue: &Value) -> String {
     let mut out =
         format!("## #{number} — {title}\n- State: {state}\n- Author: {user}\n- Created: {created}");
     if !labels.is_empty() {
-        out.push_str(&format!("\n- Labels: {}", labels.join(", ")));
+        let _ = write!(out, "\n- Labels: {}", labels.join(", "));
     }
-    out.push_str(&format!("\n- Comments: {comments}\n- URL: {html_url}"));
+    let _ = write!(out, "\n- Comments: {comments}\n- URL: {html_url}");
     out
 }
 
@@ -206,20 +205,20 @@ fn format_issue_detail(issue: &Value, comments: &[Value]) -> String {
         "# Issue #{number} — {title}\n\n- State: {state}\n- Author: {user}\n- Created: {created}\n- Updated: {updated}\n- URL: {html_url}"
     );
     if !labels.is_empty() {
-        out.push_str(&format!("\n- Labels: {}", labels.join(", ")));
+        let _ = write!(out, "\n- Labels: {}", labels.join(", "));
     }
 
     if !body.is_empty() {
-        out.push_str(&format!("\n\n## Body\n\n{body}"));
+        let _ = write!(out, "\n\n## Body\n\n{body}");
     }
 
     if !comments.is_empty() {
-        out.push_str(&format!("\n\n## Comments ({})\n", comments.len()));
+        let _ = write!(out, "\n\n## Comments ({})\n", comments.len());
         for c in comments {
             let cu = issue_user(c);
             let cdate = c.get("created_at").and_then(Value::as_str).unwrap_or("");
             let cbody = c.get("body").and_then(Value::as_str).unwrap_or("");
-            out.push_str(&format!("\n### {cu} — {cdate}\n\n{cbody}\n"));
+            let _ = write!(out, "\n### {cu} — {cdate}\n\n{cbody}\n");
         }
     }
 
@@ -252,7 +251,7 @@ async fn do_list(args: &GithubIssuesArgs, client: &reqwest::Client) -> Result<St
         "{API_BASE}/repos/{owner}/{name}/issues?state={state}&sort={sort}&direction={direction}&per_page={per_page}&page={page}"
     );
     if !args.labels.is_empty() {
-        url.push_str(&format!("&labels={}", args.labels.join(",")));
+        let _ = write!(url, "&labels={}", args.labels.join(","));
     }
 
     let data = api_request(client, reqwest::Method::GET, &url, None).await?;
@@ -486,10 +485,10 @@ impl ToolMeta for Tool {
             .and_then(Value::as_str)
             .unwrap_or("")
             .trim();
-        if !repo.is_empty() {
-            Some(repo.to_string())
-        } else {
+        if repo.is_empty() {
             None
+        } else {
+            Some(repo.to_string())
         }
     }
 

@@ -5,6 +5,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
+    fmt::Write as _,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     path::Path,
     time::{Duration, Instant},
@@ -153,9 +154,8 @@ fn validate_features(raw: &str) -> Result<Vec<String>> {
         if trimmed.is_empty() {
             continue;
         }
-        let validated = match validate_identifier(trimmed, "features")? {
-            Some(v) => v,
-            None => bail!("empty feature name in '{raw}'"),
+        let Some(validated) = validate_identifier(trimmed, "features")? else {
+            bail!("empty feature name in '{raw}'");
         };
         out.push(validated.to_string());
     }
@@ -561,16 +561,14 @@ fn build_command_args(args: &CargoArgs) -> Result<(Vec<String>, &'static str)> {
             cmd_args.push(pkg.into());
         }
         CargoAction::Add => {
-            let pkg = match validate_identifier(&args.package, "package")? {
-                Some(p) => p,
-                None => bail!("'package' is required for cargo add"),
+            let Some(pkg) = validate_identifier(&args.package, "package")? else {
+                bail!("'package' is required for cargo add");
             };
             let spec = if args.version.trim().is_empty() {
                 pkg.to_string()
             } else {
-                let ver = match validate_identifier(&args.version, "version")? {
-                    Some(v) => v,
-                    None => bail!("'version' is empty"),
+                let Some(ver) = validate_identifier(&args.version, "version")? else {
+                    bail!("'version' is empty");
                 };
                 format!("{pkg}@{ver}")
             };
@@ -941,21 +939,19 @@ fn format_test_output(
             out.push_str(&format!(" (aborted in {lbl})"));
         }
     } else {
-        out.push_str(&format!(
+        let _ = write!(
+            out,
             "cargo test: {status_word} — {total_passed} passed, {total_failed} failed, {total_ignored} ignored"
-        ));
+        );
         if total_filtered > 0 {
-            out.push_str(&format!(", {total_filtered} filtered out"));
+            let _ = write!(out, ", {total_filtered} filtered out");
         }
         let suite_word = if suites.len() == 1 { "suite" } else { "suites" };
-        out.push_str(&format!(
-            " ({} {suite_word}, {total_secs:.2}s)",
-            suites.len()
-        ));
+        let _ = write!(out, " ({} {suite_word}, {total_secs:.2}s)", suites.len());
     }
 
     if let Some(f) = filter {
-        out.push_str(&format!(" [filter: {f}]"));
+        let _ = write!(out, " [filter: {f}]");
     }
     if stderr_info.warning_count > 0 {
         let w_word = if stderr_info.warning_count == 1 {
@@ -963,10 +959,7 @@ fn format_test_output(
         } else {
             "warnings"
         };
-        out.push_str(&format!(
-            " | {} compiler {w_word}",
-            stderr_info.warning_count
-        ));
+        let _ = write!(out, " | {} compiler {w_word}", stderr_info.warning_count);
     }
 
     if suites.len() > 1 {
@@ -978,10 +971,11 @@ fn format_test_output(
             out.push_str("\n\nSuites:");
             for s in non_empty {
                 let label = s.label.as_deref().unwrap_or("suite");
-                out.push_str(&format!(
+                let _ = write!(
+                    out,
                     "\n  {label}: {} passed, {} failed, {} ignored ({:.2}s)",
                     s.passed, s.failed, s.ignored, s.duration_secs
-                ));
+                );
             }
         }
     }
@@ -1000,14 +994,14 @@ fn format_test_output(
     let mut rendered_names: Vec<String> = Vec::new();
     let total_failures = failure_blocks.len().max(all_failed_names.len());
     if total_failures > 0 {
-        out.push_str(&format!("\n\nFailures ({total_failures}):"));
+        let _ = write!(out, "\n\nFailures ({total_failures}):");
         for (idx, block) in failure_blocks.iter().take(MAX_FAILURE_BLOCKS).enumerate() {
             rendered_names.push(block.name.clone());
             let prefix = block
                 .suite
                 .as_deref()
                 .map_or_else(String::new, |s| format!("[{s}] "));
-            out.push_str(&format!("\n\n{}. {prefix}{}", idx + 1, block.name));
+            let _ = write!(out, "\n\n{}. {prefix}{}", idx + 1, block.name);
             let hint = format!("; re-run with filter=\"{}\" raw=true", block.name);
             let capped = cap_block_lines(block.lines.clone(), MAX_FAILURE_LINES, &hint);
             for line in capped {
@@ -1025,7 +1019,7 @@ fn format_test_output(
             let prefix = suite
                 .as_deref()
                 .map_or_else(String::new, |s| format!("[{s}] "));
-            out.push_str(&format!("\n{next_idx}. {prefix}{name}"));
+            let _ = write!(out, "\n{next_idx}. {prefix}{name}");
         }
     }
 
@@ -1241,7 +1235,7 @@ mod tests {
         assert!(build_command_args(&unclosed).is_err());
 
         let mut trailing_escape = cargo_args("run", "", "", false, false, "");
-        trailing_escape.args = r#"foo\"#.into();
+        trailing_escape.args = r"foo\".into();
         assert!(build_command_args(&trailing_escape).is_err());
 
         // Control characters in args are rejected.

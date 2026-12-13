@@ -137,7 +137,10 @@ struct TaskSlot {
 impl TaskSlot {
     fn finish(&mut self) -> bool {
         self.internal_rx = None;
-        self.active_task.take().inspect(|h| h.abort()).is_some()
+        self.active_task
+            .take()
+            .inspect(tokio::task::JoinHandle::abort)
+            .is_some()
     }
 
     fn is_active(&self) -> bool {
@@ -536,7 +539,7 @@ impl CoreEngine {
                 command,
                 include_in_context,
             } => {
-                self.handle_run_shell_command(command, include_in_context);
+                self.handle_run_shell_command(&command, include_in_context);
             }
             EngineCommand::RunManualTool {
                 raw_input,
@@ -599,7 +602,8 @@ impl CoreEngine {
         match cmd {
             EngineCommand::PasteClipboard => {
                 info!("Pasting image from clipboard");
-                self.update_attachments(|s| s.paste_clipboard()).await;
+                self.update_attachments(crate::attachments::ImageStaging::paste_clipboard)
+                    .await;
             }
             EngineCommand::ImportFile(path) => {
                 info!("Importing file: {}", path.display());

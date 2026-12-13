@@ -201,7 +201,7 @@ impl CoreEngine {
                     let loaded_provider = Provider::from_model(&data.model);
                     match loaded_provider.build_client(&self.config) {
                         Ok(new_client) => {
-                            self.model = data.model.clone();
+                            self.model.clone_from(&data.model);
                             self.provider = loaded_provider;
                             self.client = new_client;
                             self.token_calibration.reset();

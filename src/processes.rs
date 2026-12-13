@@ -19,7 +19,7 @@
 use anyhow::{Context, Result, bail};
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
     sync::{
         Arc,
@@ -51,8 +51,7 @@ static COUNTER: AtomicU32 = AtomicU32::new(0);
 fn new_id() -> String {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+        .map_or(0, |d| d.as_secs());
     format!("proc-{ts}-{}", COUNTER.fetch_add(1, Ordering::Relaxed))
 }
 
@@ -208,8 +207,8 @@ impl ProcessRegistry {
             .clone()
     }
 
-    fn canonicalize_root(root: PathBuf) -> Result<PathBuf> {
-        let canon = dunce::canonicalize(&root).with_context(|| {
+    fn canonicalize_root(root: &Path) -> Result<PathBuf> {
+        let canon = dunce::canonicalize(root).with_context(|| {
             format!("Process registry root does not exist: '{}'", root.display())
         })?;
         if !canon.is_dir() {
@@ -227,8 +226,11 @@ impl ProcessRegistry {
     /// calls are ignored. Use [`set_root`](Self::set_root) when switching
     /// workspaces mid-session.
     pub fn init_root(&self, root: PathBuf) -> Result<()> {
-        let canon = Self::canonicalize_root(root)?;
-        let mut guard = self.root.write().unwrap_or_else(|e| e.into_inner());
+        let canon = Self::canonicalize_root(&root)?;
+        let mut guard = self
+            .root
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.is_none() {
             *guard = Some(canon);
         }
@@ -238,8 +240,11 @@ impl ProcessRegistry {
     /// Replace the workspace root used for default job working directories
     /// (for example, after a mid-session workspace switch).
     pub fn set_root(&self, root: PathBuf) -> Result<()> {
-        let canon = Self::canonicalize_root(root)?;
-        let mut guard = self.root.write().unwrap_or_else(|e| e.into_inner());
+        let canon = Self::canonicalize_root(&root)?;
+        let mut guard = self
+            .root
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         *guard = Some(canon);
         Ok(())
     }
@@ -255,7 +260,12 @@ impl ProcessRegistry {
     /// Resolve the workspace root, falling back to the current directory if
     /// [`init_root`](Self::init_root) has not been called yet (e.g. in tests).
     fn resolved_root(&self) -> Result<PathBuf> {
-        if let Some(root) = self.root.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        if let Some(root) = self
+            .root
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
             return Ok(root.clone());
         }
         workspace_root()
@@ -472,7 +482,7 @@ async fn drain_into<R: AsyncRead + Unpin>(reg: &Arc<ProcessRegistry>, id: &str, 
         match reader.read(&mut buf).await {
             Ok(0) => return,
             Ok(n) => append_capped(reg, id, &buf[..n]).await,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(_) => return,
         }
     }
@@ -518,7 +528,7 @@ async fn drain_task(
     // script that forks a daemon and exits 0 intentionally leaves its child
     // running in the process group until `kill` / `clean` / `shutdown` is called.
     #[cfg(unix)]
-    if !status.as_ref().is_ok_and(|s| s.success()) {
+    if !status.as_ref().is_ok_and(std::process::ExitStatus::success) {
         kill_process_group(pid);
     }
 

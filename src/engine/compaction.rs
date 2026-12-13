@@ -9,7 +9,7 @@ use tracing::{error, info, warn};
 pub(super) struct PendingAutoCompact {
     pub(super) turn: TurnConfig,
     pub(super) preserved_trailing: Vec<ChatMessage>,
-    /// Tool results and preserve_on_compact messages preserved verbatim during compaction.
+    /// Tool results and `preserve_on_compact` messages preserved verbatim during compaction.
     /// Re-injected after the summary checkpoint so the model retains access
     /// to exact data (file contents, search results, command output).
     pub(super) preserved_data: Vec<ChatMessage>,
@@ -23,7 +23,7 @@ pub(super) struct CompactionClassification {
     /// (user prompts, assistant reasoning, tool call metadata).
     pub(super) compactable: Vec<ChatMessage>,
     /// Messages preserved verbatim and re-injected after the summary
-    /// (recent tool results, preserve_on_compact messages).
+    /// (recent tool results, `preserve_on_compact` messages).
     pub(super) preserved: Vec<ChatMessage>,
 }
 
@@ -211,30 +211,27 @@ pub(super) fn build_compacted_messages(
     if !preserved_data.is_empty() {
         let mut blocks = Vec::with_capacity(preserved_data.len());
         for msg in preserved_data {
-            match msg.role.as_str() {
-                "tool" => {
-                    let tool = msg.tool_name.as_deref().unwrap_or("tool");
-                    blocks.push(format!(
-                        "<preserved_tool_output tool=\"{tool}\">\n{}\n</preserved_tool_output>",
+            if msg.role.as_str() == "tool" {
+                let tool = msg.tool_name.as_deref().unwrap_or("tool");
+                blocks.push(format!(
+                    "<preserved_tool_output tool=\"{tool}\">\n{}\n</preserved_tool_output>",
+                    msg.content
+                ));
+            } else {
+                // User/assistant messages: strip orphaned tool_calls to avoid
+                // dangling functionCall parts, keep content as-is.
+                let body = if msg.tool_calls.as_ref().is_some_and(|t| !t.is_empty()) {
+                    format!(
+                        "{}\n[tool calls omitted — see checkpoint summary]",
                         msg.content
-                    ));
-                }
-                _ => {
-                    // User/assistant messages: strip orphaned tool_calls to avoid
-                    // dangling functionCall parts, keep content as-is.
-                    let body = if msg.tool_calls.as_ref().is_some_and(|t| !t.is_empty()) {
-                        format!(
-                            "{}\n[tool calls omitted — see checkpoint summary]",
-                            msg.content
-                        )
-                    } else {
-                        msg.content.clone()
-                    };
-                    blocks.push(format!(
-                        "<preserved_message role=\"{}\">\n{}\n</preserved_message>",
-                        msg.role, body
-                    ));
-                }
+                    )
+                } else {
+                    msg.content.clone()
+                };
+                blocks.push(format!(
+                    "<preserved_message role=\"{}\">\n{}\n</preserved_message>",
+                    msg.role, body
+                ));
             }
         }
         out.push(ChatMessage::new(
@@ -248,15 +245,15 @@ pub(super) fn build_compacted_messages(
     }
 
     if let Some(preserved) = trailing {
-        if !preserved.is_empty() {
-            out.extend(preserved);
-        } else {
+        if preserved.is_empty() {
             // Always append a continuation cue when auto-compacting mid-tool-loop
             // so the model knows to resume, regardless of preserved_data.
             out.push(ChatMessage::new(
                 "user",
                 "Context was automatically compacted. Continue answering the user's request based on the checkpoint summary and preserved context above.",
             ));
+        } else {
+            out.extend(preserved);
         }
     }
 
@@ -560,39 +557,34 @@ impl CoreEngine {
                 self.session.turns_since_auto_compact = 0;
                 // Save a snapshot of the full pre-compaction context before it's replaced.
                 self.save_compaction_snapshot().await;
-                match pending_auto {
-                    Some(pending) => {
-                        let prev_count = pending.compacted_count;
-                        let pre_tokens = pending.pre_tokens;
-                        let preserved_data = pending.preserved_data.clone();
-                        self.session.messages = build_compacted_messages(
-                            &summary,
-                            prev_count,
-                            Some((pre_tokens, pending.preserved_trailing)),
-                            &preserved_data,
-                        );
-                        self.save_and_emit_chat(Vec::new()).await;
-                        let (_, estimated_tokens) =
-                            self.emit_estimated_token_usage_for(&pending.turn);
-                        info!(
-                            "Auto-compacted conversation ({prev_count} messages, ~{pre_tokens} -> ~{estimated_tokens} tokens, summary eval: {eval_tokens}, {} data message(s) preserved); resuming model turn.",
-                            preserved_data.len()
-                        );
-                        self.spawn_model_turn_inner(&pending.turn, false).await;
-                    }
-                    None => {
-                        let prev_count = self.session.messages.len();
-                        let preserved_ref: &[ChatMessage] =
-                            manual_preserved.as_deref().unwrap_or(&[]);
-                        self.session.messages =
-                            build_compacted_messages(&summary, prev_count, None, preserved_ref);
-                        self.save_and_emit_chat(Vec::new()).await;
-                        let estimated_tokens = self.emit_estimated_token_usage();
-                        info!(
-                            "Conversation compacted from {prev_count} messages to checkpoint (~{estimated_tokens} tokens, summary eval: {eval_tokens}, {} message(s) preserved).",
-                            preserved_ref.len()
-                        );
-                    }
+                if let Some(pending) = pending_auto {
+                    let prev_count = pending.compacted_count;
+                    let pre_tokens = pending.pre_tokens;
+                    let preserved_data = pending.preserved_data.clone();
+                    self.session.messages = build_compacted_messages(
+                        &summary,
+                        prev_count,
+                        Some((pre_tokens, pending.preserved_trailing)),
+                        &preserved_data,
+                    );
+                    self.save_and_emit_chat(Vec::new()).await;
+                    let (_, estimated_tokens) = self.emit_estimated_token_usage_for(&pending.turn);
+                    info!(
+                        "Auto-compacted conversation ({prev_count} messages, ~{pre_tokens} -> ~{estimated_tokens} tokens, summary eval: {eval_tokens}, {} data message(s) preserved); resuming model turn.",
+                        preserved_data.len()
+                    );
+                    self.spawn_model_turn_inner(&pending.turn, false).await;
+                } else {
+                    let prev_count = self.session.messages.len();
+                    let preserved_ref: &[ChatMessage] = manual_preserved.as_deref().unwrap_or(&[]);
+                    self.session.messages =
+                        build_compacted_messages(&summary, prev_count, None, preserved_ref);
+                    self.save_and_emit_chat(Vec::new()).await;
+                    let estimated_tokens = self.emit_estimated_token_usage();
+                    info!(
+                        "Conversation compacted from {prev_count} messages to checkpoint (~{estimated_tokens} tokens, summary eval: {eval_tokens}, {} message(s) preserved).",
+                        preserved_ref.len()
+                    );
                 }
             }
             Err(err) => {

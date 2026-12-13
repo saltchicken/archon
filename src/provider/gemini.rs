@@ -374,8 +374,7 @@ pub async fn stream_chat(
             let detail = fb
                 .block_reason_message
                 .filter(|m| !m.is_empty())
-                .map(|m| format!(": {m}"))
-                .unwrap_or_default();
+                .map_or_default(|m| format!(": {m}"));
             let msg = format!("Gemini blocked prompt ({reason}){detail}");
             error!("{msg}");
             let _ = tx.send(EngineEvent::StreamError(msg));
@@ -447,8 +446,7 @@ pub async fn stream_chat(
     {
         let detail = finish_message
             .as_deref()
-            .map(|m| format!(": {m}"))
-            .unwrap_or_default();
+            .map_or_default(|m| format!(": {m}"));
         let msg = format!("Gemini generation stopped ({reason}){detail}");
         error!("{msg}");
         let _ = tx.send(EngineEvent::StreamError(msg));

@@ -681,8 +681,7 @@ impl CoreEngine {
                 .messages
                 .last()
                 .filter(|m| m.role == "assistant")
-                .map(|m| m.content.as_str())
-                .unwrap_or("");
+                .map_or("", |m| m.content.as_str());
             let after_hooks = skills::collect_after_turn_hooks(
                 &self.config,
                 self.turn.skill.name.as_deref(),
@@ -692,8 +691,8 @@ impl CoreEngine {
                 last_response,
             );
             if after_hooks.is_empty() {
-                if !(self.session.workflow.is_active()
-                    && !self.inflight.queued_interjections.is_empty())
+                if !self.session.workflow.is_active()
+                    || self.inflight.queued_interjections.is_empty()
                 {
                     let _ = self.tx.send(ev);
                 }

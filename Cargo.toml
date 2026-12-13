@@ -56,8 +56,66 @@ path = "src/main.rs"
 # unsafe_code = "forbid"
 # unused_must_use = "warn"
 
-# [lints.clippy]
-# pedantic = { level = "warn", priority = -100 }
+[lints.clippy]
+pedantic = { level = "warn", priority = -100 }
 # unwrap_used = "warn"
 # expect_used = "warn"
-# missing_errors_doc = "allow"  # anyhow-based, skip this
+
+# Noisy stylistic pedantic lints that are not worth churning the codebase for:
+# they are either cosmetic, would require risky refactors (e.g. try_from error
+# handling for token math), or are idiomatic in this codebase (crypto constants,
+# bool-heavy CLI/config structs). Kept as `allow` so `cargo clippy` stays clean.
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+too_many_lines = "allow"
+cast_possible_truncation = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+cast_possible_wrap = "allow"
+struct_excessive_bools = "allow"
+struct_field_names = "allow"
+many_single_char_names = "allow"
+unreadable_literal = "allow"
+unused_async_trait_impl = "allow"
+similar_names = "allow"
+implicit_hasher = "allow"
+elidable_lifetime_names = "allow"
+semicolon_if_nothing_returned = "allow"
+unnecessary_wraps = "allow"
+stable_sort_primitive = "allow"
+return_self_not_must_use = "allow"
+unused_async = "allow"
+match_wildcard_for_single_variants = "allow"
+enum_glob_use = "allow"
+unused_self = "allow"
+comparison_chain = "allow"
+manual_let_else = "allow"
+case_sensitive_file_extension_comparisons = "allow"
+needless_pass_by_value = "allow"
+trivially_copy_pass_by_ref = "allow"
+doc_markdown = "allow"
+
+# Additional noisy pedantic lints — the suggested fixes are often less readable
+# or purely cosmetic, and would churn hundreds of lines for no functional gain.
+map_unwrap_or = "allow"
+assert_is_empty = "allow"
+if_not_else = "allow"
+redundant_closure_for_method_calls = "allow"
+assigning_clones = "allow"
+match_same_arms = "allow"
+single_match_else = "allow"
+items_after_statements = "allow"
+format_push_string = "allow"
+uninlined_format_args = "allow"
+needless_raw_string_hashes = "allow"
+manual_string_new = "allow"
+range_plus_one = "allow"
+write_with_newline = "allow"
+format_collect = "allow"
+unnecessary_map_or = "allow"
+single_char_pattern = "allow"
+ignored_unit_patterns = "allow"
+manual_is_variant_and = "allow"
+needless_continue = "allow"
+unnested_or_patterns = "allow"

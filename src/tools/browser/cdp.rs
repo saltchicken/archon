@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, bail};
+use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,8 +27,7 @@ pub fn human_delay(min_ms: u64, max_ms: u64) -> Duration {
     }
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos() as u64)
-        .unwrap_or(0);
+        .map_or(0, |d| u64::from(d.subsec_nanos()));
     // Mix with a large odd constant to spread the low bits.
     let seed = nanos
         .wrapping_mul(0x9E37_79B9_7F4A_7C15)
@@ -43,8 +43,7 @@ pub fn human_delay(min_ms: u64, max_ms: u64) -> Duration {
 pub fn jitter_px(max_px: f64) -> f64 {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos() as u64)
-        .unwrap_or(0);
+        .map_or(0, |d| u64::from(d.subsec_nanos()));
     let seed = nanos
         .wrapping_mul(0x9E37_79B9_7F4A_7C15)
         .wrapping_add(nanos << 32);
@@ -61,8 +60,7 @@ pub fn random_window_size() -> &'static str {
     let sizes: [&str; 4] = ["1366,768", "1440,900", "1536,864", "1920,1080"];
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos() as u64)
-        .unwrap_or(0);
+        .map_or(0, |d| u64::from(d.subsec_nanos()));
     let seed = nanos
         .wrapping_mul(0x9E37_79B9_7F4A_7C15)
         .wrapping_add(nanos << 32);
@@ -529,7 +527,7 @@ pub fn resolve_page_target<'a>(
         })
 }
 
-/// Drives Chrome over the Chrome DevTools Protocol (CDP).
+/// Drives Chrome over the Chrome `DevTools` Protocol (CDP).
 ///
 /// Either attaches to an already-running Chrome (started with
 /// `--remote-debugging-port=<port>`), or — when nothing is listening on that
@@ -631,7 +629,7 @@ impl CdpSession {
             let json: serde_json::Value =
                 serde_json::from_str(text).context("Failed to parse CDP response")?;
 
-            if json.get("id").and_then(|v| v.as_u64()) == Some(id) {
+            if json.get("id").and_then(serde_json::Value::as_u64) == Some(id) {
                 if let Some(error) = json.get("error") {
                     bail!("CDP error in {method}: {error}");
                 }
@@ -712,13 +710,11 @@ impl CdpSession {
         let filter_js = text_filter
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|s| js_str(&s.to_lowercase()))
-            .unwrap_or_else(|| "null".to_string());
+            .map_or_else(|| "null".to_string(), |s| js_str(&s.to_lowercase()));
         let scope_js = scope
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(js_str)
-            .unwrap_or_else(|| "null".to_string());
+            .map_or_else(|| "null".to_string(), js_str);
 
         let expr = format!(
             r#"(() => {{
@@ -922,7 +918,7 @@ impl CdpSession {
                 let sc_js = js_str(sc);
                 let sel_js = js_str(selector);
                 let expr = format!(
-                    r#"(() => {{
+                    r"(() => {{
                         {JS_DOM_HELPERS}
                         let root;
                         try {{
@@ -937,7 +933,7 @@ impl CdpSession {
                         }} catch (e) {{
                             return {{ kind: 'invalid', detail: String(e) }};
                         }}
-                    }})()"#
+                    }})()"
                 );
                 let deadline = Instant::now() + timeout;
                 loop {
@@ -987,7 +983,7 @@ impl CdpSession {
                 let scope_js = scope.map(js_str).unwrap_or_else(|| "null".to_string());
                 let label_js = js_str(label);
                 let expr = format!(
-                    r#"(() => {{
+                    r"(() => {{
                         {JS_DOM_HELPERS}
                         const scopeSel = {scope_js};
                         let root = document;
@@ -1000,7 +996,7 @@ impl CdpSession {
                             if (!root) return {{ kind: 'scope_missing' }};
                         }}
                         return {{ kind: __archonFindByLabel(root, {label_js}) !== null ? 'found' : 'missing' }};
-                    }})()"#
+                    }})()"
                 );
                 let deadline = Instant::now() + timeout;
                 loop {
@@ -1037,9 +1033,8 @@ impl CdpSession {
                                             .into()
                                     }
                                 };
-                                let scope_note = scope
-                                    .map(|sc| format!(" within scope '{sc}'"))
-                                    .unwrap_or_default();
+                                let scope_note =
+                                    scope.map_or_default(|sc| format!(" within scope '{sc}'"));
                                 bail!(
                                     "No visible element with label \"{label}\"{scope_note} found within {}s.\n\nAvailable interactive elements (first 15):\n{el_list}",
                                     timeout.as_secs()
@@ -1061,13 +1056,13 @@ impl CdpSession {
         // to both, instead of surfacing a raw CDP `SyntaxError`.
         let escaped = js_str(sel);
         let expr = format!(
-            r#"(() => {{
+            r"(() => {{
                 try {{
                     return {{kind: document.querySelector({escaped}) !== null ? 'found' : 'missing'}};
                 }} catch (e) {{
                     return {{kind: 'invalid', detail: String(e)}};
                 }}
-            }})()"#
+            }})()"
         );
         let deadline = Instant::now() + timeout;
         loop {
@@ -1176,25 +1171,37 @@ impl CdpSession {
     ) -> Result<(f64, f64)> {
         let resolve = target.resolve_js_expr();
         let expr = format!(
-            r#"(() => {{
+            r"(() => {{
                 {JS_DOM_HELPERS}
                 const el = {resolve};
                 if (!el) return null;
                 el.scrollIntoView({{block:'center'}});
                 const r = el.getBoundingClientRect();
                 return {{x: r.x + r.width/2, y: r.y + r.height/2, w: r.width, h: r.height}};
-            }})()"#
+            }})()"
         );
         let desc = target.display();
         let coords = self.evaluate_raw(&expr).await?;
-        let x = coords.get("x").and_then(|v| v.as_f64()).ok_or_else(|| {
-            anyhow::anyhow!("Element {desc} is no longer available to {action_verb}")
-        })?;
-        let y = coords.get("y").and_then(|v| v.as_f64()).ok_or_else(|| {
-            anyhow::anyhow!("Element {desc} is no longer available to {action_verb}")
-        })?;
-        let w = coords.get("w").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        let h = coords.get("h").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let x = coords
+            .get("x")
+            .and_then(serde_json::Value::as_f64)
+            .ok_or_else(|| {
+                anyhow::anyhow!("Element {desc} is no longer available to {action_verb}")
+            })?;
+        let y = coords
+            .get("y")
+            .and_then(serde_json::Value::as_f64)
+            .ok_or_else(|| {
+                anyhow::anyhow!("Element {desc} is no longer available to {action_verb}")
+            })?;
+        let w = coords
+            .get("w")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0);
+        let h = coords
+            .get("h")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0);
 
         let max_jitter = (f64::min(w, h) / 2.0 - 1.0).max(0.0);
         Ok((x + jitter_px(max_jitter), y + jitter_px(max_jitter)))
@@ -1296,11 +1303,11 @@ impl CdpSession {
         // Clear if requested.
         if clear {
             self.evaluate_raw(&format!(
-                r#"(() => {{
+                r"(() => {{
                     {JS_DOM_HELPERS}
                     const el = {resolve};
                     if (el) {{ el.value = ''; el.dispatchEvent(new Event('input', {{bubbles:true}})); }}
-                }})()"#
+                }})()"
             ))
             .await?;
         }
@@ -1350,7 +1357,7 @@ impl CdpSession {
         let clear_flag = if clear { "true" } else { "false" };
 
         let expr = format!(
-            r#"(() => {{
+            r"(() => {{
                 {JS_DOM_HELPERS}
                 const el = {resolve};
                 if (!el) return false;
@@ -1391,7 +1398,7 @@ impl CdpSession {
                 }}
 
                 return false;
-            }})()"#
+            }})()"
         );
 
         let desc = target.display();
@@ -1429,7 +1436,7 @@ impl CdpSession {
         };
 
         let expr = format!(
-            r#"(() => {{
+            r"(() => {{
                 {JS_DOM_HELPERS}
                 const matches = {collect_expr};
                 if (!matches || matches.length === 0) {{
@@ -1457,19 +1464,21 @@ impl CdpSession {
                     removed.push(desc);
                 }}
                 return {{ count: removed.length, removed: removed.slice(0, 10) }};
-            }})()"#
+            }})()"
         );
 
         let val = self.evaluate_raw(&expr).await?;
         if let Some(err) = val.get("error").and_then(|v| v.as_str()) {
             bail!("{err}");
         }
-        let count = val.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
+        let count = val
+            .get("count")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
         let removed: Vec<&str> = val
             .get("removed")
             .and_then(|v| v.as_array())
-            .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
-            .unwrap_or_default();
+            .map_or_default(|arr| arr.iter().filter_map(|v| v.as_str()).collect());
         if count == 1 && !removed.is_empty() {
             Ok(format!("Removed {}.", removed[0]))
         } else {
@@ -1550,13 +1559,13 @@ impl CdpSession {
         let params = if let Some(s) = sel {
             let escaped = js_str(s);
             let box_expr = format!(
-                r#"(() => {{
+                r"(() => {{
                     const el = document.querySelector({escaped});
                     if (!el) return null;
                     el.scrollIntoView();
                     const r = el.getBoundingClientRect();
                     return {{x:r.x, y:r.y, width:r.width, height:r.height}};
-                }})()"#
+                }})()"
             );
             let rect = self.evaluate_raw(&box_expr).await?;
             serde_json::json!({
@@ -1580,7 +1589,6 @@ impl CdpSession {
             .get("data")
             .and_then(|d| d.as_str())
             .context("CDP screenshot response had no 'data' field")?;
-        use base64::Engine;
         base64::engine::general_purpose::STANDARD
             .decode(b64)
             .context("Failed to decode CDP screenshot base64")
@@ -1722,7 +1730,7 @@ pub fn has_return_statement(script: &str) -> bool {
                 .iter()
                 .collect::<String>()
                 .starts_with("function")
-            && chars.get(i + 8).map(|ch| !is_ident(*ch)).unwrap_or(true)
+            && chars.get(i + 8).map_or(true, |ch| !is_ident(*ch))
         {
             fn_awaiting_paren = true;
             next_brace_is_fn = true; // covers a paramless `function { ... }`
@@ -1765,7 +1773,7 @@ pub fn has_return_statement(script: &str) -> bool {
                 i += 1;
             }
             'r' if paren_depth == 0 => {
-                let is_word = chars.get(i + 6).map(|ch| !is_ident(*ch)).unwrap_or(true);
+                let is_word = chars.get(i + 6).map_or(true, |ch| !is_ident(*ch));
                 if chars[i..].iter().collect::<String>().starts_with("return") && is_word {
                     // A top-level `return` unless we are nested inside a
                     // function body (a callback), in which case it is not the
@@ -1813,9 +1821,7 @@ pub fn format_selector_error(
              Tip: check selector syntax — e.g. attribute values with spaces must be quoted ([value=\"ok\"]).\n\n"
         )
     } else {
-        let waited = waited_secs
-            .map(|s| format!(" within {s}s"))
-            .unwrap_or_default();
+        let waited = waited_secs.map_or_default(|s| format!(" within {s}s"));
         format!("Element '{sel}' not found{waited}.\n\n")
     };
 

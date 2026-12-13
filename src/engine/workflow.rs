@@ -613,8 +613,7 @@ impl CoreEngine {
             .iter()
             .rev()
             .find(|m| m.role == "assistant" && !m.content.trim().is_empty())
-            .map(|m| m.content.clone())
-            .unwrap_or_default()
+            .map_or_default(|m| m.content.clone())
     }
 }
 
