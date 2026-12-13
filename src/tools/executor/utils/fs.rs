@@ -257,7 +257,7 @@ pub fn read_file_contents(
     // Reserve headroom for the pagination footer so output stays <= max_output_size
     // and never triggers mid-line byte truncation or destructive prose condensation.
     let footer_reserve = 160usize;
-    let byte_budget = max_output_size.saturating_sub(footer_reserve).max(256);
+    let byte_budget = max_output_size.saturating_sub(footer_reserve).max(64);
 
     // Fast path: full raw file read when no line range is requested AND the
     // entire file fits comfortably inside `byte_budget`.

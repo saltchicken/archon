@@ -257,4 +257,42 @@ mod tests {
             Some("src")
         );
     }
+
+    #[test]
+    fn manual_read_file_single_ranged_and_multi_file_positional_args() {
+        let (single, _) = parse_manual_tool_call("read_file src/a.rs 10 20").expect("should parse");
+        assert_eq!(
+            single.function.arguments,
+            serde_json::json!({
+                "file_path": "src/a.rs",
+                "start_line": 10,
+                "end_line": 20
+            })
+        );
+
+        let (multi, _) =
+            parse_manual_tool_call("read_file src/a.rs src/b.rs src/c.rs").expect("should parse");
+        assert_eq!(
+            multi.function.arguments,
+            serde_json::json!({
+                "files": [
+                    { "file_path": "src/a.rs" },
+                    { "file_path": "src/b.rs" },
+                    { "file_path": "src/c.rs" }
+                ]
+            })
+        );
+
+        let (multi_ranged, _) =
+            parse_manual_tool_call("read_file src/a.rs 1 10 src/b.rs 5 15").expect("should parse");
+        assert_eq!(
+            multi_ranged.function.arguments,
+            serde_json::json!({
+                "files": [
+                    { "file_path": "src/a.rs", "start_line": 1, "end_line": 10 },
+                    { "file_path": "src/b.rs", "start_line": 5, "end_line": 15 }
+                ]
+            })
+        );
+    }
 }

@@ -301,15 +301,16 @@ impl LoopGuard {
         }
 
         if READ_TOOLS.contains(&name) {
-            if let Some(t) = target {
-                for ((_, existing_t), streak) in &mut self.target_errors {
-                    if existing_t == &t || t.is_empty() {
-                        streak.blind_errors = 0;
-                    }
-                }
-            } else {
+            let targets = Self::extract_targets(name, args);
+            if targets.is_empty() || targets.iter().any(String::is_empty) {
                 for streak in self.target_errors.values_mut() {
                     streak.blind_errors = 0;
+                }
+            } else {
+                for ((_, existing_t), streak) in &mut self.target_errors {
+                    if targets.iter().any(|t| t == existing_t) {
+                        streak.blind_errors = 0;
+                    }
                 }
             }
         }
@@ -333,20 +334,82 @@ impl LoopGuard {
         format!("{name}:{args}")
     }
 
-    fn extract_target(name: &str, args: &serde_json::Value) -> Option<String> {
-        let obj = args.as_object()?;
-        for key in ["file_path", "path", "target_path", "name"] {
-            if let Some(val) = obj.get(key).and_then(serde_json::Value::as_str) {
-                let trimmed = val.trim().trim_start_matches("./");
-                if !trimmed.is_empty() {
-                    return Some(trimmed.to_string());
+    fn normalize_target_str(raw: &str) -> Option<String> {
+        let trimmed = raw.trim().trim_start_matches("./");
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    }
+
+    fn collect_files_targets(val: &serde_json::Value, out: &mut Vec<String>) {
+        match val {
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    Self::collect_files_targets(item, out);
                 }
             }
+            serde_json::Value::Object(map) => {
+                for key in ["file_path", "path"] {
+                    if let Some(s) = map.get(key).and_then(serde_json::Value::as_str)
+                        && let Some(t) = Self::normalize_target_str(s)
+                    {
+                        if !out.contains(&t) {
+                            out.push(t);
+                        }
+                        break;
+                    }
+                }
+            }
+            serde_json::Value::String(s) => {
+                let trimmed = s.trim();
+                if ((trimmed.starts_with('[') && trimmed.ends_with(']'))
+                    || (trimmed.starts_with('{') && trimmed.ends_with('}')))
+                    && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(trimmed)
+                    && matches!(
+                        parsed,
+                        serde_json::Value::Array(_) | serde_json::Value::Object(_)
+                    )
+                {
+                    Self::collect_files_targets(&parsed, out);
+                } else if let Some(t) = Self::normalize_target_str(s)
+                    && !out.contains(&t)
+                {
+                    out.push(t);
+                }
+            }
+            _ => {}
         }
-        if matches!(name, "search" | "repo_map") {
-            return Some(String::new());
+    }
+
+    fn extract_targets(name: &str, args: &serde_json::Value) -> Vec<String> {
+        let Some(obj) = args.as_object() else {
+            return Vec::new();
+        };
+        let mut targets = Vec::new();
+        for key in ["file_path", "path", "target_path", "name"] {
+            if let Some(val) = obj.get(key).and_then(serde_json::Value::as_str)
+                && let Some(t) = Self::normalize_target_str(val)
+            {
+                targets.push(t);
+                break;
+            }
         }
-        None
+        if name == "read_file"
+            && let Some(files_val) = obj.get("files")
+        {
+            Self::collect_files_targets(files_val, &mut targets);
+        }
+        if targets.is_empty() && matches!(name, "search" | "repo_map") {
+            targets.push(String::new());
+        }
+        targets
+    }
+
+    fn extract_target(name: &str, args: &serde_json::Value) -> Option<String> {
+        let targets = Self::extract_targets(name, args);
+        match targets.as_slice() {
+            [] => None,
+            [single] => Some(single.clone()),
+            many => Some(many.join(", ")),
+        }
     }
 }
 
@@ -694,5 +757,78 @@ mod tests {
             LoopGuardAction::Nudge(msg) => assert!(!msg.contains("FINAL WARNING")),
             other => panic!("expected fresh level-1 Nudge after mutating progress, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn multi_file_read_clears_blind_errors_only_for_read_targets() {
+        let mut guard = LoopGuard::new();
+        // Accumulate 3 blind edit failures on both `src/a.rs` and `src/c.rs`.
+        for file in ["src/a.rs", "src/c.rs"] {
+            for i in 1..=3 {
+                let args = json!({
+                    "file_path": file,
+                    "edits": [{"search_string": format!("bad_{i}"), "replace_string": "ok"}]
+                });
+                guard.record("edit_file", &key("edit_file", &args));
+                guard.record_outcome("edit_file", &args, true);
+            }
+        }
+
+        // Batch-read `src/a.rs` and `src/b.rs` (NOT `src/c.rs`).
+        let batch_read = json!({
+            "files": [
+                { "file_path": "./src/a.rs", "start_line": 1, "end_line": 20 },
+                "src/b.rs"
+            ]
+        });
+        guard.record("read_file", &key("read_file", &batch_read));
+        guard.record_outcome("read_file", &batch_read, false);
+
+        // `src/a.rs` blind errors cleared -> edit allowed.
+        let retry_a = json!({
+            "file_path": "src/a.rs",
+            "edits": [{"search_string": "fixed", "replace_string": "ok"}]
+        });
+        assert_eq!(
+            guard.check_call("edit_file", &retry_a),
+            LoopGuardAction::Allow
+        );
+
+        // `src/c.rs` was NOT in the batch -> still nudged!
+        let retry_c = json!({
+            "file_path": "src/c.rs",
+            "edits": [{"search_string": "still_blind", "replace_string": "ok"}]
+        });
+        assert!(matches!(
+            guard.check_call("edit_file", &retry_c),
+            LoopGuardAction::Nudge(msg) if msg.contains("src/c.rs")
+        ));
+    }
+
+    #[test]
+    fn multi_file_read_failure_tracks_target_error_streak() {
+        let mut guard = LoopGuard::new();
+        for i in 1..=3 {
+            let args = json!({
+                "files": [
+                    { "file_path": "missing_a.rs", "start_line": i },
+                    { "file_path": "missing_b.rs" }
+                ]
+            });
+            assert_eq!(guard.check_call("read_file", &args), LoopGuardAction::Allow);
+            guard.record("read_file", &key("read_file", &args));
+            guard.record_outcome("read_file", &args, true);
+        }
+
+        let attempt4 = json!({
+            "files": [
+                { "file_path": "missing_a.rs", "start_line": 4 },
+                { "file_path": "missing_b.rs" }
+            ]
+        });
+        assert!(matches!(
+            guard.check_call("read_file", &attempt4),
+            LoopGuardAction::Nudge(msg) if msg.contains("missing_a.rs, missing_b.rs")
+        ));
     }
 }
