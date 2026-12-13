@@ -21,7 +21,8 @@ pub fn extract_from_html(source: &str, selector: &str) -> Result<Value> {
     let document = Html::parse_document(source);
     let sel = Selector::parse(selector)
         .map_err(|e| anyhow::anyhow!("Invalid CSS selector '{selector}': {e}"))?;
-    let anchor_sel = Selector::parse("a[href]").expect("'a[href]' is a valid CSS selector");
+    let anchor_sel = Selector::parse("a[href]")
+        .map_err(|e| anyhow::anyhow!("Internal error: 'a[href]' selector failed to parse: {e}"))?;
 
     let matches: Vec<ElementRef> = document.select(&sel).collect();
     let truncated = matches.len() > MAX_EXTRACT_ELEMENTS;
@@ -356,7 +357,7 @@ fn render_ax_node(
                         let _ = write!(out, " ({p_name})");
                     }
                     ("level", Some(v)) if v.as_u64().is_some() => {
-                        let _ = write!(out, " level={}", v.as_u64().unwrap());
+                        let _ = write!(out, " level={}", v.as_u64().unwrap_or(0));
                     }
                     _ => {}
                 }

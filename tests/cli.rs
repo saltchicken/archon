@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 use archon::cli::{CliArgs, ScheduleCommand, SkillCommand};
 use archon::engine::PlanSource;
 use std::path::PathBuf;

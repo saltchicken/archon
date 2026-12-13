@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 use archon::config::{Config, WorkspaceEnsureOutcome, ensure_workspace_config_with_io};
 use std::io::Cursor;
 

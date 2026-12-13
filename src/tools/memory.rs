@@ -257,6 +257,7 @@ impl BlockingTool for Tool {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
 
     fn test_ctx(tmp: &tempfile::TempDir) -> ToolContext {

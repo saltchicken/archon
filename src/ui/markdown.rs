@@ -82,7 +82,7 @@ fn parse_table_cells(line: &str) -> Vec<String> {
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '\\' && chars.peek() == Some(&'|') {
-            cur.push(chars.next().unwrap());
+            cur.push(chars.next().unwrap_or('|'));
         } else if c == '|' {
             cells.push(cur.trim().to_string());
             cur.clear();
@@ -1727,6 +1727,7 @@ impl AnsiMarkdownRenderer {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
 
     #[test]

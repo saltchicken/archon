@@ -892,6 +892,7 @@ impl AsyncTool for Tool {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::cdp::{
         CdpSession, PageTarget, find_chrome_binary, format_selector_error, has_return_statement,
         jitter_px, js_str, key_event_spec, random_window_size,

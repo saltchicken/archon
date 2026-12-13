@@ -694,6 +694,7 @@ fn append_ephemeral_tail_block(messages: &mut Vec<ChatMessage>, block: String) {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
 
     #[test]

@@ -1026,7 +1026,7 @@ fn preview_edit(
 ) -> Result<(PathBuf, String, String, String, usize)> {
     let effective_edits = if args.edits.is_empty() && args.search_string.is_some() {
         vec![EditHunk {
-            search_string: args.search_string.clone().unwrap(),
+            search_string: args.search_string.clone().unwrap_or_default(),
             replace_string: args.replace_string.clone().unwrap_or_default(),
             start_line: args.start_line,
         }]
@@ -1380,6 +1380,7 @@ impl BlockingTool for Tool {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
     use serde_json::json;
 

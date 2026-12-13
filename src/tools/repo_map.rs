@@ -1170,7 +1170,12 @@ fn resolve_installed_crate_dir(
                 .find(|(v, _)| *v == locked)
                 .map(|(_, p)| p.clone())
         })
-        .unwrap_or_else(|| candidates.into_iter().next().unwrap().1);
+        .unwrap_or_else(|| {
+            candidates
+                .first()
+                .map(|(_, p)| p.clone())
+                .unwrap_or_default()
+        });
 
     let label = best_path
         .file_name()
@@ -1720,6 +1725,7 @@ impl BlockingTool for Tool {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
 
     #[test]

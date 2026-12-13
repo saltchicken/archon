@@ -1037,6 +1037,7 @@ impl BlockingTool for Tool {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
     use crate::skills::{SkillArgType, parse_skill_markdown};
 

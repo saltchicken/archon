@@ -868,7 +868,7 @@ fn parse_args<T: DeserializeOwned>(json_args: &Value, tool_name: &str) -> Result
 }
 
 fn auto_schema<T: JsonSchema>(name: &str, description: &str) -> Value {
-    let mut parameters = serde_json::to_value(schemars::schema_for!(T)).unwrap();
+    let mut parameters = serde_json::to_value(schemars::schema_for!(T)).unwrap_or(Value::Null);
     if let Some(obj) = parameters.as_object_mut() {
         obj.remove("$schema");
         obj.remove("title");
@@ -1594,6 +1594,7 @@ pub async fn execute_manual(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::{SessionToolState, ToolContext, diff_paths};
     use crate::config::Config;
     use std::path::Path;

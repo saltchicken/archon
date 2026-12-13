@@ -911,6 +911,7 @@ fn thoughts_only_nudge_prompt(ask_user_enabled: bool) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
     use crate::config::Config;
     use crate::tools::ToolFunction;

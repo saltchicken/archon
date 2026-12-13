@@ -411,6 +411,7 @@ impl TuiApp {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
     use crate::config::{Memory, ModelPreset};
     use tokio::sync::mpsc;

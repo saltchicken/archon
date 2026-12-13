@@ -549,6 +549,7 @@ fn job_by_id<'a>(map: &'a HashMap<String, Job>, id: &str) -> Result<&'a Job> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
     use tempfile::TempDir;
 

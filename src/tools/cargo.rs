@@ -1057,6 +1057,7 @@ fn format_test_output(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::{
         CargoArgs, KillOnDrop, build_command_args, format_test_output, spawn_run, validate_port,
         wait_for_port_with_timeout,

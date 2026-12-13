@@ -92,21 +92,25 @@ fn get_token() -> Result<String> {
     Ok(token)
 }
 
-fn build_client(token: &str) -> reqwest::Client {
+fn build_client(token: &str) -> Result<reqwest::Client> {
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert(
         reqwest::header::AUTHORIZATION,
-        format!("Bearer {token}").parse().unwrap(),
+        format!("Bearer {token}")
+            .parse()
+            .map_err(|e| anyhow::anyhow!("Invalid auth header: {e}"))?,
     );
     headers.insert(
         reqwest::header::ACCEPT,
-        "application/vnd.github+json".parse().unwrap(),
+        "application/vnd.github+json"
+            .parse()
+            .map_err(|e| anyhow::anyhow!("Invalid accept header: {e}"))?,
     );
     reqwest::Client::builder()
         .user_agent(USER_AGENT)
         .default_headers(headers)
         .build()
-        .expect("failed to build HTTP client")
+        .map_err(|e| anyhow::anyhow!("Failed to build HTTP client: {e}"))
 }
 
 async fn api_request(
@@ -500,7 +504,7 @@ impl ToolMeta for Tool {
 impl AsyncTool for Tool {
     async fn execute(args: Self::Args, _ctx: &ToolContext) -> Result<String> {
         let token = get_token()?;
-        let client = build_client(&token);
+        let client = build_client(&token)?;
 
         match args.action {
             GithubIssuesAction::List => do_list(&args, &client).await,
@@ -516,6 +520,7 @@ impl AsyncTool for Tool {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
 
     #[test]

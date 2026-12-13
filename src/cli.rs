@@ -591,7 +591,7 @@ impl CliApp {
                     );
                     bail!(
                         "timed out after {}s waiting for the run to complete",
-                        self.args.timeout.unwrap()
+                        self.args.timeout.unwrap_or(0)
                     );
                 }
             };
@@ -1419,6 +1419,7 @@ fn truncate_status_label(raw: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
 
     #[test]

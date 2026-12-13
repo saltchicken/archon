@@ -640,6 +640,7 @@ pub fn apply_hunks_to_str(content: &str, file_path: &str, edits: &[EditHunk]) ->
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
 
     fn hunk(search: &str, replace: &str) -> EditHunk {

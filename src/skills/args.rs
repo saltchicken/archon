@@ -109,7 +109,7 @@ pub fn validate_arg_json_value(def: &SkillArgDef, val: &Value) -> Result<Value, 
         (SkillArgType::Int, Value::Number(n))
             if n.as_u64().is_some_and(|u| i64::try_from(u).is_ok()) =>
         {
-            Ok(Value::Number((n.as_u64().unwrap().cast_signed()).into()))
+            Ok(Value::Number(n.as_u64().map_or(0, u64::cast_signed).into()))
         }
         (SkillArgType::Float, Value::Number(n)) if n.as_f64().is_some_and(f64::is_finite) => {
             Ok(val.clone())

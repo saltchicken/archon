@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 use archon::config::ScheduleConfig;
 use archon::schedule::{
     quote_systemd_arg, render_service, render_timer, sanitize_unit_component, unit_base_name,

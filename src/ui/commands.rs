@@ -657,7 +657,7 @@ fn split_pin_args(input: &str) -> Result<Vec<String>, String> {
                     && let Some(&next) = chars.peek()
                     && matches!(next, '"' | '\\')
                 {
-                    cur.push(chars.next().unwrap());
+                    cur.push(chars.next().unwrap_or('\\'));
                 } else {
                     cur.push(ch);
                 }
@@ -790,6 +790,7 @@ fn parse_plan_slash_args(args: &str) -> Result<(PlanSource, bool), String> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
 
     #[test]

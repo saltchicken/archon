@@ -281,6 +281,7 @@ pub fn format_completed_banner(name: &str, iterations: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
     use crate::skills::{SkillDefinition, find_skill, parse_skill_markdown};
     use std::path::Path;

@@ -58,8 +58,8 @@ path = "src/main.rs"
 
 [lints.clippy]
 pedantic = { level = "warn", priority = -100 }
-# unwrap_used = "warn"
-# expect_used = "warn"
+unwrap_used = "warn"
+expect_used = "warn"
 
 # Noisy stylistic pedantic lints that are not worth churning the codebase for:
 # they are either cosmetic, would require risky refactors (e.g. try_from error

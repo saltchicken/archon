@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 use archon::config::{Config, Memory, MemoryScope, save_scoped_memory};
 use archon::engine::{CoreEngine, EngineCommand, EngineEvent};
 use archon::session::{ChatMessage, SessionManager};

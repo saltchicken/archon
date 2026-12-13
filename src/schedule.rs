@@ -623,6 +623,7 @@ fn clean_schedules(config: &Config, global: bool) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
 
     fn sample_schedule() -> ScheduleConfig {

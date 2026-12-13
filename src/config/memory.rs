@@ -297,6 +297,7 @@ pub fn reload_memories(current_config: &super::Config) -> (Memory, Memory) {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
 
     #[test]

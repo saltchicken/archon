@@ -662,7 +662,10 @@ impl CoreEngine {
                 &self.session.tools,
                 self.active_turn_skill(),
             ) {
-                let call = self.inflight.tools.pending_tools.pop_front().unwrap();
+                let call = match self.inflight.tools.pending_tools.pop_front() {
+                    Some(c) => c,
+                    None => break,
+                };
                 warn!(
                     "Rejecting disabled tool call '{}' without prompting",
                     call.function.name
@@ -704,7 +707,10 @@ impl CoreEngine {
             }
 
             let (index, total) = self.tool_batch_progress();
-            let call = self.inflight.tools.pending_tools.pop_front().unwrap();
+            let call = match self.inflight.tools.pending_tools.pop_front() {
+                Some(c) => c,
+                None => break,
+            };
             let sig = tools::call_signature(&call);
             info!(
                 "Auto-approving tool call '{}' ({index}/{total}, max_tool_output_size: {})",
@@ -1073,6 +1079,7 @@ impl CoreEngine {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
     use crate::skills::parse_skill_markdown;
     use crate::tools::ToolFunction;

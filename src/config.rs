@@ -996,8 +996,8 @@ fn append_workspace_entry(
             updated.push('\n');
         }
     }
-    writeln!(updated, "[{header_key}]").unwrap();
-    writeln!(updated, "workspace = {ws_value}").unwrap();
+    let _ = writeln!(updated, "[{header_key}]");
+    let _ = writeln!(updated, "workspace = {ws_value}");
 
     fs::write(workspaces_path, updated).with_context(|| {
         format!(
@@ -1441,6 +1441,7 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
 
     #[test]

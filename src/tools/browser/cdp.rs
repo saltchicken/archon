@@ -442,7 +442,7 @@ pub fn key_event_spec(raw: &str) -> KeyEventSpec {
 /// literal syntax. This prevents injection when interpolating user-supplied
 /// CSS selectors into `Runtime.evaluate` expressions.
 pub fn js_str(s: &str) -> String {
-    serde_json::to_string(s).expect("&str always serializes to JSON")
+    serde_json::to_string(s).unwrap_or_default()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

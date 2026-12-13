@@ -265,6 +265,7 @@ pub fn search_candidate_files(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
     use std::fs;
     use tempfile::TempDir;
