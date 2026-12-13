@@ -442,38 +442,6 @@ impl AsyncTool for Tool {
                         " [note: 'source' was ignored because 'text' was provided]",
                     ),
                     (Some(t), None) => (t, ""),
-                    (None, Some(PasteSource::WorkspaceSnapshot)) => {
-                        let ctx_clone = ctx.clone();
-                        let snap = tokio::task::spawn_blocking(move || {
-                            use super::BlockingTool;
-                            super::workspace_snapshot::Tool::execute(
-                                super::workspace_snapshot::WorkspaceSnapshotArgs {
-                                    action:
-                                        super::workspace_snapshot::WorkspaceSnapshotAction::Dump,
-                                },
-                                &ctx_clone,
-                            )
-                        })
-                        .await
-                        .map_err(|e| anyhow::anyhow!("Snapshot task panicked: {e}"))??;
-                        (snap, " (workspace_snapshot)")
-                    }
-                    (None, Some(PasteSource::WorkspaceSnapshotTree)) => {
-                        let ctx_clone = ctx.clone();
-                        let snap = tokio::task::spawn_blocking(move || {
-                            use super::BlockingTool;
-                            super::workspace_snapshot::Tool::execute(
-                                super::workspace_snapshot::WorkspaceSnapshotArgs {
-                                    action:
-                                        super::workspace_snapshot::WorkspaceSnapshotAction::Tree,
-                                },
-                                &ctx_clone,
-                            )
-                        })
-                        .await
-                        .map_err(|e| anyhow::anyhow!("Snapshot task panicked: {e}"))??;
-                        (snap, " (workspace_snapshot tree)")
-                    }
                     (None, None | Some(PasteSource::Clipboard)) => {
                         let clip = tokio::task::spawn_blocking(
                             crate::attachments::read_text_from_clipboard,
@@ -1161,24 +1129,13 @@ mod tests {
         assert!(from_clip.source.is_none());
         assert!(!from_clip.clear);
 
-        let from_snap: BrowserArgs = serde_json::from_str(
-            r##"{"action":"paste","selector":"#inp","source":"workspace_snapshot"}"##,
-        )
-        .unwrap();
-        assert!(matches!(from_snap.action, BrowserAction::Paste));
+        let from_explicit_clip: BrowserArgs =
+            serde_json::from_str(r##"{"action":"paste","selector":"#inp","source":"clipboard"}"##)
+                .unwrap();
+        assert!(matches!(from_explicit_clip.action, BrowserAction::Paste));
         assert!(matches!(
-            from_snap.source,
-            Some(PasteSource::WorkspaceSnapshot)
-        ));
-
-        let from_tree: BrowserArgs = serde_json::from_str(
-            r##"{"action":"paste","selector":"#inp","source":"workspace_snapshot_tree"}"##,
-        )
-        .unwrap();
-        assert!(matches!(from_tree.action, BrowserAction::Paste));
-        assert!(matches!(
-            from_tree.source,
-            Some(PasteSource::WorkspaceSnapshotTree)
+            from_explicit_clip.source,
+            Some(PasteSource::Clipboard)
         ));
     }
 

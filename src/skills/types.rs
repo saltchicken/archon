@@ -58,7 +58,7 @@ pub struct SkillHook {
     /// When to execute the hook: `on_activate` (default, once per session), `every_turn` (before every turn), or `after_turn` (after every turn).
     #[serde(default)]
     pub trigger: HookTrigger,
-    /// Built-in tool name to execute (e.g. `"workspace_snapshot"`, `"repo_map"`, `"git"`).
+    /// Built-in tool name to execute (e.g. `"repo_map"`, `"git"`).
     pub tool: String,
     /// Tool arguments object (e.g. `{"action": "tree"}`). String values may include `{{last_response}}`, `{{args}}`, or declared `{{arg_name}}` placeholders.
     #[serde(default = "default_hook_args")]

@@ -1,11 +1,15 @@
 use super::{
     BlockingTool, ToolContext, ToolMeta,
-    executor::utils::{fs::read_utf8_capped, path::resolve_existing_under},
+    executor::utils::{
+        fs::read_utf8_capped,
+        path::{build_globset, has_git_dir_component, resolve_existing_under},
+    },
 };
-use crate::config::{WorkspaceSnapshotSettings, expand_tilde, format_tilde_path};
+use crate::config::{expand_tilde, format_tilde_path};
 use crate::session::truncate_str;
 use anyhow::{Result, bail};
 use ignore::WalkBuilder;
+use pathdiff::diff_paths;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
@@ -31,6 +35,8 @@ pub enum RepoMapAction {
     /// Generate a PageRank-ranked AST repository map of file skeletons and symbol signatures (default).
     #[default]
     Map,
+    /// Generate a lightweight `.gitignore`-guided directory tree without reading file contents.
+    Tree,
     /// Extract the full source implementation (including leading comments/attributes and 1-based line numbers) of a named function, method, struct, enum, trait, impl, class, interface, or type.
     Definition,
     /// Find all AST identifier references/usages of `symbol` across the workspace, grouped by file and enclosing AST scope (e.g., which function or method calls it).
@@ -39,7 +45,7 @@ pub enum RepoMapAction {
 
 #[derive(Deserialize, JsonSchema)]
 pub struct RepoMapArgs {
-    /// The AST operation to perform: `map` (default), `definition`, or `references`.
+    /// The operation to perform: `map` (default), `tree`, `definition`, or `references`.
     #[serde(default)]
     action: RepoMapAction,
     /// Target symbol name when `action` is `definition` or `references`. Supports bare names (e.g. `sanitize_schema_for_gemini`, `CoreEngine`) or qualified names (e.g. `CoreEngine::handle_command`, `Provider.stream_turn`). If passed when `action` is `map`, automatically boosts PageRank personalization for that symbol.
@@ -1329,23 +1335,278 @@ fn collect_candidate_files(
         .collect())
 }
 
+struct TreeEntry {
+    rel_from_scan: PathBuf,
+    is_dir: bool,
+    ancestor_only: bool,
+}
+
+fn build_tree_entries<I>(
+    ctx: &ToolContext,
+    base_root: &Path,
+    scan_root: &Path,
+    include_patterns: &[String],
+    call_exclude: &[String],
+    walker: I,
+) -> Result<(Vec<TreeEntry>, bool)>
+where
+    I: IntoIterator<Item = ignore::DirEntry>,
+{
+    let include_set = (!include_patterns.is_empty())
+        .then(|| build_globset(include_patterns, true))
+        .transpose()?;
+    let (exclude_set, neg_exclude_set) = ctx.build_exclude_globsets(call_exclude, true)?;
+    let neg_ancestors = ctx.build_neg_exclude_ancestor_globset()?;
+
+    if scan_root != base_root {
+        let rel = diff_paths(scan_root, base_root).unwrap_or_else(|| scan_root.to_path_buf());
+        if !(scan_root.is_dir() && neg_ancestors.is_match(&rel)) {
+            ctx.check_rel_path_allowed(&rel, &exclude_set, &neg_exclude_set)?;
+        }
+    }
+
+    if scan_root.is_file() {
+        let name = scan_root
+            .file_name()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| scan_root.to_path_buf());
+        return Ok((
+            vec![TreeEntry {
+                rel_from_scan: name,
+                is_dir: false,
+                ancestor_only: false,
+            }],
+            false,
+        ));
+    }
+
+    let max_entries = ctx.config.app.max_files;
+    let mut entries = Vec::new();
+    let mut truncated = false;
+
+    for entry in walker {
+        if entries.len() >= max_entries {
+            truncated = true;
+            break;
+        }
+        let path = entry.path();
+        if path == scan_root || has_git_dir_component(path) {
+            continue;
+        }
+        let Some(rel_from_base) = diff_paths(path, base_root).filter(|r| !r.as_os_str().is_empty())
+        else {
+            continue;
+        };
+        let Some(rel_from_scan) = diff_paths(path, scan_root).filter(|r| !r.as_os_str().is_empty())
+        else {
+            continue;
+        };
+        let is_dir = entry
+            .file_type()
+            .map_or_else(|| path.is_dir(), |ft| ft.is_dir());
+
+        let allowed = ctx
+            .check_rel_path_allowed(&rel_from_base, &exclude_set, &neg_exclude_set)
+            .is_ok();
+        let ancestor_only = !allowed && is_dir && neg_ancestors.is_match(&rel_from_base);
+        if !allowed && !ancestor_only {
+            continue;
+        }
+
+        if let Some(ref inc) = include_set {
+            if is_dir {
+                continue;
+            }
+            if !inc.is_match(&rel_from_base) {
+                continue;
+            }
+        }
+
+        entries.push(TreeEntry {
+            rel_from_scan,
+            is_dir,
+            ancestor_only,
+        });
+    }
+
+    if include_set.is_some() {
+        // Reconstruct ancestor directories for matched files so filtered trees
+        // stay structured without emitting empty non-matching directories.
+        let mut dir_set: HashSet<PathBuf> = HashSet::new();
+        for e in &entries {
+            let mut cur = e.rel_from_scan.parent();
+            while let Some(parent) = cur {
+                if parent.as_os_str().is_empty() {
+                    break;
+                }
+                if !dir_set.insert(parent.to_path_buf()) {
+                    break;
+                }
+                cur = parent.parent();
+            }
+        }
+        for dir in dir_set {
+            entries.push(TreeEntry {
+                rel_from_scan: dir,
+                is_dir: true,
+                ancestor_only: false,
+            });
+        }
+    } else if entries.iter().any(|e| e.ancestor_only) {
+        // Drop directories that only survived via `neg_exclude_ancestors` if
+        // they contain no kept non-ancestor descendant.
+        let mut live_ancestors: HashSet<PathBuf> = HashSet::new();
+        for e in &entries {
+            if !e.ancestor_only {
+                let mut cur = e.rel_from_scan.parent();
+                while let Some(parent) = cur {
+                    if parent.as_os_str().is_empty() {
+                        break;
+                    }
+                    if !live_ancestors.insert(parent.to_path_buf()) {
+                        break;
+                    }
+                    cur = parent.parent();
+                }
+            }
+        }
+        entries.retain(|e| !e.ancestor_only || live_ancestors.contains(&e.rel_from_scan));
+    }
+
+    entries.sort_by(|a, b| a.rel_from_scan.cmp(&b.rel_from_scan));
+    Ok((entries, truncated))
+}
+
+fn execute_tree(args: &RepoMapArgs, ctx: &ToolContext) -> Result<String> {
+    let (title, entries, truncated_by_limit) =
+        if let Some((base_root, scan_root, label, respect_gitignore)) =
+            resolve_external_cargo_roots(ctx, args)?
+        {
+            let mut builder = WalkBuilder::new(&scan_root);
+            builder
+                .hidden(false)
+                .git_ignore(respect_gitignore)
+                .git_global(false)
+                .git_exclude(false);
+            if respect_gitignore && !scan_root.ancestors().any(|a| a.join(".git").exists()) {
+                builder.require_git(false).parents(false);
+            }
+            let walker = builder.build().flatten();
+            let (entries, truncated) = build_tree_entries(
+                ctx,
+                &base_root,
+                &scan_root,
+                &args.include,
+                &args.exclude,
+                walker,
+            )?;
+            let base_label = label.unwrap_or_else(|| format_tilde_path(&base_root));
+            let title = if scan_root == base_root {
+                base_label
+            } else {
+                let rel = diff_paths(&scan_root, &base_root)
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if rel.is_empty() {
+                    base_label
+                } else {
+                    format!("{base_label}/{rel}")
+                }
+            };
+            (title, entries, truncated)
+        } else {
+            let (base_root, scan_root) =
+                ctx.resolve_scan_roots(&args.target_path, "target_path escapes workspace root")?;
+            let (entries, truncated) = build_tree_entries(
+                ctx,
+                &base_root,
+                &scan_root,
+                &args.include,
+                &args.exclude,
+                ctx.build_walker(&scan_root),
+            )?;
+            let workspace_name = base_root
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("workspace");
+            let title = if scan_root == base_root {
+                workspace_name.to_string()
+            } else {
+                let rel = diff_paths(&scan_root, &base_root)
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if rel.is_empty() {
+                    workspace_name.to_string()
+                } else {
+                    format!("{workspace_name}/{rel}")
+                }
+            };
+            (title, entries, truncated)
+        };
+
+    if entries.is_empty() {
+        return Ok("No files or directories found in scope.".into());
+    }
+
+    let header = format!("# Directory Tree: {title}\n\n```text\n");
+    let footer = "\n```";
+    let note_reserve = 160;
+    let byte_budget = ctx
+        .max_output_size
+        .saturating_sub(header.len() + footer.len() + note_reserve);
+
+    let mut tree_out = String::new();
+    let mut omitted_by_budget = 0usize;
+
+    for (idx, entry) in entries.iter().enumerate() {
+        let depth = entry.rel_from_scan.components().count();
+        let indent = "    ".repeat(depth.saturating_sub(1));
+        let name = entry
+            .rel_from_scan
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map_or_else(
+                || entry.rel_from_scan.to_string_lossy().into_owned(),
+                String::from,
+            );
+        let marker = if entry.is_dir { "/" } else { "" };
+        let line = format!("{indent}{name}{marker}\n");
+
+        if !tree_out.is_empty() && tree_out.len() + line.len() > byte_budget {
+            omitted_by_budget = entries.len() - idx;
+            break;
+        }
+        tree_out.push_str(&line);
+    }
+
+    let mut out = format!("{header}{}{footer}", tree_out.trim_end());
+    if omitted_by_budget > 0 {
+        let _ = write!(
+            out,
+            "\n\n*[Output budget reached: omitted {omitted_by_budget} entry(s). Narrow with `target_path`, `include`, or `exclude`.]*"
+        );
+    } else if truncated_by_limit {
+        let _ = write!(
+            out,
+            "\n\n*[Reached `app.max_files` limit ({}). Narrow with `target_path`, `include`, or `exclude`.]*",
+            ctx.config.app.max_files
+        );
+    }
+
+    Ok(out)
+}
+
 fn execute_map(
     args: RepoMapArgs,
     candidate_files: Vec<(PathBuf, String, SupportedLang)>,
-    settings: &WorkspaceSnapshotSettings,
+    max_file_size: u64,
     max_output_size: usize,
 ) -> Result<String> {
     let mut parser = Parser::new();
     let mut parsed_files: Vec<ParsedFile> = candidate_files
         .into_iter()
         .filter_map(|(abs_path, display_path, lang)| {
-            parse_source_file(
-                &mut parser,
-                &abs_path,
-                display_path,
-                lang,
-                settings.max_size,
-            )
+            parse_source_file(&mut parser, &abs_path, display_path, lang, max_file_size)
         })
         .collect();
 
@@ -1462,7 +1723,7 @@ fn execute_map(
 fn execute_definition(
     args: &RepoMapArgs,
     candidate_files: Vec<(PathBuf, String, SupportedLang)>,
-    settings: &WorkspaceSnapshotSettings,
+    max_file_size: u64,
     max_output_size: usize,
 ) -> Result<String> {
     let (target_parent, target_leaf) = parse_symbol_query(&args.symbol);
@@ -1482,7 +1743,7 @@ fn execute_definition(
             &mut parser,
             &abs_path,
             lang,
-            settings.max_size,
+            max_file_size,
             Some(&target_leaf),
         ) else {
             continue;
@@ -1561,7 +1822,7 @@ fn execute_definition(
 fn execute_references(
     args: &RepoMapArgs,
     candidate_files: Vec<(PathBuf, String, SupportedLang)>,
-    settings: &WorkspaceSnapshotSettings,
+    max_file_size: u64,
     max_output_size: usize,
 ) -> Result<String> {
     let (_, target_leaf) = parse_symbol_query(&args.symbol);
@@ -1583,7 +1844,7 @@ fn execute_references(
             &mut parser,
             &abs_path,
             lang,
-            settings.max_size,
+            max_file_size,
             Some(&target_leaf),
         ) else {
             continue;
@@ -1645,19 +1906,25 @@ fn execute_references(
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "repo_map";
-    const DESCRIPTION: &'static str = "AST-accurate code intelligence powered by Tree-sitter across Rust, TypeScript/JavaScript, Python, Go, and Lua. Supports three actions: `map` (generates a PageRank-ranked repository map of signatures and 1-based line ranges), `definition` (reads the exact source implementation of a symbol without needing its file path or line range), and `references` (finds all AST call sites and usages of a symbol grouped by enclosing function/scope). Pass `crate_name` (or a `~/.cargo/registry/src/...` `target_path`) to inspect installed Rust crate APIs and definitions directly, or `github_repo` (e.g. `owner/repo`) to inspect a cached GitHub repository fetched with the `github_repo` tool (`action: fetch`).";
-    const SUBACTIONS: &'static [&'static str] = &["map", "definition", "references"];
+    const DESCRIPTION: &'static str = "AST-accurate code intelligence and `.gitignore`-guided directory tree powered by Tree-sitter across Rust, TypeScript/JavaScript, Python, Go, and Lua. Supports four actions: `map` (default; generates a PageRank-ranked repository map of signatures and 1-based line ranges), `tree` (outputs a lightweight `.gitignore`-guided directory tree without reading file contents), `definition` (reads the exact source implementation of a symbol without needing its file path or line range), and `references` (finds all AST call sites and usages of a symbol grouped by enclosing function/scope). Pass `crate_name` (or a `~/.cargo/registry/src/...` `target_path`) to inspect installed Rust crate APIs and definitions directly, or `github_repo` (e.g. `owner/repo`) to inspect a cached GitHub repository fetched with the `github_repo` tool (`action: fetch`).";
+    const SUBACTIONS: &'static [&'static str] = &["map", "tree", "definition", "references"];
     const PARAM_HINT: &'static str =
-        "[map|definition|references] [symbol] [target_path] [crate_name=...]";
-    const SHORT_SUMMARY: &'static str = "Tree-sitter AST code intelligence: PageRank repo map, symbol definitions, and call-site references.";
+        "[map|tree|definition|references] [symbol|target_path] [target_path] [crate_name=...]";
+    const SHORT_SUMMARY: &'static str = "Tree-sitter AST code intelligence and `.gitignore`-guided directory tree (map, tree, definitions, references).";
     type Args = RepoMapArgs;
 
     fn positional_keys(
         token: &str,
-        _map: &serde_json::Map<String, serde_json::Value>,
+        map: &serde_json::Map<String, serde_json::Value>,
     ) -> &'static [&'static str] {
-        if Self::SUBACTIONS.contains(&token) {
-            &["action", "symbol", "target_path"]
+        if !map.contains_key("action") && Self::SUBACTIONS.contains(&token) {
+            if token == "tree" {
+                &["action", "target_path"]
+            } else {
+                &["action", "symbol", "target_path"]
+            }
+        } else if map.get("action").and_then(Value::as_str) == Some("tree") {
+            &["target_path"]
         } else {
             &["symbol", "target_path"]
         }
@@ -1702,6 +1969,10 @@ impl ToolMeta for Tool {
 
 impl BlockingTool for Tool {
     fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {
+        if args.action == RepoMapAction::Tree {
+            return execute_tree(&args, ctx);
+        }
+
         let candidate_files = collect_candidate_files(&args, ctx)?;
         if candidate_files.is_empty() {
             return Ok(
@@ -1710,15 +1981,18 @@ impl BlockingTool for Tool {
             );
         }
 
-        let snapshot = &ctx.config.workspace_snapshot;
+        let max_file_size = ctx.config.app.max_size;
         match args.action {
-            RepoMapAction::Map => execute_map(args, candidate_files, snapshot, ctx.max_output_size),
+            RepoMapAction::Map => {
+                execute_map(args, candidate_files, max_file_size, ctx.max_output_size)
+            }
             RepoMapAction::Definition => {
-                execute_definition(&args, candidate_files, snapshot, ctx.max_output_size)
+                execute_definition(&args, candidate_files, max_file_size, ctx.max_output_size)
             }
             RepoMapAction::References => {
-                execute_references(&args, candidate_files, snapshot, ctx.max_output_size)
+                execute_references(&args, candidate_files, max_file_size, ctx.max_output_size)
             }
+            RepoMapAction::Tree => unreachable!(),
         }
     }
 }
@@ -1781,7 +2055,7 @@ bootstrap()
             (core_lua.clone(), "core.lua".into(), SupportedLang::Lua),
             (init_lua.clone(), "init.lua".into(), SupportedLang::Lua),
         ];
-        let settings = WorkspaceSnapshotSettings::default();
+        let max_file_size = crate::config::AppSettings::default().max_size;
 
         // 1. Test `map`
         let map_args = RepoMapArgs {
@@ -1797,7 +2071,7 @@ bootstrap()
             max_tokens: Some(4000),
             max_results: None,
         };
-        let map_out = execute_map(map_args, candidates.clone(), &settings, 65536).unwrap();
+        let map_out = execute_map(map_args, candidates.clone(), max_file_size, 65536).unwrap();
         assert!(map_out.contains("```lua"));
         assert!(map_out.contains("/// Initialize the core module with options"));
         assert!(map_out.contains("function M.setup(opts)"));
@@ -1828,7 +2102,7 @@ bootstrap()
                 max_results: None,
             };
             let def_out =
-                execute_definition(&def_args, candidates.clone(), &settings, 65536).unwrap();
+                execute_definition(&def_args, candidates.clone(), max_file_size, 65536).unwrap();
             assert!(
                 def_out.contains("# AST Definitions for"),
                 "Expected definition for {query}, got: {def_out}"
@@ -1849,7 +2123,7 @@ bootstrap()
             max_tokens: None,
             max_results: None,
         };
-        let ref_out = execute_references(&ref_args, candidates, &settings, 65536).unwrap();
+        let ref_out = execute_references(&ref_args, candidates, max_file_size, 65536).unwrap();
         assert!(ref_out.contains("[method M:run_action]"));
         assert!(ref_out.contains("[fn bootstrap]"));
     }
@@ -1883,7 +2157,7 @@ bootstrap()
         };
         // Neutralize the default `!.gitignore` negation so the `.gitignore`
         // file itself stays hidden and out of the walk results.
-        ctx.config.workspace_snapshot.exclude = Vec::new();
+        ctx.config.app.exclude = Vec::new();
 
         // Cached GitHub repo path: the repo's own `.gitignore` marks noise.
         let walked =
@@ -1911,5 +2185,122 @@ bootstrap()
                 "some-crate-1.0.0/vendor_noise/generated.rs"
             ]
         );
+    }
+
+    fn make_tree_ctx(root: PathBuf) -> ToolContext {
+        ToolContext {
+            root,
+            max_output_size: 65_536,
+            active_skill: None,
+            session_id: None,
+            session_tools: crate::tools::SessionToolState::default(),
+            config: crate::config::Config::default(),
+        }
+    }
+
+    fn make_tree_args() -> RepoMapArgs {
+        RepoMapArgs {
+            action: RepoMapAction::Tree,
+            symbol: String::new(),
+            focus_symbols: Vec::new(),
+            crate_name: String::new(),
+            github_repo: String::new(),
+            target_path: String::new(),
+            include: Vec::new(),
+            exclude: Vec::new(),
+            include_docs: true,
+            max_tokens: None,
+            max_results: None,
+        }
+    }
+
+    #[test]
+    fn tree_action_is_guided_by_gitignore_with_and_without_git_dir() {
+        for with_git_dir in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = dunce::canonicalize(tmp.path()).unwrap();
+            if with_git_dir {
+                fs::create_dir_all(root.join(".git")).unwrap();
+            }
+            fs::create_dir_all(root.join("src")).unwrap();
+            fs::create_dir_all(root.join("ignored_dir")).unwrap();
+            fs::create_dir_all(root.join(".hidden_dir")).unwrap();
+            fs::write(root.join(".gitignore"), "ignored_dir/\n*.log\n").unwrap();
+            fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+            fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+            fs::write(root.join("ignored_dir/gen.rs"), "pub fn x() {}\n").unwrap();
+            fs::write(root.join("debug.log"), "noise\n").unwrap();
+            fs::write(root.join(".hidden_dir/secret.txt"), "hidden\n").unwrap();
+            fs::write(root.join(".env"), "API_KEY=nope\n").unwrap();
+
+            let ctx = make_tree_ctx(root);
+            let out = Tool::execute(make_tree_args(), &ctx).expect("tree should succeed");
+
+            assert!(out.contains("# Directory Tree:"), "got: {out}");
+            assert!(out.contains("Cargo.toml"), "got: {out}");
+            assert!(out.contains("src/\n    main.rs"), "got: {out}");
+            assert!(
+                out.contains(".gitignore"),
+                "default `!.gitignore` negation should keep .gitignore visible: {out}"
+            );
+            assert!(
+                !out.contains("ignored_dir"),
+                "with_git_dir={with_git_dir}: .gitignore must hide ignored_dir: {out}"
+            );
+            assert!(
+                !out.contains("debug.log"),
+                "with_git_dir={with_git_dir}: .gitignore must hide *.log: {out}"
+            );
+            assert!(!out.contains(".hidden_dir"), "got: {out}");
+            assert!(!out.contains(".env"), "got: {out}");
+            assert!(!out.contains("fn main()"), "tree must not read contents");
+        }
+    }
+
+    #[test]
+    fn tree_action_supports_target_path_include_pruning_and_exclude() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        fs::create_dir_all(root.join("src/nested")).unwrap();
+        fs::create_dir_all(root.join("docs")).unwrap();
+        fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+        fs::write(root.join("src/nested/keep.rs"), "pub fn k() {}\n").unwrap();
+        fs::write(root.join("src/nested/skip.rs"), "pub fn s() {}\n").unwrap();
+        fs::write(root.join("docs/guide.md"), "# Guide\n").unwrap();
+
+        let ctx = make_tree_ctx(root);
+
+        // 1. target_path scopes output and resets indentation depth.
+        let mut scoped_args = make_tree_args();
+        scoped_args.target_path = "src".into();
+        let scoped = Tool::execute(scoped_args, &ctx).unwrap();
+        assert!(scoped.contains("main.rs\nnested/\n    keep.rs"), "{scoped}");
+        assert!(!scoped.contains("docs"), "{scoped}");
+
+        // 2. include prunes non-matching directories and exclude drops skip.rs.
+        let mut filtered_args = make_tree_args();
+        filtered_args.include = vec!["**/*.rs".into()];
+        filtered_args.exclude = vec!["**/skip.rs".into()];
+        let filtered = Tool::execute(filtered_args, &ctx).unwrap();
+        assert!(filtered.contains("src/"), "{filtered}");
+        assert!(filtered.contains("    nested/"), "{filtered}");
+        assert!(filtered.contains("        keep.rs"), "{filtered}");
+        assert!(!filtered.contains("skip.rs"), "{filtered}");
+        assert!(!filtered.contains("docs"), "{filtered}");
+    }
+
+    #[test]
+    fn tree_action_respects_max_files_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        fs::write(root.join("a.txt"), "a").unwrap();
+        fs::write(root.join("b.txt"), "b").unwrap();
+        fs::write(root.join("c.txt"), "c").unwrap();
+        fs::write(root.join("d.txt"), "d").unwrap();
+
+        let mut ctx = make_tree_ctx(root);
+        ctx.config.app.max_files = 2;
+        let out = Tool::execute(make_tree_args(), &ctx).unwrap();
+        assert!(out.contains("app.max_files"), "expected limit note: {out}");
     }
 }

@@ -171,9 +171,8 @@ mod tests {
 
     #[test]
     fn manual_browser_positional_paste_maps_selector_text_source() {
-        let (call, _) =
-            parse_manual_tool_call("browser paste '#inp' hello workspace_snapshot_tree")
-                .expect("manual invocation should parse");
+        let (call, _) = parse_manual_tool_call("browser paste '#inp' hello clipboard")
+            .expect("manual invocation should parse");
         assert_eq!(
             call.function
                 .arguments
@@ -197,7 +196,7 @@ mod tests {
                 .arguments
                 .get("source")
                 .and_then(Value::as_str),
-            Some("workspace_snapshot_tree")
+            Some("clipboard")
         );
     }
 
@@ -218,23 +217,44 @@ mod tests {
     }
 
     #[test]
-    fn manual_workspace_snapshot_actions_and_default() {
-        assert_eq!(parsed_action("workspace_snapshot"), Some("tree".into()));
+    fn manual_repo_map_tree_and_actions() {
+        assert_eq!(parsed_action("repo_map tree"), Some("tree".into()));
+        assert_eq!(parsed_action("repo_map:tree"), Some("tree".into()));
+
+        let (call, _) =
+            parse_manual_tool_call("repo_map tree src").expect("manual invocation should parse");
         assert_eq!(
-            parsed_action("workspace_snapshot tree"),
-            Some("tree".into())
+            call.function
+                .arguments
+                .get("action")
+                .and_then(Value::as_str),
+            Some("tree")
         );
         assert_eq!(
-            parsed_action("workspace_snapshot:tree"),
-            Some("tree".into())
+            call.function
+                .arguments
+                .get("target_path")
+                .and_then(Value::as_str),
+            Some("src")
+        );
+
+        let (colon_call, _) =
+            parse_manual_tool_call("repo_map:tree src").expect("manual invocation should parse");
+        assert_eq!(
+            colon_call
+                .function
+                .arguments
+                .get("action")
+                .and_then(Value::as_str),
+            Some("tree")
         );
         assert_eq!(
-            parsed_action("workspace_snapshot dump"),
-            Some("dump".into())
-        );
-        assert_eq!(
-            parsed_action("workspace_snapshot:dump"),
-            Some("dump".into())
+            colon_call
+                .function
+                .arguments
+                .get("target_path")
+                .and_then(Value::as_str),
+            Some("src")
         );
     }
 }

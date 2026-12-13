@@ -17,7 +17,6 @@ fn tool_groups_expand_in_enabled_core_provenance_and_cli() {
             "search".into(),
             "repo_map".into(),
             "fs".into(),
-            "workspace_snapshot".into(),
         ],
     );
     cfg.tool_groups
@@ -42,7 +41,7 @@ fn tool_groups_expand_in_enabled_core_provenance_and_cli() {
 
     // Core tools expanded through `@code`.
     assert!(archon::tools::is_core_tool("read_file", &cfg));
-    assert!(archon::tools::is_core_tool("workspace_snapshot", &cfg));
+    assert!(archon::tools::is_core_tool("repo_map", &cfg));
     assert!(!archon::tools::is_core_tool("cargo", &cfg));
 
     // Cyclic custom groups terminate safely without infinite recursion.
@@ -86,7 +85,10 @@ fn config_load_applies_workspaces_toml_overrides_and_allows_unconfigured_dirs() 
             history_dir = "{}"
             allow_hidden = false
             enabled_tools = ["read_file", "git"]
+            exclude = ["dist/**"]
+            max_files = 5000
 
+            # Legacy removed section should be ignored gracefully.
             [workspace_snapshot]
             file = ["global.md"]
 
@@ -110,10 +112,9 @@ fn config_load_applies_workspaces_toml_overrides_and_allows_unconfigured_dirs() 
             [my-proj.app]
             allow_hidden = true
             enabled_tools = ["read_file", "cargo"]
-
-            [my-proj.workspace_snapshot]
-            include = ["**/*.rs"]
-            file = ["local.md"]
+            git_root = false
+            exclude = ["generated/**"]
+            max_size = 524288
 
             [[my-proj.schedules]]
             name = "proj-job"
@@ -135,10 +136,11 @@ fn config_load_applies_workspaces_toml_overrides_and_allows_unconfigured_dirs() 
     );
     assert_eq!(cfg.workspace_name.as_deref(), Some("my-proj"));
     assert!(cfg.app.allow_hidden);
+    assert!(!cfg.app.git_root);
     assert_eq!(cfg.app.enabled_tools, vec!["read_file", "cargo"]);
-    assert_eq!(cfg.workspace_snapshot.include, vec!["**/*.rs"]);
-    assert_eq!(cfg.workspace_snapshot.file, vec!["local.md"]);
-    assert_eq!(cfg.workspace_snapshot.global_files, vec!["global.md"]);
+    assert_eq!(cfg.app.exclude, vec!["generated/**"]);
+    assert_eq!(cfg.app.max_size, 524_288);
+    assert_eq!(cfg.app.max_files, 5000);
     assert_eq!(cfg.schedules.len(), 1);
     assert_eq!(cfg.schedules[0].name, "proj-job");
     assert_eq!(cfg.global_schedules.len(), 1);

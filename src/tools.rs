@@ -30,7 +30,6 @@ mod sqlite;
 mod system;
 pub mod tasks;
 pub mod todo;
-pub mod workspace_snapshot;
 
 pub use executor::approval::format_approval;
 pub use executor::groups::{
@@ -620,7 +619,7 @@ impl ToolContext {
             return Ok((root.clone(), canon));
         }
 
-        let base_root = if self.config.workspace_snapshot.git_root {
+        let base_root = if self.config.app.git_root {
             self.root
                 .ancestors()
                 .find(|a| a.join(".git").exists())
@@ -647,34 +646,29 @@ impl ToolContext {
     }
 
     pub fn build_walker(&self, scan_root: &Path) -> impl Iterator<Item = DirEntry> {
-        let use_git_ignore = self.config.workspace_snapshot.git_root;
+        let use_git_ignore = self.config.app.git_root;
         let allow_hidden = self.config.app.allow_hidden;
         let has_neg_exclude = self
             .config
-            .workspace_snapshot
+            .app
             .exclude
             .iter()
             .any(|p| p.trim().starts_with('!'));
-        let has_hidden_tree = self
-            .config
-            .workspace_snapshot
-            .include_in_tree
-            .iter()
-            .any(|p| {
-                let s = p
-                    .trim()
-                    .trim_start_matches('!')
-                    .trim()
-                    .trim_start_matches('/');
-                s.starts_with('.') || s.contains("/.")
-            });
-        let prune_hidden = !allow_hidden && !has_neg_exclude && !has_hidden_tree;
+        let prune_hidden = !allow_hidden && !has_neg_exclude;
+        let in_git_repo = scan_root.ancestors().any(|a| a.join(".git").exists());
 
-        WalkBuilder::new(scan_root)
+        let mut builder = WalkBuilder::new(scan_root);
+        builder
             .hidden(false)
             .git_ignore(use_git_ignore)
             .git_global(use_git_ignore)
-            .git_exclude(use_git_ignore)
+            .git_exclude(use_git_ignore);
+        if use_git_ignore && !in_git_repo {
+            // Honor `.gitignore` even outside a git repository, without
+            // leaking unrelated `.gitignore` files from ancestor directories.
+            builder.require_git(false).parents(false);
+        }
+        builder
             .filter_entry(move |entry| {
                 if entry.depth() == 0 {
                     return true;
@@ -697,13 +691,8 @@ impl ToolContext {
         call_exclude: &[String],
         allow_recursive_shorthand: bool,
     ) -> Result<(GlobSet, GlobSet)> {
-        let (neg_cfg, pos_cfg) = partition_negated_patterns(
-            self.config
-                .workspace_snapshot
-                .exclude
-                .iter()
-                .map(String::as_str),
-        );
+        let (neg_cfg, pos_cfg) =
+            partition_negated_patterns(self.config.app.exclude.iter().map(String::as_str));
         let (_, pos_call) = partition_negated_patterns(call_exclude.iter().map(String::as_str));
         let pos_patterns: Vec<String> = DEFAULT_EXCLUDE_PATTERNS
             .iter()
@@ -718,13 +707,8 @@ impl ToolContext {
     }
 
     pub fn build_neg_exclude_ancestor_globset(&self) -> Result<GlobSet> {
-        let (neg_cfg, _) = partition_negated_patterns(
-            self.config
-                .workspace_snapshot
-                .exclude
-                .iter()
-                .map(String::as_str),
-        );
+        let (neg_cfg, _) =
+            partition_negated_patterns(self.config.app.exclude.iter().map(String::as_str));
         build_ancestor_dir_globset(&neg_cfg)
     }
 
@@ -760,7 +744,7 @@ impl ToolContext {
 
         let mut files = Vec::new();
         for entry in walker {
-            if files.len() >= self.config.workspace_snapshot.max_files {
+            if files.len() >= self.config.app.max_files {
                 break;
             }
             let path = entry.path();
@@ -1381,7 +1365,6 @@ register_tools! {
     blocking: sqlite,
     async: system,
     blocking: todo,
-    blocking: workspace_snapshot,
 }
 
 #[derive(Debug, Clone)]

@@ -911,29 +911,24 @@ mod tests {
             );
             assert_eq!(
                 params["properties"]["source"]["enum"],
-                json!(["clipboard", "workspace_snapshot", "workspace_snapshot_tree"]),
+                json!(["clipboard"]),
                 "{provider} browser.source enum"
             );
         }
 
         for (provider, params) in [
-            ("ollama", find_ollama("workspace_snapshot")),
-            ("gemini", find_gemini("workspace_snapshot")),
+            ("ollama", find_ollama("repo_map")),
+            ("gemini", find_gemini("repo_map")),
         ] {
             assert_eq!(
                 params["properties"]["action"]["type"],
                 json!("string"),
-                "{provider} workspace_snapshot.action type"
+                "{provider} repo_map.action type"
             );
             assert_eq!(
                 params["properties"]["action"]["enum"],
-                json!(["tree", "dump"]),
-                "{provider} workspace_snapshot.action enum"
-            );
-            assert_eq!(
-                params["required"],
-                json!(["action"]),
-                "{provider} workspace_snapshot required fields"
+                json!(["map", "tree", "definition", "references"]),
+                "{provider} repo_map.action enum"
             );
         }
 

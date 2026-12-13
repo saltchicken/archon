@@ -153,7 +153,6 @@ pub struct Config {
     pub global_memory: Memory,
     #[serde(skip)]
     pub workspace_memory: Memory,
-    pub workspace_snapshot: WorkspaceSnapshotSettings,
     pub browser: BrowserSettings,
     pub knowledge: KnowledgeSettings,
     pub ollama: EndpointSettings,
@@ -278,6 +277,19 @@ pub struct AppSettings {
     pub auto_compact_snapshot: bool,
     #[serde(alias = "include_hidden")]
     pub allow_hidden: bool,
+    /// When `true` (default), anchor file scans at the nearest `.git` ancestor
+    /// and honor `.gitignore` rules during workspace traversal.
+    pub git_root: bool,
+    /// Additional glob patterns excluded from file reads, edits, searches, and
+    /// `repo_map` scans (prefix with `!` to allow a specific hidden/excluded path,
+    /// e.g. `!.gitignore`).
+    pub exclude: Vec<String>,
+    /// Maximum file size in bytes read by `search`, `repo_map`, `dotfiles`, and
+    /// `github_repo`. Default is `1_048_576` (1 MiB).
+    pub max_size: u64,
+    /// Maximum number of files visited during directory scans (`search`,
+    /// `repo_map`, `dotfiles`, `github_repo`). Default is `10_000`.
+    pub max_files: usize,
     pub enabled_tools: Vec<String>,
     /// Tools whose full JSON schemas are eagerly included on every turn.
     /// Other tools in `enabled_tools` are exposed via `<deferred_tools>` and
@@ -337,21 +349,6 @@ pub struct UiSettings {
     pub chat_padding_left: u16,
     pub chat_padding_right: u16,
     pub fork_icon_hover_only: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct WorkspaceSnapshotSettings {
-    pub git_root: bool,
-    pub tree_only: bool,
-    pub include: Vec<String>,
-    pub exclude: Vec<String>,
-    pub include_in_tree: Vec<String>,
-    pub file: Vec<String>,
-    #[serde(skip)]
-    pub global_files: Vec<String>,
-    pub max_size: u64,
-    pub max_files: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -465,6 +462,12 @@ impl Default for AppSettings {
             compact_state_anchor: true,
             auto_compact_snapshot: true,
             allow_hidden: false,
+            git_root: true,
+            exclude: ["target/**", "node_modules/**", "Cargo.lock", "!.gitignore"]
+                .map(String::from)
+                .into(),
+            max_size: 1_048_576,
+            max_files: 10_000,
             enabled_tools: crate::tools::ALL_TOOL_NAMES
                 .iter()
                 .map(|&s| String::from(s))
@@ -491,7 +494,6 @@ impl Default for AppSettings {
                 "github_repo:search",
                 "knowledge:query",
                 "knowledge:list",
-                "workspace_snapshot",
                 "fs:list",
                 "git:status",
                 "git:diff",
@@ -557,24 +559,6 @@ impl Default for UiSettings {
     }
 }
 
-impl Default for WorkspaceSnapshotSettings {
-    fn default() -> Self {
-        Self {
-            git_root: true,
-            tree_only: false,
-            include: vec!["**/*".into()],
-            exclude: ["target/**", "node_modules/**", "Cargo.lock", "!.gitignore"]
-                .map(String::from)
-                .into(),
-            include_in_tree: vec!["Cargo.lock".into()],
-            file: Vec::new(),
-            global_files: Vec::new(),
-            max_size: 1_048_576,
-            max_files: 10_000,
-        }
-    }
-}
-
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -583,7 +567,6 @@ impl Default for Config {
             dotfiles: DotfilesSettings::default(),
             global_memory: Memory::default(),
             workspace_memory: Memory::empty(),
-            workspace_snapshot: WorkspaceSnapshotSettings::default(),
             browser: BrowserSettings::default(),
             knowledge: KnowledgeSettings::default(),
             ollama: EndpointSettings {
@@ -654,10 +637,7 @@ const DEFAULT_WORKSPACES_TOML: &str = concat!(
     "# [my-project.app]\n",
     "# allow_hidden = false\n",
     "# enabled_tools = [\"read_file\", \"edit_file\", \"create_file\", \"search\", \"repo_map\", \"plan\"]\n",
-    "#\n",
-    "# [my-project.workspace_snapshot]\n",
-    "# include = [\"**/*.rs\", \"**/*.toml\"]\n",
-    "# exclude = [\"target/**\", \"Cargo.lock\"]\n",
+    "# exclude = [\"target/**\", \"Cargo.lock\", \"!.gitignore\"]\n",
     "#\n",
     "# [[my-project.schedules]]\n",
     "# name = \"daily-check\"\n",
@@ -1390,10 +1370,10 @@ impl Config {
 
         let base_figment =
             Figment::from(Serialized::defaults(Self::default())).merge(Toml::file(base_path));
-        let (global_files, global_schedules) = base_figment
+        let global_schedules = base_figment
             .clone()
             .extract::<Self>()
-            .map_or_default(|c| (c.workspace_snapshot.file, c.schedules));
+            .map_or_default(|c| c.schedules);
         let local_schedules = ws_toml_str
             .as_deref()
             .and_then(|s| {
@@ -1414,7 +1394,6 @@ impl Config {
             .extract::<Self>()
         {
             Ok(mut cfg) => {
-                cfg.workspace_snapshot.global_files = global_files;
                 cfg.schedules = local_schedules;
                 cfg.global_schedules = global_schedules;
                 cfg.workspace_name = ws_name;

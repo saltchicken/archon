@@ -6,13 +6,12 @@ tools = [
     "repo_map",
     "search",
     "read_file",
-    "workspace_snapshot",
     "cargo",
 ]
 
 [[hooks]]
 trigger = "on_activate"
-tool = "workspace_snapshot"
+tool = "repo_map"
 args = { action = "tree" }
 
 [[hooks]]

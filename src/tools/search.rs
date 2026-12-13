@@ -102,7 +102,7 @@ impl BlockingTool for Tool {
                 context_lines: args.context_lines,
                 max_results: args.max_results,
                 max_matches_per_file: args.max_matches_per_file,
-                max_file_size: ctx.config.workspace_snapshot.max_size,
+                max_file_size: ctx.config.app.max_size,
                 max_output_size: ctx.max_output_size,
             },
         )

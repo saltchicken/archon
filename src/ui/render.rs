@@ -719,8 +719,9 @@ impl TuiApp {
             Span::styled(s, Style::default().fg(c))
         };
 
-        let snap = &self.config.workspace_snapshot;
-        let hidden_neg_count = snap
+        let hidden_neg_count = self
+            .config
+            .app
             .exclude
             .iter()
             .filter_map(|p| p.trim().strip_prefix('!'))
@@ -816,13 +817,11 @@ impl TuiApp {
                 Span::raw(" (^P)"),
             ]),
             Line::from(vec![
-                Span::raw("Snap:    git:"),
-                toggle_badge(snap.git_root, theme::STATUS_ENABLED, theme::STATUS_DISABLED),
-                Span::raw(" tree:"),
+                Span::raw("GitRoot: "),
                 toggle_badge(
-                    snap.tree_only,
-                    theme::CTX_USAGE_WARN,
-                    theme::TAB_GLOBAL_ACTIVE,
+                    self.config.app.git_root,
+                    theme::STATUS_ENABLED,
+                    theme::STATUS_DISABLED,
                 ),
             ]),
             Line::from(vec![

@@ -45,7 +45,7 @@ pub enum BrowserAction {
     Hover,
     /// Type text into an input/textarea matching a CSS selector or `label`.
     Type,
-    /// Paste large text (or a `source` such as `clipboard`, `workspace_snapshot`, or `workspace_snapshot_tree`) instantaneously into an input, textarea, or contenteditable element.
+    /// Paste large text (or a `source` such as `clipboard`) instantaneously into an input, textarea, or contenteditable element.
     Paste,
     /// Press a keyboard key (e.g. "Escape", "Enter", "Tab", "ArrowDown"), optionally focusing a target element first.
     Key,
@@ -118,10 +118,6 @@ pub enum CaptureMode {
 pub enum PasteSource {
     /// Read from the system clipboard (default when `text` is omitted).
     Clipboard,
-    /// Generate a full `workspace_snapshot` (`action: "dump"`) in memory and paste it directly.
-    WorkspaceSnapshot,
-    /// Generate a tree-only `workspace_snapshot` (`action: "tree"`) in memory and paste it directly.
-    WorkspaceSnapshotTree,
 }
 
 // ── Args struct ─────────────────────────────────────────────────────────────
@@ -160,7 +156,7 @@ pub struct BrowserArgs {
     /// Text to type (`type`), optional text for `paste` (falls back to `source` when omitted), prompt input for `dialog`, or case-insensitive filter substring for `find`, `events`, `console`, and `network`.
     #[serde(default)]
     pub text: Option<String>,
-    /// Source to read from for `paste` when `text` is omitted (`clipboard`, `workspace_snapshot`, or `workspace_snapshot_tree`; default: `clipboard`).
+    /// Source to read from for `paste` when `text` is omitted (`clipboard`; default: `clipboard`).
     #[serde(default)]
     pub source: Option<PasteSource>,
     /// Capture mode for `capture` (`auto`, `selection`, `article`, or `full`; default: `auto`).

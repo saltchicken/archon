@@ -525,8 +525,8 @@ impl AsyncTool for Tool {
         }
 
         let repo_dir = ensure_cached_repo_dir(&owner, &name)?;
-        let max_files = ctx.config.workspace_snapshot.max_files;
-        let max_file_size = ctx.config.workspace_snapshot.max_size;
+        let max_files = ctx.config.app.max_files;
+        let max_file_size = ctx.config.app.max_size;
         let max_output_size = ctx.max_output_size;
 
         tokio::task::spawn_blocking(move || match args.action {
