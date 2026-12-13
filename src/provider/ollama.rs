@@ -405,6 +405,8 @@ mod tests {
             repeat_penalty: Some(1.3),
             num_batch: Some(128),
             think: None,
+            cost_per_million_input: None,
+            cost_per_million_output: None,
         };
         let payload = build_payload("m", &[], "", 4096, Some(&preset), None);
         let opts = &payload["options"];
@@ -427,6 +429,8 @@ mod tests {
             repeat_penalty: Some(0.0),
             num_batch: Some(1),
             think: None,
+            cost_per_million_input: None,
+            cost_per_million_output: None,
         };
         let payload = build_payload("m", &[], "", 4096, Some(&preset), None);
         let opts = &payload["options"];
@@ -452,6 +456,8 @@ mod tests {
             repeat_penalty: None,
             num_batch: None,
             think: None,
+            cost_per_million_input: None,
+            cost_per_million_output: None,
         };
         let payload = build_payload("m", &[], "", 4096, Some(&preset), None);
         let opts = &payload["options"];
@@ -475,6 +481,8 @@ mod tests {
             repeat_penalty: None,
             num_batch: None,
             think: None,
+            cost_per_million_input: None,
+            cost_per_million_output: None,
         };
 
         // Omitted -> no `think` field in the payload.

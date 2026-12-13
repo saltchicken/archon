@@ -778,6 +778,23 @@ impl TuiApp {
                     Style::default().fg(ctx_color),
                 ),
             ]),
+            Line::from(vec![Span::raw("Session: "), {
+                let cost_str = self
+                    .config
+                    .models
+                    .iter()
+                    .find(|m| m.name == self.model)
+                    .and_then(|m| m.cost_usd(self.session_input_tokens, self.session_output_tokens))
+                    .map(|c| format!(" (${c:.3})"))
+                    .unwrap_or_default();
+                Span::styled(
+                    format!(
+                        "{} in / {} out{}",
+                        self.session_input_tokens, self.session_output_tokens, cost_str
+                    ),
+                    Style::default().fg(theme::TAB_GLOBAL_ACTIVE),
+                )
+            }]),
             Line::from(vec![
                 Span::raw("Compact: "),
                 Span::styled(compact_str, Style::default().fg(compact_color)),

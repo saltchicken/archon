@@ -414,6 +414,27 @@ pub struct ModelPreset {
     /// default. Ignored by non-Ollama providers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub think: Option<ThinkValue>,
+    /// Cost per 1M input tokens in USD (e.g. `0.30` for a cheap API model).
+    /// `None` = local/free model (e.g. Ollama) — no cost is tracked or displayed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_per_million_input: Option<f64>,
+    /// Cost per 1M output tokens in USD (e.g. `2.50`). Must be paired with
+    /// [`Self::cost_per_million_input`] for a cost to be computed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_per_million_output: Option<f64>,
+}
+
+impl ModelPreset {
+    /// Computes the estimated USD cost of consuming `input_tokens` and
+    /// `output_tokens` under this preset's pricing. Returns `None` when either
+    /// price is unset (local/free model) so callers can omit the cost display.
+    pub fn cost_usd(&self, input_tokens: u64, output_tokens: u64) -> Option<f64> {
+        let (per_in, per_out) = (self.cost_per_million_input?, self.cost_per_million_output?);
+        Some(
+            (input_tokens as f64 / 1_000_000.0) * per_in
+                + (output_tokens as f64 / 1_000_000.0) * per_out,
+        )
+    }
 }
 
 impl AppSettings {
@@ -590,6 +611,8 @@ impl Default for Config {
                     repeat_penalty: None,
                     num_batch: None,
                     think: None,
+                    cost_per_million_input: None,
+                    cost_per_million_output: None,
                 },
                 ModelPreset {
                     name: "gemini-4-hydrogen".into(),
@@ -602,6 +625,8 @@ impl Default for Config {
                     repeat_penalty: None,
                     num_batch: None,
                     think: None,
+                    cost_per_million_input: None,
+                    cost_per_million_output: None,
                 },
             ],
             schedules: Vec::new(),
@@ -1502,6 +1527,43 @@ mod tests {
         )
         .unwrap();
         assert_eq!(p.think, None);
+    }
+
+    #[test]
+    fn model_preset_cost_usd_computes_and_gates_on_missing_price() {
+        // Both prices set: cost = in*per_in + out*per_out (per 1M).
+        let p: ModelPreset = toml::from_str(
+            "name = \"gemini-flash\"\ncontext = 1048576\nmax_tool_output_size = 524288\n\
+             cost_per_million_input = 0.30\ncost_per_million_output = 2.50\n",
+        )
+        .unwrap();
+        assert_eq!(p.cost_per_million_input, Some(0.30));
+        assert_eq!(p.cost_per_million_output, Some(2.50));
+
+        // 1M input + 1M output = 0.30 + 2.50 = 2.80.
+        let cost = p.cost_usd(1_000_000, 1_000_000).unwrap();
+        assert!((cost - 2.80).abs() < 1e-9, "expected 2.80, got {cost}");
+
+        // 100K input + 50K output = 0.03 + 0.125 = 0.155.
+        let cost = p.cost_usd(100_000, 50_000).unwrap();
+        assert!((cost - 0.155).abs() < 1e-9, "expected 0.155, got {cost}");
+
+        // Zero tokens -> zero cost (still Some, since prices are set).
+        assert_eq!(p.cost_usd(0, 0), Some(0.0));
+
+        // Only input price set -> None (both required).
+        let p_in_only: ModelPreset = toml::from_str(
+            "name = \"x\"\ncontext = 4096\nmax_tool_output_size = 1024\ncost_per_million_input = 0.30\n",
+        )
+        .unwrap();
+        assert_eq!(p_in_only.cost_usd(1_000_000, 1_000_000), None);
+
+        // No prices (local model) -> None.
+        let p_local: ModelPreset = toml::from_str(
+            "name = \"qwen3.8:27b\"\ncontext = 32768\nmax_tool_output_size = 16384\n",
+        )
+        .unwrap();
+        assert_eq!(p_local.cost_usd(1_000_000, 1_000_000), None);
     }
 
     #[test]

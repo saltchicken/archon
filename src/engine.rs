@@ -67,6 +67,11 @@ struct ActiveSessionState {
     executed_skill_hooks: HashSet<String>,
     auto_plan_turns: usize,
     turns_since_auto_compact: u32,
+    /// Cumulative input (prompt) tokens consumed across all model calls this
+    /// session — main turns, compaction, and plan auto-loop. Reset on load/fork.
+    total_input_tokens: u64,
+    /// Cumulative output (eval/completion) tokens consumed this session.
+    total_output_tokens: u64,
     tools: SessionToolState,
     /// Active workflow run (transient; cleared on completion, failure, or reset).
     workflow: WorkflowState,
@@ -114,6 +119,8 @@ impl ActiveSessionState {
             executed_skill_hooks: HashSet::new(),
             auto_plan_turns: 0,
             turns_since_auto_compact: u32::MAX,
+            total_input_tokens: 0,
+            total_output_tokens: 0,
             tools: SessionToolState::default(),
             workflow: WorkflowState::default(),
         }
@@ -128,6 +135,8 @@ impl ActiveSessionState {
         self.executed_skill_hooks.clear();
         self.auto_plan_turns = 0;
         self.turns_since_auto_compact = u32::MAX;
+        self.total_input_tokens = 0;
+        self.total_output_tokens = 0;
         self.workflow.clear();
     }
 }
@@ -425,6 +434,8 @@ impl CoreEngine {
         let _ = self.tx.send(EngineEvent::TokenUsageUpdated {
             tokens: calibrated,
             is_estimate: true,
+            session_input_tokens: self.session.total_input_tokens,
+            session_output_tokens: self.session.total_output_tokens,
         });
         (raw, calibrated)
     }
@@ -437,7 +448,25 @@ impl CoreEngine {
         let _ = self.tx.send(EngineEvent::TokenUsageUpdated {
             tokens,
             is_estimate: false,
+            session_input_tokens: self.session.total_input_tokens,
+            session_output_tokens: self.session.total_output_tokens,
         });
+    }
+
+    /// Accumulates a completed model call's exact token counts into the session
+    /// running totals, then emits the updated usage event. No-op when both are
+    /// zero (nothing to count and no UI update needed).
+    fn record_and_emit_turn_tokens(&mut self, prompt_tokens: u64, eval_tokens: u64) {
+        if prompt_tokens == 0 && eval_tokens == 0 {
+            return;
+        }
+        self.session.total_input_tokens = self
+            .session
+            .total_input_tokens
+            .saturating_add(prompt_tokens);
+        self.session.total_output_tokens =
+            self.session.total_output_tokens.saturating_add(eval_tokens);
+        self.emit_exact_token_usage(prompt_tokens.saturating_add(eval_tokens));
     }
 
     pub async fn run(mut self, mut cmd_rx: UnboundedReceiver<EngineCommand>) {

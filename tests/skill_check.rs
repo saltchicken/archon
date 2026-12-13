@@ -623,6 +623,8 @@ gate_model = "known-model"
         num_predict: None,
         num_batch: None,
         repeat_penalty: None,
+        cost_per_million_input: None,
+        cost_per_million_output: None,
     });
 
     let report = check_skills_in_dir(dir, "test", &cfg, true, None);

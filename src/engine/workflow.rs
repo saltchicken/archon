@@ -621,10 +621,7 @@ impl CoreEngine {
                     match eval_res {
                         Ok(v) => verdict = Some(v),
                         Err(reason) => {
-                            let reported = prompt_tokens.saturating_add(eval_tokens);
-                            if reported > 0 {
-                                self.emit_exact_token_usage(reported);
-                            }
+                            self.record_and_emit_turn_tokens(prompt_tokens, eval_tokens);
                             self.terminate_workflow(&wf, &reason).await;
                             return true;
                         }
@@ -666,20 +663,14 @@ impl CoreEngine {
                 "Workflow '{}' gate failed at step '{}'; looping back to '{}' (iteration {}/{}).",
                 wf.name, step.label, loop_label, self.session.workflow.iteration, max_iter
             );
-            let reported = prompt_tokens.saturating_add(eval_tokens);
-            if reported > 0 {
-                self.emit_exact_token_usage(reported);
-            }
+            self.record_and_emit_turn_tokens(prompt_tokens, eval_tokens);
             self.start_workflow_step(&wf, target_idx).await;
             return true;
         }
 
         // Gate passed (or no gate): advance to the next step.
         let next_idx = step_idx + 1;
-        let reported = prompt_tokens.saturating_add(eval_tokens);
-        if reported > 0 {
-            self.emit_exact_token_usage(reported);
-        }
+        self.record_and_emit_turn_tokens(prompt_tokens, eval_tokens);
         if next_idx >= wf.steps.len() {
             self.complete_workflow(&wf).await;
             return true;

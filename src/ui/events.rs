@@ -130,9 +130,13 @@ impl TuiApp {
             EngineEvent::TokenUsageUpdated {
                 tokens,
                 is_estimate,
+                session_input_tokens,
+                session_output_tokens,
             } => {
                 self.used_tokens = tokens;
                 self.used_tokens_estimated = is_estimate;
+                self.session_input_tokens = session_input_tokens;
+                self.session_output_tokens = session_output_tokens;
             }
             EngineEvent::SessionsListed(list) => {
                 self.on_sessions_listed(list);
@@ -401,6 +405,8 @@ impl TuiApp {
         self.modal = ActiveModal::None;
         self.used_tokens = 0;
         self.used_tokens_estimated = true;
+        self.session_input_tokens = 0;
+        self.session_output_tokens = 0;
         self.styled_messages.clear();
         self.msg_states.clear();
         self.copied_code_flash = None;
@@ -453,6 +459,8 @@ mod tests {
             repeat_penalty: None,
             num_batch: None,
             think: None,
+            cost_per_million_input: None,
+            cost_per_million_output: None,
         });
 
         app.handle_engine_event(EngineEvent::WorkspaceSwitched {

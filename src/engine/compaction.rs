@@ -544,9 +544,12 @@ impl CoreEngine {
     pub(super) async fn on_chat_compacted(
         &mut self,
         res: Result<String, String>,
-        _prompt_tokens: u64,
+        prompt_tokens: u64,
         eval_tokens: u64,
     ) {
+        // Compaction is a real model call (transcript in, summary out) — count it
+        // toward the session totals before the post-compaction estimate re-emits.
+        self.record_and_emit_turn_tokens(prompt_tokens, eval_tokens);
         self.finish_active_task();
         let _ = self.tx.send(EngineEvent::ToolCompleted);
         let pending_auto = self.inflight.compact.pending_auto_compact.take();

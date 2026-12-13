@@ -608,10 +608,7 @@ impl CoreEngine {
             "Active plan tasks remain; auto-continuing plan loop ({}/{max_turns})",
             self.session.auto_plan_turns
         );
-        let reported_tokens = prompt_tokens.saturating_add(eval_tokens);
-        if reported_tokens > 0 {
-            self.emit_exact_token_usage(reported_tokens);
-        }
+        self.record_and_emit_turn_tokens(prompt_tokens, eval_tokens);
         let ask_user_enabled = tools::is_tool_enabled_for_turn(
             tools::ASK_USER_NAME,
             &self.config,
@@ -663,10 +660,7 @@ impl CoreEngine {
             "Model returned thoughts only; auto-retrying ({}/{max_turns})",
             self.session.auto_plan_turns,
         );
-        let reported_tokens = prompt_tokens.saturating_add(eval_tokens);
-        if reported_tokens > 0 {
-            self.emit_exact_token_usage(reported_tokens);
-        }
+        self.record_and_emit_turn_tokens(prompt_tokens, eval_tokens);
         let prompt = if let Some(handoff) = self.active_workflow_always_handoff() {
             format!(
                 "You returned only internal reasoning with no visible response. If workflow step '{}' ({}/{}) is complete, reply with a brief summary (no tool calls) so the workflow advances to the next step ('{}'); otherwise finish this step.",
@@ -749,10 +743,7 @@ impl CoreEngine {
                 && self.session.workflow.is_active()
                 && self.inflight.queued_interjections.is_empty()
             {
-                let reported = prompt_tokens.saturating_add(eval_tokens);
-                if reported > 0 {
-                    self.emit_exact_token_usage(reported);
-                }
+                self.record_and_emit_turn_tokens(prompt_tokens, eval_tokens);
                 self.abort_workflow_if_active(
                     "step returned only internal thoughts with no visible response",
                 )
@@ -810,10 +801,7 @@ impl CoreEngine {
                 }
                 self.flush_queued_interjections().await;
             } else {
-                let reported_tokens = prompt_tokens.saturating_add(eval_tokens);
-                if reported_tokens > 0 {
-                    self.emit_exact_token_usage(reported_tokens);
-                }
+                self.record_and_emit_turn_tokens(prompt_tokens, eval_tokens);
                 self.inflight.tools.pending_stream_done = Some(ev);
                 self.spawn_hooks(after_hooks, self.turn.skill.name.clone(), true);
             }
@@ -1216,5 +1204,48 @@ mod tests {
         engine.handle_cancel_stream().await;
         assert_eq!(engine.model, "qwen3.8:27b");
         assert!(engine.inflight.flags.restore_model_after_turn.is_none());
+    }
+
+    #[test]
+    fn record_and_emit_turn_tokens_accumulates_session_totals() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.app.history_dir = tmp.path().to_string_lossy().into_owned();
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut engine = CoreEngine::new("test-model".into(), cfg, tx).unwrap();
+
+        // First turn: 100 prompt + 50 eval.
+        engine.record_and_emit_turn_tokens(100, 50);
+        assert_eq!(engine.session.total_input_tokens, 100);
+        assert_eq!(engine.session.total_output_tokens, 50);
+
+        // Second turn: 200 prompt + 75 eval.
+        engine.record_and_emit_turn_tokens(200, 75);
+        assert_eq!(engine.session.total_input_tokens, 300);
+        assert_eq!(engine.session.total_output_tokens, 125);
+
+        // Zero tokens should be a no-op (no change).
+        engine.record_and_emit_turn_tokens(0, 0);
+        assert_eq!(engine.session.total_input_tokens, 300);
+        assert_eq!(engine.session.total_output_tokens, 125);
+    }
+
+    #[test]
+    fn reset_transient_state_clears_session_token_totals() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.app.history_dir = tmp.path().to_string_lossy().into_owned();
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut engine = CoreEngine::new("test-model".into(), cfg, tx).unwrap();
+
+        engine.record_and_emit_turn_tokens(500, 250);
+        assert_eq!(engine.session.total_input_tokens, 500);
+        assert_eq!(engine.session.total_output_tokens, 250);
+
+        engine.session.reset_transient_state();
+        assert_eq!(engine.session.total_input_tokens, 0);
+        assert_eq!(engine.session.total_output_tokens, 0);
     }
 }

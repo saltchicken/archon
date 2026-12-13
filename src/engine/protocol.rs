@@ -299,6 +299,10 @@ pub enum EngineEvent {
     TokenUsageUpdated {
         tokens: u64,
         is_estimate: bool,
+        /// Cumulative input tokens consumed this session (all model calls).
+        session_input_tokens: u64,
+        /// Cumulative output tokens consumed this session (all model calls).
+        session_output_tokens: u64,
     },
     SessionsListed(Vec<SessionSummary>),
     SkillsUpdated(Vec<SkillDefinition>),
