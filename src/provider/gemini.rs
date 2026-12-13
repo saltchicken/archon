@@ -1,5 +1,5 @@
 use crate::{
-    config::Config,
+    config::{Config, dotenv_locations_hint},
     engine::EngineEvent,
     provider::open_line_stream,
     session::{ChatMessage, ThoughtPart},
@@ -21,7 +21,8 @@ fn normalize_model_name(model: &str) -> &str {
 pub async fn run_preflight(model: &str, config: &Config) -> Result<()> {
     let Some(api_key) = config.gemini.resolve_api_key() else {
         bail!(
-            "Gemini API key not found. Add GEMINI_API_KEY=... to your .env file or set `gemini.api_key` in config.toml."
+            "Gemini API key not found. Add GEMINI_API_KEY=... to one of these .env files: {}, or set `gemini.api_key` in config.toml.",
+            dotenv_locations_hint()
         );
     };
 

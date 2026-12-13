@@ -72,6 +72,34 @@ pub fn load_dotenv(path: impl AsRef<Path>) {
     }
 }
 
+/// The `.env` files Archon searches for API keys, in priority order.
+///
+/// Precedence (highest first): variables already present in the shell
+/// environment always win; otherwise the current working directory's `.env`
+/// is loaded before `~/.config/archon/.env`, so a project-local value shadows
+/// the global one. See [`load_dotenv`], which never overwrites existing vars.
+pub fn dotenv_search_locations() -> Vec<PathBuf> {
+    let mut locs = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        locs.push(cwd.join(".env"));
+    }
+    locs.push(archon_config_root().join(".env"));
+    locs
+}
+
+/// Human-readable list of the `.env` locations above, for use in error
+/// messages so users know exactly where to place their API key.
+pub fn dotenv_locations_hint() -> String {
+    let locs = dotenv_search_locations();
+    if locs.is_empty() {
+        return "your .env file".to_string();
+    }
+    locs.iter()
+        .map(|p| format!("`{}`", format_tilde_path(p)))
+        .collect::<Vec<_>>()
+        .join(" or ")
+}
+
 fn default_true() -> bool {
     true
 }
@@ -1433,6 +1461,24 @@ mod tests {
         let toml_str = "cdp_user_data_dir = \"/tmp/my-chrome-profile\"\n";
         let settings: BrowserSettings = toml::from_str(toml_str).unwrap();
         assert_eq!(settings.cdp_user_data_dir, "/tmp/my-chrome-profile");
+    }
+
+    #[test]
+    fn dotenv_locations_hint_lists_cwd_and_config_root() {
+        let locs = dotenv_search_locations();
+        // The global config-root .env is always the last (lowest-precedence) entry.
+        assert_eq!(locs.last(), Some(&archon_config_root().join(".env")));
+        // The working directory's .env is listed first when resolvable.
+        if let Ok(cwd) = std::env::current_dir() {
+            assert_eq!(locs.first(), Some(&cwd.join(".env")));
+        }
+
+        let hint = dotenv_locations_hint();
+        assert!(hint.contains(".env"), "hint should mention .env: {hint}");
+        assert!(
+            hint.contains(&format_tilde_path(&archon_config_root().join(".env"))),
+            "hint should include the config-root .env path: {hint}"
+        );
     }
 
     #[test]

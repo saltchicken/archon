@@ -2,7 +2,7 @@ pub mod gemini;
 pub mod ollama;
 
 use crate::{
-    config::{Config, EndpointSettings},
+    config::{Config, EndpointSettings, dotenv_locations_hint},
     engine::{EngineEvent, TurnConfig},
     schema_utils,
     session::{ChatMessage, PinnedPage},
@@ -333,7 +333,10 @@ impl Provider {
             Self::Gemini => {
                 let Some(api_key) = config.gemini.resolve_api_key() else {
                     let _ = tx.send(EngineEvent::StreamError(
-                        "Missing Gemini API key. Set GEMINI_API_KEY in .env or config.toml".into(),
+                        format!(
+                            "Missing Gemini API key. Set GEMINI_API_KEY in one of these .env files: {}, or set `gemini.api_key` in config.toml.",
+                            dotenv_locations_hint()
+                        ),
                     ));
                     return;
                 };
