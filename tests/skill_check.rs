@@ -25,7 +25,7 @@ required = false
 [[hooks]]
 trigger = "on_activate"
 tool = "read_file"
-args = { file_path = "{{file}}" }
+args = { files = [{ file_path = "{{file}}" }] }
 +++
 Read optional file."#,
     )

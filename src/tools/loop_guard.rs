@@ -383,6 +383,13 @@ impl LoopGuard {
         let Some(obj) = args.as_object() else {
             return Vec::new();
         };
+        if name == "read_file" {
+            let mut targets = Vec::new();
+            if let Some(files_val) = obj.get("files") {
+                Self::collect_files_targets(files_val, &mut targets);
+            }
+            return targets;
+        }
         let mut targets = Vec::new();
         for key in ["file_path", "path", "target_path", "name"] {
             if let Some(val) = obj.get(key).and_then(serde_json::Value::as_str)
@@ -391,11 +398,6 @@ impl LoopGuard {
                 targets.push(t);
                 break;
             }
-        }
-        if name == "read_file"
-            && let Some(files_val) = obj.get("files")
-        {
-            Self::collect_files_targets(files_val, &mut targets);
         }
         if targets.is_empty() && matches!(name, "search" | "repo_map") {
             targets.push(String::new());
@@ -457,11 +459,11 @@ mod tests {
         let mut guard = LoopGuard::new();
         let calls: Vec<(&str, serde_json::Value)> = vec![
             ("search", json!({"pattern": "A"})),
-            ("read_file", json!({"path": "a.rs"})),
+            ("read_file", json!({"files": [{"file_path": "a.rs"}]})),
             ("search", json!({"pattern": "B"})),
             ("repo_map", json!({"action": "map"})),
             ("search", json!({"pattern": "C"})),
-            ("read_file", json!({"path": "b.rs"})),
+            ("read_file", json!({"files": [{"file_path": "b.rs"}]})),
         ];
         for (name, args) in &calls {
             let k = key(name, args);
@@ -578,7 +580,8 @@ mod tests {
             guard2.record("edit_file", &key("edit_file", &args));
             guard2.record_outcome("edit_file", &args, true);
         }
-        let read_args = json!({"file_path": "src/lib.rs", "start_line": 1, "end_line": 50});
+        let read_args =
+            json!({"files": [{"file_path": "src/lib.rs", "start_line": 1, "end_line": 50}]});
         guard2.record("read_file", &key("read_file", &read_args));
         guard2.record_outcome("read_file", &read_args, false);
 
@@ -597,7 +600,8 @@ mod tests {
     #[test]
     fn read_file_loop_escalates_immediately_to_final_warning_then_abort() {
         let mut guard = LoopGuard::new();
-        let args = json!({"file_path": "src/shape.rs", "start_line": 1, "end_line": 8});
+        let args =
+            json!({"files": [{"file_path": "src/shape.rs", "start_line": 1, "end_line": 8}]});
         let k = key("read_file", &args);
 
         // Calls 1 & 2 succeed normally.
@@ -639,9 +643,11 @@ mod tests {
     #[test]
     fn recovery_call_after_nudge_is_allowed_and_clears_blocked_keys() {
         let mut guard = LoopGuard::new();
-        let read_args = json!({"file_path": "src/shape.rs", "start_line": 1, "end_line": 8});
+        let read_args =
+            json!({"files": [{"file_path": "src/shape.rs", "start_line": 1, "end_line": 8}]});
         let read_key = key("read_file", &read_args);
-        let other_args = json!({"file_path": "src/config.rs", "start_line": 1, "end_line": 20});
+        let other_args =
+            json!({"files": [{"file_path": "src/config.rs", "start_line": 1, "end_line": 20}]});
         let other_key = key("read_file", &other_args);
 
         // Unrelated earlier call before the loop starts.
@@ -721,7 +727,8 @@ mod tests {
     #[test]
     fn successful_mutating_tool_resets_nudge_budget() {
         let mut guard = LoopGuard::new();
-        let read_args = json!({"file_path": "src/shape.rs", "start_line": 1, "end_line": 8});
+        let read_args =
+            json!({"files": [{"file_path": "src/shape.rs", "start_line": 1, "end_line": 8}]});
         let read_key = key("read_file", &read_args);
         let edit_args = json!({"file_path": "src/shape.rs", "edits": []});
         let edit_key = key("edit_file", &edit_args);

@@ -17,6 +17,7 @@ pub struct Tool;
 const MIN_FILE_READ_BUDGET: usize = 224;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct FileReadRequest {
     /// Path to the file in the workspace (or inside a skill directory). Also
     /// accepts an absolute path into a directory configured via
@@ -37,82 +38,12 @@ pub struct FileReadRequest {
     pub end_line: Option<usize>,
 }
 
-#[derive(Deserialize)]
-struct RawReadFileArgs {
-    #[serde(default, alias = "path")]
-    file_path: Option<String>,
-    #[serde(
-        default,
-        deserialize_with = "super::executor::utils::serde_helpers::opt_usize"
-    )]
-    start_line: Option<usize>,
-    #[serde(
-        default,
-        deserialize_with = "super::executor::utils::serde_helpers::opt_usize"
-    )]
-    end_line: Option<usize>,
-    #[serde(default, deserialize_with = "deserialize_file_requests")]
-    files: Vec<FileReadRequest>,
-}
-
-#[derive(Debug, Clone, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ReadFileArgs {
-    /// Path to a single file in the workspace (or inside a skill directory). Also
-    /// accepts an absolute path into a directory configured via
-    /// `app.read_roots` (e.g. `~/.cargo/registry/src`). Omit when using `files`.
-    #[serde(default)]
-    pub file_path: Option<String>,
-    /// Optional 1-based starting line number (inclusive). If set, output lines are prefixed with line numbers.
-    #[serde(default)]
-    pub start_line: Option<usize>,
-    /// Optional 1-based ending line number (inclusive). If set, output lines are prefixed with line numbers.
-    #[serde(default)]
-    pub end_line: Option<usize>,
-    /// Multiple files to read in a single call, each with its own `file_path` and optional `[start_line, end_line]` range.
-    #[serde(default)]
+    /// Non-empty list of files (or line ranges) to read in a single call.
+    #[serde(deserialize_with = "deserialize_file_requests")]
     pub files: Vec<FileReadRequest>,
-}
-
-impl<'de> Deserialize<'de> for ReadFileArgs {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let raw = RawReadFileArgs::deserialize(deserializer)?;
-        if raw.file_path.is_none() && raw.files.is_empty() {
-            return Err(serde::de::Error::custom(
-                "missing required argument: provide `file_path` or a non-empty `files` array",
-            ));
-        }
-        Ok(Self {
-            file_path: raw.file_path,
-            start_line: raw.start_line,
-            end_line: raw.end_line,
-            files: raw.files,
-        })
-    }
-}
-
-impl ReadFileArgs {
-    fn into_requests(self) -> Vec<FileReadRequest> {
-        let has_top_file = self.file_path.is_some();
-        let mut requests = Vec::with_capacity(usize::from(has_top_file) + self.files.len());
-        if let Some(file_path) = self.file_path {
-            requests.push(FileReadRequest {
-                file_path,
-                start_line: self.start_line,
-                end_line: self.end_line,
-            });
-        }
-        for mut req in self.files {
-            if !has_top_file {
-                req.start_line = req.start_line.or(self.start_line);
-                req.end_line = req.end_line.or(self.end_line);
-            }
-            requests.push(req);
-        }
-        requests
-    }
 }
 
 fn parse_file_requests_value(
@@ -139,6 +70,9 @@ fn parse_file_requests_value(
             .map_err(|e| format!("{prefix}{e}")),
         Value::String(s) => {
             let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Err(format!("{prefix}file path must not be empty"));
+            }
             if ((trimmed.starts_with('[') && trimmed.ends_with(']'))
                 || (trimmed.starts_with('{') && trimmed.ends_with('}')))
                 && let Ok(parsed_json) = serde_json::from_str::<Value>(trimmed)
@@ -165,7 +99,13 @@ where
     D: serde::Deserializer<'de>,
 {
     let raw = Value::deserialize(deserializer)?;
-    parse_file_requests_value(raw, None).map_err(serde::de::Error::custom)
+    let requests = parse_file_requests_value(raw, None).map_err(serde::de::Error::custom)?;
+    if requests.is_empty() {
+        return Err(serde::de::Error::custom(
+            "`files` must contain at least one file request",
+        ));
+    }
+    Ok(requests)
 }
 
 fn format_range_suffix(start_line: Option<usize>, end_line: Option<usize>) -> String {
@@ -494,21 +434,6 @@ fn format_multi_file_result(requests: &[FileReadRequest], result: &str) -> Optio
     Some(rendered.join("\n\n"))
 }
 
-fn promote_single_to_files(map: &mut Map<String, Value>) {
-    let Some(first_path) = map.remove("file_path") else {
-        return;
-    };
-    let mut item = Map::new();
-    item.insert("file_path".into(), first_path);
-    if let Some(s) = map.remove("start_line") {
-        item.insert("start_line".into(), s);
-    }
-    if let Some(e) = map.remove("end_line") {
-        item.insert("end_line".into(), e);
-    }
-    map.insert("files".into(), Value::Array(vec![Value::Object(item)]));
-}
-
 fn append_positional_to_files(token: &str, map: &mut Map<String, Value>) {
     if let Some(Value::Array(arr)) = map.get_mut("files") {
         if let Ok(n) = token.parse::<usize>()
@@ -528,28 +453,16 @@ fn append_positional_to_files(token: &str, map: &mut Map<String, Value>) {
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "read_file";
-    const DESCRIPTION: &'static str = "Read the contents of one or more files in the workspace, inside an active skill directory (e.g. SKILL.md), or under a configured `app.read_roots` directory, optionally restricted to 1-based line ranges `[start_line, end_line]`. Pass `file_path` for a single file, or `files` to batch multiple files (or multiple ranges) in one call.";
-    const PARAM_HINT: &'static str = "<file_path> [start_line] [end_line] | <file1> <file2> ...";
+    const DESCRIPTION: &'static str = "Read the contents of one or more files in the workspace, inside an active skill directory (e.g. SKILL.md), or under a configured `app.read_roots` directory, optionally restricted to 1-based line ranges `[start_line, end_line]`. Always batch all files or line ranges you want to inspect into a single `read_file` call via `files` rather than making separate `read_file` calls.";
+    const PARAM_HINT: &'static str = "<file_path> [start_line] [end_line] [<file2> ...]";
     const SHORT_SUMMARY: &'static str = "Read one or more workspace, active-skill, or read_roots files with optional 1-based line ranges.";
     type Args = ReadFileArgs;
 
     fn apply_positional_arg(token: &str, map: &mut Map<String, Value>) {
-        if map.contains_key("files") {
-            append_positional_to_files(token, map);
-        } else if map.contains_key("file_path") {
-            if let Ok(n) = token.parse::<usize>()
-                && let Some(&k) = ["start_line", "end_line"]
-                    .iter()
-                    .find(|&&k| !map.contains_key(k))
-            {
-                map.insert(k.into(), Value::Number(n.into()));
-            } else {
-                promote_single_to_files(map);
-                append_positional_to_files(token, map);
-            }
-        } else {
-            map.insert("file_path".into(), Value::String(token.to_string()));
+        if !map.contains_key("files") {
+            map.insert("files".into(), Value::Array(Vec::new()));
         }
+        append_positional_to_files(token, map);
     }
 
     fn format_approval(
@@ -559,45 +472,32 @@ impl ToolMeta for Tool {
         _config: &Config,
         _active_skill: Option<&str>,
     ) {
-        if obj.contains_key("files")
-            && let Ok(parsed) = parse_args::<ReadFileArgs>(args, Self::NAME)
-        {
-            let requests = parsed.into_requests();
-            let _ = writeln!(out, "  files ({}):", requests.len());
-            for req in &requests {
+        if let Ok(parsed) = parse_args::<ReadFileArgs>(args, Self::NAME) {
+            let _ = writeln!(out, "  files ({}):", parsed.files.len());
+            for req in &parsed.files {
                 let _ = writeln!(out, "    - {}", section_title(req));
             }
-            approval::append_filtered_kvs(
-                out,
-                obj,
-                &["file_path", "path", "start_line", "end_line", "files"],
-            );
+            approval::append_filtered_kvs(out, obj, &["files"]);
             return;
         }
         approval::format_generic_approval(out, obj);
     }
 
     fn header_label(args: &Value) -> Option<String> {
-        if let Ok(parsed) = parse_args::<ReadFileArgs>(args, Self::NAME) {
-            let paths: Vec<String> = parsed
-                .into_requests()
-                .into_iter()
-                .map(|r| r.file_path.trim().to_string())
-                .filter(|p| !p.is_empty())
-                .collect();
-            return match paths.as_slice() {
-                [] => None,
-                [single] => Some(single.clone()),
-                [a, b] => Some(format!("{a}, {b}")),
-                [a, b, c] => Some(format!("{a}, {b}, {c}")),
-                [a, b, rest @ ..] => Some(format!("{a}, {b} (+{} more)", rest.len())),
-            };
-        }
-
-        args.get("file_path")
-            .and_then(Value::as_str)
-            .map(|p| p.trim().to_string())
+        let parsed = parse_args::<ReadFileArgs>(args, Self::NAME).ok()?;
+        let paths: Vec<String> = parsed
+            .files
+            .into_iter()
+            .map(|r| r.file_path.trim().to_string())
             .filter(|p| !p.is_empty())
+            .collect();
+        match paths.as_slice() {
+            [] => None,
+            [single] => Some(single.clone()),
+            [a, b] => Some(format!("{a}, {b}")),
+            [a, b, c] => Some(format!("{a}, {b}, {c}")),
+            [a, b, rest @ ..] => Some(format!("{a}, {b} (+{} more)", rest.len())),
+        }
     }
 
     fn format_result(args: &Value, result: &str, is_error: bool) -> String {
@@ -605,32 +505,28 @@ impl ToolMeta for Tool {
             return result.to_string();
         }
         if let Ok(parsed) = parse_args::<ReadFileArgs>(args, Self::NAME) {
-            let requests = parsed.into_requests();
-            if requests.len() > 1 {
-                return format_multi_file_result(&requests, result)
+            if parsed.files.len() > 1 {
+                return format_multi_file_result(&parsed.files, result)
                     .unwrap_or_else(|| result.to_string());
             }
-            if let Some(req) = requests.first() {
+            if let Some(req) = parsed.files.first() {
                 let lang = display::lang_for_path(req.file_path.trim());
                 let fence = display::fence_for_content(result);
                 return format!("{fence}{lang}\n{result}\n{fence}");
             }
         }
-        let path = args.get("file_path").and_then(Value::as_str).unwrap_or("");
-        let lang = display::lang_for_path(path);
         let fence = display::fence_for_content(result);
-        format!("{fence}{lang}\n{result}\n{fence}")
+        format!("{fence}\n{result}\n{fence}")
     }
 }
 
 impl BlockingTool for Tool {
     fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {
-        let requests = args.into_requests();
-        if requests.is_empty() {
-            bail!("Provide `file_path` or a non-empty `files` array.");
+        if args.files.is_empty() {
+            bail!("`files` must contain at least one file request.");
         }
-        if requests.len() == 1 {
-            let req = &requests[0];
+        if args.files.len() == 1 {
+            let req = &args.files[0];
             let target_path = ctx.resolve_readable_path(&req.file_path)?;
             return read_file_contents(
                 &target_path,
@@ -640,7 +536,7 @@ impl BlockingTool for Tool {
                 ctx.max_output_size,
             );
         }
-        execute_multi_file(&requests, ctx)
+        execute_multi_file(&args.files, ctx)
     }
 }
 
@@ -663,24 +559,23 @@ mod tests {
     }
 
     #[test]
-    fn deserializes_single_multi_string_and_double_serialized_args() {
-        // Legacy single file with stringified line numbers
-        let single: ReadFileArgs = serde_json::from_value(json!({
-            "file_path": "src/a.rs",
-            "start_line": "2",
-            "end_line": 10
-        }))
-        .unwrap();
-        assert_eq!(
-            single.into_requests(),
-            vec![FileReadRequest {
-                file_path: "src/a.rs".into(),
-                start_line: Some(2),
-                end_line: Some(10),
-            }]
-        );
+    fn schema_requires_files_only_without_legacy_top_level_fields() {
+        let schema = crate::tools::tool_schema_by_name("read_file").unwrap();
+        let params = &schema["function"]["parameters"];
+        let props = params["properties"].as_object().unwrap();
+        assert_eq!(props.len(), 1, "unexpected properties: {props:?}");
+        assert!(props.contains_key("files"));
+        assert!(!props.contains_key("file_path"));
+        assert!(!props.contains_key("start_line"));
+        assert!(!props.contains_key("end_line"));
 
-        // Structured multi-file + `path` alias + bare string element + bracketed filename
+        let required = params["required"].as_array().unwrap();
+        assert_eq!(required, &vec![json!("files")]);
+    }
+
+    #[test]
+    fn deserializes_files_array_and_rejects_legacy_or_empty_args() {
+        // Structured multi-file + `path` alias + stringified line numbers + bare string + bracketed filename
         let multi: ReadFileArgs = serde_json::from_value(json!({
             "files": [
                 { "file_path": "src/a.rs", "start_line": 1, "end_line": 5 },
@@ -690,7 +585,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            multi.into_requests(),
+            multi.files,
             vec![
                 FileReadRequest {
                     file_path: "src/a.rs".into(),
@@ -710,15 +605,13 @@ mod tests {
             ]
         );
 
-        // Double-serialized JSON array in `files` + top-level fallback range
+        // Double-serialized JSON array in `files`
         let stringified: ReadFileArgs = serde_json::from_value(json!({
-            "files": "[{\"file_path\": \"a.rs\"}, \"b.rs\"]",
-            "start_line": 1,
-            "end_line": 20
+            "files": "[{\"file_path\": \"a.rs\", \"start_line\": 1, \"end_line\": 20}, \"b.rs\"]"
         }))
         .unwrap();
         assert_eq!(
-            stringified.into_requests(),
+            stringified.files,
             vec![
                 FileReadRequest {
                     file_path: "a.rs".into(),
@@ -727,33 +620,30 @@ mod tests {
                 },
                 FileReadRequest {
                     file_path: "b.rs".into(),
-                    start_line: Some(1),
-                    end_line: Some(20),
+                    start_line: None,
+                    end_line: None,
                 },
             ]
         );
 
-        // Empty args or empty `files` array must fail deserialization
+        // Legacy top-level `file_path`, missing `files`, empty `files`, and blank string must fail
+        assert!(
+            serde_json::from_value::<ReadFileArgs>(json!({ "file_path": "src/a.rs" })).is_err()
+        );
         assert!(serde_json::from_value::<ReadFileArgs>(json!({})).is_err());
         assert!(serde_json::from_value::<ReadFileArgs>(json!({ "files": [] })).is_err());
+        assert!(serde_json::from_value::<ReadFileArgs>(json!({ "files": "   " })).is_err());
     }
 
     #[test]
-    fn single_file_execution_matches_legacy_verbatim_output() {
+    fn single_entry_in_files_returns_verbatim_output() {
         let tmp = tempfile::tempdir().unwrap();
         fs::write(tmp.path().join("a.rs"), "fn a() {}\n").unwrap();
         let ctx = test_ctx(&tmp, 4096);
 
-        let via_file_path: ReadFileArgs =
-            serde_json::from_value(json!({ "file_path": "a.rs" })).unwrap();
-        assert_eq!(Tool::execute(via_file_path, &ctx).unwrap(), "fn a() {}\n");
-
-        let via_single_files: ReadFileArgs =
+        let args: ReadFileArgs =
             serde_json::from_value(json!({ "files": [{ "file_path": "a.rs" }] })).unwrap();
-        assert_eq!(
-            Tool::execute(via_single_files, &ctx).unwrap(),
-            "fn a() {}\n"
-        );
+        assert_eq!(Tool::execute(args, &ctx).unwrap(), "fn a() {}\n");
     }
 
     #[test]
@@ -878,10 +768,6 @@ mod tests {
     #[test]
     fn header_label_formats_single_pair_triple_and_overflow() {
         assert_eq!(
-            Tool::header_label(&json!({ "file_path": "src/main.rs" })),
-            Some("src/main.rs".into())
-        );
-        assert_eq!(
             Tool::header_label(&json!({ "files": [{ "file_path": "src/main.rs" }] })),
             Some("src/main.rs".into())
         );
@@ -901,7 +787,7 @@ mod tests {
 
     #[test]
     fn format_result_renders_single_fence_and_multi_file_language_fences() {
-        let single_args = json!({ "file_path": "src/a.rs" });
+        let single_args = json!({ "files": [{ "file_path": "src/a.rs" }] });
         let single = Tool::format_result(&single_args, "fn a() {}", false);
         assert_eq!(single, "```rs\nfn a() {}\n```");
 

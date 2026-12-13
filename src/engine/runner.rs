@@ -1333,7 +1333,8 @@ Coder."#,
         let (tx, mut rx) = unbounded_channel();
         let mut engine = CoreEngine::new("test-model".to_string(), cfg, tx).unwrap();
 
-        let args = json!({ "file_path": "src/shape.rs", "start_line": 1, "end_line": 8 });
+        let args =
+            json!({ "files": [{ "file_path": "src/shape.rs", "start_line": 1, "end_line": 8 }] });
         let key = tools::loop_guard::LoopGuard::call_key("read_file", &args);
 
         // Prime LoopGuard past both soft nudges so the next identical call triggers Abort.
@@ -1422,7 +1423,8 @@ Coder."#,
             ..Default::default()
         };
 
-        let args = json!({ "file_path": "src/shape.rs", "start_line": 1, "end_line": 8 });
+        let args =
+            json!({ "files": [{ "file_path": "src/shape.rs", "start_line": 1, "end_line": 8 }] });
         let key = tools::loop_guard::LoopGuard::call_key("read_file", &args);
 
         engine.inflight.flags.loop_guard.record("read_file", &key);
@@ -1491,7 +1493,8 @@ Coder."#,
             .tools
             .disable_tools(&["read_file".to_string()]);
 
-        let args = json!({ "file_path": "src/main.rs", "start_line": 1, "end_line": 6 });
+        let args =
+            json!({ "files": [{ "file_path": "src/main.rs", "start_line": 1, "end_line": 6 }] });
         let key = tools::loop_guard::LoopGuard::call_key("read_file", &args);
 
         // Prime the guard past both soft nudges so the next identical call aborts.

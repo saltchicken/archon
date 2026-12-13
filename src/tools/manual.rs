@@ -264,9 +264,9 @@ mod tests {
         assert_eq!(
             single.function.arguments,
             serde_json::json!({
-                "file_path": "src/a.rs",
-                "start_line": 10,
-                "end_line": 20
+                "files": [
+                    { "file_path": "src/a.rs", "start_line": 10, "end_line": 20 }
+                ]
             })
         );
 
