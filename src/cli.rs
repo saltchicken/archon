@@ -5,7 +5,7 @@ use crate::engine::{
 };
 use crate::skills;
 use crate::ui::markdown::AnsiMarkdownRenderer;
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::{ArgAction, Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use std::{
     collections::BTreeMap,
@@ -13,13 +13,31 @@ use std::{
     fmt::Write as _,
     fs::File,
     io::{self, BufRead, BufReader, IsTerminal, Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 use tokio::{
     sync::mpsc::{UnboundedReceiver, UnboundedSender},
     time::{self, MissedTickBehavior},
 };
+
+/// Builds the scratch workspace directory path for a given PID under `$TMPDIR`
+/// (which falls back to `/tmp`). Named by PID so it is easy to locate and clean up.
+pub fn scratch_dir_for_pid(pid: u32) -> PathBuf {
+    std::env::temp_dir().join(format!("archon-scratch-{pid}"))
+}
+
+/// Creates `dir` (and any missing parents) if needed and returns its canonicalized path.
+pub fn resolve_scratch_dir_at(dir: &Path) -> Result<PathBuf> {
+    std::fs::create_dir_all(dir)
+        .with_context(|| format!("Failed to create scratch directory '{}'", dir.display()))?;
+    Ok(dunce::canonicalize(dir)?)
+}
+
+/// Creates and returns the canonicalized scratch workspace for the current process.
+pub fn resolve_scratch_dir() -> Result<PathBuf> {
+    resolve_scratch_dir_at(&scratch_dir_for_pid(std::process::id()))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum ScheduleCommand {
@@ -90,8 +108,20 @@ pub enum ArchonCommand {
 )]
 pub struct CliArgs {
     /// Run in a specific workspace directory (alias: -C)
-    #[arg(short = 'w', long = "workspace", short_alias = 'C')]
+    #[arg(
+        short = 'w',
+        long = "workspace",
+        short_alias = 'C',
+        conflicts_with = "scratch"
+    )]
     pub workspace: Option<PathBuf>,
+
+    /// Run in an isolated scratch directory under `$TMPDIR` (created automatically).
+    /// All file operations are sandboxed to that directory instead of the current
+    /// working directory. The directory persists until reboot or manual removal.
+    /// Mutually exclusive with `--workspace`.
+    #[arg(long = "scratch", conflicts_with = "workspace")]
+    pub scratch: bool,
 
     /// Run in headless CLI mode with the given prompt
     #[arg(short = 'p', long = "prompt")]

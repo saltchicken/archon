@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use archon::cli::{CliApp, CliArgs};
+use archon::cli::{CliApp, CliArgs, resolve_scratch_dir};
 use archon::config::{
     Config, WorkspaceEnsureOutcome, archon_config_root, ensure_workspace_config, load_dotenv,
     workspaces_config_path,
@@ -18,28 +18,41 @@ async fn main() -> Result<()> {
     let mut cli_args = CliArgs::parse()?;
 
     let initial_cwd = env::current_dir()?;
-    let cwd = match cli_args.workspace.as_deref() {
-        Some(raw) => {
-            for img in &mut cli_args.images {
-                if !img.is_absolute() {
-                    *img = initial_cwd.join(&*img);
-                }
+    // Resolve relative image/plan paths against the original CWD before we chdir.
+    if cli_args.scratch || cli_args.workspace.is_some() {
+        for img in &mut cli_args.images {
+            if !img.is_absolute() {
+                *img = initial_cwd.join(&*img);
             }
-            if let Some(PlanSource::File(path)) = cli_args.plan.as_mut()
-                && !path.is_absolute()
-            {
-                *path = initial_cwd.join(path.clone());
-            }
-            let canon = canonicalize_workspace_dir(&raw.to_string_lossy())?;
-            env::set_current_dir(&canon).with_context(|| {
-                format!(
-                    "Failed to change working directory to '{}'",
-                    canon.display()
-                )
-            })?;
-            canon
         }
-        None => dunce::canonicalize(initial_cwd)?,
+        if let Some(PlanSource::File(path)) = cli_args.plan.as_mut()
+            && !path.is_absolute()
+        {
+            *path = initial_cwd.join(path.clone());
+        }
+    }
+    let cwd = if cli_args.scratch {
+        // Isolated scratch workspace under $TMPDIR (falls back to /tmp).
+        let canon = resolve_scratch_dir()?;
+        env::set_current_dir(&canon).with_context(|| {
+            format!(
+                "Failed to change working directory to '{}'",
+                canon.display()
+            )
+        })?;
+        eprintln!("Scratch workspace: {}", canon.display());
+        canon
+    } else if let Some(raw) = cli_args.workspace.as_deref() {
+        let canon = canonicalize_workspace_dir(&raw.to_string_lossy())?;
+        env::set_current_dir(&canon).with_context(|| {
+            format!(
+                "Failed to change working directory to '{}'",
+                canon.display()
+            )
+        })?;
+        canon
+    } else {
+        dunce::canonicalize(initial_cwd)?
     };
     let config_root = archon_config_root();
     let base_config_path = config_root.join("config.toml");
@@ -70,14 +83,18 @@ async fn main() -> Result<()> {
         std::process::exit(0);
     }
 
-    match ensure_workspace_config(&workspaces_path, &cwd)? {
-        WorkspaceEnsureOutcome::Configured => {}
-        WorkspaceEnsureOutcome::Declined => {
-            eprintln!("Exiting Archon.");
-            std::process::exit(0);
-        }
-        WorkspaceEnsureOutcome::NoInteractiveTerminal => {
-            std::process::exit(1);
+    // A scratch workspace is disposable and should never be registered in
+    // workspaces.toml, so skip the interactive "add workspace" prompt for it.
+    if !cli_args.scratch {
+        match ensure_workspace_config(&workspaces_path, &cwd)? {
+            WorkspaceEnsureOutcome::Configured => {}
+            WorkspaceEnsureOutcome::Declined => {
+                eprintln!("Exiting Archon.");
+                std::process::exit(0);
+            }
+            WorkspaceEnsureOutcome::NoInteractiveTerminal => {
+                std::process::exit(1);
+            }
         }
     }
 
@@ -90,6 +107,11 @@ async fn main() -> Result<()> {
     }
 
     let (mut config, config_err) = Config::load(&base_config_path, &workspaces_path, &cwd);
+    if cli_args.scratch {
+        // `--scratch` must win over any global `app.workspace`, otherwise tools
+        // would sandbox to the configured project instead of the isolated scratch dir.
+        config.workspace = Some(cwd.to_string_lossy().into_owned());
+    }
     let registry_root = workspace_root_from_config(&config).unwrap_or_else(|_| cwd.clone());
     ProcessRegistry::global().init_root(registry_root)?;
     if let Some(ref allowed) = cli_args.allowed_tools {

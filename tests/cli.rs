@@ -135,3 +135,55 @@ fn parse_workspace_flags_and_missing_value() {
         assert!(err.to_string().contains("value"), "{err}");
     }
 }
+
+#[test]
+fn parse_scratch_flag_and_conflict_with_workspace() {
+    // `--scratch` on its own is accepted and leaves workspace unset.
+    let cli = CliArgs::parse_from(
+        ["--scratch", "-p", "hello"].into_iter().map(String::from),
+        None,
+    )
+    .unwrap();
+    assert!(cli.scratch);
+    assert_eq!(cli.workspace, None);
+    assert_eq!(cli.prompt.as_deref(), Some("hello"));
+
+    // `--scratch` and `--workspace` are mutually exclusive (either order).
+    let err = CliArgs::parse_from(
+        ["--scratch", "-w", "/tmp/x"].into_iter().map(String::from),
+        None,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("cannot be used with"), "{err}");
+
+    let err = CliArgs::parse_from(
+        ["-w", "/tmp/x", "--scratch"].into_iter().map(String::from),
+        None,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("cannot be used with"), "{err}");
+
+    // Default: scratch is off.
+    let cli = CliArgs::parse_from(["-p", "hi"].into_iter().map(String::from), None).unwrap();
+    assert!(!cli.scratch);
+    assert_eq!(cli.workspace, None);
+}
+
+#[test]
+fn scratch_dir_for_pid_is_under_tempdir_and_unique_per_pid() {
+    let a = archon::cli::scratch_dir_for_pid(1234);
+    let b = archon::cli::scratch_dir_for_pid(5678);
+    assert!(a.starts_with(std::env::temp_dir()), "{a:?}");
+    assert!(a.ends_with("archon-scratch-1234"), "{a:?}");
+    assert_ne!(a, b);
+}
+
+#[test]
+fn resolve_scratch_dir_at_creates_and_canonicalizes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let target = tmp.path().join("nested/scratch-target");
+    assert!(!target.exists());
+    let resolved = archon::cli::resolve_scratch_dir_at(&target).unwrap();
+    assert!(resolved.is_dir(), "{resolved:?}");
+    assert_eq!(dunce::canonicalize(&target).unwrap(), resolved);
+}
