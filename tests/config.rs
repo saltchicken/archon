@@ -317,3 +317,62 @@ fn ensure_workspace_config_errors_without_mutating_invalid_toml() {
     assert!(err.to_string().contains("parse error"), "{err}");
     assert_eq!(std::fs::read_to_string(&workspaces_path).unwrap(), broken);
 }
+
+#[test]
+fn knowledge_db_path_defaults_overrides_and_blank_fallback() {
+    use archon::config::{DEFAULT_KNOWLEDGE_DB_PATH, KnowledgeSettings, expand_tilde};
+
+    // Default uses ~/.local/share/archon/knowledge.db
+    let def = KnowledgeSettings::default();
+    assert_eq!(def.db_path, DEFAULT_KNOWLEDGE_DB_PATH);
+    assert_eq!(
+        def.resolved_db_path(),
+        expand_tilde(DEFAULT_KNOWLEDGE_DB_PATH)
+    );
+
+    // Blank/whitespace falls back to default
+    let blank = KnowledgeSettings {
+        db_path: "   ".into(),
+        ..KnowledgeSettings::default()
+    };
+    assert_eq!(
+        blank.resolved_db_path(),
+        expand_tilde(DEFAULT_KNOWLEDGE_DB_PATH)
+    );
+
+    // Base config and workspace overrides both support `[knowledge] db_path`
+    let tmp = tempfile::tempdir().unwrap();
+    let base_cfg_path = tmp.path().join("config.toml");
+    let workspaces_path = tmp.path().join("workspaces.toml");
+    let proj_dir = tmp.path().join("proj");
+    let other_dir = tmp.path().join("other");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    std::fs::create_dir_all(&other_dir).unwrap();
+
+    let canon_proj = dunce::canonicalize(&proj_dir).unwrap();
+    let global_kb = tmp.path().join("global-kb.db");
+    let ws_kb = tmp.path().join("proj-kb.db");
+
+    std::fs::write(
+        &base_cfg_path,
+        format!("[knowledge]\ndb_path = \"{}\"\n", global_kb.display()),
+    )
+    .unwrap();
+    std::fs::write(
+        &workspaces_path,
+        format!(
+            "[proj]\nworkspace = \"{}\"\n\n[proj.knowledge]\ndb_path = \"{}\"\n",
+            canon_proj.display(),
+            ws_kb.display()
+        ),
+    )
+    .unwrap();
+
+    let (other_cfg, other_err) = Config::load(&base_cfg_path, &workspaces_path, &other_dir);
+    assert!(other_err.is_none(), "{other_err:?}");
+    assert_eq!(other_cfg.knowledge.resolved_db_path(), global_kb);
+
+    let (proj_cfg, proj_err) = Config::load(&base_cfg_path, &workspaces_path, &proj_dir);
+    assert!(proj_err.is_none(), "{proj_err:?}");
+    assert_eq!(proj_cfg.knowledge.resolved_db_path(), ws_kb);
+}

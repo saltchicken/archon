@@ -1,11 +1,11 @@
-//! Minimal, zero-daemon local knowledge tool backed by SQLite FTS5 BM25 (`archon.db`).
+//! Minimal, zero-daemon local knowledge tool backed by a dedicated SQLite FTS5 BM25 database (`knowledge.db`).
 
 use super::{
     AsyncTool, ToolContext, ToolMeta,
     browser::{CaptureMode, capture_url_for_pin},
     executor::utils::fs::{FileOutcome, read_text_file_inspected},
 };
-use crate::config::format_tilde_path;
+use crate::config::{KnowledgeSettings, format_tilde_path};
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -270,8 +270,9 @@ fn extract_first_markdown_heading(text: &str) -> Option<String> {
 // SQLite Schema & Persistence
 // ---------------------------------------------------------------------------
 
-fn open_knowledge_db(raw_history_dir: &str) -> Result<Connection> {
-    let conn = crate::db::open_archon_db(raw_history_dir)?;
+fn open_knowledge_db(settings: &KnowledgeSettings) -> Result<Connection> {
+    let db_path = settings.resolved_db_path();
+    let conn = crate::db::open_sqlite_db(&db_path)?;
     init_schema(&conn)?;
     Ok(conn)
 }
@@ -974,7 +975,7 @@ async fn run_ingest(args: KnowledgeArgs, ctx: &ToolContext) -> Result<String> {
             capture_url_for_pin(&ctx.config, &target, Some(CaptureMode::Article), None).await?;
         let title = explicit_title.unwrap_or(page_title);
         let id = deterministic_source_id(&collection, &scope_val, &final_url);
-        let mut conn = open_knowledge_db(&ctx.config.app.history_dir)?;
+        let mut conn = open_knowledge_db(&ctx.config.knowledge)?;
         let outcome = upsert_source(
             &mut conn,
             &id,
@@ -1015,7 +1016,7 @@ async fn run_ingest(args: KnowledgeArgs, ctx: &ToolContext) -> Result<String> {
                     .unwrap_or_else(|| locator.clone())
             });
         let id = deterministic_source_id(&collection, &scope_val, &locator);
-        let mut conn = open_knowledge_db(&ctx.config.app.history_dir)?;
+        let mut conn = open_knowledge_db(&ctx.config.knowledge)?;
         let outcome = upsert_source(
             &mut conn,
             &id,
@@ -1045,7 +1046,7 @@ async fn run_ingest(args: KnowledgeArgs, ctx: &ToolContext) -> Result<String> {
             files.truncate(MAX_DIR_FILES);
         }
 
-        let mut conn = open_knowledge_db(&ctx.config.app.history_dir)?;
+        let mut conn = open_knowledge_db(&ctx.config.knowledge)?;
         let mut indexed = 0usize;
         let mut unchanged = 0usize;
         let mut skipped = 0usize;
@@ -1098,7 +1099,7 @@ async fn run_ingest(args: KnowledgeArgs, ctx: &ToolContext) -> Result<String> {
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "knowledge";
-    const DESCRIPTION: &'static str = "Query, add, ingest, list, or remove local knowledge chunks stored in archon.db using SQLite FTS5 BM25 full-text search. Supports collections, global or workspace scoping, direct note storage (`add`), and Markdown-aware indexing of local files, directories, or HTTP(S) URLs (`ingest`).";
+    const DESCRIPTION: &'static str = "Query, add, ingest, list, or remove local knowledge chunks stored in a dedicated SQLite FTS5 BM25 database (`knowledge.db`, configurable via `knowledge.db_path`). Supports collections, global or workspace scoping, direct note storage (`add`), and Markdown-aware indexing of local files, directories, or HTTP(S) URLs (`ingest`).";
     const SUBACTIONS: &'static [&'static str] = &["query", "add", "ingest", "list", "remove"];
     const DEFAULT_ACTION: Option<&'static str> = Some("list");
     const PARAM_HINT: &'static str =
@@ -1155,7 +1156,7 @@ impl AsyncTool for Tool {
                     .unwrap_or(DEFAULT_QUERY_LIMIT)
                     .clamp(1, MAX_QUERY_LIMIT);
 
-                let conn = open_knowledge_db(&ctx.config.app.history_dir)?;
+                let conn = open_knowledge_db(&ctx.config.knowledge)?;
                 let hits = query_chunks(
                     &conn,
                     &fts_expr,
@@ -1198,7 +1199,7 @@ impl AsyncTool for Tool {
                 let (scope_val, scope_label) = scope_to_db_value(args.scope, &workspace_key);
                 let id = deterministic_source_id(collection, &scope_val, &locator);
 
-                let mut conn = open_knowledge_db(&ctx.config.app.history_dir)?;
+                let mut conn = open_knowledge_db(&ctx.config.knowledge)?;
                 let outcome = upsert_source(
                     &mut conn,
                     &id,
@@ -1228,7 +1229,7 @@ impl AsyncTool for Tool {
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
-                let conn = open_knowledge_db(&ctx.config.app.history_dir)?;
+                let conn = open_knowledge_db(&ctx.config.knowledge)?;
                 let sources = list_sources(&conn, collection, args.scope, &workspace_key)?;
                 Ok(format_source_list(&sources, &workspace_key))
             }
@@ -1241,7 +1242,7 @@ impl AsyncTool for Tool {
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
 
-                let conn = open_knowledge_db(&ctx.config.app.history_dir)?;
+                let conn = open_knowledge_db(&ctx.config.knowledge)?;
                 if let Some(id) = id {
                     let deleted = delete_by_id(&conn, id, args.scope, &workspace_key)?;
                     if deleted == 0 {
@@ -1283,7 +1284,8 @@ mod tests {
     fn test_ctx(tmp: &tempfile::TempDir) -> ToolContext {
         let root = dunce::canonicalize(tmp.path()).unwrap();
         let mut cfg = Config::default();
-        cfg.app.history_dir = root.to_string_lossy().into_owned();
+        cfg.app.history_dir = root.join("sessions").to_string_lossy().into_owned();
+        cfg.knowledge.db_path = root.join("knowledge.db").to_string_lossy().into_owned();
         cfg.workspace = Some(root.to_string_lossy().into_owned());
         ToolContext {
             root,
@@ -1627,12 +1629,76 @@ SSRF checks run before requests.
         assert!(rm_col.contains("Removed 1 knowledge source(s)"));
 
         // Verify FTS5 index integrity after deletes
-        let conn = open_knowledge_db(&ctx.config.app.history_dir).unwrap();
+        let conn = open_knowledge_db(&ctx.config.knowledge).unwrap();
         conn.execute(
             "INSERT INTO knowledge_fts(knowledge_fts) VALUES('integrity-check')",
             [],
         )
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn knowledge_uses_separate_db_and_does_not_touch_archon_db() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut ctx = test_ctx(&tmp);
+        let custom_db = ctx.root.join("nested").join("kb").join("custom.db");
+        ctx.config.knowledge.db_path = custom_db.to_string_lossy().into_owned();
+
+        // Pre-create archon.db in history_dir to verify knowledge never adds tables to it.
+        let archon_conn = crate::db::open_archon_db(&ctx.config.app.history_dir).unwrap();
+        drop(archon_conn);
+
+        Tool::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Add,
+                query: None,
+                collection: Some("arch".into()),
+                scope: Some(KnowledgeScope::Global),
+                content: Some("# Decoupling\n\nKnowledge lives in its own SQLite file.".into()),
+                title: Some("Separate DB".into()),
+                target: None,
+                id: None,
+                limit: None,
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            custom_db.is_file(),
+            "expected knowledge DB to be created at {}",
+            custom_db.display()
+        );
+
+        let q = Tool::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Query,
+                query: Some("decoupling sqlite".into()),
+                collection: Some("arch".into()),
+                scope: None,
+                content: None,
+                title: None,
+                target: None,
+                id: None,
+                limit: None,
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(q.contains("[arch | Separate DB > Decoupling]"));
+
+        // Confirm archon.db has no knowledge_* tables.
+        let archon_conn = crate::db::open_archon_db(&ctx.config.app.history_dir).unwrap();
+        let count: i64 = archon_conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name LIKE 'knowledge_%'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0, "archon.db should not contain knowledge_* tables");
     }
 
     #[tokio::test]

@@ -1,7 +1,7 @@
 +++
 name = "kb-audit"
 command = "kb-audit"
-description = "Audit the knowledge base: dump and review every saved note and ingested source in archon.db via SQLite, flagging orphans, duplicates, and stale entries."
+description = "Audit the knowledge base: dump and review every saved note and ingested source in knowledge.db via SQLite, flagging orphans, duplicates, and stale entries."
 tools = [
     "sqlite",
     "knowledge",
@@ -12,8 +12,8 @@ tools = [
 [[args]]
 name = "db_path"
 type = "path"
-default = "~/.local/share/archon/sessions/archon.db"
-description = "Path to archon.db (defaults to the standard history dir; override if app.history_dir is customized)"
+default = "~/.local/share/archon/knowledge.db"
+description = "Path to knowledge.db (override if knowledge.db_path is customized)"
 
 [[args]]
 name = "collection"
@@ -29,7 +29,7 @@ args = { action = "query", path = "{{db_path}}", sql = "SELECT s.id, s.collectio
 
 # Knowledge Base Audit
 
-You are auditing the Archon knowledge base **read-only** — do not add, remove, or modify any entries. Produce a complete, faithful review of everything stored in the `knowledge_sources` / `knowledge_chunks` tables of `archon.db`, and flag anything that looks orphaned, duplicated, or stale.
+You are auditing the Archon knowledge base **read-only** — do not add, remove, or modify any entries. Produce a complete, faithful review of everything stored in the `knowledge_sources` / `knowledge_chunks` tables of `knowledge.db`, and flag anything that looks orphaned, duplicated, or stale.
 
 **DB path:** {{db_path}}
 {{#if collection}}

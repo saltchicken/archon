@@ -221,9 +221,12 @@ impl Default for BrowserSettings {
     }
 }
 
+pub const DEFAULT_KNOWLEDGE_DB_PATH: &str = "~/.local/share/archon/knowledge.db";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct KnowledgeSettings {
+    pub db_path: String,
     pub chunk_chars: usize,
     pub chunk_overlap: usize,
 }
@@ -231,9 +234,25 @@ pub struct KnowledgeSettings {
 impl Default for KnowledgeSettings {
     fn default() -> Self {
         Self {
+            db_path: DEFAULT_KNOWLEDGE_DB_PATH.into(),
             chunk_chars: 1500,
             chunk_overlap: 200,
         }
+    }
+}
+
+impl KnowledgeSettings {
+    /// Resolves the configured SQLite database path (falling back to
+    /// [`DEFAULT_KNOWLEDGE_DB_PATH`] when blank) with tilde and environment
+    /// variable expansion.
+    pub fn resolved_db_path(&self) -> PathBuf {
+        let raw = self.db_path.trim();
+        let effective = if raw.is_empty() {
+            DEFAULT_KNOWLEDGE_DB_PATH
+        } else {
+            raw
+        };
+        expand_tilde(effective)
     }
 }
 
