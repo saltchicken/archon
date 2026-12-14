@@ -167,7 +167,7 @@ pub struct CliArgs {
     #[arg(long = "quiet")]
     pub quiet: bool,
 
-    /// Positional argument(s): a model name, or a prompt
+    /// Positional argument(s): always treated as the prompt (joined with spaces)
     pub positional: Vec<String>,
 
     /// Subcommand (`schedule`, `skill`)
@@ -219,22 +219,11 @@ impl CliArgs {
         let mut cli = CliArgs::from_arg_matches(&matches).map_err(|e| anyhow::anyhow!("{e}"))?;
         cli.session_specified = session_specified;
 
-        // Backwards-compatible positional handling: a single positional that looks like a
-        // prompt (has whitespace or starts with `@`) becomes the prompt; otherwise it is
-        // treated as a model name. Multiple positionals are joined into a prompt.
-        let stdin_is_tty = piped_stdin.is_none();
+        // Positional arguments are always treated as the prompt (joined with spaces),
+        // so `archon "Tell me a story"` works without `-p`. Use `-m`/`--model` to
+        // select a model explicitly.
         if cli.prompt.is_none() && !cli.positional.is_empty() {
-            if cli.model.is_none() && cli.positional.len() == 1 && stdin_is_tty {
-                if cli.positional[0].contains(char::is_whitespace)
-                    || cli.positional[0].starts_with('@')
-                {
-                    cli.prompt = Some(cli.positional.remove(0));
-                } else {
-                    cli.model = Some(cli.positional.remove(0));
-                }
-            } else {
-                cli.prompt = Some(cli.positional.join(" "));
-            }
+            cli.prompt = Some(cli.positional.join(" "));
         }
 
         if let Some(piped) = piped_stdin.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1463,6 +1452,50 @@ mod tests {
             !cli.session_specified,
             "absence of --session must leave session_specified false"
         );
+    }
+
+    #[test]
+    fn positional_args_are_always_treated_as_prompt() {
+        // A single-word positional is a prompt, not a model name.
+        let cli = CliArgs::parse_from(["hello"].iter().map(|s| s.to_string()), None).unwrap();
+        assert_eq!(cli.prompt.as_deref(), Some("hello"));
+        assert!(cli.model.is_none());
+        assert!(cli.headless);
+
+        // Multi-word positionals are joined into a single prompt.
+        let cli = CliArgs::parse_from(
+            ["Tell", "me", "a", "story"].iter().map(|s| s.to_string()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(cli.prompt.as_deref(), Some("Tell me a story"));
+        assert!(cli.model.is_none());
+        assert!(cli.headless);
+
+        // A leading `@skill` positional is still a prompt.
+        let cli = CliArgs::parse_from(
+            ["@coder", "fix the bug"].iter().map(|s| s.to_string()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(cli.prompt.as_deref(), Some("@coder fix the bug"));
+
+        // `-m`/`--model` still selects the model while a positional is the prompt.
+        let cli = CliArgs::parse_from(
+            ["-m", "gpt-4o", "hello"].iter().map(|s| s.to_string()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(cli.model.as_deref(), Some("gpt-4o"));
+        assert_eq!(cli.prompt.as_deref(), Some("hello"));
+
+        // An explicit `-p` prompt wins over any positional.
+        let cli = CliArgs::parse_from(
+            ["-p", "explicit", "ignored"].iter().map(|s| s.to_string()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(cli.prompt.as_deref(), Some("explicit"));
     }
 
     #[test]
