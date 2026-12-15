@@ -591,6 +591,7 @@ impl TuiApp {
         // Drop any prior stopping session cleanly before starting a fresh one.
         self.voice_session = None;
         self.voice_rx = None;
+        self.voice_auto_stop_at = None;
         match VoiceSession::start(&self.config.voice) {
             Ok((session, rx)) => {
                 self.voice_session = Some(session);
@@ -611,6 +612,7 @@ impl TuiApp {
     /// immediately and flushes any in-progress utterance). Calling again while
     /// already stopping force-aborts immediately.
     pub(super) fn stop_voice(&mut self) {
+        self.voice_auto_stop_at = None;
         if let Some(session) = self.voice_session.as_mut() {
             if session.is_stopping() {
                 self.voice_session = None;
@@ -625,7 +627,7 @@ impl TuiApp {
         }
     }
 
-    /// Toggles voice dictation on or off (bound to `^L` and `/voice`).
+    /// Toggles voice dictation on or off (bound to `^D` and `/voice`).
     pub(super) fn toggle_voice(&mut self) {
         if self.voice_state.is_active() {
             self.stop_voice();
@@ -652,6 +654,9 @@ impl TuiApp {
                 }
             }
             VoiceEvent::Speaking => {
+                // The user resumed speaking — cancel any pending auto-stop so a
+                // multi-sentence dictation is not cut off mid-thought.
+                self.voice_auto_stop_at = None;
                 if !is_stopping {
                     self.voice_state = VoiceState::Speaking;
                 }
@@ -661,6 +666,16 @@ impl TuiApp {
             }
             VoiceEvent::Transcript { text } => {
                 self.handle_dictated_text(&text);
+                // We just captured a sentence. Start (or refresh) the grace
+                // window: if no further speech arrives within
+                // `auto_stop_delay_secs`, close the mic instead of holding it
+                // open indefinitely.
+                if self.config.voice.auto_stop {
+                    let delay = std::time::Duration::from_secs(
+                        self.config.voice.auto_stop_delay_secs,
+                    );
+                    self.voice_auto_stop_at = Some(tokio::time::Instant::now() + delay);
+                }
             }
             VoiceEvent::Error { message } => {
                 self.push_error_message(format!("Voice: {message}"));
@@ -669,6 +684,7 @@ impl TuiApp {
                 self.voice_session = None;
                 self.voice_rx = None;
                 self.voice_state = VoiceState::Off;
+                self.voice_auto_stop_at = None;
             }
         }
     }
@@ -1267,5 +1283,66 @@ mod tests {
 
         app.handle_voice_event(VoiceEvent::Stopped);
         assert_eq!(app.voice_state, VoiceState::Off);
+    }
+
+    #[test]
+    fn voice_auto_stop_deadline_arms_on_transcript_and_cancels_on_speech_or_stop() {
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut cfg = crate::config::Config::default();
+        cfg.voice.auto_stop = true;
+        cfg.voice.auto_stop_delay_secs = 3;
+        let mut app = TuiApp::new("test-model".into(), cfg, cmd_tx);
+        app.modal = ActiveModal::None;
+
+        // No transcript yet → no deadline (mic stays open while idle).
+        app.handle_voice_event(VoiceEvent::Listening);
+        assert!(app.voice_auto_stop_at.is_none());
+
+        // A transcribed sentence arms the grace window.
+        app.handle_voice_event(VoiceEvent::Transcript {
+            text: "fix the bug".into(),
+        });
+        let deadline = app
+            .voice_auto_stop_at
+            .expect("transcript should arm auto-stop");
+        let now = tokio::time::Instant::now();
+        assert!(deadline > now, "deadline must be in the future");
+        let delta = deadline - now;
+        let expected = std::time::Duration::from_secs(3);
+        let tol = std::time::Duration::from_millis(500);
+        assert!(
+            delta >= expected.saturating_sub(tol) && delta <= expected + tol,
+            "grace window should be ~3s, got {delta:?}"
+        );
+
+        // Resuming speech cancels the pending auto-stop.
+        app.handle_voice_event(VoiceEvent::Speaking);
+        assert!(app.voice_auto_stop_at.is_none());
+
+        // A new transcript re-arms it; Stopped clears it.
+        app.handle_voice_event(VoiceEvent::Transcript {
+            text: "and run the tests".into(),
+        });
+        assert!(app.voice_auto_stop_at.is_some());
+        app.handle_voice_event(VoiceEvent::Stopped);
+        assert!(app.voice_auto_stop_at.is_none());
+        assert_eq!(app.voice_state, VoiceState::Off);
+    }
+
+    #[test]
+    fn voice_auto_stop_disabled_never_arms_deadline() {
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut cfg = crate::config::Config::default();
+        cfg.voice.auto_stop = false;
+        let mut app = TuiApp::new("test-model".into(), cfg, cmd_tx);
+        app.modal = ActiveModal::None;
+
+        app.handle_voice_event(VoiceEvent::Transcript {
+            text: "hello".into(),
+        });
+        assert!(
+            app.voice_auto_stop_at.is_none(),
+            "auto_stop=false must never arm the deadline"
+        );
     }
 }

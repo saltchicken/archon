@@ -297,7 +297,7 @@ impl TuiApp {
         f.render_widget(Clear, area);
 
         let footer_lines = vec![hint_line(
-            " [⏎] Send   [⇧⏎] Newline   [↑/↓] History   [Tab] Complete   [^L] Voice   [Esc] Close",
+            " [⏎] Send   [⇧⏎] Newline   [↑/↓] History   [Tab] Complete   [^D] Voice   [Esc] Close",
         )];
 
         let chunks = Layout::default()
@@ -636,7 +636,7 @@ impl TuiApp {
             [
                 "[^C] Condense Truncated",
                 "[^G] Condense Full",
-                "[Esc/^D] Discard Output",
+                "[Esc/Delete] Discard Output",
                 "[⇧Esc] Cancel All",
                 "[Tab/Click] Fold/Unfold",
                 "[↑/↓/PgUp/PgDn] Scroll",

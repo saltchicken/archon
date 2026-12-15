@@ -294,6 +294,10 @@ pub struct TuiApp {
     pub(super) voice_session: Option<VoiceSession>,
     pub(super) voice_rx: Option<UnboundedReceiver<VoiceEvent>>,
     pub(super) voice_state: VoiceState,
+    /// Deadline at which an active dictation session auto-closes if no further
+    /// speech arrives (grace period after the last transcribed utterance).
+    /// `None` when no grace window is pending.
+    pub(super) voice_auto_stop_at: Option<tokio::time::Instant>,
 }
 
 fn create_editor_area(title: &'static str, initial: &str) -> TextArea<'static> {
@@ -437,6 +441,7 @@ impl TuiApp {
             voice_session: None,
             voice_rx: None,
             voice_state: VoiceState::Off,
+            voice_auto_stop_at: None,
         }
     }
 
@@ -704,6 +709,20 @@ impl TuiApp {
                             dirty = true;
                         }
                     }
+                }
+                _ = async {
+                    match self.voice_auto_stop_at {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    // Grace period elapsed with no further speech — release the
+                    // microphone instead of holding it open indefinitely.
+                    self.voice_auto_stop_at = None;
+                    if self.config.voice.auto_stop && self.voice_state.is_active() {
+                        self.stop_voice();
+                    }
+                    dirty = true;
                 }
             }
         }

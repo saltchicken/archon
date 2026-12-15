@@ -289,6 +289,14 @@ pub struct VoiceSettings {
     /// When `true`, transcribed utterances auto-submit when the TUI is idle.
     /// Default is `false` (stage-only dictation in the prompt box for review).
     pub auto_submit: bool,
+    /// When `true` (default), the dictation session auto-closes after a grace
+    /// period of silence following the last transcribed utterance, releasing the
+    /// microphone instead of staying open. Set to `false` to keep listening
+    /// indefinitely until manually toggled off (`^D` / `/voice off`).
+    pub auto_stop: bool,
+    /// Grace period (seconds) of silence after the last transcribed utterance
+    /// before the session auto-closes when `auto_stop` is enabled. Default is `3`.
+    pub auto_stop_delay_secs: u64,
 }
 
 impl Default for VoiceSettings {
@@ -298,6 +306,8 @@ impl Default for VoiceSettings {
             binary_path: String::new(),
             language: "en".into(),
             auto_submit: false,
+            auto_stop: true,
+            auto_stop_delay_secs: 3,
         }
     }
 }

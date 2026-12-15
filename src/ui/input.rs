@@ -583,7 +583,7 @@ impl TuiApp {
             KeyCode::Char('g') if ctrl => {
                 self.resolve_truncated_modal(TruncatedToolAction::CondenseFull);
             }
-            KeyCode::Char('d') if ctrl => {
+            KeyCode::Delete => {
                 self.resolve_truncated_modal(TruncatedToolAction::Discard);
             }
             KeyCode::Char('x') if ctrl => {
@@ -769,7 +769,7 @@ impl TuiApp {
                 self.open_memory_modal();
                 true
             }
-            KeyCode::Char('l') => {
+            KeyCode::Char('d') => {
                 self.toggle_voice();
                 true
             }

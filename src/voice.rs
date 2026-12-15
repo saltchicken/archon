@@ -521,6 +521,12 @@ pub fn format_voice_status(settings: &VoiceSettings, state: VoiceState) -> Strin
         "stage in prompt box (review before send)"
     };
     let _ = write!(out, "  Dictation mode: {mode}");
+    let auto_stop = if settings.auto_stop {
+        format!("on (closes after {}s of silence)", settings.auto_stop_delay_secs)
+    } else {
+        "off (stays open until toggled off)".to_string()
+    };
+    let _ = writeln!(out, "\n  Auto-stop:      {auto_stop}");
     out
 }
 
@@ -727,6 +733,8 @@ mod tests {
     fn voice_settings_defaults_and_overrides() {
         let settings = VoiceSettings::default();
         assert!(!settings.auto_submit);
+        assert!(settings.auto_stop);
+        assert_eq!(settings.auto_stop_delay_secs, 3);
         assert_eq!(settings.resolved_language(), "en");
         let default_dir = settings.resolved_model_dir();
         assert!(
@@ -740,10 +748,14 @@ mod tests {
             binary_path: String::new(),
             language: "fr".into(),
             auto_submit: true,
+            auto_stop: false,
+            auto_stop_delay_secs: 5,
         };
         assert_eq!(custom.resolved_model_dir(), PathBuf::from("/opt/moonshine"));
         assert_eq!(custom.resolved_language(), "fr");
         assert!(custom.auto_submit);
+        assert!(!custom.auto_stop);
+        assert_eq!(custom.auto_stop_delay_secs, 5);
     }
 
     #[test]

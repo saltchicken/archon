@@ -854,7 +854,7 @@ impl TuiApp {
                     self.voice_state.badge_label(),
                     Style::default().fg(voice_state_color(self.voice_state)),
                 ),
-                Span::raw(" (^L / /voice)"),
+                Span::raw(" (^D / /voice)"),
             ]),
         ];
 
