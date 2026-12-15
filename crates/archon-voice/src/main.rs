@@ -33,6 +33,11 @@ Options:
                          or ~/.local/share/archon/models/moonshine-base)
   --language <LANG>     Transcription language code (default: en)
   --json                Emit newline-delimited JSON events on stdout
+  --inject              Forward each transcript to a running Archon instance
+                        via its IPC socket ($XDG_RUNTIME_DIR/archon/latest.sock).
+                        Requires Archon started with `--listen`.
+  --submit              With --inject, auto-submit the text instead of staging
+                        it in the prompt box (default: stage only).
   -h, --help            Show this help and exit
 
 Transcribes microphone input using the Moonshine base model (FP32).
@@ -44,6 +49,8 @@ struct CliOptions {
     model_dir: PathBuf,
     language: String,
     json: bool,
+    inject: bool,
+    submit: bool,
     show_help: bool,
 }
 
@@ -90,6 +97,8 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
     let mut model_dir: Option<PathBuf> = None;
     let mut language = String::from("en");
     let mut json = false;
+    let mut inject = false;
+    let mut submit = false;
     let mut show_help = false;
 
     let mut i = 0;
@@ -102,6 +111,14 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
             }
             "--json" => {
                 json = true;
+                i += 1;
+            }
+            "--inject" => {
+                inject = true;
+                i += 1;
+            }
+            "--submit" => {
+                submit = true;
                 i += 1;
             }
             "--model-dir" => {
@@ -144,10 +161,16 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
         }
     }
 
+    if submit && !inject {
+        return Err("--submit requires --inject\n\n{USAGE}".to_string());
+    }
+
     Ok(CliOptions {
         model_dir: model_dir.unwrap_or_else(default_model_dir),
         language,
         json,
+        inject,
+        submit,
         show_help,
     })
 }
@@ -167,13 +190,17 @@ fn parse_stop_command(line: &str) -> bool {
 #[derive(Clone)]
 struct EventEmitter {
     json: bool,
+    inject: bool,
+    submit: bool,
     out: Arc<Mutex<io::Stdout>>,
 }
 
 impl EventEmitter {
-    fn new(json: bool) -> Self {
+    fn new(json: bool, inject: bool, submit: bool) -> Self {
         Self {
             json,
+            inject,
+            submit,
             out: Arc::new(Mutex::new(io::stdout())),
         }
     }
@@ -194,13 +221,27 @@ impl EventEmitter {
                 eprintln!("Loading Moonshine model from {model_dir}...");
             }
             VoiceEvent::Listening => {
-                eprintln!("Listening... Speak into your microphone (Ctrl+C or `stop` to quit).");
+                if self.inject {
+                    eprintln!("Listening... Injecting transcripts into Archon (Ctrl+C or `stop` to quit).");
+                } else {
+                    eprintln!("Listening... Speak into your microphone (Ctrl+C or `stop` to quit).");
+                }
             }
             VoiceEvent::Speaking | VoiceEvent::Transcribing | VoiceEvent::Stopped => {}
             VoiceEvent::Transcript { text } => {
                 if let Ok(mut guard) = self.out.lock() {
                     let _ = writeln!(guard, ">> {text}");
                     let _ = guard.flush();
+                }
+                if self.inject {
+                    match send_to_archon(text, self.submit) {
+                        Ok(reply) => {
+                            eprintln!("  [injected: {reply}]");
+                        }
+                        Err(e) => {
+                            eprintln!("  [inject failed: {e}]");
+                        }
+                    }
                 }
             }
             VoiceEvent::Error { message } => {
@@ -704,6 +745,59 @@ fn run(opts: CliOptions, emitter: &EventEmitter) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// Resolves the Archon IPC socket path (`$XDG_RUNTIME_DIR/archon/latest.sock`
+/// or the system temp dir fallback).
+fn archon_socket_path() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR")
+        && !xdg.trim().is_empty()
+    {
+        return PathBuf::from(xdg).join("archon").join("latest.sock");
+    }
+    std::env::temp_dir().join("archon").join("latest.sock")
+}
+
+/// Connects to a running Archon instance's IPC socket and injects `text`.
+///
+/// Returns the server's status reply (e.g. `"ok"`) on success, or an error
+/// message if no instance is reachable.
+fn send_to_archon(text: &str, submit: bool) -> Result<String, String> {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    let sock_path = archon_socket_path();
+    if !sock_path.exists() {
+        return Err(format!(
+            "No running Archon instance found at '{}'.\n\
+             Start Archon with `--listen` (or set `ipc.enabled = true`) first.",
+            sock_path.display()
+        ));
+    }
+
+    let mut stream = UnixStream::connect(&sock_path)
+        .map_err(|e| format!("Failed to connect to '{}': {e}", sock_path.display()))?;
+
+    let payload = serde_json::json!({ "text": text, "submit": submit });
+    let mut wire = payload.to_string();
+    wire.push('\n');
+    stream
+        .write_all(wire.as_bytes())
+        .map_err(|e| format!("Failed to write to Archon: {e}"))?;
+
+    let mut reply = String::new();
+    // Read up to 256 bytes (the server sends a short status line).
+    let mut buf = [0u8; 256];
+    let n = stream
+        .read(&mut buf)
+        .map_err(|e| format!("Failed to read reply from Archon: {e}"))?;
+    reply.push_str(String::from_utf8_lossy(&buf[..n]).trim());
+
+    if reply.starts_with("error:") {
+        Err(reply)
+    } else {
+        Ok(reply)
+    }
+}
+
 fn main() {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let json_hint = raw_args.iter().any(|a| a == "--json");
@@ -712,7 +806,7 @@ fn main() {
         Ok(opts) => opts,
         Err(err) => {
             if json_hint {
-                EventEmitter::new(true).emit(&VoiceEvent::Error { message: err });
+                EventEmitter::new(true, false, false).emit(&VoiceEvent::Error { message: err });
             } else {
                 eprintln!("{err}");
             }
@@ -725,7 +819,7 @@ fn main() {
         std::process::exit(0);
     }
 
-    let emitter = EventEmitter::new(opts.json);
+    let emitter = EventEmitter::new(opts.json, opts.inject, opts.submit);
     if let Err(err) = run(opts, &emitter) {
         emitter.emit(&VoiceEvent::Error {
             message: err.to_string(),
@@ -750,6 +844,8 @@ mod tests {
         assert_eq!(opts.model_dir, default_model_dir());
         assert_eq!(opts.language, "en");
         assert!(!opts.json);
+        assert!(!opts.inject);
+        assert!(!opts.submit);
         assert!(!opts.show_help);
     }
 
@@ -759,6 +855,20 @@ mod tests {
         assert!(opts.json);
         assert_eq!(opts.model_dir, PathBuf::from("/tmp/moonshine"));
         assert_eq!(opts.language, "fr");
+    }
+
+    #[test]
+    fn parse_inject_flags() {
+        let opts = parse_args(&args("--inject --submit")).unwrap();
+        assert!(opts.inject);
+        assert!(opts.submit);
+        assert!(!opts.json);
+    }
+
+    #[test]
+    fn parse_submit_without_inject_errors() {
+        let err = parse_args(&args("--submit")).unwrap_err();
+        assert!(err.contains("--inject"), "got: {err}");
     }
 
     #[test]
