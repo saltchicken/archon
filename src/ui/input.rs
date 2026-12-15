@@ -769,6 +769,10 @@ impl TuiApp {
                 self.open_memory_modal();
                 true
             }
+            KeyCode::Char('l') => {
+                self.toggle_voice();
+                true
+            }
             _ => false,
         }
     }

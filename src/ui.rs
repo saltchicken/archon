@@ -15,6 +15,7 @@ use crate::{
     ipc::InjectMessage,
     session::{ChatMessage, PinnedPage, SessionSummary},
     tools::SessionToolState,
+    voice::{VoiceEvent, VoiceSession, VoiceState},
 };
 use anyhow::Result;
 use crossterm::{
@@ -59,7 +60,7 @@ pub fn restore_terminal<W: io::Write>(out: &mut W, keyboard_enhanced: bool) {
     }
 }
 
-#[derive(PartialEq, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub(super) enum ActiveModal {
     None,
     /// The prompt input, shown as a toggleable overlay (Tab to open, Esc to close).
@@ -289,6 +290,10 @@ pub struct TuiApp {
     pub(super) pending_truncated: Option<PendingTruncatedUi>,
     pub(super) tool_feedback: String,
     pub(super) truncated_guide_prompt: String,
+
+    pub(super) voice_session: Option<VoiceSession>,
+    pub(super) voice_rx: Option<UnboundedReceiver<VoiceEvent>>,
+    pub(super) voice_state: VoiceState,
 }
 
 fn create_editor_area(title: &'static str, initial: &str) -> TextArea<'static> {
@@ -429,6 +434,9 @@ impl TuiApp {
             pending_truncated: None,
             tool_feedback: String::new(),
             truncated_guide_prompt: String::new(),
+            voice_session: None,
+            voice_rx: None,
+            voice_state: VoiceState::Off,
         }
     }
 
@@ -678,8 +686,33 @@ impl TuiApp {
                         }
                     }
                 }
+                maybe_voice = async {
+                    match self.voice_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending::<Option<VoiceEvent>>().await,
+                    }
+                } => {
+                    match maybe_voice {
+                        Some(ev) => {
+                            self.handle_voice_event(ev);
+                            dirty = true;
+                        }
+                        None => {
+                            self.voice_rx = None;
+                            self.voice_session = None;
+                            self.voice_state = VoiceState::Off;
+                            dirty = true;
+                        }
+                    }
+                }
             }
         }
+
+        if let Some(mut session) = self.voice_session.take() {
+            session.shutdown_now().await;
+        }
+        self.voice_rx = None;
+        self.voice_state = VoiceState::Off;
 
         restore_terminal(terminal.backend_mut(), keyboard_enhanced);
         Ok(())

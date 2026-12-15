@@ -156,6 +156,7 @@ pub struct Config {
     pub browser: BrowserSettings,
     pub knowledge: KnowledgeSettings,
     pub ipc: IpcSettings,
+    pub voice: VoiceSettings,
     pub ollama: EndpointSettings,
     pub gemini: EndpointSettings,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -266,6 +267,61 @@ pub struct IpcSettings {
     /// When `true`, the TUI binds a Unix domain socket and accepts injected
     /// text from local clients. Default is `false`.
     pub enabled: bool,
+}
+
+pub const DEFAULT_VOICE_MODEL_DIR: &str = "~/.local/share/archon/models/moonshine-base";
+pub const DEFAULT_VOICE_MODEL_URL: &str = "https://blob.handy.computer/moonshine-base.tar.gz";
+
+/// Settings for the managed `archon-voice` dictation sidecar.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VoiceSettings {
+    /// Directory containing the Moonshine base ONNX model files.
+    /// When empty, defaults to `$XDG_DATA_HOME/archon/models/moonshine-base`
+    /// (or `~/.local/share/archon/models/moonshine-base`).
+    pub model_dir: String,
+    /// Optional explicit path to the `archon-voice` sidecar binary.
+    /// When empty, Archon searches next to the current `archon` executable,
+    /// then `$PATH`.
+    pub binary_path: String,
+    /// Language code passed to Moonshine (default `"en"`).
+    pub language: String,
+    /// When `true`, transcribed utterances auto-submit when the TUI is idle.
+    /// Default is `false` (stage-only dictation in the prompt box for review).
+    pub auto_submit: bool,
+}
+
+impl Default for VoiceSettings {
+    fn default() -> Self {
+        Self {
+            model_dir: String::new(),
+            binary_path: String::new(),
+            language: "en".into(),
+            auto_submit: false,
+        }
+    }
+}
+
+impl VoiceSettings {
+    /// Resolves the configured Moonshine model directory (falling back to
+    /// `$XDG_DATA_HOME/archon/models/moonshine-base` or
+    /// [`DEFAULT_VOICE_MODEL_DIR`] when blank).
+    pub fn resolved_model_dir(&self) -> PathBuf {
+        let raw = self.model_dir.trim();
+        if raw.is_empty() {
+            dirs::data_dir()
+                .map(|d| d.join("archon").join("models").join("moonshine-base"))
+                .unwrap_or_else(|| expand_tilde(DEFAULT_VOICE_MODEL_DIR))
+        } else {
+            expand_tilde(raw)
+        }
+    }
+
+    /// Returns the effective language code, falling back to `"en"` when blank.
+    pub fn resolved_language(&self) -> &str {
+        let trimmed = self.language.trim();
+        if trimmed.is_empty() { "en" } else { trimmed }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -601,6 +657,7 @@ impl Default for Config {
             browser: BrowserSettings::default(),
             knowledge: KnowledgeSettings::default(),
             ipc: IpcSettings::default(),
+            voice: VoiceSettings::default(),
             ollama: EndpointSettings {
                 api_key: String::new(),
                 base_url: "http://localhost:11434".into(),

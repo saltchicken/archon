@@ -59,6 +59,11 @@ pub const STATUS_ENABLED: Color = Color::Green;
 pub const STATUS_DEFERRED: Color = Color::Cyan;
 pub const STATUS_DISABLED: Color = Color::LightRed;
 
+// ─── Voice Dictation ─────────────────────────────────────────────────────────
+pub const VOICE_LISTENING: Color = Color::Green;
+pub const VOICE_SPEAKING: Color = Color::LightCyan;
+pub const VOICE_BUSY: Color = Color::Yellow;
+
 // ─── Truncated Tool Modal ────────────────────────────────────────────────────
 pub const TRUNCATED_SUMMARY: Color = Color::White;
 pub const TRUNCATED_TOOL_NAME: Color = Color::LightGreen;

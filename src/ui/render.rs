@@ -22,6 +22,17 @@ use textwrap::core::display_width;
 /// Horizontal columns occupied by the leading `"  "` body indent before message text.
 const MESSAGE_BODY_INDENT_WIDTH: usize = 2;
 
+pub(super) fn voice_state_color(state: crate::voice::VoiceState) -> Color {
+    match state {
+        crate::voice::VoiceState::Listening => theme::VOICE_LISTENING,
+        crate::voice::VoiceState::Speaking => theme::VOICE_SPEAKING,
+        crate::voice::VoiceState::Loading
+        | crate::voice::VoiceState::Transcribing
+        | crate::voice::VoiceState::Stopping => theme::VOICE_BUSY,
+        crate::voice::VoiceState::Off => theme::STATUS_DISABLED,
+    }
+}
+
 pub(super) fn sanitize_line(s: &str) -> String {
     s.replace(['\r', '\u{fe0f}'], "").replace('\t', "    ")
 }
@@ -392,6 +403,9 @@ impl TuiApp {
                 }
                 if cmd.eq_ignore_ascii_case("plan") {
                     return Some(" Prompt — /plan <file.md> [--replace] ".into());
+                }
+                if cmd.eq_ignore_ascii_case("voice") {
+                    return Some(" Prompt — /voice [on | off | status] ".into());
                 }
                 if cmd.eq_ignore_ascii_case("workspace") || cmd.eq_ignore_ascii_case("cd") {
                     let arg_prefix = rest.trim_start();
@@ -834,6 +848,14 @@ impl TuiApp {
                 Span::raw(" WS:"),
                 sched_badge(&self.config.schedules),
             ]),
+            Line::from(vec![
+                Span::raw("Voice:   "),
+                Span::styled(
+                    self.voice_state.badge_label(),
+                    Style::default().fg(voice_state_color(self.voice_state)),
+                ),
+                Span::raw(" (^L / /voice)"),
+            ]),
         ];
 
         (config_title, lines)
@@ -1054,6 +1076,7 @@ impl TuiApp {
             visible_lines[0] = sticky;
         }
 
+        let mut title_spans: Vec<Span<'static>> = Vec::new();
         let mut badges = String::new();
         if self.session_is_pinned {
             badges.push_str(" 󰐃");
@@ -1064,7 +1087,19 @@ impl TuiApp {
         if !self.pinned_pages.is_empty() {
             badges.push_str(&format!(" [{} pinned]", self.pinned_pages.len()));
         }
-        let chat_title = badges;
+        if !badges.is_empty() {
+            title_spans.push(Span::raw(badges));
+        }
+        if self.voice_state.is_active() {
+            title_spans.push(Span::raw(" "));
+            title_spans.push(Span::styled(
+                format!("[{}]", self.voice_state.badge_label()),
+                Style::default()
+                    .fg(voice_state_color(self.voice_state))
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        let chat_title = Line::from(title_spans);
         f.render_widget(
             Paragraph::new(visible_lines).block(self.chat_area_block(chat_title)),
             area,

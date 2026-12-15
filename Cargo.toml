@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "crates/archon-voice"]
+default-members = ["."]
+
 [package]
 name = "archon"
 version = "0.3.0"

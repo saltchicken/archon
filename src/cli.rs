@@ -107,10 +107,29 @@ pub struct SendCommand {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum VoiceCommand {
+    /// Download and extract the Moonshine base model to the configured model directory
+    Download {
+        /// Re-download and overwrite an existing model directory
+        #[arg(long)]
+        force: bool,
+    },
+    /// Show voice sidecar binary, model directory, and dictation configuration status
+    Status,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct VoiceGroup {
+    #[command(subcommand)]
+    pub command: VoiceCommand,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum ArchonCommand {
     Schedule(ScheduleGroup),
     Skill(SkillGroup),
     Send(SendCommand),
+    Voice(VoiceGroup),
 }
 
 #[derive(Debug, Parser)]
@@ -217,7 +236,7 @@ pub struct CliArgs {
     /// Positional argument(s): always treated as the prompt (joined with spaces)
     pub positional: Vec<String>,
 
-    /// Subcommand (`schedule`, `skill`)
+    /// Subcommand (`schedule`, `skill`, `send`, `voice`)
     #[command(subcommand)]
     pub command: Option<ArchonCommand>,
 
@@ -240,7 +259,7 @@ impl CliArgs {
         let raw_args: Vec<String> = env::args().skip(1).collect();
         let is_subcommand = raw_args
             .first()
-            .is_some_and(|a| a == "schedule" || a == "skill" || a == "send");
+            .is_some_and(|a| a == "schedule" || a == "skill" || a == "send" || a == "voice");
         let piped_stdin = if !is_subcommand && !io::stdin().is_terminal() {
             let mut piped = String::new();
             io::stdin().read_to_string(&mut piped)?;
@@ -384,6 +403,24 @@ impl CliArgs {
         {
             Some(ArchonCommand::Send(cmd)) => Ok(cmd),
             _ => bail!("expected a `send` subcommand"),
+        }
+    }
+
+    pub fn parse_voice_args<I>(args: I) -> Result<VoiceCommand>
+    where
+        I: IntoIterator<Item = String>,
+    {
+        let full: Vec<String> = ["archon", "voice"]
+            .into_iter()
+            .map(String::from)
+            .chain(args)
+            .collect();
+        match CliArgs::try_parse_from(full)
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+            .command
+        {
+            Some(ArchonCommand::Voice(group)) => Ok(group.command),
+            _ => bail!("expected a `voice` subcommand"),
         }
     }
 }

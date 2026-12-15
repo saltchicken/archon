@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-use archon::cli::{CliArgs, ScheduleCommand, SendCommand, SkillCommand};
+use archon::cli::{CliArgs, ScheduleCommand, SendCommand, SkillCommand, VoiceCommand};
 use archon::engine::PlanSource;
 use std::path::PathBuf;
 
@@ -13,6 +13,10 @@ fn parse_skill(args: &[&str]) -> anyhow::Result<SkillCommand> {
 
 fn parse_send(args: &[&str]) -> anyhow::Result<SendCommand> {
     CliArgs::parse_send_args(args.iter().map(|s| (*s).to_string()))
+}
+
+fn parse_voice(args: &[&str]) -> anyhow::Result<VoiceCommand> {
+    CliArgs::parse_voice_args(args.iter().map(|s| (*s).to_string()))
 }
 
 #[test]
@@ -234,4 +238,18 @@ fn parse_listen_flag() {
     // Default: listen is off.
     let cli = CliArgs::parse_from(["-p", "hi"].into_iter().map(String::from), None).unwrap();
     assert!(!cli.listen);
+}
+
+#[test]
+fn parse_voice_subcommand() {
+    assert_eq!(parse_voice(&["status"]).unwrap(), VoiceCommand::Status);
+    assert_eq!(
+        parse_voice(&["download"]).unwrap(),
+        VoiceCommand::Download { force: false }
+    );
+    assert_eq!(
+        parse_voice(&["download", "--force"]).unwrap(),
+        VoiceCommand::Download { force: true }
+    );
+    assert!(parse_voice(&["unknown"]).is_err());
 }

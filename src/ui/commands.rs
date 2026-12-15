@@ -5,7 +5,9 @@ use crate::{
     session::ChatMessage,
     skills,
     tools::browser::CaptureMode,
+    voice::{VoiceEvent, VoiceSession, VoiceState, format_voice_status},
 };
+use ratatui_textarea::CursorMove;
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub(super) enum SlashCommand {
@@ -22,6 +24,7 @@ pub(super) enum SlashCommand {
     Run,
     Tools,
     Unpin,
+    Voice,
     Workspace,
 }
 
@@ -41,6 +44,7 @@ impl SlashCommand {
         ("run", Self::Run),
         ("tools", Self::Tools),
         ("unpin", Self::Unpin),
+        ("voice", Self::Voice),
         ("workspace", Self::Workspace),
     ];
 
@@ -468,6 +472,10 @@ impl TuiApp {
                 self.handle_unpin_slash_command(raw_prompt, args);
                 false
             }
+            Some(SlashCommand::Voice) => {
+                self.handle_voice_slash_command(raw_prompt, args);
+                false
+            }
             Some(_) if !args.is_empty() => false,
             Some(SlashCommand::Exit) => true,
             Some(SlashCommand::Fork) => {
@@ -552,12 +560,179 @@ impl TuiApp {
         false
     }
 
-    /// Handles an injected message from the IPC socket (e.g. voice-to-text).
+    /// Handles `/voice [on|start|off|stop|status]`.
+    fn handle_voice_slash_command(&mut self, raw_prompt: &str, args: &str) {
+        self.record_prompt_and_clear(raw_prompt);
+        self.scroll_to_bottom();
+
+        match args.trim().to_ascii_lowercase().as_str() {
+            "" | "toggle" => self.toggle_voice(),
+            "on" | "start" => self.start_voice(),
+            "off" | "stop" => self.stop_voice(),
+            "status" => {
+                let report = format_voice_status(&self.config.voice, self.voice_state);
+                self.push_local_message("/voice", report);
+            }
+            _ => {
+                self.push_error_message("Usage: /voice [on|off|status]".into());
+            }
+        }
+    }
+
+    /// Starts the managed `archon-voice` dictation sidecar.
+    pub(super) fn start_voice(&mut self) {
+        if self
+            .voice_session
+            .as_ref()
+            .is_some_and(|s| !s.is_stopping())
+        {
+            return;
+        }
+        // Drop any prior stopping session cleanly before starting a fresh one.
+        self.voice_session = None;
+        self.voice_rx = None;
+        match VoiceSession::start(&self.config.voice) {
+            Ok((session, rx)) => {
+                self.voice_session = Some(session);
+                self.voice_rx = Some(rx);
+                self.voice_state = VoiceState::Loading;
+                if self.modal == ActiveModal::None {
+                    self.modal = ActiveModal::Prompt;
+                }
+            }
+            Err(err) => {
+                self.voice_state = VoiceState::Off;
+                self.push_error_message(format!("Voice dictation unavailable: {err}"));
+            }
+        }
+    }
+
+    /// Requests a graceful stop of the active voice sidecar (releases the mic
+    /// immediately and flushes any in-progress utterance). Calling again while
+    /// already stopping force-aborts immediately.
+    pub(super) fn stop_voice(&mut self) {
+        if let Some(session) = self.voice_session.as_mut() {
+            if session.is_stopping() {
+                self.voice_session = None;
+                self.voice_rx = None;
+                self.voice_state = VoiceState::Off;
+            } else {
+                session.request_stop();
+                self.voice_state = VoiceState::Stopping;
+            }
+        } else {
+            self.voice_state = VoiceState::Off;
+        }
+    }
+
+    /// Toggles voice dictation on or off (bound to `^L` and `/voice`).
+    pub(super) fn toggle_voice(&mut self) {
+        if self.voice_state.is_active() {
+            self.stop_voice();
+        } else {
+            self.start_voice();
+        }
+    }
+
+    /// Processes a structured event from the managed `archon-voice` sidecar.
+    pub(super) fn handle_voice_event(&mut self, ev: VoiceEvent) {
+        let is_stopping = self
+            .voice_session
+            .as_ref()
+            .is_some_and(VoiceSession::is_stopping);
+        match ev {
+            VoiceEvent::Loading { .. } => {
+                if !is_stopping {
+                    self.voice_state = VoiceState::Loading;
+                }
+            }
+            VoiceEvent::Listening => {
+                if !is_stopping {
+                    self.voice_state = VoiceState::Listening;
+                }
+            }
+            VoiceEvent::Speaking => {
+                if !is_stopping {
+                    self.voice_state = VoiceState::Speaking;
+                }
+            }
+            VoiceEvent::Transcribing => {
+                self.voice_state = VoiceState::Transcribing;
+            }
+            VoiceEvent::Transcript { text } => {
+                self.handle_dictated_text(&text);
+            }
+            VoiceEvent::Error { message } => {
+                self.push_error_message(format!("Voice: {message}"));
+            }
+            VoiceEvent::Stopped => {
+                self.voice_session = None;
+                self.voice_rx = None;
+                self.voice_state = VoiceState::Off;
+            }
+        }
+    }
+
+    /// Stages text in the prompt box without clobbering blocking confirmation
+    /// or other open modals. Opens `ActiveModal::Prompt` only when in reading
+    /// mode (`ActiveModal::None`).
+    fn stage_text_in_prompt(&mut self, text: &str, separator: &str) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+
+        if self.modal == ActiveModal::None {
+            self.modal = ActiveModal::Prompt;
+        }
+
+        self.prompt_history_idx = None;
+        let existing = self.text_area.lines().join("\n");
+        if existing.is_empty() {
+            self.text_area = create_text_area_with(trimmed);
+        } else {
+            self.text_area.move_cursor(CursorMove::Bottom);
+            self.text_area.move_cursor(CursorMove::End);
+            if existing.ends_with(|c: char| c.is_whitespace()) {
+                self.text_area.insert_str(trimmed);
+            } else {
+                self.text_area.insert_str(format!("{separator}{trimmed}"));
+            }
+        }
+    }
+
+    /// Handles a transcribed voice utterance.
     ///
-    /// - `submit: true` + idle → sets the text and immediately submits.
+    /// By default (`voice.auto_submit == false`), text is staged in the prompt
+    /// box for review/editing and never clobbers blocking modals.
+    pub(super) fn handle_dictated_text(&mut self, raw: &str) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+
+        if self.config.voice.auto_submit {
+            let can_submit =
+                !self.is_streaming && matches!(self.modal, ActiveModal::None | ActiveModal::Prompt);
+            if can_submit {
+                self.stage_text_in_prompt(trimmed, " ");
+                self.submit_prompt();
+                if self.modal == ActiveModal::Prompt {
+                    self.modal = ActiveModal::None;
+                }
+                return;
+            }
+        }
+
+        self.stage_text_in_prompt(trimmed, " ");
+    }
+
+    /// Handles an injected message from the IPC socket (e.g. `archon send`).
+    ///
+    /// - `submit: true` + idle (and no blocking modal) → sets the text and immediately submits.
     /// - `submit: true` + busy (streaming or blocking modal) → falls back to
-    ///   staging in the prompt box for manual review.
-    /// - `submit: false` → always stages in the prompt box.
+    ///   staging in the prompt box for manual review without clobbering the modal.
+    /// - `submit: false` → always stages in the prompt box without clobbering modals.
     pub(super) fn handle_inject_message(&mut self, msg: crate::ipc::InjectMessage) {
         if msg.text.is_empty() {
             return;
@@ -574,16 +749,9 @@ impl TuiApp {
             }
         }
 
-        // Stage in the prompt box for review (or busy fallback).
-        if self.modal != ActiveModal::Prompt {
-            self.modal = ActiveModal::Prompt;
-        }
-        let existing = self.text_area.lines().join("\n");
-        if existing.is_empty() {
-            self.text_area = create_text_area_with(&msg.text);
-        } else {
-            self.text_area.insert_str(format!("\n{}", msg.text));
-        }
+        // Stage in the prompt box for review (or busy fallback) without
+        // clobbering active confirmation or utility modals.
+        self.stage_text_in_prompt(&msg.text, "\n");
     }
 }
 
@@ -983,5 +1151,121 @@ mod tests {
         assert!(report.contains("• insight"), "{report}");
         assert!(report.contains("[active]"), "{report}");
         assert!(report.contains("/cd"), "{report}");
+    }
+
+    #[test]
+    fn voice_slash_command_is_registered_and_completable() {
+        assert_eq!(SlashCommand::from_name("voice"), Some(SlashCommand::Voice));
+        assert_eq!(SlashCommand::from_name("VOICE"), Some(SlashCommand::Voice));
+        assert!(SlashCommand::matching_triggers("vo").contains(&"/voice".to_string()));
+    }
+
+    #[test]
+    fn dictated_text_stages_by_default_and_joins_utterances_with_spaces() {
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = TuiApp::new(
+            "test-model".into(),
+            crate::config::Config::default(),
+            cmd_tx,
+        );
+        app.modal = ActiveModal::None;
+
+        app.handle_voice_event(VoiceEvent::Listening);
+        assert_eq!(app.voice_state, VoiceState::Listening);
+
+        app.handle_voice_event(VoiceEvent::Transcript {
+            text: "fix the borrow checker error".into(),
+        });
+        assert_eq!(app.modal, ActiveModal::Prompt);
+        assert_eq!(
+            app.text_area.lines().join("\n"),
+            "fix the borrow checker error"
+        );
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "stage-only default must not submit"
+        );
+
+        // Second utterance appends naturally with a space.
+        app.handle_voice_event(VoiceEvent::Transcript {
+            text: "in src/voice.rs".into(),
+        });
+        assert_eq!(
+            app.text_area.lines().join("\n"),
+            "fix the borrow checker error in src/voice.rs"
+        );
+        assert!(cmd_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn dictated_text_does_not_clobber_blocking_modals() {
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut cfg = crate::config::Config::default();
+        cfg.voice.auto_submit = true;
+        let mut app = TuiApp::new("test-model".into(), cfg, cmd_tx);
+        app.modal = ActiveModal::ToolApproval;
+
+        app.handle_voice_event(VoiceEvent::Transcript {
+            text: "after that run clippy".into(),
+        });
+        assert_eq!(
+            app.modal,
+            ActiveModal::ToolApproval,
+            "blocking ToolApproval modal must remain active"
+        );
+        assert_eq!(app.text_area.lines().join("\n"), "after that run clippy");
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "must not auto-submit during ToolApproval"
+        );
+
+        // IPC injection also preserves blocking modals.
+        app.modal = ActiveModal::TruncatedTool;
+        app.handle_inject_message(crate::ipc::InjectMessage {
+            text: "from ipc".into(),
+            submit: true,
+        });
+        assert_eq!(
+            app.modal,
+            ActiveModal::TruncatedTool,
+            "blocking TruncatedTool modal must remain active"
+        );
+        assert_eq!(
+            app.text_area.lines().join("\n"),
+            "after that run clippy\nfrom ipc"
+        );
+    }
+
+    #[test]
+    fn voice_state_transitions_and_auto_submit_when_idle() {
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut cfg = crate::config::Config::default();
+        cfg.voice.auto_submit = true;
+        let mut app = TuiApp::new("test-model".into(), cfg, cmd_tx);
+        app.modal = ActiveModal::None;
+
+        app.handle_voice_event(VoiceEvent::Loading {
+            model_dir: "/tmp/m".into(),
+        });
+        assert_eq!(app.voice_state, VoiceState::Loading);
+
+        app.handle_voice_event(VoiceEvent::Speaking);
+        assert_eq!(app.voice_state, VoiceState::Speaking);
+
+        app.handle_voice_event(VoiceEvent::Transcribing);
+        assert_eq!(app.voice_state, VoiceState::Transcribing);
+
+        app.handle_voice_event(VoiceEvent::Transcript {
+            text: "run tests".into(),
+        });
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(EngineCommand::SendPrompt { prompt, .. }) if prompt == "run tests"
+        ));
+        assert!(app.is_prompt_empty());
+        assert_eq!(app.modal, ActiveModal::None);
+
+        app.handle_voice_event(VoiceEvent::Stopped);
+        assert_eq!(app.voice_state, VoiceState::Off);
     }
 }
