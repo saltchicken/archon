@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-use archon::cli::{CliArgs, ScheduleCommand, SkillCommand};
+use archon::cli::{CliArgs, ScheduleCommand, SendCommand, SkillCommand};
 use archon::engine::PlanSource;
 use std::path::PathBuf;
 
@@ -9,6 +9,10 @@ fn parse_sched(args: &[&str]) -> anyhow::Result<ScheduleCommand> {
 
 fn parse_skill(args: &[&str]) -> anyhow::Result<SkillCommand> {
     CliArgs::parse_skill_args(args.iter().map(|s| (*s).to_string()))
+}
+
+fn parse_send(args: &[&str]) -> anyhow::Result<SendCommand> {
+    CliArgs::parse_send_args(args.iter().map(|s| (*s).to_string()))
 }
 
 #[test]
@@ -186,4 +190,48 @@ fn resolve_scratch_dir_at_creates_and_canonicalizes() {
     let resolved = archon::cli::resolve_scratch_dir_at(&target).unwrap();
     assert!(resolved.is_dir(), "{resolved:?}");
     assert_eq!(dunce::canonicalize(&target).unwrap(), resolved);
+}
+
+#[test]
+fn parse_send_subcommand() {
+    // Basic: positional text
+    let cmd = parse_send(&["hello world"]).unwrap();
+    assert_eq!(cmd.text, vec!["hello world".to_string()]);
+    assert!(!cmd.submit);
+    assert!(cmd.socket.is_none());
+
+    // Multiple positional words
+    let cmd = parse_send(&["fix", "the", "bug"]).unwrap();
+    assert_eq!(
+        cmd.text,
+        vec!["fix".to_string(), "the".to_string(), "bug".to_string()]
+    );
+
+    // --submit flag
+    let cmd = parse_send(&["hello", "--submit"]).unwrap();
+    assert_eq!(cmd.text, vec!["hello".to_string()]);
+    assert!(cmd.submit);
+
+    // --socket override
+    let cmd = parse_send(&["hi", "--socket", "/tmp/my.sock"]).unwrap();
+    assert_eq!(cmd.socket, Some(PathBuf::from("/tmp/my.sock")));
+
+    // -s short form
+    let cmd = parse_send(&["hi", "-s", "/tmp/short.sock"]).unwrap();
+    assert_eq!(cmd.socket, Some(PathBuf::from("/tmp/short.sock")));
+
+    // Empty (no positional args) — valid, text will come from stdin
+    let cmd = parse_send(&[]).unwrap();
+    assert!(cmd.text.is_empty());
+    assert!(!cmd.submit);
+}
+
+#[test]
+fn parse_listen_flag() {
+    let cli = CliArgs::parse_from(["--listen"].into_iter().map(String::from), None).unwrap();
+    assert!(cli.listen);
+
+    // Default: listen is off.
+    let cli = CliArgs::parse_from(["-p", "hi"].into_iter().map(String::from), None).unwrap();
+    assert!(!cli.listen);
 }

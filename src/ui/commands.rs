@@ -1,4 +1,4 @@
-use super::{TuiApp, create_text_area, create_text_area_with};
+use super::{ActiveModal, TuiApp, create_text_area, create_text_area_with};
 use crate::{
     config::{Memory, MemoryScope, clean_memory_item, load_scoped_memory},
     engine::{EngineCommand, PlanSource, SessionToolsAction},
@@ -550,6 +550,40 @@ impl TuiApp {
         self.scroll_to_bottom();
         let _ = self.cmd_tx.send(EngineCommand::SendPrompt { prompt, turn });
         false
+    }
+
+    /// Handles an injected message from the IPC socket (e.g. voice-to-text).
+    ///
+    /// - `submit: true` + idle → sets the text and immediately submits.
+    /// - `submit: true` + busy (streaming or blocking modal) → falls back to
+    ///   staging in the prompt box for manual review.
+    /// - `submit: false` → always stages in the prompt box.
+    pub(super) fn handle_inject_message(&mut self, msg: crate::ipc::InjectMessage) {
+        if msg.text.is_empty() {
+            return;
+        }
+
+        if msg.submit {
+            let can_submit =
+                !self.is_streaming && matches!(self.modal, ActiveModal::None | ActiveModal::Prompt);
+            if can_submit {
+                self.text_area = create_text_area_with(&msg.text);
+                self.modal = ActiveModal::Prompt;
+                self.submit_prompt();
+                return;
+            }
+        }
+
+        // Stage in the prompt box for review (or busy fallback).
+        if self.modal != ActiveModal::Prompt {
+            self.modal = ActiveModal::Prompt;
+        }
+        let existing = self.text_area.lines().join("\n");
+        if existing.is_empty() {
+            self.text_area = create_text_area_with(&msg.text);
+        } else {
+            self.text_area.insert_str(format!("\n{}", msg.text));
+        }
     }
 }
 

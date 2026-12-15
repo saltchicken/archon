@@ -94,10 +94,23 @@ pub struct SkillGroup {
     pub command: SkillCommand,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct SendCommand {
+    /// Text to inject (positional; if omitted, reads from stdin)
+    pub text: Vec<String>,
+    /// Submit immediately instead of staging in the prompt box
+    #[arg(long)]
+    pub submit: bool,
+    /// Explicit socket path (defaults to `latest.sock`)
+    #[arg(short = 's', long)]
+    pub socket: Option<PathBuf>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum ArchonCommand {
     Schedule(ScheduleGroup),
     Skill(SkillGroup),
+    Send(SendCommand),
 }
 
 #[derive(Debug, Parser)]
@@ -197,6 +210,10 @@ pub struct CliArgs {
     #[arg(long = "quiet")]
     pub quiet: bool,
 
+    /// Enable the IPC socket listener for text injection (e.g. voice-to-text)
+    #[arg(long)]
+    pub listen: bool,
+
     /// Positional argument(s): always treated as the prompt (joined with spaces)
     pub positional: Vec<String>,
 
@@ -223,7 +240,7 @@ impl CliArgs {
         let raw_args: Vec<String> = env::args().skip(1).collect();
         let is_subcommand = raw_args
             .first()
-            .is_some_and(|a| a == "schedule" || a == "skill");
+            .is_some_and(|a| a == "schedule" || a == "skill" || a == "send");
         let piped_stdin = if !is_subcommand && !io::stdin().is_terminal() {
             let mut piped = String::new();
             io::stdin().read_to_string(&mut piped)?;
@@ -349,6 +366,24 @@ impl CliArgs {
         {
             Some(ArchonCommand::Skill(group)) => Ok(group.command),
             _ => bail!("expected a `skill` subcommand"),
+        }
+    }
+
+    pub fn parse_send_args<I>(args: I) -> Result<SendCommand>
+    where
+        I: IntoIterator<Item = String>,
+    {
+        let full: Vec<String> = ["archon", "send"]
+            .into_iter()
+            .map(String::from)
+            .chain(args)
+            .collect();
+        match CliArgs::try_parse_from(full)
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+            .command
+        {
+            Some(ArchonCommand::Send(cmd)) => Ok(cmd),
+            _ => bail!("expected a `send` subcommand"),
         }
     }
 }

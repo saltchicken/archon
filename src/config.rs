@@ -155,6 +155,7 @@ pub struct Config {
     pub workspace_memory: Memory,
     pub browser: BrowserSettings,
     pub knowledge: KnowledgeSettings,
+    pub ipc: IpcSettings,
     pub ollama: EndpointSettings,
     pub gemini: EndpointSettings,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -254,6 +255,17 @@ impl KnowledgeSettings {
         };
         expand_tilde(effective)
     }
+}
+
+/// Settings for the local IPC socket listener that accepts injected text
+/// (e.g. from a voice-to-text bridge or `archon send`). Opt-in: disabled by
+/// default.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IpcSettings {
+    /// When `true`, the TUI binds a Unix domain socket and accepts injected
+    /// text from local clients. Default is `false`.
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -588,6 +600,7 @@ impl Default for Config {
             workspace_memory: Memory::empty(),
             browser: BrowserSettings::default(),
             knowledge: KnowledgeSettings::default(),
+            ipc: IpcSettings::default(),
             ollama: EndpointSettings {
                 api_key: String::new(),
                 base_url: "http://localhost:11434".into(),

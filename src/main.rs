@@ -10,6 +10,7 @@ use archon::provider::Provider;
 use archon::tools::{canonicalize_workspace_dir, workspace_root_from_config};
 use archon::ui::TuiApp;
 use std::env;
+use std::io::Read as _;
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
@@ -75,6 +76,25 @@ async fn main() -> Result<()> {
             archon::cli::ArchonCommand::Skill(group) => {
                 archon::skills::check::handle_command(group.command, &config)
             }
+            archon::cli::ArchonCommand::Send(send_cmd) => {
+                let text = if send_cmd.text.is_empty() {
+                    let mut buf = String::new();
+                    std::io::stdin().read_to_string(&mut buf)?;
+                    buf.trim().to_string()
+                } else {
+                    send_cmd.text.join(" ")
+                };
+
+                if text.is_empty() {
+                    anyhow::bail!("No text provided. Pass text as arguments or pipe via stdin.");
+                }
+
+                let reply =
+                    archon::ipc::send_to_archon(&text, send_cmd.submit, send_cmd.socket.as_deref())
+                        .await?;
+                println!("{reply}");
+                Ok(())
+            }
         };
         if let Err(e) = result {
             eprintln!("{e}");
@@ -111,6 +131,12 @@ async fn main() -> Result<()> {
         // `--scratch` must win over any global `app.workspace`, otherwise tools
         // would sandbox to the configured project instead of the isolated scratch dir.
         config.workspace = Some(cwd.to_string_lossy().into_owned());
+    }
+    if cli_args.listen {
+        config.ipc.enabled = true;
+    }
+    if cli_args.listen && cli_args.headless {
+        warn!("--listen has no effect in headless mode; ignoring.");
     }
     let registry_root = workspace_root_from_config(&config).unwrap_or_else(|_| cwd.clone());
     ProcessRegistry::global().init_root(registry_root)?;

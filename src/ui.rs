@@ -12,6 +12,7 @@ use crate::{
     attachments::ImageAttachment,
     config::{Config, Memory, MemoryScope},
     engine::{EngineCommand, EngineEvent, SkillState, TurnConfig},
+    ipc::InjectMessage,
     session::{ChatMessage, PinnedPage, SessionSummary},
     tools::SessionToolState,
 };
@@ -566,6 +567,22 @@ impl TuiApp {
 
         let mut dirty = true;
 
+        // Set up the IPC socket listener if enabled (opt-in via config or --listen).
+        let mut ipc_rx: Option<tokio::sync::mpsc::UnboundedReceiver<InjectMessage>> = None;
+        if self.config.ipc.enabled {
+            match crate::ipc::bind_listener().await {
+                Ok((listener, sock_path)) => {
+                    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                    tokio::spawn(crate::ipc::serve(listener, tx));
+                    ipc_rx = Some(rx);
+                    tracing::info!("IPC listener active at {}", sock_path.display());
+                }
+                Err(e) => {
+                    tracing::warn!("Failed to start IPC listener: {e}");
+                }
+            }
+        }
+
         'main_loop: loop {
             if dirty {
                 terminal.draw(|f| self.draw(f))?;
@@ -642,6 +659,23 @@ impl TuiApp {
                             }
                         }
                         None => break 'main_loop,
+                    }
+                }
+                maybe_inject = async {
+                    match ipc_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending::<Option<InjectMessage>>().await,
+                    }
+                } => {
+                    match maybe_inject {
+                        Some(msg) => {
+                            self.handle_inject_message(msg);
+                            dirty = true;
+                        }
+                        None => {
+                            // Channel closed (serve task exited) — disable this arm.
+                            ipc_rx = None;
+                        }
                     }
                 }
             }
