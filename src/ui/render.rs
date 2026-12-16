@@ -230,28 +230,40 @@ impl TuiApp {
             }
 
             // While the model is still thinking (no visible text yet), show an
-            // animated "Thinking…" processing indicator instead of the raw
-            // reasoning. Once real text starts streaming, render it in full.
+            // animated "Thinking…" processing indicator inline with the header
+            // instead of as a separate body line. Once real text starts
+            // streaming, render it in full.
             let thinking = self.streaming_text.is_empty();
-            let styled_stream: Vec<Line<'static>> = if thinking {
-                vec![Line::from(Span::styled(
-                    format!("{} Thinking…", Self::thinking_spinner(self.spinner_frame)),
+            let styled_stream: Vec<Line<'static>>;
+            let mut header_spans: Vec<Span<'static>> = vec![Span::styled(
+                "▸ ARCHON (...) ",
+                Style::default()
+                    .fg(theme::HEADER_STREAMING)
+                    .add_modifier(Modifier::BOLD),
+            )];
+
+            if thinking {
+                // Append the spinner + label directly to the header line so it
+                // sits on the same visual level as "ARCHON".
+                header_spans.push(Span::styled(
+                    format!(" {} Thinking…", Self::thinking_spinner(self.spinner_frame)),
                     Style::default()
                         .fg(theme::STREAMING_THINKING)
                         .add_modifier(Modifier::ITALIC),
-                ))]
+                ));
+                styled_stream = Vec::new();
             } else {
-                std::mem::take(&mut self.stream_cache.lines)
-            };
+                if self.stream_dirty {
+                    self.stream_cache
+                        .update(&self.streaming_text, options, false);
+                    self.stream_dirty = false;
+                }
+                styled_stream = std::mem::take(&mut self.stream_cache.lines);
+            }
 
             self.render_message_block(
                 i,
-                vec![Span::styled(
-                    "▸ ARCHON (...) ",
-                    Style::default()
-                        .fg(theme::HEADER_STREAMING)
-                        .add_modifier(Modifier::BOLD),
-                )],
+                header_spans,
                 false,
                 &styled_stream,
                 lines,
