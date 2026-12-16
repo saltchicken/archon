@@ -224,9 +224,10 @@ pub struct TuiApp {
     pub(super) styled_messages: Vec<Vec<Line<'static>>>,
     pub(super) stream_cache: markdown::MarkdownStreamCache,
     pub(super) stream_dirty: bool,
-    /// Frame index for the animated "Thinking…" spinner shown while the model
-    /// is producing thoughts before any visible text arrives.
-    pub(super) spinner_frame: usize,
+    /// Wall-clock start of the current streaming turn, used to derive the
+    /// animated "Thinking…" spinner frame from elapsed time so its speed is
+    /// independent of how many events the render loop processes.
+    pub(super) spinner_started_at: Option<std::time::Instant>,
     pub(super) last_wrap_width: usize,
     pub(super) streaming_text: String,
     pub(super) streaming_thought: String,
@@ -380,7 +381,7 @@ impl TuiApp {
             styled_messages: Vec::new(),
             stream_cache: markdown::MarkdownStreamCache::default(),
             stream_dirty: false,
-            spinner_frame: 0,
+            spinner_started_at: None,
             last_wrap_width: 0,
             streaming_text: String::new(),
             streaming_thought: String::new(),
@@ -622,9 +623,9 @@ impl TuiApp {
 
             tokio::select! {
                 _ = render_tick.tick() => {
-                    // Animate the spinner while streaming (thinking or text).
+                    // Redraw while streaming so the time-based "Thinking…" spinner
+                    // and any in-flight text stay current.
                     if self.is_streaming {
-                        self.spinner_frame = self.spinner_frame.wrapping_add(1);
                         dirty = true;
                     }
                 }

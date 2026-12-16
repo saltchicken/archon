@@ -289,7 +289,7 @@ impl TuiApp {
         self.streaming_thought.clear();
         self.stream_cache.clear();
         self.stream_dirty = true;
-        self.spinner_frame = 0;
+        self.spinner_started_at = Some(std::time::Instant::now());
         self.scroll_to_bottom();
     }
 
@@ -347,6 +347,7 @@ impl TuiApp {
     pub(super) fn finish_stream(&mut self) {
         self.is_streaming = false;
         self.active_tool_status = None;
+        self.spinner_started_at = None;
         self.stream_cache.clear();
         self.stream_dirty = false;
     }

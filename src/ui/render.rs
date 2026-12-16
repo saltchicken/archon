@@ -234,7 +234,6 @@ impl TuiApp {
             // instead of as a separate body line. Once real text starts
             // streaming, render it in full.
             let thinking = self.streaming_text.is_empty();
-            let styled_stream: Vec<Line<'static>>;
             let mut header_spans: Vec<Span<'static>> = vec![Span::styled(
                 "▸ ARCHON ",
                 Style::default()
@@ -242,26 +241,29 @@ impl TuiApp {
                     .add_modifier(Modifier::BOLD),
             )];
 
-            if thinking {
+            let styled_stream: Vec<Line<'static>> = if thinking {
                 // Append the spinner + label directly to the header line so it
                 // sits on the same visual level as "ARCHON".
                 header_spans.push(Span::styled(
-                    format!(" {} Thinking…", Self::thinking_spinner(self.spinner_frame)),
+                    format!(
+                        " {} Thinking…",
+                        Self::thinking_spinner(self.spinner_started_at)
+                    ),
                     Style::default()
                         .fg(theme::STREAMING_THINKING)
                         .add_modifier(Modifier::ITALIC),
                 ));
-                styled_stream = Vec::new();
+                Vec::new()
             } else {
                 // Keep the spinner visible while text is still streaming.
                 header_spans.push(Span::styled(
-                    format!(" {}", Self::thinking_spinner(self.spinner_frame)),
+                    format!(" {}", Self::thinking_spinner(self.spinner_started_at)),
                     Style::default()
                         .fg(theme::STREAMING_THINKING)
                         .add_modifier(Modifier::ITALIC),
                 ));
-                styled_stream = std::mem::take(&mut self.stream_cache.lines);
-            }
+                std::mem::take(&mut self.stream_cache.lines)
+            };
 
             self.render_message_block(i, header_spans, false, &styled_stream, lines, false);
 
@@ -283,10 +285,17 @@ impl TuiApp {
         }
     }
 
-    /// Returns the current spinner glyph for the "Thinking…" indicator.
-    fn thinking_spinner(frame: usize) -> &'static str {
+    /// Returns the current spinner glyph for the "Thinking…" indicator, derived
+    /// from wall-clock elapsed time since streaming started so the animation
+    /// speed stays constant regardless of event-loop load.
+    fn thinking_spinner(started_at: Option<std::time::Instant>) -> &'static str {
         const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-        FRAMES[frame % FRAMES.len()]
+        let Some(start) = started_at else {
+            return FRAMES[0];
+        };
+        const PER_FRAME_MS: u128 = 16;
+        let idx = (start.elapsed().as_millis() / PER_FRAME_MS) as usize % FRAMES.len();
+        FRAMES[idx]
     }
 
     fn update_fork_badges(&mut self, lines: &mut [Line<'static>]) {
