@@ -39,6 +39,9 @@ Options:
                         Requires Archon started with `--listen`.
   --submit              With --inject, auto-submit the text instead of staging
                         it in the prompt box (default: stage only).
+  --skill <NAME>        With --inject, prepend `@<NAME>` to each transcript so
+                        Archon activates that skill (e.g. `--skill feature` sends
+                        `@feature <transcript>`). Requires --inject.
   -h, --help            Show this help and exit
 
 Transcribes microphone input using the Moonshine base model (FP32).
@@ -52,6 +55,7 @@ struct CliOptions {
     json: bool,
     inject: bool,
     submit: bool,
+    skill: Option<String>,
     show_help: bool,
 }
 
@@ -100,6 +104,7 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
     let mut json = false;
     let mut inject = false;
     let mut submit = false;
+    let mut skill: Option<String> = None;
     let mut show_help = false;
 
     let mut i = 0;
@@ -121,6 +126,16 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
             "--submit" => {
                 submit = true;
                 i += 1;
+            }
+            "--skill" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| format!("Missing value for --skill\n\n{USAGE}"))?;
+                if value.trim().is_empty() {
+                    return Err(format!("--skill cannot be empty\n\n{USAGE}"));
+                }
+                skill = Some(value.clone());
+                i += 2;
             }
             "--model-dir" => {
                 let value = args
@@ -155,6 +170,12 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
                     }
                     language = value.to_string();
                     i += 1;
+                } else if let Some(value) = other.strip_prefix("--skill=") {
+                    if value.trim().is_empty() {
+                        return Err(format!("--skill cannot be empty\n\n{USAGE}"));
+                    }
+                    skill = Some(value.to_string());
+                    i += 1;
                 } else {
                     return Err(format!("Unknown argument: {other}\n\n{USAGE}"));
                 }
@@ -166,12 +187,17 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
         return Err("--submit requires --inject\n\n{USAGE}".to_string());
     }
 
+    if skill.is_some() && !inject {
+        return Err("--skill requires --inject\n\n{USAGE}".to_string());
+    }
+
     Ok(CliOptions {
         model_dir: model_dir.unwrap_or_else(default_model_dir),
         language,
         json,
         inject,
         submit,
+        skill,
         show_help,
     })
 }
@@ -193,15 +219,17 @@ struct EventEmitter {
     json: bool,
     inject: bool,
     submit: bool,
+    skill: Option<String>,
     out: Arc<Mutex<io::Stdout>>,
 }
 
 impl EventEmitter {
-    fn new(json: bool, inject: bool, submit: bool) -> Self {
+    fn new(json: bool, inject: bool, submit: bool, skill: Option<String>) -> Self {
         Self {
             json,
             inject,
             submit,
+            skill,
             out: Arc::new(Mutex::new(io::stdout())),
         }
     }
@@ -239,7 +267,14 @@ impl EventEmitter {
                     let _ = guard.flush();
                 }
                 if self.inject {
-                    match send_to_archon(text, self.submit) {
+                    // Prepend the requested skill so Archon's `submit_prompt()`
+                    // pipeline activates it (e.g. `@feature <transcript>`). The
+                    // raw transcript above is left unprefixed for display.
+                    let send_text = match &self.skill {
+                        Some(name) => format!("@{name} {text}"),
+                        None => text.clone(),
+                    };
+                    match send_to_archon(&send_text, self.submit) {
                         Ok(reply) => {
                             eprintln!("  [injected: {reply}]");
                         }
@@ -866,7 +901,8 @@ fn main() {
         Ok(opts) => opts,
         Err(err) => {
             if json_hint {
-                EventEmitter::new(true, false, false).emit(&VoiceEvent::Error { message: err });
+                EventEmitter::new(true, false, false, None)
+                    .emit(&VoiceEvent::Error { message: err });
             } else {
                 eprintln!("{err}");
             }
@@ -879,7 +915,7 @@ fn main() {
         std::process::exit(0);
     }
 
-    let emitter = EventEmitter::new(opts.json, opts.inject, opts.submit);
+    let emitter = EventEmitter::new(opts.json, opts.inject, opts.submit, opts.skill.clone());
     if let Err(err) = run(opts, &emitter) {
         emitter.emit(&VoiceEvent::Error {
             message: err.to_string(),
@@ -929,6 +965,35 @@ mod tests {
     fn parse_submit_without_inject_errors() {
         let err = parse_args(&args("--submit")).unwrap_err();
         assert!(err.contains("--inject"), "got: {err}");
+    }
+
+    #[test]
+    fn parse_skill_flag() {
+        let opts = parse_args(&args("--inject --skill feature")).unwrap();
+        assert!(opts.inject);
+        assert_eq!(opts.skill.as_deref(), Some("feature"));
+        assert!(!opts.submit);
+    }
+
+    #[test]
+    fn parse_skill_requires_inject() {
+        let err = parse_args(&args("--skill feature")).unwrap_err();
+        assert!(err.contains("--inject"), "got: {err}");
+    }
+
+    #[test]
+    fn parse_skill_equals_syntax() {
+        let opts = parse_args(&args("--inject --skill=refactor")).unwrap();
+        assert!(opts.inject);
+        assert_eq!(opts.skill.as_deref(), Some("refactor"));
+    }
+
+    #[test]
+    fn parse_skill_empty_errors() {
+        let err = parse_args(&["--inject".into(), "--skill".into(), "".into()]).unwrap_err();
+        assert!(err.contains("empty"), "got: {err}");
+        let err = parse_args(&["--inject".into(), "--skill=".into()]).unwrap_err();
+        assert!(err.contains("empty"), "got: {err}");
     }
 
     #[test]
