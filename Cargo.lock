@@ -182,15 +182,18 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "clap",
+ "cpal",
  "crossterm",
  "dirs 7.0.0",
  "dunce",
+ "earshot",
  "figment",
  "futures-util",
  "globset",
  "ignore",
  "image",
  "ipnet",
+ "ort",
  "pathdiff",
  "ratatui",
  "ratatui-textarea",
@@ -213,6 +216,7 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+ "transcribe-rs",
  "tree-sitter",
  "tree-sitter-go",
  "tree-sitter-lua",
@@ -220,19 +224,6 @@ dependencies = [
  "tree-sitter-rust",
  "tree-sitter-typescript",
  "wl-clipboard-rs",
-]
-
-[[package]]
-name = "archon-voice"
-version = "0.1.0"
-dependencies = [
- "cpal",
- "dirs 7.0.0",
- "earshot",
- "ort",
- "serde",
- "serde_json",
- "transcribe-rs",
 ]
 
 [[package]]
