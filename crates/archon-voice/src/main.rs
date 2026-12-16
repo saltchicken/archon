@@ -42,6 +42,9 @@ Options:
   --skill <NAME>        With --inject, prepend `@<NAME>` to each transcript so
                         Archon activates that skill (e.g. `--skill feature` sends
                         `@feature <transcript>`). Requires --inject.
+  --loop                Keep listening for more utterances after each transcript.
+                        Default is one-shot: stop and release the mic after the
+                        first transcribed utterance.
   -h, --help            Show this help and exit
 
 Transcribes microphone input using the Moonshine base model (FP32).
@@ -56,6 +59,7 @@ struct CliOptions {
     inject: bool,
     submit: bool,
     skill: Option<String>,
+    one_shot: bool,
     show_help: bool,
 }
 
@@ -105,6 +109,7 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
     let mut inject = false;
     let mut submit = false;
     let mut skill: Option<String> = None;
+    let mut one_shot = true;
     let mut show_help = false;
 
     let mut i = 0;
@@ -125,6 +130,10 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
             }
             "--submit" => {
                 submit = true;
+                i += 1;
+            }
+            "--loop" => {
+                one_shot = false;
                 i += 1;
             }
             "--skill" => {
@@ -198,6 +207,7 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
         inject,
         submit,
         skill,
+        one_shot,
         show_help,
     })
 }
@@ -669,9 +679,14 @@ fn run(opts: CliOptions, emitter: &EventEmitter) -> Result<(), Box<dyn Error>> {
     let worker_speaking = Arc::clone(&is_speaking);
     let worker_stopping = Arc::clone(&is_stopping);
     let worker_in_flight = Arc::clone(&in_flight);
+    // One-shot: after the first successful transcript, ask the VAD loop to stop
+    // and release the microphone instead of looping back to listen for more.
+    let worker_one_shot = opts.one_shot;
+    let worker_loop_tx = loop_tx.clone();
 
     let worker = thread::spawn(move || {
         while let Ok(samples) = utterance_rx.recv() {
+            let mut stop_after = false;
             match model.transcribe(&samples, &options) {
                 Ok(res) => {
                     let text = res.text.trim();
@@ -679,6 +694,9 @@ fn run(opts: CliOptions, emitter: &EventEmitter) -> Result<(), Box<dyn Error>> {
                         worker_emitter.emit(&VoiceEvent::Transcript {
                             text: text.to_string(),
                         });
+                        if worker_one_shot {
+                            stop_after = true;
+                        }
                     }
                 }
                 Err(e) => {
@@ -689,6 +707,13 @@ fn run(opts: CliOptions, emitter: &EventEmitter) -> Result<(), Box<dyn Error>> {
             }
 
             let remaining = worker_in_flight.fetch_sub(1, Ordering::SeqCst) - 1;
+            if stop_after {
+                // One-shot capture complete: signal the main loop to break out and
+                // release the mic. `flush: false` because this utterance was already
+                // transcribed above (do not re-flush it).
+                let _ = worker_loop_tx.send(LoopMsg::Stop { flush: false });
+                break;
+            }
             if remaining == 0
                 && !worker_speaking.load(Ordering::SeqCst)
                 && !worker_stopping.load(Ordering::SeqCst)
@@ -942,7 +967,19 @@ mod tests {
         assert!(!opts.json);
         assert!(!opts.inject);
         assert!(!opts.submit);
+        assert!(opts.one_shot);
         assert!(!opts.show_help);
+    }
+
+    #[test]
+    fn parse_loop_flag_disables_one_shot() {
+        let opts = parse_args(&args("--loop")).unwrap();
+        assert!(!opts.one_shot);
+        // --loop is independent of the other flags.
+        let opts = parse_args(&args("--inject --submit --loop")).unwrap();
+        assert!(opts.inject);
+        assert!(opts.submit);
+        assert!(!opts.one_shot);
     }
 
     #[test]

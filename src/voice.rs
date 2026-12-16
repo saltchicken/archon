@@ -104,13 +104,18 @@ impl VoiceSession {
 
         let model_dir_str = model_dir.to_string_lossy().into_owned();
         let lang = settings.resolved_language().to_string();
-        let args = [
+        let mut args: Vec<&str> = vec![
             "--json",
             "--model-dir",
             model_dir_str.as_str(),
             "--language",
             lang.as_str(),
         ];
+        // Continuous dictation: tell the sidecar to keep listening after each
+        // transcript instead of its default one-shot behavior.
+        if !settings.one_shot {
+            args.push("--loop");
+        }
 
         Self::start_with_command(&binary, &args)
     }
