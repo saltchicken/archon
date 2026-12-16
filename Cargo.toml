@@ -1,11 +1,8 @@
-[workspace]
-members = [".", "crates/archon-voice"]
-default-members = ["."]
-
 [package]
 name = "archon"
 version = "0.3.0"
 edition = "2024"
+default-run = "archon"
 
 [dependencies]
 anyhow = "1.0"
@@ -51,7 +48,19 @@ tree-sitter-python = "0.25"
 tree-sitter-rust = "0.24.2"
 tree-sitter-typescript = "0.23"
 wl-clipboard-rs = "0.9"
+cpal = "0.15"
+earshot = "1.0"
+ort = "=2.0.0-rc.13"
+transcribe-rs = { version = "0.3", features = ["onnx"] }
 
 [[bin]]
 name = "archon"
 path = "src/main.rs"
+
+[[bin]]
+name = "archon-voice"
+path = "crates/archon-voice/src/main.rs"
+
+[lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
