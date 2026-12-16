@@ -48,10 +48,18 @@ tree-sitter-python = "0.25"
 tree-sitter-rust = "0.24.2"
 tree-sitter-typescript = "0.23"
 wl-clipboard-rs = "0.9"
-cpal = "0.15"
-earshot = "1.0"
-ort = "=2.0.0-rc.13"
-transcribe-rs = { version = "0.3", features = ["onnx"] }
+# Voice sidecar stack — compiled only when the `voice` feature is enabled.
+cpal = { version = "0.15", optional = true }
+earshot = { version = "1.0", optional = true }
+# transcribe-rs 0.3.12 was written against the ort 2.0.0-rc.13 API (no-arg
+# `Session::builder()`); newer rc releases require a `&Environment` and break
+# compilation, so pin ort to the compatible version.
+ort = { version = "=2.0.0-rc.13", optional = true }
+transcribe-rs = { version = "0.3", features = ["onnx"], optional = true }
+
+[features]
+default = []
+voice = ["dep:cpal", "dep:earshot", "dep:ort", "dep:transcribe-rs"]
 
 [[bin]]
 name = "archon"
@@ -60,6 +68,7 @@ path = "src/main.rs"
 [[bin]]
 name = "archon-voice"
 path = "crates/archon-voice/src/main.rs"
+required-features = ["voice"]
 
 [lints.clippy]
 unwrap_used = "warn"

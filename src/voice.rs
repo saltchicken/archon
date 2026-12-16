@@ -137,7 +137,7 @@ impl VoiceSession {
 
         let mut child = cmd.spawn().with_context(|| {
             format!(
-                "Failed to spawn voice sidecar '{}'. Build it with `cargo build --bin archon-voice`.",
+                "Failed to spawn voice sidecar '{}'. Build it with `cargo build --features voice --bin archon-voice`.",
                 binary.display()
             )
         })?;
@@ -407,7 +407,7 @@ pub fn resolve_voice_binary(settings: &VoiceSettings) -> Result<PathBuf> {
 
     bail!(
         "Could not find `{bin_name}` binary next to `archon` or on PATH.\n\
-         Build it with `cargo build --bin archon-voice` (or plain `cargo build`), \
+         Build it with `cargo build --features voice --bin archon-voice`, \
          or set `voice.binary_path` in config.toml."
     );
 }
@@ -491,7 +491,7 @@ pub fn format_voice_status(settings: &VoiceSettings, state: VoiceState) -> Strin
         Err(_) => {
             let _ = writeln!(
                 out,
-                "  Sidecar binary: MISSING (run `cargo build --bin archon-voice`)"
+                "  Sidecar binary: MISSING (run `cargo build --features voice --bin archon-voice`)"
             );
         }
     }
