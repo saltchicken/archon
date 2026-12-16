@@ -376,3 +376,48 @@ fn knowledge_db_path_defaults_overrides_and_blank_fallback() {
     assert!(proj_err.is_none(), "{proj_err:?}");
     assert_eq!(proj_cfg.knowledge.resolved_db_path(), ws_kb);
 }
+
+#[test]
+fn ipc_settings_defaults_and_toml_overrides() {
+    use archon::config::IpcSettings;
+
+    let def = IpcSettings::default();
+    assert!(!def.enabled);
+    assert_eq!(def.host, archon::ipc::DEFAULT_HOST);
+    assert_eq!(def.port, archon::ipc::DEFAULT_PORT);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let base_cfg_path = tmp.path().join("config.toml");
+    let workspaces_path = tmp.path().join("workspaces.toml");
+    let proj_dir = tmp.path().join("proj");
+    let other_dir = tmp.path().join("other");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    std::fs::create_dir_all(&other_dir).unwrap();
+    let canon_proj = dunce::canonicalize(&proj_dir).unwrap();
+
+    std::fs::write(
+        &base_cfg_path,
+        "[ipc]\nenabled = true\nhost = \"::1\"\nport = 48123\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &workspaces_path,
+        format!(
+            "[proj]\nworkspace = \"{}\"\n\n[proj.ipc]\nport = 48999\n",
+            canon_proj.display()
+        ),
+    )
+    .unwrap();
+
+    let (other_cfg, other_err) = Config::load(&base_cfg_path, &workspaces_path, &other_dir);
+    assert!(other_err.is_none(), "{other_err:?}");
+    assert!(other_cfg.ipc.enabled);
+    assert_eq!(other_cfg.ipc.host, "::1");
+    assert_eq!(other_cfg.ipc.port, 48123);
+
+    let (proj_cfg, proj_err) = Config::load(&base_cfg_path, &workspaces_path, &proj_dir);
+    assert!(proj_err.is_none(), "{proj_err:?}");
+    assert!(proj_cfg.ipc.enabled);
+    assert_eq!(proj_cfg.ipc.host, "::1");
+    assert_eq!(proj_cfg.ipc.port, 48999);
+}

@@ -89,9 +89,9 @@ async fn main() -> Result<()> {
                     anyhow::bail!("No text provided. Pass text as arguments or pipe via stdin.");
                 }
 
-                let reply =
-                    archon::ipc::send_to_archon(&text, send_cmd.submit, send_cmd.socket.as_deref())
-                        .await?;
+                let host = send_cmd.host.as_deref().unwrap_or(&config.ipc.host);
+                let port = send_cmd.port.unwrap_or(config.ipc.port);
+                let reply = archon::ipc::send_to_archon(&text, send_cmd.submit, host, port).await?;
                 println!("{reply}");
                 Ok(())
             }
@@ -138,9 +138,6 @@ async fn main() -> Result<()> {
     if cli_args.listen {
         config.ipc.enabled = true;
     }
-    if cli_args.listen && cli_args.headless {
-        warn!("--listen has no effect in headless mode; ignoring.");
-    }
     let registry_root = workspace_root_from_config(&config).unwrap_or_else(|_| cwd.clone());
     ProcessRegistry::global().init_root(registry_root)?;
     if let Some(ref allowed) = cli_args.allowed_tools {
@@ -163,6 +160,44 @@ async fn main() -> Result<()> {
     } else {
         info!("Archon starting up. Config loaded successfully.");
     }
+    if cli_args.listen && cli_args.headless {
+        warn!("--listen has no effect in headless mode; ignoring.");
+    }
+
+    // Atomically bind the loopback IPC listener before provider preflight or
+    // entering raw terminal mode. This eliminates TOCTOU races between checking
+    // and binding and guarantees any bind/single-instance error is printed
+    // cleanly to stderr.
+    let ipc_listener = if config.ipc.enabled && !cli_args.headless {
+        match archon::ipc::bind_listener(&config.ipc.host, config.ipc.port).await {
+            Ok((listener, addr)) => {
+                info!("IPC listener bound at {addr}");
+                Some(listener)
+            }
+            Err(bind_err) => {
+                let addr_in_use = bind_err
+                    .chain()
+                    .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::AddrInUse);
+                let display_addr = archon::ipc::format_host_port(&config.ipc.host, config.ipc.port);
+                if addr_in_use
+                    && let Some(pid) =
+                        archon::ipc::probe_running(&config.ipc.host, config.ipc.port).await
+                {
+                    eprintln!(
+                        "error: another Archon is already listening (PID {pid}) on {display_addr}."
+                    );
+                    eprintln!("       Stop it first, or start this instance without --listen.");
+                } else {
+                    eprintln!("error: {bind_err}");
+                }
+                drop(guard);
+                std::process::exit(1);
+            }
+        }
+    } else {
+        None
+    };
 
     let unresolved = config.unresolved_group_refs();
     if !unresolved.is_empty() {
@@ -208,7 +243,10 @@ async fn main() -> Result<()> {
             .run(ev_rx)
             .await
     } else {
-        TuiApp::new(target_model, config, cmd_tx).run(ev_rx).await
+        TuiApp::new(target_model, config, cmd_tx)
+            .with_ipc_listener(ipc_listener)
+            .run(ev_rx)
+            .await
     };
     let _ = engine_handle.await;
     drop(guard);

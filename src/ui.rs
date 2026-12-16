@@ -298,6 +298,7 @@ pub struct TuiApp {
     /// speech arrives (grace period after the last transcribed utterance).
     /// `None` when no grace window is pending.
     pub(super) voice_auto_stop_at: Option<tokio::time::Instant>,
+    pub(super) ipc_listener: Option<tokio::net::TcpListener>,
 }
 
 fn create_editor_area(title: &'static str, initial: &str) -> TextArea<'static> {
@@ -442,7 +443,15 @@ impl TuiApp {
             voice_rx: None,
             voice_state: VoiceState::Off,
             voice_auto_stop_at: None,
+            ipc_listener: None,
         }
+    }
+
+    /// Attaches a pre-bound loopback IPC listener so bind/single-instance
+    /// errors are caught before entering raw terminal mode.
+    pub fn with_ipc_listener(mut self, listener: Option<tokio::net::TcpListener>) -> Self {
+        self.ipc_listener = listener;
+        self
     }
 
     pub(super) fn chat_area_block<'a>(&self, title: impl Into<Line<'a>>) -> Block<'a> {
@@ -580,15 +589,24 @@ impl TuiApp {
 
         let mut dirty = true;
 
-        // Set up the IPC socket listener if enabled (opt-in via config or --listen).
+        // Start serving the loopback IPC listener if one was pre-bound (or bind
+        // lazily if `TuiApp::run` was invoked directly with `ipc.enabled = true`).
         let mut ipc_rx: Option<tokio::sync::mpsc::UnboundedReceiver<InjectMessage>> = None;
-        if self.config.ipc.enabled {
-            match crate::ipc::bind_listener().await {
-                Ok((listener, sock_path)) => {
+        if let Some(listener) = self.ipc_listener.take() {
+            let addr = listener.local_addr().ok();
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            tokio::spawn(crate::ipc::serve(listener, tx));
+            ipc_rx = Some(rx);
+            if let Some(addr) = addr {
+                tracing::info!("IPC listener active at {addr}");
+            }
+        } else if self.config.ipc.enabled {
+            match crate::ipc::bind_listener(&self.config.ipc.host, self.config.ipc.port).await {
+                Ok((listener, addr)) => {
                     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
                     tokio::spawn(crate::ipc::serve(listener, tx));
                     ipc_rx = Some(rx);
-                    tracing::info!("IPC listener active at {}", sock_path.display());
+                    tracing::info!("IPC listener active at {addr}");
                 }
                 Err(e) => {
                     tracing::warn!("Failed to start IPC listener: {e}");

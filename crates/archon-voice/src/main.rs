@@ -34,7 +34,8 @@ Options:
   --language <LANG>     Transcription language code (default: en)
   --json                Emit newline-delimited JSON events on stdout
   --inject              Forward each transcript to a running Archon instance
-                        via its IPC socket ($XDG_RUNTIME_DIR/archon/latest.sock).
+                        via its IPC listener (default 127.0.0.1:47810; override
+                        with ARCHON_IPC_HOST / ARCHON_IPC_PORT).
                         Requires Archon started with `--listen`.
   --submit              With --inject, auto-submit the text instead of staging
                         it in the prompt box (default: stage only).
@@ -749,36 +750,87 @@ fn run(opts: CliOptions, emitter: &EventEmitter) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Resolves the Archon IPC socket path (`$XDG_RUNTIME_DIR/archon/latest.sock`
-/// or the system temp dir fallback).
-fn archon_socket_path() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR")
-        && !xdg.trim().is_empty()
-    {
-        return PathBuf::from(xdg).join("archon").join("latest.sock");
-    }
-    std::env::temp_dir().join("archon").join("latest.sock")
+/// Normalizes a configured host string by trimming whitespace and stripping
+/// optional IPv6 brackets (e.g. `"[::1]"` -> `"::1"`).
+fn normalize_host(host: &str) -> &str {
+    let trimmed = host.trim();
+    trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed)
 }
 
-/// Connects to a running Archon instance's IPC socket and injects `text`.
+/// Formats `host` and `port` for display, bracketing raw IPv6 literals.
+fn format_host_port(host: &str, port: u16) -> String {
+    let host = normalize_host(host);
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// Resolves the Archon IPC endpoint. Defaults to loopback `127.0.0.1:47810`;
+/// override with `ARCHON_IPC_HOST` / `ARCHON_IPC_PORT`. Must match the
+/// host/port Archon was started with (`ipc.host` / `ipc.port` in config).
+fn archon_endpoint() -> (String, u16) {
+    let host = std::env::var("ARCHON_IPC_HOST")
+        .ok()
+        .map(|s| normalize_host(&s).to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "127.0.0.1".to_string());
+    let port = std::env::var("ARCHON_IPC_PORT")
+        .ok()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .unwrap_or(47810);
+    (host, port)
+}
+
+/// Connects to a running Archon instance's IPC listener and injects `text`.
 ///
 /// Returns the server's status reply (e.g. `"ok"`) on success, or an error
 /// message if no instance is reachable.
 fn send_to_archon(text: &str, submit: bool) -> Result<String, String> {
-    use std::io::{Read, Write};
-    use std::os::unix::net::UnixStream;
+    use std::io::Read as _;
+    use std::net::{TcpStream, ToSocketAddrs};
+    use std::time::Duration;
 
-    let sock_path = archon_socket_path();
-    if !sock_path.exists() {
+    const IO_TIMEOUT: Duration = Duration::from_secs(5);
+    const MAX_REPLY_BYTES: u64 = 1024;
+
+    let (host, port) = archon_endpoint();
+    let display_addr = format_host_port(&host, port);
+
+    let addrs: Vec<std::net::SocketAddr> = (host.as_str(), port)
+        .to_socket_addrs()
+        .map_err(|e| format!("Failed to resolve Archon IPC address '{display_addr}': {e}"))?
+        .collect();
+    if addrs.is_empty() {
         return Err(format!(
-            "No running Archon instance found at '{}'.\n\
-             Start Archon with `--listen` (or set `ipc.enabled = true`) first.",
-            sock_path.display()
+            "No socket addresses resolved for Archon IPC endpoint '{display_addr}'."
         ));
     }
 
-    let mut stream = UnixStream::connect(&sock_path)
-        .map_err(|e| format!("Failed to connect to '{}': {e}", sock_path.display()))?;
+    let mut last_err = None;
+    let mut connected = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, IO_TIMEOUT) {
+            Ok(s) => {
+                connected = Some(s);
+                break;
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    let mut stream = connected.ok_or_else(|| {
+        let err_detail = last_err.map_or_else(|| "unreachable".to_string(), |e| e.to_string());
+        format!(
+            "No running Archon instance found at '{display_addr}' ({err_detail}).\n\
+             Start Archon with `--listen` (or set `ipc.enabled = true`) first."
+        )
+    })?;
+    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
 
     let payload = serde_json::json!({ "text": text, "submit": submit });
     let mut wire = payload.to_string();
@@ -787,13 +839,17 @@ fn send_to_archon(text: &str, submit: bool) -> Result<String, String> {
         .write_all(wire.as_bytes())
         .map_err(|e| format!("Failed to write to Archon: {e}"))?;
 
+    let mut reader = std::io::BufReader::new(stream.take(MAX_REPLY_BYTES));
     let mut reply = String::new();
-    // Read up to 256 bytes (the server sends a short status line).
-    let mut buf = [0u8; 256];
-    let n = stream
-        .read(&mut buf)
-        .map_err(|e| format!("Failed to read reply from Archon: {e}"))?;
-    reply.push_str(String::from_utf8_lossy(&buf[..n]).trim());
+    let n = reader
+        .read_line(&mut reply)
+        .map_err(|e| format!("Failed to read reply from Archon at '{display_addr}': {e}"))?;
+    if n == 0 {
+        return Err(format!(
+            "Archon at '{display_addr}' closed the connection without replying."
+        ));
+    }
+    let reply = reply.trim().to_string();
 
     if reply.starts_with("error:") {
         Err(reply)
@@ -1023,5 +1079,12 @@ mod tests {
         let err = validate_model_dir(&tmp).unwrap_err();
         assert!(err.contains("empty"), "got: {err}");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn format_host_port_handles_ipv4_ipv6_and_whitespace() {
+        assert_eq!(format_host_port(" 127.0.0.1 ", 47810), "127.0.0.1:47810");
+        assert_eq!(format_host_port("::1", 47810), "[::1]:47810");
+        assert_eq!(format_host_port(" [::1] ", 47810), "[::1]:47810");
     }
 }

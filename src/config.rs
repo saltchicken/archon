@@ -258,15 +258,28 @@ impl KnowledgeSettings {
     }
 }
 
-/// Settings for the local IPC socket listener that accepts injected text
-/// (e.g. from a voice-to-text bridge or `archon send`). Opt-in: disabled by
-/// default.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// Settings for the loopback IPC listener that accepts injected text (e.g.
+/// from a voice-to-text bridge or `archon send`). Opt-in: disabled by default.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct IpcSettings {
-    /// When `true`, the TUI binds a Unix domain socket and accepts injected
+    /// When `true`, the TUI binds a loopback TCP listener and accepts injected
     /// text from local clients. Default is `false`.
     pub enabled: bool,
+    /// Loopback host to bind/connect on. Default is `127.0.0.1`.
+    pub host: String,
+    /// Port for the IPC listener. Default is `47810`.
+    pub port: u16,
+}
+
+impl Default for IpcSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            host: crate::ipc::DEFAULT_HOST.to_string(),
+            port: crate::ipc::DEFAULT_PORT,
+        }
+    }
 }
 
 pub const DEFAULT_VOICE_MODEL_DIR: &str = "~/.local/share/archon/models/moonshine-base";

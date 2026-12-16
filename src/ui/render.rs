@@ -263,14 +263,7 @@ impl TuiApp {
                 styled_stream = std::mem::take(&mut self.stream_cache.lines);
             }
 
-            self.render_message_block(
-                i,
-                header_spans,
-                false,
-                &styled_stream,
-                lines,
-                false,
-            );
+            self.render_message_block(i, header_spans, false, &styled_stream, lines, false);
 
             if !thinking {
                 self.stream_cache.lines = styled_stream;

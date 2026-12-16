@@ -101,9 +101,12 @@ pub struct SendCommand {
     /// Submit immediately instead of staging in the prompt box
     #[arg(long)]
     pub submit: bool,
-    /// Explicit socket path (defaults to `latest.sock`)
-    #[arg(short = 's', long)]
-    pub socket: Option<PathBuf>,
+    /// Host to connect to (defaults to `ipc.host`, or 127.0.0.1)
+    #[arg(long)]
+    pub host: Option<String>,
+    /// Port to connect to (defaults to `ipc.port`, or 47810)
+    #[arg(long)]
+    pub port: Option<u16>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
@@ -229,7 +232,7 @@ pub struct CliArgs {
     #[arg(long = "quiet")]
     pub quiet: bool,
 
-    /// Enable the IPC socket listener for text injection (e.g. voice-to-text)
+    /// Enable the loopback IPC listener for text injection (e.g. voice-to-text)
     #[arg(long)]
     pub listen: bool,
 

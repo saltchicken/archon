@@ -742,7 +742,7 @@ impl TuiApp {
         self.stage_text_in_prompt(trimmed, " ");
     }
 
-    /// Handles an injected message from the IPC socket (e.g. `archon send`).
+    /// Handles an injected message from the IPC listener (e.g. `archon send`).
     ///
     /// - `submit: true` + idle (and no blocking modal) → sets the text and immediately submits.
     /// - `submit: true` + busy (streaming or blocking modal) → falls back to

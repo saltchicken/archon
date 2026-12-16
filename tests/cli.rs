@@ -202,7 +202,8 @@ fn parse_send_subcommand() {
     let cmd = parse_send(&["hello world"]).unwrap();
     assert_eq!(cmd.text, vec!["hello world".to_string()]);
     assert!(!cmd.submit);
-    assert!(cmd.socket.is_none());
+    assert!(cmd.host.is_none());
+    assert!(cmd.port.is_none());
 
     // Multiple positional words
     let cmd = parse_send(&["fix", "the", "bug"]).unwrap();
@@ -216,13 +217,10 @@ fn parse_send_subcommand() {
     assert_eq!(cmd.text, vec!["hello".to_string()]);
     assert!(cmd.submit);
 
-    // --socket override
-    let cmd = parse_send(&["hi", "--socket", "/tmp/my.sock"]).unwrap();
-    assert_eq!(cmd.socket, Some(PathBuf::from("/tmp/my.sock")));
-
-    // -s short form
-    let cmd = parse_send(&["hi", "-s", "/tmp/short.sock"]).unwrap();
-    assert_eq!(cmd.socket, Some(PathBuf::from("/tmp/short.sock")));
+    // --host / --port overrides
+    let cmd = parse_send(&["hi", "--host", "127.0.0.1", "--port", "47810"]).unwrap();
+    assert_eq!(cmd.host.as_deref(), Some("127.0.0.1"));
+    assert_eq!(cmd.port, Some(47810));
 
     // Empty (no positional args) — valid, text will come from stdin
     let cmd = parse_send(&[]).unwrap();
