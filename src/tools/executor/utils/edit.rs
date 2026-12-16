@@ -556,7 +556,7 @@ fn nearest_match_hint(content: &str, search: &str) -> String {
     );
     out.push_str("  File lines (copy the exact text, including indentation, and retry):\n");
     if slice_start > 0 {
-        let _ = write!(out, "      ... ({slice_start} matching line(s) above)\n");
+        let _ = writeln!(out, "      ... ({slice_start} matching line(s) above)");
     }
     for (j, expected) in search_lines
         .iter()
@@ -567,12 +567,12 @@ fn nearest_match_hint(content: &str, search: &str) -> String {
         let idx = best_start + j;
         let matched = canon_lines[idx] == *expected;
         let marker = if matched { "  " } else { "!=" };
-        let _ = write!(out, "    {:>4} {} {}\n", idx + 1, marker, raw_lines[idx]);
+        let _ = writeln!(out, "    {:>4} {} {}", idx + 1, marker, raw_lines[idx]);
     }
     if slice_end < eff_window {
-        let _ = write!(
+        let _ = writeln!(
             out,
-            "      ... ({} more line(s) in window)\n",
+            "      ... ({} more line(s) in window)",
             eff_window - slice_end
         );
     }

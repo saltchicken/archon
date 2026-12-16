@@ -1730,7 +1730,7 @@ pub fn has_return_statement(script: &str) -> bool {
                 .iter()
                 .collect::<String>()
                 .starts_with("function")
-            && chars.get(i + 8).map_or(true, |ch| !is_ident(*ch))
+            && chars.get(i + 8).is_none_or(|ch| !is_ident(*ch))
         {
             fn_awaiting_paren = true;
             next_brace_is_fn = true; // covers a paramless `function { ... }`
@@ -1773,7 +1773,7 @@ pub fn has_return_statement(script: &str) -> bool {
                 i += 1;
             }
             'r' if paren_depth == 0 => {
-                let is_word = chars.get(i + 6).map_or(true, |ch| !is_ident(*ch));
+                let is_word = chars.get(i + 6).is_none_or(|ch| !is_ident(*ch));
                 if chars[i..].iter().collect::<String>().starts_with("return") && is_word {
                     // A top-level `return` unless we are nested inside a
                     // function body (a callback), in which case it is not the
