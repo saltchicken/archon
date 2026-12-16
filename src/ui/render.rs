@@ -236,9 +236,9 @@ impl TuiApp {
             let thinking = self.streaming_text.is_empty();
             let styled_stream: Vec<Line<'static>>;
             let mut header_spans: Vec<Span<'static>> = vec![Span::styled(
-                "▸ ARCHON (...) ",
+                "▸ ARCHON ",
                 Style::default()
-                    .fg(theme::HEADER_STREAMING)
+                    .fg(theme::HEADER_ASSISTANT)
                     .add_modifier(Modifier::BOLD),
             )];
 
@@ -253,11 +253,13 @@ impl TuiApp {
                 ));
                 styled_stream = Vec::new();
             } else {
-                if self.stream_dirty {
-                    self.stream_cache
-                        .update(&self.streaming_text, options, false);
-                    self.stream_dirty = false;
-                }
+                // Keep the spinner visible while text is still streaming.
+                header_spans.push(Span::styled(
+                    format!(" {}", Self::thinking_spinner(self.spinner_frame)),
+                    Style::default()
+                        .fg(theme::STREAMING_THINKING)
+                        .add_modifier(Modifier::ITALIC),
+                ));
                 styled_stream = std::mem::take(&mut self.stream_cache.lines);
             }
 

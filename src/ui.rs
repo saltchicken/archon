@@ -604,9 +604,8 @@ impl TuiApp {
 
             tokio::select! {
                 _ = render_tick.tick() => {
-                    // Animate the "Thinking…" spinner while the model is still
-                    // reasoning (streaming, no visible text yet).
-                    if self.is_streaming && self.streaming_text.is_empty() {
+                    // Animate the spinner while streaming (thinking or text).
+                    if self.is_streaming {
                         self.spinner_frame = self.spinner_frame.wrapping_add(1);
                         dirty = true;
                     }

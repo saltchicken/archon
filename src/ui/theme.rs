@@ -10,7 +10,6 @@ pub const BORDER_MODAL_DANGER: Color = Color::Red;
 // ─── Message Headers & Badges ────────────────────────────────────────────────
 pub const HEADER_USER: Color = Color::LightGreen;
 pub const HEADER_ASSISTANT: Color = Color::Green;
-pub const HEADER_STREAMING: Color = Color::Yellow;
 pub const HEADER_QUEUED: Color = Color::LightCyan;
 pub const HEADER_TOOL: Color = Color::Yellow;
 pub const HEADER_HOOK: Color = Color::Yellow;
