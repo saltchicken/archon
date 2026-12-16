@@ -1,6 +1,6 @@
 //! Managed local voice-to-text sidecar integration (`archon-voice`).
 //!
-//! Archon runs `archon-voice --json` as a managed child process with piped
+//! Archon runs `archon-voice --json --loop` as a managed child process with piped
 //! `stdin`/`stdout`/`stderr`:
 //! - `stdout` carries newline-delimited JSON [`VoiceEvent`]s consumed directly
 //!   by the TUI's `tokio::select!` event loop.
@@ -102,22 +102,9 @@ impl VoiceSession {
         let model_dir = settings.resolved_model_dir();
         validate_model_dir(&model_dir)?;
 
-        let model_dir_str = model_dir.to_string_lossy().into_owned();
-        let lang = settings.resolved_language().to_string();
-        let mut args: Vec<&str> = vec![
-            "--json",
-            "--model-dir",
-            model_dir_str.as_str(),
-            "--language",
-            lang.as_str(),
-        ];
-        // Continuous dictation: tell the sidecar to keep listening after each
-        // transcript instead of its default one-shot behavior.
-        if !settings.one_shot {
-            args.push("--loop");
-        }
-
-        Self::start_with_command(&binary, &args)
+        let args = build_sidecar_args(&model_dir, settings.resolved_language());
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        Self::start_with_command(&binary, &arg_refs)
     }
 
     /// Spawns a sidecar command directly (also used in tests with mock scripts).
@@ -520,21 +507,13 @@ pub fn format_voice_status(settings: &VoiceSettings, state: VoiceState) -> Strin
     }
 
     let _ = writeln!(out, "  Language:       {}", settings.resolved_language());
-    let capture = if settings.one_shot {
-        "one-shot (captures one utterance, then closes)"
-    } else {
-        "continuous (keeps listening for more utterances)"
-    };
-    let _ = writeln!(out, "  Capture mode:   {capture}");
     let mode = if settings.auto_submit {
         "auto-submit when idle"
     } else {
         "stage in prompt box (review before send)"
     };
-    let _ = writeln!(out, "  Dictation mode: {mode}");
-    let auto_stop = if settings.one_shot {
-        "n/a (one-shot closes after the first utterance)".to_string()
-    } else if settings.auto_stop {
+    let _ = write!(out, "  Dictation mode: {mode}");
+    let auto_stop = if settings.auto_stop {
         format!(
             "on (closes after {}s of silence)",
             settings.auto_stop_delay_secs
@@ -542,8 +521,24 @@ pub fn format_voice_status(settings: &VoiceSettings, state: VoiceState) -> Strin
     } else {
         "off (stays open until toggled off)".to_string()
     };
-    let _ = writeln!(out, "  Auto-stop:      {auto_stop}");
+    let _ = writeln!(out, "\n  Auto-stop:      {auto_stop}");
     out
+}
+
+/// Builds the CLI arguments for the managed TUI `archon-voice` sidecar.
+///
+/// Passes `--loop` because the standalone `archon-voice` CLI defaults to
+/// one-shot capture, whereas the TUI manages session lifetime itself via
+/// `voice.auto_stop` / `voice.auto_stop_delay_secs` and manual toggling.
+fn build_sidecar_args(model_dir: &Path, language: &str) -> Vec<String> {
+    vec![
+        "--json".to_string(),
+        "--loop".to_string(),
+        "--model-dir".to_string(),
+        model_dir.to_string_lossy().into_owned(),
+        "--language".to_string(),
+        language.to_string(),
+    ]
 }
 
 /// Finds the extracted model root inside `extract_dir` (either a single nested
@@ -749,7 +744,6 @@ mod tests {
     fn voice_settings_defaults_and_overrides() {
         let settings = VoiceSettings::default();
         assert!(!settings.auto_submit);
-        assert!(settings.one_shot);
         assert!(settings.auto_stop);
         assert_eq!(settings.auto_stop_delay_secs, 3);
         assert_eq!(settings.resolved_language(), "en");
@@ -765,7 +759,6 @@ mod tests {
             binary_path: String::new(),
             language: "fr".into(),
             auto_submit: true,
-            one_shot: false,
             auto_stop: false,
             auto_stop_delay_secs: 5,
         };
@@ -774,6 +767,22 @@ mod tests {
         assert!(custom.auto_submit);
         assert!(!custom.auto_stop);
         assert_eq!(custom.auto_stop_delay_secs, 5);
+    }
+
+    #[test]
+    fn sidecar_args_pass_json_and_loop_for_tui_managed_lifetime() {
+        let args = build_sidecar_args(Path::new("/opt/moonshine"), "fr");
+        assert_eq!(
+            args,
+            vec![
+                "--json",
+                "--loop",
+                "--model-dir",
+                "/opt/moonshine",
+                "--language",
+                "fr",
+            ]
+        );
     }
 
     #[test]

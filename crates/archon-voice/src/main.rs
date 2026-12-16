@@ -691,12 +691,20 @@ fn run(opts: CliOptions, emitter: &EventEmitter) -> Result<(), Box<dyn Error>> {
                 Ok(res) => {
                     let text = res.text.trim();
                     if !text.is_empty() {
+                        if worker_one_shot {
+                            // One-shot capture complete: mark stopping and signal
+                            // the VAD loop *before* emitting (which may block on
+                            // `--inject` TCP I/O) so the mic is released immediately
+                            // and no post-transcript VAD events fire. `flush: false`
+                            // because this utterance was already transcribed;
+                            // `Stopped` is still emitted only after `worker.join()`.
+                            stop_after = true;
+                            worker_stopping.store(true, Ordering::SeqCst);
+                            let _ = worker_loop_tx.send(LoopMsg::Stop { flush: false });
+                        }
                         worker_emitter.emit(&VoiceEvent::Transcript {
                             text: text.to_string(),
                         });
-                        if worker_one_shot {
-                            stop_after = true;
-                        }
                     }
                 }
                 Err(e) => {
@@ -708,10 +716,6 @@ fn run(opts: CliOptions, emitter: &EventEmitter) -> Result<(), Box<dyn Error>> {
 
             let remaining = worker_in_flight.fetch_sub(1, Ordering::SeqCst) - 1;
             if stop_after {
-                // One-shot capture complete: signal the main loop to break out and
-                // release the mic. `flush: false` because this utterance was already
-                // transcribed above (do not re-flush it).
-                let _ = worker_loop_tx.send(LoopMsg::Stop { flush: false });
                 break;
             }
             if remaining == 0
@@ -743,6 +747,9 @@ fn run(opts: CliOptions, emitter: &EventEmitter) -> Result<(), Box<dyn Error>> {
     while let Ok(msg) = loop_rx.recv() {
         match msg {
             LoopMsg::Audio(chunk) => {
+                if is_stopping.load(Ordering::SeqCst) {
+                    break;
+                }
                 let actions =
                     segmenter.push_samples(&chunk, |frame| detector.predict_f32(frame) > 0.5);
                 is_speaking.store(segmenter.is_speaking(), Ordering::SeqCst);
