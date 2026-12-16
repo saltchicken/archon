@@ -515,13 +515,21 @@ pub fn format_voice_status(settings: &VoiceSettings, state: VoiceState) -> Strin
     }
 
     let _ = writeln!(out, "  Language:       {}", settings.resolved_language());
+    let capture = if settings.one_shot {
+        "one-shot (captures one utterance, then closes)"
+    } else {
+        "continuous (keeps listening for more utterances)"
+    };
+    let _ = writeln!(out, "  Capture mode:   {capture}");
     let mode = if settings.auto_submit {
         "auto-submit when idle"
     } else {
         "stage in prompt box (review before send)"
     };
-    let _ = write!(out, "  Dictation mode: {mode}");
-    let auto_stop = if settings.auto_stop {
+    let _ = writeln!(out, "  Dictation mode: {mode}");
+    let auto_stop = if settings.one_shot {
+        "n/a (one-shot closes after the first utterance)".to_string()
+    } else if settings.auto_stop {
         format!(
             "on (closes after {}s of silence)",
             settings.auto_stop_delay_secs
@@ -529,7 +537,7 @@ pub fn format_voice_status(settings: &VoiceSettings, state: VoiceState) -> Strin
     } else {
         "off (stays open until toggled off)".to_string()
     };
-    let _ = writeln!(out, "\n  Auto-stop:      {auto_stop}");
+    let _ = writeln!(out, "  Auto-stop:      {auto_stop}");
     out
 }
 
@@ -736,6 +744,7 @@ mod tests {
     fn voice_settings_defaults_and_overrides() {
         let settings = VoiceSettings::default();
         assert!(!settings.auto_submit);
+        assert!(settings.one_shot);
         assert!(settings.auto_stop);
         assert_eq!(settings.auto_stop_delay_secs, 3);
         assert_eq!(settings.resolved_language(), "en");
@@ -751,6 +760,7 @@ mod tests {
             binary_path: String::new(),
             language: "fr".into(),
             auto_submit: true,
+            one_shot: false,
             auto_stop: false,
             auto_stop_delay_secs: 5,
         };

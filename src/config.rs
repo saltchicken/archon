@@ -302,10 +302,17 @@ pub struct VoiceSettings {
     /// When `true`, transcribed utterances auto-submit when the TUI is idle.
     /// Default is `false` (stage-only dictation in the prompt box for review).
     pub auto_submit: bool,
+    /// When `true` (default), each dictation session is a **one-shot**: after
+    /// the first transcribed utterance is delivered, the microphone is released
+    /// and the session closes instead of looping back to listen for more. Set to
+    /// `false` for continuous dictation (multiple utterances until toggled off or
+    /// `auto_stop` fires). When `true`, this takes precedence over `auto_stop`.
+    pub one_shot: bool,
     /// When `true` (default), the dictation session auto-closes after a grace
     /// period of silence following the last transcribed utterance, releasing the
     /// microphone instead of staying open. Set to `false` to keep listening
     /// indefinitely until manually toggled off (`^D` / `/voice off`).
+    /// Only applies when `one_shot` is `false`.
     pub auto_stop: bool,
     /// Grace period (seconds) of silence after the last transcribed utterance
     /// before the session auto-closes when `auto_stop` is enabled. Default is `3`.
@@ -319,6 +326,7 @@ impl Default for VoiceSettings {
             binary_path: String::new(),
             language: "en".into(),
             auto_submit: false,
+            one_shot: true,
             auto_stop: true,
             auto_stop_delay_secs: 3,
         }

@@ -666,11 +666,16 @@ impl TuiApp {
             }
             VoiceEvent::Transcript { text } => {
                 self.handle_dictated_text(&text);
-                // We just captured a sentence. Start (or refresh) the grace
-                // window: if no further speech arrives within
-                // `auto_stop_delay_secs`, close the mic instead of holding it
-                // open indefinitely.
-                if self.config.voice.auto_stop {
+                if self.config.voice.one_shot {
+                    // One-shot dictation: we just captured the single utterance
+                    // the user asked for. Release the microphone and close the
+                    // session instead of looping back to listen for more.
+                    self.stop_voice();
+                } else if self.config.voice.auto_stop {
+                    // Continuous dictation: we just captured a sentence. Start
+                    // (or refresh) the grace window — if no further speech
+                    // arrives within `auto_stop_delay_secs`, close the mic
+                    // instead of holding it open indefinitely.
                     let delay =
                         std::time::Duration::from_secs(self.config.voice.auto_stop_delay_secs);
                     self.voice_auto_stop_at = Some(tokio::time::Instant::now() + delay);
@@ -1189,11 +1194,11 @@ mod tests {
     #[test]
     fn dictated_text_stages_by_default_and_joins_utterances_with_spaces() {
         let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut app = TuiApp::new(
-            "test-model".into(),
-            crate::config::Config::default(),
-            cmd_tx,
-        );
+        let mut cfg = crate::config::Config::default();
+        // Continuous mode: multi-utterance joining is only reachable when the
+        // one-shot auto-close is disabled.
+        cfg.voice.one_shot = false;
+        let mut app = TuiApp::new("test-model".into(), cfg, cmd_tx);
         app.modal = ActiveModal::None;
 
         app.handle_voice_event(VoiceEvent::Listening);
@@ -1375,6 +1380,7 @@ mod tests {
     fn voice_auto_stop_deadline_arms_on_transcript_and_cancels_on_speech_or_stop() {
         let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut cfg = crate::config::Config::default();
+        cfg.voice.one_shot = false;
         cfg.voice.auto_stop = true;
         cfg.voice.auto_stop_delay_secs = 3;
         let mut app = TuiApp::new("test-model".into(), cfg, cmd_tx);
@@ -1419,6 +1425,7 @@ mod tests {
     fn voice_auto_stop_disabled_never_arms_deadline() {
         let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut cfg = crate::config::Config::default();
+        cfg.voice.one_shot = false;
         cfg.voice.auto_stop = false;
         let mut app = TuiApp::new("test-model".into(), cfg, cmd_tx);
         app.modal = ActiveModal::None;
@@ -1429,6 +1436,41 @@ mod tests {
         assert!(
             app.voice_auto_stop_at.is_none(),
             "auto_stop=false must never arm the deadline"
+        );
+    }
+
+    #[test]
+    fn voice_one_shot_closes_session_after_first_transcript() {
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        // one_shot defaults to true; also enable auto_stop to prove one-shot
+        // takes precedence and does NOT arm the continuous grace window.
+        let mut cfg = crate::config::Config::default();
+        cfg.voice.one_shot = true;
+        cfg.voice.auto_stop = true;
+        cfg.voice.auto_stop_delay_secs = 3;
+        let mut app = TuiApp::new("test-model".into(), cfg, cmd_tx);
+        app.modal = ActiveModal::None;
+
+        app.handle_voice_event(VoiceEvent::Listening);
+        assert_eq!(app.voice_state, VoiceState::Listening);
+
+        // The single utterance is delivered and staged...
+        app.handle_voice_event(VoiceEvent::Transcript {
+            text: "fix the bug".into(),
+        });
+        assert_eq!(app.text_area.lines().join("\n"), "fix the bug");
+
+        // ...and one-shot immediately closes the session instead of arming the
+        // continuous auto-stop grace window. With no live sidecar, stop_voice()
+        // resets state to Off and leaves the deadline unset.
+        assert!(
+            app.voice_auto_stop_at.is_none(),
+            "one-shot must not arm the continuous auto-stop deadline"
+        );
+        assert_eq!(
+            app.voice_state,
+            VoiceState::Off,
+            "one-shot must close the session after the first transcript"
         );
     }
 }
