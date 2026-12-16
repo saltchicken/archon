@@ -671,9 +671,8 @@ impl TuiApp {
                 // `auto_stop_delay_secs`, close the mic instead of holding it
                 // open indefinitely.
                 if self.config.voice.auto_stop {
-                    let delay = std::time::Duration::from_secs(
-                        self.config.voice.auto_stop_delay_secs,
-                    );
+                    let delay =
+                        std::time::Duration::from_secs(self.config.voice.auto_stop_delay_secs);
                     self.voice_auto_stop_at = Some(tokio::time::Instant::now() + delay);
                 }
             }

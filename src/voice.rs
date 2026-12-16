@@ -522,7 +522,10 @@ pub fn format_voice_status(settings: &VoiceSettings, state: VoiceState) -> Strin
     };
     let _ = write!(out, "  Dictation mode: {mode}");
     let auto_stop = if settings.auto_stop {
-        format!("on (closes after {}s of silence)", settings.auto_stop_delay_secs)
+        format!(
+            "on (closes after {}s of silence)",
+            settings.auto_stop_delay_secs
+        )
     } else {
         "off (stays open until toggled off)".to_string()
     };

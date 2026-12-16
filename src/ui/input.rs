@@ -418,7 +418,8 @@ impl TuiApp {
                             self.push_error_message(format!("Failed to copy to clipboard: {e}"));
                         }
                     }
-                } else if let Some((i, _start_y)) = self.find_msg_at(visual_y)
+                } else if let Some((i, start_y)) = self.find_msg_at(visual_y)
+                    && visual_y == start_y
                     && let Some(state) = self.msg_states.get_mut(i)
                 {
                     state.collapsed = !state.collapsed;

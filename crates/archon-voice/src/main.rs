@@ -222,9 +222,13 @@ impl EventEmitter {
             }
             VoiceEvent::Listening => {
                 if self.inject {
-                    eprintln!("Listening... Injecting transcripts into Archon (Ctrl+C or `stop` to quit).");
+                    eprintln!(
+                        "Listening... Injecting transcripts into Archon (Ctrl+C or `stop` to quit)."
+                    );
                 } else {
-                    eprintln!("Listening... Speak into your microphone (Ctrl+C or `stop` to quit).");
+                    eprintln!(
+                        "Listening... Speak into your microphone (Ctrl+C or `stop` to quit)."
+                    );
                 }
             }
             VoiceEvent::Speaking | VoiceEvent::Transcribing | VoiceEvent::Stopped => {}
