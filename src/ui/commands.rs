@@ -744,7 +744,10 @@ impl TuiApp {
 
     /// Handles an injected message from the IPC listener (e.g. `archon send`).
     ///
-    /// - `submit: true` + idle (and no blocking modal) → sets the text and immediately submits.
+    /// - `submit: true` + idle (and no blocking modal) → sets the text and immediately
+    ///   submits. If the prompt window was not already open, it is closed again after
+    ///   submission so auto-injection (e.g. `archon-voice --inject --submit`) never
+    ///   leaves an empty prompt box on screen.
     /// - `submit: true` + busy (streaming or blocking modal) → falls back to
     ///   staging in the prompt box for manual review without clobbering the modal.
     /// - `submit: false` → always stages in the prompt box without clobbering modals.
@@ -757,9 +760,17 @@ impl TuiApp {
             let can_submit =
                 !self.is_streaming && matches!(self.modal, ActiveModal::None | ActiveModal::Prompt);
             if can_submit {
+                let prompt_was_open = self.modal == ActiveModal::Prompt;
                 self.text_area = create_text_area_with(&msg.text);
                 self.modal = ActiveModal::Prompt;
                 self.submit_prompt();
+                // Auto-submitted without user interaction: don't leave the prompt
+                // window open (e.g. `archon-voice --inject --submit`). Only reset if
+                // we're still on the prompt modal, so slash commands that open other
+                // modals (e.g. `/memory`) are preserved.
+                if !prompt_was_open && self.modal == ActiveModal::Prompt {
+                    self.modal = ActiveModal::None;
+                }
                 return;
             }
         }
@@ -1248,6 +1259,82 @@ mod tests {
         assert_eq!(
             app.text_area.lines().join("\n"),
             "after that run clippy\nfrom ipc"
+        );
+    }
+
+    #[test]
+    fn inject_submit_from_reading_mode_submits_without_leaving_prompt_open() {
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = TuiApp::new(
+            "test-model".into(),
+            crate::config::Config::default(),
+            cmd_tx,
+        );
+        app.modal = ActiveModal::None;
+
+        app.handle_inject_message(crate::ipc::InjectMessage {
+            text: "run the tests".into(),
+            submit: true,
+        });
+
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(EngineCommand::SendPrompt { prompt, .. }) if prompt == "run the tests"
+        ));
+        assert!(app.is_prompt_empty());
+        assert_eq!(
+            app.modal,
+            ActiveModal::None,
+            "auto-submit must not leave the prompt window open"
+        );
+    }
+
+    #[test]
+    fn inject_submit_with_prompt_already_open_keeps_prompt_open() {
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = TuiApp::new(
+            "test-model".into(),
+            crate::config::Config::default(),
+            cmd_tx,
+        );
+        app.modal = ActiveModal::Prompt;
+
+        app.handle_inject_message(crate::ipc::InjectMessage {
+            text: "from the voice bridge".into(),
+            submit: true,
+        });
+
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(EngineCommand::SendPrompt { prompt, .. }) if prompt == "from the voice bridge"
+        ));
+        assert_eq!(
+            app.modal,
+            ActiveModal::Prompt,
+            "prompt window the user already had open must stay open"
+        );
+    }
+
+    #[test]
+    fn inject_submit_of_modal_opening_slash_command_preserves_new_modal() {
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = TuiApp::new(
+            "test-model".into(),
+            crate::config::Config::default(),
+            cmd_tx,
+        );
+        app.modal = ActiveModal::None;
+
+        // `/memory` with no args opens the Memory modal during submission.
+        app.handle_inject_message(crate::ipc::InjectMessage {
+            text: "/memory".into(),
+            submit: true,
+        });
+
+        assert_eq!(
+            app.modal,
+            ActiveModal::Memory,
+            "slash command that opens a modal must not be clobbered by the post-submit reset"
         );
     }
 
