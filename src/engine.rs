@@ -333,9 +333,13 @@ impl CoreEngine {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         self.inflight.task.internal_rx = Some(rx);
         let progress_tx = tx.clone();
+        let active_model = self.model.clone();
         self.inflight.task.active_task = Some(tokio::spawn(async move {
             crate::tools::executor::progress::TOOL_PROGRESS_TX
-                .scope(progress_tx, f(tx))
+                .scope(
+                    progress_tx,
+                    crate::tools::executor::progress::TOOL_ACTIVE_MODEL.scope(active_model, f(tx)),
+                )
                 .await;
         }));
     }

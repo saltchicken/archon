@@ -300,15 +300,23 @@ pub const DEFAULT_WHISPER_MODEL_URL: &str =
 /// fresh context window with a restricted (read-only by default) toolset and
 /// returns only its final summary to the parent conversation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SubAgentSettings {
     /// When `false`, the `subagent` tool is disabled. Default is `true`.
     pub enabled: bool,
+    /// Optional default model for subagent runs (e.g. a faster/cheaper model
+    /// for research sweeps). When `None` or empty, inherits the active session
+    /// model (or configured startup model).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     /// Maximum number of model turns per subagent run before a final report
     /// is forced without further tool calls. Default is `8`.
     pub max_turns: u32,
-    /// Tool allowlist for subagents (read-only by default). Supports `@group`
-    /// entries and `"*"`. The `subagent` and `ask_user` tools are always
-    /// excluded (no nesting, no interactive prompts).
+    /// Tool allowlist ceiling for subagents (read-only by default). Supports
+    /// bare tool names, `tool:action` rules (e.g. `"knowledge:query"`,
+    /// `"git:status"`), and `@group` entries. Per-call `tools` arguments can
+    /// only narrow this ceiling, never widen it. `subagent`, `ask_user`, and
+    /// `"*"` are always excluded.
     pub allowed_tools: Vec<String>,
 }
 
@@ -316,6 +324,7 @@ impl Default for SubAgentSettings {
     fn default() -> Self {
         Self {
             enabled: true,
+            model: None,
             max_turns: 8,
             allowed_tools: ["search", "read_file", "repo_map", "fetch_url"]
                 .map(String::from)
@@ -1674,6 +1683,36 @@ mod tests {
         let toml_str = "cdp_user_data_dir = \"/tmp/my-chrome-profile\"\n";
         let settings: BrowserSettings = toml::from_str(toml_str).unwrap();
         assert_eq!(settings.cdp_user_data_dir, "/tmp/my-chrome-profile");
+    }
+
+    #[test]
+    fn subagent_settings_partial_toml_uses_defaults() {
+        let defaults = SubAgentSettings::default();
+        assert!(defaults.enabled);
+        assert!(defaults.model.is_none());
+        assert_eq!(defaults.max_turns, 8);
+        assert_eq!(
+            defaults.allowed_tools,
+            vec!["search", "read_file", "repo_map", "fetch_url"]
+        );
+
+        // Partial [app.subagents] table must deserialize cleanly via #[serde(default)].
+        let partial = "[app.subagents]\nmax_turns = 12\nmodel = \"qwen3.8:27b\"\n";
+        let cfg: Config = toml::from_str(partial).unwrap();
+        assert!(cfg.app.subagents.enabled);
+        assert_eq!(cfg.app.subagents.max_turns, 12);
+        assert_eq!(cfg.app.subagents.model.as_deref(), Some("qwen3.8:27b"));
+        assert_eq!(cfg.app.subagents.allowed_tools, defaults.allowed_tools);
+
+        // Action-scoped allowlist rules round-trip cleanly.
+        let scoped = "allowed_tools = [\"search\", \"knowledge:query\", \"git:status\"]\n";
+        let deserialized: SubAgentSettings = toml::from_str(scoped).unwrap();
+        assert!(deserialized.enabled);
+        assert_eq!(deserialized.max_turns, 8);
+        assert_eq!(
+            deserialized.allowed_tools,
+            vec!["search", "knowledge:query", "git:status"]
+        );
     }
 
     #[test]

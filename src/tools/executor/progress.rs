@@ -9,4 +9,6 @@ use tokio::sync::mpsc::UnboundedSender;
 tokio::task_local! {
     /// The event channel for the currently executing tool task.
     pub static TOOL_PROGRESS_TX: UnboundedSender<crate::engine::EngineEvent>;
+    /// The active session model for the currently executing tool task.
+    pub static TOOL_ACTIVE_MODEL: String;
 }

@@ -14,10 +14,10 @@ pub struct SubAgentArgs {
     /// Optional role or behavior guidance for the subagent (e.g. "focus on security implications").
     #[serde(default)]
     instructions: Option<String>,
-    /// Optional model override for the subagent run (defaults to the current startup model).
+    /// Optional model override for the subagent run (defaults to `app.subagents.model`, then the active session model).
     #[serde(default)]
     model: Option<String>,
-    /// Optional tool allowlist for the subagent (defaults to the configured read-only set; `subagent` and `ask_user` are always excluded).
+    /// Optional subset of allowed tools or `tool:action` rules (must be within `app.subagents.allowed_tools`; `subagent` and `ask_user` are always excluded).
     #[serde(default)]
     tools: Option<Vec<String>>,
     /// Optional maximum number of model turns before a final report is forced.
