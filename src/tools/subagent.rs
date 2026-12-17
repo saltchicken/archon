@@ -5,6 +5,8 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 
+const SUBAGENT_NO_REPEAT_NOTE: &str = "\n\n[Note: This report is already in the conversation context and accessible to the user. Do not repeat, copy, or reformat it in your reply—summarize key takeaways briefly or proceed with the next step.]";
+
 pub struct Tool;
 
 #[derive(Deserialize, JsonSchema)]
@@ -27,7 +29,7 @@ pub struct SubAgentArgs {
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "subagent";
-    const DESCRIPTION: &'static str = "Spawns an isolated subagent that runs its own bounded agent loop in a fresh context window (restricted read-only toolset by default) and returns only a final markdown report. Use it for research, codebase exploration, or analysis tasks whose intermediate tool output would flood the main conversation.";
+    const DESCRIPTION: &'static str = "Spawns an isolated subagent that runs its own bounded agent loop in a fresh context window (restricted read-only toolset by default) and returns only a final markdown report. Use it for research, codebase exploration, or analysis tasks whose intermediate tool output would flood the main conversation. The returned report is already in this conversation's context and accessible to the user; do not repeat, copy, or reformat it in your reply—summarize key takeaways briefly or proceed with the next action.";
     const PARAM_HINT: &'static str =
         "<task> [instructions=...] [model=...] [tools=a,b,c] [max_turns=N]";
     const SHORT_SUMMARY: &'static str =
@@ -49,8 +51,18 @@ impl ToolMeta for Tool {
     }
 
     fn format_result(_args: &Value, result: &str, _is_error: bool) -> String {
-        result.to_string()
+        result
+            .strip_suffix(SUBAGENT_NO_REPEAT_NOTE)
+            .unwrap_or(result)
+            .to_string()
     }
+}
+
+fn format_subagent_output(res: &subagent::SubAgentResult) -> String {
+    format!(
+        "Subagent finished ({} turns, {} input / {} output tokens).\n\n{}{SUBAGENT_NO_REPEAT_NOTE}",
+        res.turns_used, res.prompt_tokens, res.eval_tokens, res.summary
+    )
 }
 
 impl AsyncTool for Tool {
@@ -79,9 +91,35 @@ impl AsyncTool for Tool {
             max_turns,
         };
         let res = subagent::run_subagent(&ctx.config, spec).await?;
-        Ok(format!(
-            "Subagent finished ({} turns, {} input / {} output tokens).\n\n{}",
-            res.turns_used, res.prompt_tokens, res.eval_tokens, res.summary
-        ))
+        Ok(format_subagent_output(&res))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn subagent_description_warns_against_repeating_report() {
+        assert!(Tool::DESCRIPTION.contains("do not repeat, copy, or reformat"));
+    }
+
+    #[test]
+    fn format_subagent_output_appends_note_and_ui_format_strips_it() {
+        let res = subagent::SubAgentResult {
+            summary: "## Findings\n- Verified behavior".to_string(),
+            turns_used: 3,
+            prompt_tokens: 1200,
+            eval_tokens: 350,
+        };
+        let raw = format_subagent_output(&res);
+        assert!(raw.ends_with(SUBAGENT_NO_REPEAT_NOTE));
+
+        let displayed = Tool::format_result(&json!({"task": "check"}), &raw, false);
+        assert_eq!(
+            displayed,
+            "Subagent finished (3 turns, 1200 input / 350 output tokens).\n\n## Findings\n- Verified behavior"
+        );
     }
 }
