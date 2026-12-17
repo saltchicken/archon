@@ -193,7 +193,7 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
     let mut use_gpu = cfg
         .as_ref()
         .and_then(|c| c.whisper_use_gpu)
-        .unwrap_or(false);
+        .unwrap_or(true);
 
     let mut i = 0;
     while i < args.len() {
