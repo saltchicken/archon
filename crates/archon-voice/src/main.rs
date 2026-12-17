@@ -42,7 +42,8 @@ Options:
   --inject              Forward each transcript to a running Archon instance
                         via its IPC listener (default 127.0.0.1:47810; override
                         with ARCHON_IPC_HOST / ARCHON_IPC_PORT).
-                        Requires Archon started with `--listen`.
+                        Requires Archon started with `--listen`; exits non-zero
+                        if no instance is listening.
   --submit              With --inject, auto-submit the text instead of staging
                         it in the prompt box (default: stage only).
   --skill <NAME>        With --inject, prepend `@<NAME>` to each transcript so
@@ -357,6 +358,9 @@ struct EventEmitter {
     submit: bool,
     skill: Option<String>,
     out: Arc<Mutex<io::Stdout>>,
+    /// The most recent failed `--inject` delivery, if any. A failed inject is
+    /// fatal: `run()` surfaces this so the process exits non-zero.
+    inject_error: Arc<Mutex<Option<String>>>,
 }
 
 impl EventEmitter {
@@ -367,6 +371,15 @@ impl EventEmitter {
             submit,
             skill,
             out: Arc::new(Mutex::new(io::stdout())),
+            inject_error: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Records a failed `--inject` delivery so the session can fail with a
+    /// non-zero exit code instead of silently succeeding.
+    fn record_inject_error(&self, message: String) {
+        if let Ok(mut guard) = self.inject_error.lock() {
+            *guard = Some(message);
         }
     }
 
@@ -419,6 +432,9 @@ impl EventEmitter {
                         }
                         Err(e) => {
                             eprintln!("  [inject failed: {e}]");
+                            // A failed inject (e.g. no Archon instance listening)
+                            // is fatal: record it so `run()` exits non-zero.
+                            self.record_inject_error(e);
                         }
                     }
                 }
@@ -889,6 +905,21 @@ fn run(opts: CliOptions, emitter: &EventEmitter) -> Result<(), Box<dyn Error>> {
                         worker_emitter.emit(&VoiceEvent::Transcript {
                             text: text.to_string(),
                         });
+                        // A failed `--inject` is fatal: stop processing further
+                        // utterances and signal the VAD loop (mirroring the
+                        // one-shot path above) so `run()` releases the mic and
+                        // exits non-zero promptly instead of idling until stdin
+                        // closes.
+                        if worker_emitter
+                            .inject_error
+                            .lock()
+                            .map(|g| g.is_some())
+                            .unwrap_or(false)
+                        {
+                            worker_stopping.store(true, Ordering::SeqCst);
+                            let _ = worker_loop_tx.send(LoopMsg::Stop { flush: false });
+                            break;
+                        }
                     }
                 }
                 Err(e) => {
@@ -996,6 +1027,14 @@ fn run(opts: CliOptions, emitter: &EventEmitter) -> Result<(), Box<dyn Error>> {
 
     drop(utterance_tx);
     let _ = worker.join();
+
+    // A failed `--inject` is fatal: surface it so `main()` emits the Error +
+    // Stopped events and exits non-zero (previously the error was printed to
+    // stderr and the process still exited 0).
+    if let Some(err) = emitter.inject_error.lock().ok().and_then(|mut g| g.take()) {
+        return Err(err.into());
+    }
+
     emitter.emit(&VoiceEvent::Stopped);
 
     Ok(())
@@ -1042,6 +1081,13 @@ fn archon_endpoint() -> (String, u16) {
 /// Returns the server's status reply (e.g. `"ok"`) on success, or an error
 /// message if no instance is reachable.
 fn send_to_archon(text: &str, submit: bool) -> Result<String, String> {
+    let (host, port) = archon_endpoint();
+    send_to_archon_at(text, submit, &host, port)
+}
+
+/// [`send_to_archon`] against an explicit endpoint. Split out so tests can
+/// target a reserved ephemeral port without touching `ARCHON_IPC_*`.
+fn send_to_archon_at(text: &str, submit: bool, host: &str, port: u16) -> Result<String, String> {
     use std::io::Read as _;
     use std::net::{TcpStream, ToSocketAddrs};
     use std::time::Duration;
@@ -1049,10 +1095,9 @@ fn send_to_archon(text: &str, submit: bool) -> Result<String, String> {
     const IO_TIMEOUT: Duration = Duration::from_secs(5);
     const MAX_REPLY_BYTES: u64 = 1024;
 
-    let (host, port) = archon_endpoint();
-    let display_addr = format_host_port(&host, port);
+    let display_addr = format_host_port(host, port);
 
-    let addrs: Vec<std::net::SocketAddr> = (host.as_str(), port)
+    let addrs: Vec<std::net::SocketAddr> = (host, port)
         .to_socket_addrs()
         .map_err(|e| format!("Failed to resolve Archon IPC address '{display_addr}': {e}"))?
         .collect();
@@ -1422,5 +1467,64 @@ mod tests {
         assert_eq!(format_host_port(" 127.0.0.1 ", 47810), "127.0.0.1:47810");
         assert_eq!(format_host_port("::1", 47810), "[::1]:47810");
         assert_eq!(format_host_port(" [::1] ", 47810), "[::1]:47810");
+    }
+
+    #[test]
+    fn send_to_archon_fails_with_hint_when_nothing_is_listening() {
+        // Reserve an ephemeral port, then release it so nothing is listening.
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let err = send_to_archon_at("hello", false, "127.0.0.1", port).unwrap_err();
+        assert!(err.contains("No running Archon instance"), "got: {err}");
+        assert!(err.contains("--listen"), "got: {err}");
+    }
+
+    #[test]
+    fn send_to_archon_round_trips_ok_reply() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            use std::io::{BufRead as _, Write as _};
+            let (sock, _) = listener.accept().unwrap();
+            let mut io = std::io::BufReader::new(sock);
+            let mut line = String::new();
+            assert!(io.read_line(&mut line).unwrap() > 0);
+            assert!(line.contains(r#""text":"hello""#), "got: {line}");
+            assert!(line.contains(r#""submit":true"#), "got: {line}");
+            let mut sock = io.into_inner();
+            let _ = sock.write_all(b"ok\n");
+        });
+        let reply = send_to_archon_at("hello", true, "127.0.0.1", port).unwrap();
+        assert_eq!(reply, "ok");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn send_to_archon_surfaces_error_reply() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            use std::io::{BufRead as _, Write as _};
+            let (sock, _) = listener.accept().unwrap();
+            let mut io = std::io::BufReader::new(sock);
+            let mut line = String::new();
+            let _ = io.read_line(&mut line);
+            let mut sock = io.into_inner();
+            let _ = sock.write_all(b"error: prompt box busy\n");
+        });
+        let err = send_to_archon_at("hello", false, "127.0.0.1", port).unwrap_err();
+        assert!(err.contains("prompt box busy"), "got: {err}");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn failed_inject_is_recorded_for_fatal_exit() {
+        let emitter = EventEmitter::new(true, true, false, None);
+        assert!(emitter.inject_error.lock().unwrap().is_none());
+        emitter.record_inject_error("No running Archon instance found".into());
+        let fatal = emitter.inject_error.lock().unwrap().clone();
+        assert_eq!(fatal.as_deref(), Some("No running Archon instance found"));
     }
 }
