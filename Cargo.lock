@@ -223,6 +223,7 @@ dependencies = [
  "tree-sitter-python",
  "tree-sitter-rust",
  "tree-sitter-typescript",
+ "whisper-rs",
  "wl-clipboard-rs",
 ]
 
