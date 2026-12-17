@@ -1,6 +1,6 @@
 +++
 command = "feature"
-description = "Create a feature branch when on main/master, research relevant code, implement a change, review it until clean (no medium+ findings), then commit."
+description = "Create a feature branch when on main/master, implement a change, review it until clean (no medium+ findings), then commit."
 max_iterations = 5
 name = "feature"
 
@@ -12,12 +12,7 @@ model = "qwen3.8:27b"
 skill = "git-branch"
 
 [[steps]]
-args = "Prepare an implementation-oriented codebase map for: {{task}}. Use the conversation above to identify what is already verified; call `subagent` only for remaining codebase details, callers/invariants, knowledge notes, or test patterns needed before implementing. If full verified file/symbol context is already established in the conversation, briefly summarize the implementation map without spawning a redundant subagent."
-label = "research"
-skill = "research"
-
-[[steps]]
-args = "Use the prior research summary to build and work through the active session plan (if a prior review reported findings, address every medium+ finding). {{task}}"
+args = "Work through the active session plan (if a prior review reported findings, address every medium+ finding). {{task}}"
 gate = "plan"
 label = "implement"
 skill = "coder"
