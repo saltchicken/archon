@@ -979,4 +979,59 @@ mod tests {
     fn subagent_tool_is_registered() {
         assert!(tools::ALL_TOOL_NAMES.contains(&SUBAGENT_TOOL_NAME));
     }
+
+    #[test]
+    fn default_config_allowlist_grants_readonly_knowledge_and_git_only() {
+        let cfg = Config::default();
+        let resolved = resolve_allowed_tools(&cfg, None).unwrap();
+        for expected in [
+            "search",
+            "read_file",
+            "repo_map",
+            "fetch_url",
+            "knowledge:query",
+            "knowledge:list",
+            "git:status",
+            "git:diff",
+            "git:log",
+            "git:show",
+            "git:blame",
+            "git:branch",
+        ] {
+            assert!(
+                resolved.iter().any(|r| r == expected),
+                "expected '{expected}' in default subagent allowlist: {resolved:?}"
+            );
+        }
+
+        // Runtime gate allows read-only knowledge/git calls and blocks mutating ones.
+        assert!(is_call_allowed(
+            &make_call("knowledge", json!({ "action": "query", "query": "foo" })),
+            &resolved
+        ));
+        assert!(is_call_allowed(
+            &make_call("git", json!({ "action": "diff" })),
+            &resolved
+        ));
+        assert!(!is_call_allowed(
+            &make_call("knowledge", json!({ "action": "add", "content": "x" })),
+            &resolved
+        ));
+        assert!(!is_call_allowed(
+            &make_call("knowledge", json!({ "action": "remove", "id": "1" })),
+            &resolved
+        ));
+        assert!(!is_call_allowed(
+            &make_call("git", json!({ "action": "commit", "message": "x" })),
+            &resolved
+        ));
+        assert!(!is_call_allowed(
+            &make_call("git", json!({ "action": "switch", "target": "main" })),
+            &resolved
+        ));
+
+        // Requesting mutating subactions explicitly via `tools` is rejected at resolution time.
+        assert!(resolve_allowed_tools(&cfg, Some(&["knowledge:add".into()])).is_err());
+        assert!(resolve_allowed_tools(&cfg, Some(&["git:commit".into()])).is_err());
+    }
 }

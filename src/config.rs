@@ -326,9 +326,22 @@ impl Default for SubAgentSettings {
             enabled: true,
             model: None,
             max_turns: 8,
-            allowed_tools: ["search", "read_file", "repo_map", "fetch_url"]
-                .map(String::from)
-                .into(),
+            allowed_tools: [
+                "search",
+                "read_file",
+                "repo_map",
+                "fetch_url",
+                "knowledge:query",
+                "knowledge:list",
+                "git:status",
+                "git:diff",
+                "git:log",
+                "git:show",
+                "git:blame",
+                "git:branch",
+            ]
+            .map(String::from)
+            .into(),
         }
     }
 }
@@ -1693,7 +1706,20 @@ mod tests {
         assert_eq!(defaults.max_turns, 8);
         assert_eq!(
             defaults.allowed_tools,
-            vec!["search", "read_file", "repo_map", "fetch_url"]
+            vec![
+                "search",
+                "read_file",
+                "repo_map",
+                "fetch_url",
+                "knowledge:query",
+                "knowledge:list",
+                "git:status",
+                "git:diff",
+                "git:log",
+                "git:show",
+                "git:blame",
+                "git:branch",
+            ]
         );
 
         // Partial [app.subagents] table must deserialize cleanly via #[serde(default)].

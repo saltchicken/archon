@@ -550,7 +550,20 @@ fn repo_feature_skill_passes_skill_check() {
         "repo 'feature' skill should pass strict skill check:\n{}",
         report.format_report(true)
     );
-    assert_eq!(report.results[0].step_count, 4);
+    assert_eq!(report.results[0].step_count, 5);
+}
+
+#[test]
+fn repo_research_skill_passes_skill_check() {
+    let repo_skills = Path::new(env!("CARGO_MANIFEST_DIR")).join("skills");
+    let cfg = Config::default();
+    let report = check_skills_in_dir(&repo_skills, "repo", &cfg, true, Some("research"));
+    assert_eq!(report.results.len(), 1);
+    assert!(
+        report.is_ok(true),
+        "repo skills/research/SKILL.md should pass strict skill check:\n{}",
+        report.format_report(true)
+    );
 }
 
 #[test]
