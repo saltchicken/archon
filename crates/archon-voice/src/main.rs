@@ -497,9 +497,10 @@ fn load_model(
     if is_whisper {
         // Silence whisper.cpp / GGML's default stderr logging (model-load dumps,
         // backend init, KV/compute-buffer sizes, etc.) so the only line the user
-        // sees before an utterance is our `Listening...` banner. This routes those
-        // logs into the `log`/`tracing` crates instead of stderr; since this sidecar
-        // installs no logger, they are effectively dropped. Safe to call repeatedly.
+        // sees before an utterance is our `Listening...` banner. With neither
+        // `whisper-rs/log_backend` nor `whisper-rs/tracing_backend` enabled, this
+        // installs no-op callbacks that discard all whisper/GGML log messages.
+        // Safe to call repeatedly.
         whisper_rs::install_logging_hooks();
         // Whisper (whisper.cpp) uses its own accelerator; `use_gpu` is a no-op
         // fallback to CPU when the crate was built without a GPU backend.
