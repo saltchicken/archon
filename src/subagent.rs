@@ -515,6 +515,29 @@ async fn collect_stream(
     })
 }
 
+const BUDGET_EXHAUSTED_NOTICE: &str = "You have reached your tool-call budget. Stop calling tools and produce your \
+final report now based on the evidence gathered so far.";
+
+/// Appends the turn-budget-exhausted instruction without breaking strict
+/// `user`/`model` role alternation required by providers like Gemini (where a
+/// trailing `"tool"` message already occupies a `"user"` `functionResponse`
+/// turn).
+fn append_budget_exhausted_notice(history: &mut Vec<ChatMessage>) {
+    if let Some(last) = history
+        .last_mut()
+        .filter(|m| matches!(m.role.as_str(), "tool" | "user"))
+    {
+        if last.content.trim().is_empty() {
+            last.content = BUDGET_EXHAUSTED_NOTICE.to_string();
+        } else {
+            last.content.push_str("\n\n");
+            last.content.push_str(BUDGET_EXHAUSTED_NOTICE);
+        }
+    } else {
+        history.push(ChatMessage::new("user", BUDGET_EXHAUSTED_NOTICE));
+    }
+}
+
 /// Runs a bounded agent loop in an isolated context and returns the final report.
 pub async fn run_subagent(config: &Config, spec: SubAgentSpec) -> Result<SubAgentResult> {
     let active_model = TOOL_ACTIVE_MODEL.try_with(Clone::clone).ok();
@@ -638,11 +661,7 @@ pub async fn run_subagent(config: &Config, spec: SubAgentSpec) -> Result<SubAgen
         turns_used as usize,
         turns_used as usize,
     );
-    history.push(ChatMessage::new(
-        "user",
-        "You have reached your tool-call budget. Stop calling tools and produce your \
-         final report now based on the evidence gathered so far.",
-    ));
+    append_budget_exhausted_notice(&mut history);
     let final_turn_cfg = TurnConfig {
         system_prompt,
         num_ctx,
@@ -1033,5 +1052,40 @@ mod tests {
         // Requesting mutating subactions explicitly via `tools` is rejected at resolution time.
         assert!(resolve_allowed_tools(&cfg, Some(&["knowledge:add".into()])).is_err());
         assert!(resolve_allowed_tools(&cfg, Some(&["git:commit".into()])).is_err());
+    }
+
+    #[test]
+    fn budget_exhausted_notice_preserves_gemini_role_alternation() {
+        let mut history = vec![
+            ChatMessage::new("user", "Investigate auth flow"),
+            ChatMessage {
+                tool_calls: Some(vec![make_call("search", json!({ "pattern": "auth" }))]),
+                ..ChatMessage::new("assistant", "")
+            },
+            ChatMessage::new_tool("search", "src/auth.rs:10: fn login()", false, false),
+        ];
+
+        append_budget_exhausted_notice(&mut history);
+
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[2].role, "tool");
+        assert!(history[2].content.contains("src/auth.rs:10: fn login()"));
+        assert!(history[2].content.contains(BUDGET_EXHAUSTED_NOTICE));
+
+        let payload =
+            crate::provider::gemini::build_payload(&history, SUBAGENT_SYSTEM_PROMPT, None);
+        let roles: Vec<&str> = payload["contents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(roles, vec!["user", "model", "user"]);
+        for pair in roles.windows(2) {
+            assert_ne!(
+                pair[0], pair[1],
+                "Gemini contents must not contain consecutive identical roles: {roles:?}"
+            );
+        }
     }
 }

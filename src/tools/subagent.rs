@@ -20,10 +20,16 @@ pub struct SubAgentArgs {
     #[serde(default)]
     model: Option<String>,
     /// Optional subset of allowed tools or `tool:action` rules (must be within `app.subagents.allowed_tools`; `subagent` and `ask_user` are always excluded).
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::executor::utils::serde_helpers::deserialize_optional_string_list"
+    )]
     tools: Option<Vec<String>>,
     /// Optional maximum number of model turns before a final report is forced.
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::executor::utils::serde_helpers::opt_u32"
+    )]
     max_turns: Option<u32>,
 }
 
@@ -51,11 +57,19 @@ impl ToolMeta for Tool {
     }
 
     fn format_result(_args: &Value, result: &str, _is_error: bool) -> String {
-        result
-            .strip_suffix(SUBAGENT_NO_REPEAT_NOTE)
-            .unwrap_or(result)
-            .to_string()
+        result.replace(SUBAGENT_NO_REPEAT_NOTE, "")
     }
+}
+
+fn normalize_requested_tools(raw: Option<&[String]>) -> Option<Vec<String>> {
+    let items: Vec<String> = raw?
+        .iter()
+        .flat_map(|entry| entry.split(','))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect();
+    (!items.is_empty()).then_some(items)
 }
 
 fn format_subagent_output(res: &subagent::SubAgentResult) -> String {
@@ -78,7 +92,9 @@ impl AsyncTool for Tool {
                 "'task' must be a non-empty, self-contained description of what the subagent should accomplish."
             );
         }
-        let allowed_tools = subagent::resolve_allowed_tools(&ctx.config, args.tools.as_deref())?;
+        let requested_tools = normalize_requested_tools(args.tools.as_deref());
+        let allowed_tools =
+            subagent::resolve_allowed_tools(&ctx.config, requested_tools.as_deref())?;
         let max_turns = args
             .max_turns
             .unwrap_or(ctx.config.app.subagents.max_turns)
@@ -97,6 +113,7 @@ impl AsyncTool for Tool {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
     use serde_json::json;
 
@@ -120,6 +137,47 @@ mod tests {
         assert_eq!(
             displayed,
             "Subagent finished (3 turns, 1200 input / 350 output tokens).\n\n## Findings\n- Verified behavior"
+        );
+
+        let with_feedback = format!("{raw}\n\n[User attached a message]: focus on auth");
+        let displayed_with_feedback =
+            Tool::format_result(&json!({"task": "check"}), &with_feedback, false);
+        assert_eq!(
+            displayed_with_feedback,
+            "Subagent finished (3 turns, 1200 input / 350 output tokens).\n\n## Findings\n- Verified behavior\n\n[User attached a message]: focus on auth"
+        );
+    }
+
+    #[test]
+    fn subagent_args_accept_manual_csv_tools_and_stringified_max_turns() {
+        // Matches PARAM_HINT: `#subagent "check auth" tools=search,read_file max_turns=12`
+        let (call, _) = crate::tools::manual::parse_manual_tool_call(
+            r#"subagent "check auth" tools=search,read_file,git:status max_turns=12"#,
+        )
+        .unwrap();
+        let parsed: SubAgentArgs = serde_json::from_value(call.function.arguments).unwrap();
+        assert_eq!(parsed.task, "check auth");
+        assert_eq!(parsed.max_turns, Some(12));
+        assert_eq!(
+            normalize_requested_tools(parsed.tools.as_deref()),
+            Some(vec![
+                "search".to_string(),
+                "read_file".to_string(),
+                "git:status".to_string(),
+            ])
+        );
+
+        // LLM-tolerant stringified single tool and stringified max_turns.
+        let llm_parsed: SubAgentArgs = serde_json::from_value(json!({
+            "task": "audit config",
+            "tools": "search, repo_map",
+            "max_turns": "10"
+        }))
+        .unwrap();
+        assert_eq!(llm_parsed.max_turns, Some(10));
+        assert_eq!(
+            normalize_requested_tools(llm_parsed.tools.as_deref()),
+            Some(vec!["search".to_string(), "repo_map".to_string()])
         );
     }
 }
