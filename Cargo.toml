@@ -60,6 +60,9 @@ transcribe-rs = { version = "0.3", features = ["onnx", "whisper-cpp"], optional 
 [features]
 default = []
 voice = ["dep:cpal", "dep:earshot", "dep:ort", "dep:transcribe-rs"]
+voice-cuda = ["voice", "transcribe-rs/whisper-cuda"]
+voice-vulkan = ["voice", "transcribe-rs/whisper-vulkan"]
+voice-metal = ["voice", "transcribe-rs/whisper-metal"]
 
 [[bin]]
 name = "archon"

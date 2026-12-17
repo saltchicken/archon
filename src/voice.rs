@@ -501,6 +501,15 @@ pub fn format_voice_status(settings: &VoiceSettings, state: VoiceState) -> Strin
         let model_path = settings.resolved_whisper_model_path();
         let display = format_tilde_path(&model_path);
         let _ = writeln!(out, "  Engine:         whisper");
+        let _ = writeln!(
+            out,
+            "  GPU:            {}",
+            if settings.whisper_use_gpu {
+                "enabled"
+            } else {
+                "disabled"
+            }
+        );
         match std::fs::metadata(&model_path) {
             Ok(m) if m.is_file() && m.len() > 0 => {
                 let mb = m.len() as f64 / (1024.0 * 1024.0);
@@ -795,11 +804,32 @@ pub async fn download_whisper_model(dest: &Path, force: bool) -> Result<()> {
         .with_context(|| format!("Failed to create directory '{}'", parent.display()))?;
 
     // Stage in the same directory so the final `rename` stays on one filesystem.
+    // Remove the partial staging file automatically if the download fails or is
+    // cancelled before the atomic rename completes.
+    struct StagingFileGuard {
+        path: Option<PathBuf>,
+    }
+    impl StagingFileGuard {
+        fn disarm(&mut self) {
+            self.path = None;
+        }
+    }
+    impl Drop for StagingFileGuard {
+        fn drop(&mut self) {
+            if let Some(path) = self.path.take() {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
     let file_name = dest
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("whisper.bin");
     let staging = dest.with_file_name(format!(".{file_name}.part"));
+    let mut staging_guard = StagingFileGuard {
+        path: Some(staging.clone()),
+    };
 
     println!("Downloading Whisper model from {DEFAULT_WHISPER_MODEL_URL}...");
     let client = reqwest::Client::new();
@@ -836,6 +866,7 @@ pub async fn download_whisper_model(dest: &Path, force: bool) -> Result<()> {
             dest.display()
         )
     })?;
+    staging_guard.disarm();
 
     let mb = downloaded as f64 / (1024.0 * 1024.0);
     if let Some(total) = total_bytes {
@@ -915,6 +946,8 @@ mod tests {
         assert!(settings.auto_stop);
         assert_eq!(settings.auto_stop_delay_secs, 3);
         assert_eq!(settings.resolved_language(), "en");
+        assert!(!settings.is_whisper());
+        assert!(settings.whisper_use_gpu);
         let default_dir = settings.resolved_model_dir();
         assert!(
             default_dir.ends_with("archon/models/moonshine-base"),

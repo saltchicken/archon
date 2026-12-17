@@ -25,10 +25,6 @@ const MAX_UTTERANCE_SAMPLES: usize = 30 * TARGET_SAMPLE_RATE as usize;
 
 const DEFAULT_MODEL_URL: &str = "https://blob.handy.computer/moonshine-base.tar.gz";
 
-/// Default Whisper (whisper.cpp) GGML model file location for standalone use.
-const DEFAULT_WHISPER_MODEL_PATH: &str =
-    "~/.local/share/archon/models/whisper/ggml-large-v3-turbo.bin";
-
 const USAGE: &str = "\
 Usage: archon-voice [OPTIONS]
 
@@ -39,7 +35,8 @@ Options:
   --engine <NAME>       STT engine: moonshine (default) or whisper
   --whisper-model <P>   Path to the Whisper GGML model file (with --engine whisper;
                         default: ~/.local/share/archon/models/whisper/ggml-large-v3-turbo.bin)
-  --gpu                 Use GPU for Whisper inference (requires a GPU-enabled build)
+  --gpu                 Use GPU for Whisper inference (requires a GPU-enabled build,
+                        e.g. `--features voice-cuda` / `voice-vulkan` / `voice-metal`)
   --language <LANG>     Transcription language code (default: en)
   --json                Emit newline-delimited JSON events on stdout
   --inject              Forward each transcript to a running Archon instance
@@ -56,7 +53,7 @@ Options:
                         first transcribed utterance.
   -h, --help            Show this help and exit
 
-Transcribes microphone input using the Moonshine base model (FP32).
+Transcribes microphone input using a local STT engine (Moonshine or Whisper).
 Send `stop` or `{\"cmd\":\"stop\"}` on stdin (or close stdin) to stop cleanly.
 ";
 
@@ -127,18 +124,76 @@ fn default_whisper_model_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("models/whisper/ggml-large-v3-turbo.bin"))
 }
 
+/// Voice settings read from the Archon config file (`~/.config/archon/config.toml`).
+/// Only the fields relevant to the standalone sidecar are deserialized.
+#[derive(Debug, Default, Deserialize)]
+struct VoiceConfig {
+    #[serde(default)]
+    engine: Option<String>,
+    #[serde(default)]
+    language: Option<String>,
+    #[serde(default)]
+    whisper_use_gpu: Option<bool>,
+    #[serde(default)]
+    whisper_model_path: Option<String>,
+}
+
+/// Loads the `[voice]` section from the Archon config file, if it exists.
+/// Returns `None` when the file is missing or unparseable (non-fatal).
+fn load_voice_config() -> Option<VoiceConfig> {
+    let config_path = dirs::config_dir()?.join("archon").join("config.toml");
+    let content = std::fs::read_to_string(&config_path).ok()?;
+    let parsed: toml::Value = toml::from_str(&content).ok()?;
+    let voice_table = parsed.get("voice")?;
+    let engine = voice_table
+        .get("engine")
+        .and_then(|v| v.as_str())
+        .map(String::from);
+    let language = voice_table
+        .get("language")
+        .and_then(|v| v.as_str())
+        .map(String::from);
+    let whisper_use_gpu = voice_table.get("whisper_use_gpu").and_then(|v| v.as_bool());
+    let whisper_model_path = voice_table
+        .get("whisper_model_path")
+        .and_then(|v| v.as_str())
+        .map(String::from)
+        .filter(|s| !s.is_empty());
+    Some(VoiceConfig {
+        engine,
+        language,
+        whisper_use_gpu,
+        whisper_model_path,
+    })
+}
+
 fn parse_args(args: &[String]) -> Result<CliOptions, String> {
+    // Load config-file defaults (CLI args override these).
+    let cfg = load_voice_config();
+
     let mut model_dir: Option<PathBuf> = None;
-    let mut language = String::from("en");
+    let mut language = cfg
+        .as_ref()
+        .and_then(|c| c.language.clone())
+        .unwrap_or_else(|| String::from("en"));
     let mut json = false;
     let mut inject = false;
     let mut submit = false;
     let mut skill: Option<String> = None;
     let mut one_shot = true;
     let mut show_help = false;
-    let mut engine = String::from("moonshine");
-    let mut whisper_model_path: Option<PathBuf> = None;
-    let mut use_gpu = false;
+    let mut engine = cfg
+        .as_ref()
+        .and_then(|c| c.engine.clone())
+        .unwrap_or_else(|| String::from("moonshine"));
+    let mut whisper_model_path: Option<PathBuf> = cfg
+        .as_ref()
+        .and_then(|c| c.whisper_model_path.clone())
+        .map(PathBuf::from);
+    let mut use_gpu = cfg
+        .as_ref()
+        .and_then(|c| c.whisper_use_gpu)
+        .unwrap_or(false);
 
     let mut i = 0;
     while i < args.len() {
@@ -331,7 +386,7 @@ impl EventEmitter {
 
         match event {
             VoiceEvent::Loading { model_dir } => {
-                eprintln!("Loading Moonshine model from {model_dir}...");
+                eprintln!("Loading STT model from {model_dir}...");
             }
             VoiceEvent::Listening => {
                 if self.inject {

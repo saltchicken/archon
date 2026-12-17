@@ -294,7 +294,7 @@ pub const VOICE_ENGINE_WHISPER: &str = "whisper";
 pub const DEFAULT_WHISPER_MODEL_FILE: &str = "ggml-large-v3-turbo.bin";
 pub const DEFAULT_WHISPER_MODEL_DIR: &str = "~/.local/share/archon/models/whisper";
 pub const DEFAULT_WHISPER_MODEL_URL: &str =
-    "https://huggingface.co/ggml-org/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin";
+    "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin";
 
 /// Settings for the managed `archon-voice` dictation sidecar.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -308,7 +308,7 @@ pub struct VoiceSettings {
     /// When empty, Archon searches next to the current `archon` executable,
     /// then `$PATH`.
     pub binary_path: String,
-    /// Language code passed to Moonshine (default `"en"`).
+    /// Transcription language code (BCP-47, default `"en"`).
     pub language: String,
     /// When `true`, transcribed utterances auto-submit when the TUI is idle.
     /// Default is `false` (stage-only dictation in the prompt box for review).
@@ -328,8 +328,10 @@ pub struct VoiceSettings {
     /// Only used when `engine = "whisper"`. When empty, defaults to
     /// `$XDG_DATA_HOME/archon/models/whisper/ggml-large-v3-turbo.bin`.
     pub whisper_model_path: String,
-    /// Use GPU for Whisper inference. Requires a GPU-enabled `transcribe-rs`
-    /// build (`whisper-cuda` / `whisper-metal`); otherwise falls back to CPU.
+    /// Use GPU for Whisper inference (default `true`). Requires a GPU-enabled
+    /// build (`--features voice-cuda` / `voice-vulkan` / `voice-metal`) and a
+    /// compatible GPU at runtime; ignored (CPU inference) when built without a
+    /// GPU backend.
     pub whisper_use_gpu: bool,
 }
 
@@ -344,7 +346,7 @@ impl Default for VoiceSettings {
             auto_stop_delay_secs: 3,
             engine: VOICE_ENGINE_MOONSHINE.into(),
             whisper_model_path: String::new(),
-            whisper_use_gpu: false,
+            whisper_use_gpu: true,
         }
     }
 }
