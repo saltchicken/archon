@@ -56,10 +56,14 @@ earshot = { version = "1.0", optional = true }
 # compilation, so pin ort to the compatible version.
 ort = { version = "=2.0.0-rc.13", optional = true }
 transcribe-rs = { version = "0.3", features = ["onnx", "whisper-cpp"], optional = true }
+# Direct dep on the whisper.cpp binding so we can call `install_logging_hooks()`
+# to silence whisper.cpp/GGML's default stderr logging (model-load dumps, backend
+# init, etc.). Resolves to the same crate instance transcribe-rs already uses.
+whisper-rs = { version = "0.16", optional = true }
 
 [features]
 default = []
-voice = ["dep:cpal", "dep:earshot", "dep:ort", "dep:transcribe-rs"]
+voice = ["dep:cpal", "dep:earshot", "dep:ort", "dep:transcribe-rs", "dep:whisper-rs"]
 voice-cuda = ["voice", "transcribe-rs/whisper-cuda"]
 voice-vulkan = ["voice", "transcribe-rs/whisper-vulkan"]
 voice-metal = ["voice", "transcribe-rs/whisper-metal"]

@@ -385,9 +385,6 @@ impl EventEmitter {
         }
 
         match event {
-            VoiceEvent::Loading { model_dir } => {
-                eprintln!("Loading STT model from {model_dir}...");
-            }
             VoiceEvent::Listening => {
                 if self.inject {
                     eprintln!(
@@ -399,7 +396,13 @@ impl EventEmitter {
                     );
                 }
             }
-            VoiceEvent::Speaking | VoiceEvent::Transcribing | VoiceEvent::Stopped => {}
+            // `Loading` is intentionally silent in the human-readable path so the
+            // only pre-utterance line the user sees is the `Listening...` banner.
+            // The event is still emitted for JSON mode and the TUI's status indicator.
+            VoiceEvent::Loading { .. }
+            | VoiceEvent::Speaking
+            | VoiceEvent::Transcribing
+            | VoiceEvent::Stopped => {}
             VoiceEvent::Transcript { text } => {
                 if let Ok(mut guard) = self.out.lock() {
                     let _ = writeln!(guard, ">> {text}");
@@ -492,6 +495,12 @@ fn load_model(
     use_gpu: bool,
 ) -> Result<Box<dyn SpeechModel>, Box<dyn Error>> {
     if is_whisper {
+        // Silence whisper.cpp / GGML's default stderr logging (model-load dumps,
+        // backend init, KV/compute-buffer sizes, etc.) so the only line the user
+        // sees before an utterance is our `Listening...` banner. This routes those
+        // logs into the `log`/`tracing` crates instead of stderr; since this sidecar
+        // installs no logger, they are effectively dropped. Safe to call repeatedly.
+        whisper_rs::install_logging_hooks();
         // Whisper (whisper.cpp) uses its own accelerator; `use_gpu` is a no-op
         // fallback to CPU when the crate was built without a GPU backend.
         let params = WhisperLoadParams {
