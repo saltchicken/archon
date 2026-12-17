@@ -190,10 +190,7 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
         .as_ref()
         .and_then(|c| c.whisper_model_path.clone())
         .map(PathBuf::from);
-    let mut use_gpu = cfg
-        .as_ref()
-        .and_then(|c| c.whisper_use_gpu)
-        .unwrap_or(true);
+    let mut use_gpu = cfg.as_ref().and_then(|c| c.whisper_use_gpu).unwrap_or(true);
 
     let mut i = 0;
     while i < args.len() {

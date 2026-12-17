@@ -43,7 +43,7 @@ const LOCAL_PORT_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
 
 pub struct Tool;
 
-#[derive(Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 enum CargoAction {
     /// Check the package and all targets for compilation errors (`cargo check --all-targets`).
@@ -72,6 +72,26 @@ enum CargoAction {
     Add,
     /// Update dependencies in `Cargo.lock` (`cargo update [<name>] [--precise <version>]`).
     Update,
+}
+
+impl CargoAction {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Check => "check",
+            Self::Clippy => "clippy",
+            Self::Test => "test",
+            Self::FmtCheck => "fmt_check",
+            Self::Fmt => "fmt",
+            Self::Doc => "doc",
+            Self::Metadata => "metadata",
+            Self::Info => "info",
+            Self::Tree => "tree",
+            Self::Build => "build",
+            Self::Run => "run",
+            Self::Add => "add",
+            Self::Update => "update",
+        }
+    }
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -111,9 +131,19 @@ pub struct CargoArgs {
     /// For `add`: register as a build-dependency (`--build`).
     #[serde(default)]
     build_dep: bool,
-    /// For `add`: comma-separated feature names to enable (`--features <f>`).
+    /// Comma-separated Cargo feature names to enable (`--features <f>`) for
+    /// `check`, `clippy`, `test`, `build`, `run`, `doc`, `tree`, and `add`.
+    /// Supports `pkg/feature` syntax.
     #[serde(default)]
     features: String,
+    /// Enable all available features (`--all-features`) for `check`, `clippy`,
+    /// `test`, `build`, `run`, `doc`, and `tree` (not valid for `add`).
+    #[serde(default)]
+    all_features: bool,
+    /// Do not activate the `default` feature (`--no-default-features`) for
+    /// `check`, `clippy`, `test`, `build`, `run`, `doc`, `tree`, and `add`.
+    #[serde(default)]
+    no_default_features: bool,
 }
 
 fn validate_identifier<'a>(raw: &'a str, field: &str) -> Result<Option<&'a str>> {
@@ -146,6 +176,35 @@ fn validate_test_filter(raw: &str) -> Result<Option<&str>> {
     Ok(Some(trimmed))
 }
 
+/// Validate a single Cargo feature name, allowing either a bare feature
+/// identifier (`voice`) or a dependency/package-qualified name
+/// (`transcribe-rs/whisper-cuda`), while blocking flag injection, whitespace,
+/// control characters, and path-traversal segments.
+fn validate_feature_name(raw: &str) -> Result<&str> {
+    if raw.chars().any(|c| c.is_control() || c.is_whitespace()) || raw.contains('\\') {
+        bail!("Invalid characters in 'features': '{raw}'");
+    }
+    if let Some((pkg, feat)) = raw.split_once('/') {
+        if pkg.is_empty() || feat.is_empty() || feat.contains('/') {
+            bail!("Invalid feature syntax in 'features': '{raw}'");
+        }
+        if matches!(pkg, "." | "..") || matches!(feat, "." | "..") {
+            bail!("Invalid feature syntax in 'features': '{raw}'");
+        }
+        validate_identifier(pkg, "features")?;
+        validate_identifier(feat, "features")?;
+        Ok(raw)
+    } else {
+        if matches!(raw, "." | "..") {
+            bail!("Invalid feature syntax in 'features': '{raw}'");
+        }
+        let Some(validated) = validate_identifier(raw, "features")? else {
+            bail!("empty feature name in '{raw}'");
+        };
+        Ok(validated)
+    }
+}
+
 /// Split a comma-separated `features` list into validated, non-empty names.
 fn validate_features(raw: &str) -> Result<Vec<String>> {
     let mut out = Vec::new();
@@ -154,10 +213,7 @@ fn validate_features(raw: &str) -> Result<Vec<String>> {
         if trimmed.is_empty() {
             continue;
         }
-        let Some(validated) = validate_identifier(trimmed, "features")? else {
-            bail!("empty feature name in '{raw}'");
-        };
-        out.push(validated.to_string());
+        out.push(validate_feature_name(trimmed)?.to_string());
     }
     Ok(out)
 }
@@ -382,7 +438,7 @@ impl ToolMeta for Tool {
         "update",
     ];
     const DEFAULT_ACTION: Option<&'static str> = Some("check");
-    const PARAM_HINT: &'static str = "<check|clippy|test|fmt|fmt_check|doc|metadata|info|tree|build|run|add|update> [package] [bin=...] [args=...] [port=...]";
+    const PARAM_HINT: &'static str = "<check|clippy|test|fmt|fmt_check|doc|metadata|info|tree|build|run|add|update> [package] [bin=...] [features=...] [args=...] [port=...]";
     const SHORT_SUMMARY: &'static str = "Run Cargo commands (check, clippy, test, fmt, doc, build, run, add, update, metadata, info, tree). `run` starts a managed background job.";
     type Args = CargoArgs;
 
@@ -423,10 +479,14 @@ impl AsyncTool for Tool {
 
         let (cmd_args, empty_msg) = build_command_args(&args)?;
 
+        let has_extra_features = args.all_features || !args.features.trim().is_empty();
         let timeout_secs = match args.action {
             CargoAction::Test => CARGO_TEST_TIMEOUT_SECS,
             CargoAction::Build => CARGO_BUILD_TIMEOUT_SECS,
             CargoAction::Add | CargoAction::Update => CARGO_NETWORK_TIMEOUT_SECS,
+            CargoAction::Check | CargoAction::Clippy | CargoAction::Doc if has_extra_features => {
+                CARGO_BUILD_TIMEOUT_SECS
+            }
             _ => CARGO_TIMEOUT_SECS,
         };
 
@@ -453,98 +513,210 @@ impl AsyncTool for Tool {
     }
 }
 
+struct ActionSpec {
+    subcommand: &'static str,
+    extra_base_flags: &'static [&'static str],
+    default_all_targets: bool,
+    allow_targets: bool,
+    allow_bin: bool,
+    allow_features: bool,
+    allow_all_features: bool,
+    empty_msg: &'static str,
+}
+
 /// Assemble the full `cargo` argv for a request, returning the arguments and the
 /// message to report when the command produces no output.
 fn build_command_args(args: &CargoArgs) -> Result<(Vec<String>, &'static str)> {
-    let (base_flags, allow_targets, allow_bin, empty_msg): (&[&str], bool, bool, &str) =
-        match args.action {
-            CargoAction::Check => (
-                &["check", "--all-targets", "--color", "never"],
-                true,
-                true,
-                "cargo check passed with no warnings or errors.",
-            ),
-            CargoAction::Clippy => (
-                &["clippy", "--all-targets", "--color", "never"],
-                true,
-                true,
-                "cargo clippy passed with no warnings or errors.",
-            ),
-            CargoAction::Test => (
-                &["test", "--color", "never"],
-                true,
-                true,
-                "All cargo tests passed.",
-            ),
-            CargoAction::FmtCheck => (
-                &["fmt", "--all", "--check"],
-                false,
-                false,
-                "All files are properly formatted.",
-            ),
-            CargoAction::Fmt => (
-                &["fmt", "--all"],
-                false,
-                false,
-                "Formatted all workspace packages.",
-            ),
-            CargoAction::Doc => (
-                &["doc", "--no-deps", "--color", "never"],
-                true,
-                false,
-                "Documentation built successfully with no warnings or errors.",
-            ),
-            CargoAction::Metadata => (
-                &["metadata", "--no-deps", "--format-version", "1"],
-                false,
-                false,
-                "No metadata output.",
-            ),
-            CargoAction::Info => (
-                &["info", "--color", "never"],
-                false,
-                false,
-                "No package information output.",
-            ),
-            CargoAction::Tree => (
-                &["tree", "--color", "never"],
-                true,
-                false,
-                "No dependency tree output.",
-            ),
-            CargoAction::Build => (
-                &["build", "--all-targets", "--color", "never"],
-                true,
-                true,
-                "cargo build completed successfully.",
-            ),
-            CargoAction::Run => (
-                &["run", "--color", "never"],
-                true,
-                true,
-                "cargo run started.",
-            ),
-            CargoAction::Add => (
-                &["add", "--color", "never"],
-                false,
-                false,
-                "Dependency added.",
-            ),
-            CargoAction::Update => (
-                &["update", "--color", "never"],
-                false,
-                false,
-                "Dependencies updated.",
-            ),
-        };
+    let spec = match args.action {
+        CargoAction::Check => ActionSpec {
+            subcommand: "check",
+            extra_base_flags: &["--color", "never"],
+            default_all_targets: true,
+            allow_targets: true,
+            allow_bin: true,
+            allow_features: true,
+            allow_all_features: true,
+            empty_msg: "cargo check passed with no warnings or errors.",
+        },
+        CargoAction::Clippy => ActionSpec {
+            subcommand: "clippy",
+            extra_base_flags: &["--color", "never"],
+            default_all_targets: true,
+            allow_targets: true,
+            allow_bin: true,
+            allow_features: true,
+            allow_all_features: true,
+            empty_msg: "cargo clippy passed with no warnings or errors.",
+        },
+        CargoAction::Test => ActionSpec {
+            subcommand: "test",
+            extra_base_flags: &["--color", "never"],
+            default_all_targets: false,
+            allow_targets: true,
+            allow_bin: true,
+            allow_features: true,
+            allow_all_features: true,
+            empty_msg: "All cargo tests passed.",
+        },
+        CargoAction::FmtCheck => ActionSpec {
+            subcommand: "fmt",
+            extra_base_flags: &["--all", "--check"],
+            default_all_targets: false,
+            allow_targets: false,
+            allow_bin: false,
+            allow_features: false,
+            allow_all_features: false,
+            empty_msg: "All files are properly formatted.",
+        },
+        CargoAction::Fmt => ActionSpec {
+            subcommand: "fmt",
+            extra_base_flags: &["--all"],
+            default_all_targets: false,
+            allow_targets: false,
+            allow_bin: false,
+            allow_features: false,
+            allow_all_features: false,
+            empty_msg: "Formatted all workspace packages.",
+        },
+        CargoAction::Doc => ActionSpec {
+            subcommand: "doc",
+            extra_base_flags: &["--no-deps", "--color", "never"],
+            default_all_targets: false,
+            allow_targets: true,
+            allow_bin: false,
+            allow_features: true,
+            allow_all_features: true,
+            empty_msg: "Documentation built successfully with no warnings or errors.",
+        },
+        CargoAction::Metadata => ActionSpec {
+            subcommand: "metadata",
+            extra_base_flags: &["--no-deps", "--format-version", "1"],
+            default_all_targets: false,
+            allow_targets: false,
+            allow_bin: false,
+            allow_features: false,
+            allow_all_features: false,
+            empty_msg: "No metadata output.",
+        },
+        CargoAction::Info => ActionSpec {
+            subcommand: "info",
+            extra_base_flags: &["--color", "never"],
+            default_all_targets: false,
+            allow_targets: false,
+            allow_bin: false,
+            allow_features: false,
+            allow_all_features: false,
+            empty_msg: "No package information output.",
+        },
+        CargoAction::Tree => ActionSpec {
+            subcommand: "tree",
+            extra_base_flags: &["--color", "never"],
+            default_all_targets: false,
+            allow_targets: true,
+            allow_bin: false,
+            allow_features: true,
+            allow_all_features: true,
+            empty_msg: "No dependency tree output.",
+        },
+        CargoAction::Build => ActionSpec {
+            subcommand: "build",
+            extra_base_flags: &["--color", "never"],
+            default_all_targets: true,
+            allow_targets: true,
+            allow_bin: true,
+            allow_features: true,
+            allow_all_features: true,
+            empty_msg: "cargo build completed successfully.",
+        },
+        CargoAction::Run => ActionSpec {
+            subcommand: "run",
+            extra_base_flags: &["--color", "never"],
+            default_all_targets: false,
+            allow_targets: true,
+            allow_bin: true,
+            allow_features: true,
+            allow_all_features: true,
+            empty_msg: "cargo run started.",
+        },
+        CargoAction::Add => ActionSpec {
+            subcommand: "add",
+            extra_base_flags: &["--color", "never"],
+            default_all_targets: false,
+            allow_targets: false,
+            allow_bin: false,
+            allow_features: true,
+            allow_all_features: false,
+            empty_msg: "Dependency added.",
+        },
+        CargoAction::Update => ActionSpec {
+            subcommand: "update",
+            extra_base_flags: &["--color", "never"],
+            default_all_targets: false,
+            allow_targets: false,
+            allow_bin: false,
+            allow_features: false,
+            allow_all_features: false,
+            empty_msg: "Dependencies updated.",
+        },
+    };
 
-    let mut cmd_args: Vec<String> = base_flags.iter().map(|&s| s.into()).collect();
-    if allow_targets {
+    let features = validate_features(&args.features)?;
+    if !spec.allow_features && (!features.is_empty() || args.no_default_features) {
+        let extra = if matches!(args.action, CargoAction::Metadata) {
+            " (cargo metadata runs with --no-deps)"
+        } else {
+            ""
+        };
+        bail!(
+            "Feature flags (`features` / `no_default_features`) are not supported for cargo {}{extra}",
+            args.action.as_str()
+        );
+    }
+    if !spec.allow_all_features && args.all_features {
+        let extra = if matches!(args.action, CargoAction::Metadata) {
+            " (cargo metadata runs with --no-deps)"
+        } else {
+            ""
+        };
+        bail!(
+            "'all_features' is not supported for cargo {}{extra}",
+            args.action.as_str()
+        );
+    }
+
+    let bin = if spec.allow_targets && spec.allow_bin {
+        validate_identifier(&args.bin, "bin")?
+    } else {
+        None
+    };
+
+    let mut cmd_args: Vec<String> = vec![spec.subcommand.into()];
+    // Omit `--all-targets` when a specific `--bin` target is requested: combining
+    // both builds every target anyway and makes Cargo silently skip targets whose
+    // `required-features` are unmet instead of reporting the error.
+    if spec.default_all_targets && bin.is_none() {
+        cmd_args.push("--all-targets".into());
+    }
+    cmd_args.extend(spec.extra_base_flags.iter().map(|&s| s.into()));
+
+    if spec.allow_targets {
         if let Some(pkg) = validate_identifier(&args.package, "package")? {
             cmd_args.extend(["--package".into(), pkg.into()]);
         }
-        if allow_bin && let Some(bin) = validate_identifier(&args.bin, "bin")? {
+        if let Some(bin) = bin {
             cmd_args.extend(["--bin".into(), bin.into()]);
+        }
+    }
+
+    if spec.allow_features && !matches!(args.action, CargoAction::Add) {
+        if args.no_default_features {
+            cmd_args.push("--no-default-features".into());
+        }
+        if args.all_features {
+            cmd_args.push("--all-features".into());
+        }
+        if !features.is_empty() {
+            cmd_args.extend(["--features".into(), features.join(",")]);
         }
     }
 
@@ -579,7 +751,10 @@ fn build_command_args(args: &CargoArgs) -> Result<(Vec<String>, &'static str)> {
             if args.build_dep {
                 cmd_args.push("--build".into());
             }
-            for feat in validate_features(&args.features)? {
+            if args.no_default_features {
+                cmd_args.push("--no-default-features".into());
+            }
+            for feat in features {
                 cmd_args.extend(["--features".into(), feat]);
             }
         }
@@ -601,7 +776,7 @@ fn build_command_args(args: &CargoArgs) -> Result<(Vec<String>, &'static str)> {
         _ => {}
     }
 
-    Ok((cmd_args, empty_msg))
+    Ok((cmd_args, spec.empty_msg))
 }
 
 #[derive(Debug, Default)]
@@ -1092,6 +1267,8 @@ mod tests {
             dev,
             build_dep,
             features: features.into(),
+            all_features: false,
+            no_default_features: false,
         }
     }
 
@@ -1112,7 +1289,7 @@ mod tests {
         );
         assert!(
             msg.contains(
-                "unknown field `crate_name`, expected one of `action`, `package`, `bin`, `filter`, `args`, `port`, `raw`, `version`, `dev`, `build_dep`, `features`"
+                "unknown field `crate_name`, expected one of `action`, `package`, `bin`, `filter`, `args`, `port`, `raw`, `version`, `dev`, `build_dep`, `features`, `all_features`, `no_default_features`"
             ),
             "unexpected error: {msg}"
         );
@@ -1468,6 +1645,227 @@ mod tests {
         let mut evil = cargo_args("test", "", "", false, false, "");
         evil.filter = "--nocapture".into();
         assert!(build_command_args(&evil).is_err());
+    }
+
+    #[test]
+    fn features_passed_to_supported_actions() {
+        // check/clippy/build without `bin` keep `--all-targets` and emit comma-joined `--features`.
+        for action in ["check", "clippy", "build"] {
+            let mut args = cargo_args(action, "", "", false, false, "voice, transcribe-rs/cuda");
+            args.no_default_features = true;
+            let (argv, _) = build_command_args(&args).unwrap();
+            assert_eq!(
+                argv,
+                vec![
+                    action,
+                    "--all-targets",
+                    "--color",
+                    "never",
+                    "--no-default-features",
+                    "--features",
+                    "voice,transcribe-rs/cuda",
+                ]
+            );
+        }
+
+        // `test` places feature flags before the positional test filter.
+        let mut test_args = cargo_args("test", "archon", "", false, false, "voice");
+        test_args.bin = "archon-voice".into();
+        test_args.filter = "vad_segmenter".into();
+        assert_eq!(
+            build_command_args(&test_args).unwrap().0,
+            vec![
+                "test",
+                "--color",
+                "never",
+                "--package",
+                "archon",
+                "--bin",
+                "archon-voice",
+                "--features",
+                "voice",
+                "vad_segmenter",
+            ]
+        );
+
+        // `run` places feature flags before `--` binary args.
+        let mut run_args = cargo_args("run", "", "", false, false, "voice");
+        run_args.bin = "archon-voice".into();
+        run_args.args = "--json".into();
+        assert_eq!(
+            build_command_args(&run_args).unwrap().0,
+            vec![
+                "run",
+                "--color",
+                "never",
+                "--bin",
+                "archon-voice",
+                "--features",
+                "voice",
+                "--",
+                "--json",
+            ]
+        );
+
+        // `doc` and `tree` accept feature flags and `--all-features`.
+        let mut doc_args = cargo_args("doc", "", "", false, false, "voice");
+        doc_args.all_features = true;
+        assert_eq!(
+            build_command_args(&doc_args).unwrap().0,
+            vec![
+                "doc",
+                "--no-deps",
+                "--color",
+                "never",
+                "--all-features",
+                "--features",
+                "voice",
+            ]
+        );
+
+        let tree_args = cargo_args("tree", "archon", "", false, false, "voice");
+        assert_eq!(
+            build_command_args(&tree_args).unwrap().0,
+            vec![
+                "tree",
+                "--color",
+                "never",
+                "--package",
+                "archon",
+                "--features",
+                "voice",
+            ]
+        );
+
+        // `add` supports `--no-default-features` alongside repeated `--features`.
+        let mut add_args = cargo_args("add", "serde", "", false, false, "derive");
+        add_args.no_default_features = true;
+        assert_eq!(
+            build_command_args(&add_args).unwrap().0,
+            vec![
+                "add",
+                "--color",
+                "never",
+                "serde",
+                "--no-default-features",
+                "--features",
+                "derive",
+            ]
+        );
+    }
+
+    #[test]
+    fn bin_omits_all_targets_on_check_clippy_and_build() {
+        for action in ["check", "clippy", "build"] {
+            let mut with_bin = cargo_args(action, "", "", false, false, "voice");
+            with_bin.bin = "archon-voice".into();
+            let argv = build_command_args(&with_bin).unwrap().0;
+            assert_eq!(
+                argv,
+                vec![
+                    action,
+                    "--color",
+                    "never",
+                    "--bin",
+                    "archon-voice",
+                    "--features",
+                    "voice",
+                ]
+            );
+            assert!(!argv.iter().any(|a| a == "--all-targets"));
+
+            let without_bin = cargo_args(action, "", "", false, false, "");
+            let argv_all = build_command_args(&without_bin).unwrap().0;
+            assert_eq!(argv_all, vec![action, "--all-targets", "--color", "never"]);
+        }
+    }
+
+    #[test]
+    fn features_validation_allows_pkg_slash_feat_and_rejects_invalid() {
+        let ok = cargo_args(
+            "check",
+            "",
+            "",
+            false,
+            false,
+            "voice, transcribe-rs/whisper-cuda, ",
+        );
+        assert_eq!(
+            build_command_args(&ok).unwrap().0,
+            vec![
+                "check",
+                "--all-targets",
+                "--color",
+                "never",
+                "--features",
+                "voice,transcribe-rs/whisper-cuda",
+            ]
+        );
+
+        for bad in [
+            "-flag",
+            "--features=x",
+            "pkg/-flag",
+            "-pkg/feat",
+            "a/b/c",
+            "/feat",
+            "pkg/",
+            ".",
+            "..",
+            "../feat",
+            "pkg/..",
+            "serde / derive",
+            "foo bar",
+            "a\\b",
+            "a\nb",
+        ] {
+            let args = cargo_args("check", "", "", false, false, bad);
+            assert!(
+                build_command_args(&args).is_err(),
+                "expected invalid feature {bad:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn features_rejected_on_unsupported_actions() {
+        for action in ["fmt", "fmt_check", "metadata", "info", "update"] {
+            let with_feat = cargo_args(action, "serde", "", false, false, "voice");
+            let err = build_command_args(&with_feat).unwrap_err().to_string();
+            assert!(
+                err.contains("not supported"),
+                "unexpected error for {action} with features: {err}"
+            );
+            if action == "metadata" {
+                assert!(
+                    err.contains("--no-deps"),
+                    "expected --no-deps hint for metadata: {err}"
+                );
+            }
+
+            let mut with_no_default = cargo_args(action, "serde", "", false, false, "");
+            with_no_default.no_default_features = true;
+            assert!(
+                build_command_args(&with_no_default).is_err(),
+                "expected no_default_features to fail for {action}"
+            );
+
+            let mut with_all = cargo_args(action, "serde", "", false, false, "");
+            with_all.all_features = true;
+            assert!(
+                build_command_args(&with_all).is_err(),
+                "expected all_features to fail for {action}"
+            );
+        }
+
+        // `cargo add` does not support `--all-features`.
+        let mut add_all = cargo_args("add", "serde", "", false, false, "");
+        add_all.all_features = true;
+        let err = build_command_args(&add_all).unwrap_err().to_string();
+        assert!(
+            err.contains("all_features") && err.contains("add"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
