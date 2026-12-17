@@ -1,0 +1,87 @@
+use super::{AsyncTool, ToolContext, ToolMeta};
+use crate::subagent::{self, SubAgentSpec};
+use anyhow::{Result, bail};
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::Value;
+
+pub struct Tool;
+
+#[derive(Deserialize, JsonSchema)]
+pub struct SubAgentArgs {
+    /// The task the subagent must accomplish. Must be fully self-contained: the subagent cannot see this conversation.
+    task: String,
+    /// Optional role or behavior guidance for the subagent (e.g. "focus on security implications").
+    #[serde(default)]
+    instructions: Option<String>,
+    /// Optional model override for the subagent run (defaults to the current startup model).
+    #[serde(default)]
+    model: Option<String>,
+    /// Optional tool allowlist for the subagent (defaults to the configured read-only set; `subagent` and `ask_user` are always excluded).
+    #[serde(default)]
+    tools: Option<Vec<String>>,
+    /// Optional maximum number of model turns before a final report is forced.
+    #[serde(default)]
+    max_turns: Option<u32>,
+}
+
+impl ToolMeta for Tool {
+    const NAME: &'static str = "subagent";
+    const DESCRIPTION: &'static str = "Spawns an isolated subagent that runs its own bounded agent loop in a fresh context window (restricted read-only toolset by default) and returns only a final markdown report. Use it for research, codebase exploration, or analysis tasks whose intermediate tool output would flood the main conversation.";
+    const PARAM_HINT: &'static str =
+        "<task> [instructions=...] [model=...] [tools=a,b,c] [max_turns=N]";
+    const SHORT_SUMMARY: &'static str =
+        "Run an isolated subagent loop and return only its final report.";
+    type Args = SubAgentArgs;
+
+    fn positional_keys(
+        _token: &str,
+        _map: &serde_json::Map<String, Value>,
+    ) -> &'static [&'static str] {
+        &["task"]
+    }
+
+    fn header_label(args: &Value) -> Option<String> {
+        args.get("task")
+            .and_then(Value::as_str)
+            .map(|t| t.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    fn format_result(_args: &Value, result: &str, _is_error: bool) -> String {
+        result.to_string()
+    }
+}
+
+impl AsyncTool for Tool {
+    async fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {
+        if !ctx.config.app.subagents.enabled {
+            bail!(
+                "The subagent tool is disabled. Set `app.subagents.enabled = true` in config.toml to enable it."
+            );
+        }
+        let task = args.task.trim().to_string();
+        if task.is_empty() {
+            bail!(
+                "'task' must be a non-empty, self-contained description of what the subagent should accomplish."
+            );
+        }
+        let allowed_tools = subagent::resolve_allowed_tools(&ctx.config, args.tools.as_deref())?;
+        let max_turns = args
+            .max_turns
+            .unwrap_or(ctx.config.app.subagents.max_turns)
+            .clamp(1, 32);
+        let spec = SubAgentSpec {
+            task,
+            instructions: args.instructions,
+            model: args.model,
+            allowed_tools,
+            max_turns,
+        };
+        let res = subagent::run_subagent(&ctx.config, spec).await?;
+        Ok(format!(
+            "Subagent finished ({} turns, {} input / {} output tokens).\n\n{}",
+            res.turns_used, res.prompt_tokens, res.eval_tokens, res.summary
+        ))
+    }
+}

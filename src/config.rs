@@ -296,6 +296,34 @@ pub const DEFAULT_WHISPER_MODEL_DIR: &str = "~/.local/share/archon/models/whispe
 pub const DEFAULT_WHISPER_MODEL_URL: &str =
     "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin";
 
+/// Settings for the `subagent` tool: an isolated agent loop that runs in a
+/// fresh context window with a restricted (read-only by default) toolset and
+/// returns only its final summary to the parent conversation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubAgentSettings {
+    /// When `false`, the `subagent` tool is disabled. Default is `true`.
+    pub enabled: bool,
+    /// Maximum number of model turns per subagent run before a final report
+    /// is forced without further tool calls. Default is `8`.
+    pub max_turns: u32,
+    /// Tool allowlist for subagents (read-only by default). Supports `@group`
+    /// entries and `"*"`. The `subagent` and `ask_user` tools are always
+    /// excluded (no nesting, no interactive prompts).
+    pub allowed_tools: Vec<String>,
+}
+
+impl Default for SubAgentSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_turns: 8,
+            allowed_tools: ["search", "read_file", "repo_map", "fetch_url"]
+                .map(String::from)
+                .into(),
+        }
+    }
+}
+
 /// Settings for the managed `archon-voice` dictation sidecar.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -515,6 +543,9 @@ pub struct AppSettings {
     /// When `true` (default), the `<memory>` block includes a "Current date" line.
     /// Set to `false` to omit the date from the system prompt.
     pub memory_include_date: bool,
+    /// Settings for the `subagent` tool (isolated agent loop).
+    #[serde(default)]
+    pub subagents: SubAgentSettings,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -719,6 +750,7 @@ impl Default for AppSettings {
             workflow_max_iterations: 5,
             plan_show_all: false,
             memory_include_date: true,
+            subagents: SubAgentSettings::default(),
         }
     }
 }

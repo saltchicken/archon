@@ -27,6 +27,7 @@ mod search;
 mod session;
 mod skill;
 mod sqlite;
+mod subagent;
 mod system;
 pub mod tasks;
 pub mod todo;
@@ -1363,6 +1364,7 @@ register_tools! {
     blocking: session,
     blocking: skill,
     blocking: sqlite,
+    async: subagent,
     async: system,
     blocking: todo,
 }
@@ -1529,6 +1531,31 @@ pub async fn execute(
         ToolFilter::Turn,
     )
     .await
+}
+
+/// Type-erased variant of [`execute`] for callers that are themselves tools
+/// (e.g. `subagent` dispatching other tools, including itself, through the
+/// same dispatcher). Boxing the future breaks the otherwise infinite
+/// recursive async type (`E0391` cycle) created by that self-reference.
+pub fn execute_erased<'a>(
+    call: &'a ToolCall,
+    config: &'a Config,
+    active_skill: Option<&'a str>,
+    session_id: Option<&'a str>,
+    session_tools: &'a SessionToolState,
+    max_size: usize,
+    full_cap: usize,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolExecutionOutput> + Send + 'a>> {
+    Box::pin(execute_with_filter(
+        call,
+        config,
+        active_skill,
+        session_id,
+        session_tools,
+        max_size,
+        full_cap,
+        ToolFilter::Turn,
+    ))
 }
 
 pub async fn execute_hook(

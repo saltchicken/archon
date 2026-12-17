@@ -11,6 +11,7 @@ pub mod schedule;
 pub(crate) mod schema_utils;
 pub mod session;
 pub mod skills;
+pub mod subagent;
 pub mod tools;
 pub mod ui;
 pub mod voice;
