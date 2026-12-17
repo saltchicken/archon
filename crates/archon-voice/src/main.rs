@@ -11,6 +11,7 @@ use cpal::{FromSample, Sample, SampleFormat, SizedSample};
 use serde::{Deserialize, Serialize};
 use transcribe_rs::onnx::Quantization;
 use transcribe_rs::onnx::moonshine::{MoonshineModel, MoonshineVariant};
+use transcribe_rs::whisper_cpp::{WhisperEngine, WhisperLoadParams};
 use transcribe_rs::{OrtAccelerator, SpeechModel, TranscribeOptions, set_ort_accelerator};
 
 const TARGET_SAMPLE_RATE: u32 = 16_000;
@@ -24,6 +25,10 @@ const MAX_UTTERANCE_SAMPLES: usize = 30 * TARGET_SAMPLE_RATE as usize;
 
 const DEFAULT_MODEL_URL: &str = "https://blob.handy.computer/moonshine-base.tar.gz";
 
+/// Default Whisper (whisper.cpp) GGML model file location for standalone use.
+const DEFAULT_WHISPER_MODEL_PATH: &str =
+    "~/.local/share/archon/models/whisper/ggml-large-v3-turbo.bin";
+
 const USAGE: &str = "\
 Usage: archon-voice [OPTIONS]
 
@@ -31,6 +36,10 @@ Options:
   --model-dir <PATH>    Path to the Moonshine base model directory
                         (default: $XDG_DATA_HOME/archon/models/moonshine-base
                          or ~/.local/share/archon/models/moonshine-base)
+  --engine <NAME>       STT engine: moonshine (default) or whisper
+  --whisper-model <P>   Path to the Whisper GGML model file (with --engine whisper;
+                        default: ~/.local/share/archon/models/whisper/ggml-large-v3-turbo.bin)
+  --gpu                 Use GPU for Whisper inference (requires a GPU-enabled build)
   --language <LANG>     Transcription language code (default: en)
   --json                Emit newline-delimited JSON events on stdout
   --inject              Forward each transcript to a running Archon instance
@@ -53,7 +62,10 @@ Send `stop` or `{\"cmd\":\"stop\"}` on stdin (or close stdin) to stop cleanly.
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CliOptions {
+    engine: String,
     model_dir: PathBuf,
+    whisper_model_path: PathBuf,
+    use_gpu: bool,
     language: String,
     json: bool,
     inject: bool,
@@ -102,6 +114,19 @@ fn default_model_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("models/moonshine-base"))
 }
 
+/// Default XDG data path for the Whisper GGML model file:
+/// `$XDG_DATA_HOME/archon/models/whisper/ggml-large-v3-turbo.bin`.
+fn default_whisper_model_path() -> PathBuf {
+    dirs::data_dir()
+        .map(|d| {
+            d.join("archon")
+                .join("models")
+                .join("whisper")
+                .join("ggml-large-v3-turbo.bin")
+        })
+        .unwrap_or_else(|| PathBuf::from("models/whisper/ggml-large-v3-turbo.bin"))
+}
+
 fn parse_args(args: &[String]) -> Result<CliOptions, String> {
     let mut model_dir: Option<PathBuf> = None;
     let mut language = String::from("en");
@@ -111,6 +136,9 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
     let mut skill: Option<String> = None;
     let mut one_shot = true;
     let mut show_help = false;
+    let mut engine = String::from("moonshine");
+    let mut whisper_model_path: Option<PathBuf> = None;
+    let mut use_gpu = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -166,6 +194,30 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
                 language = value.clone();
                 i += 2;
             }
+            "--engine" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| format!("Missing value for --engine\n\n{USAGE}"))?;
+                if value.trim().is_empty() {
+                    return Err(format!("--engine cannot be empty\n\n{USAGE}"));
+                }
+                engine = value.clone();
+                i += 2;
+            }
+            "--whisper-model" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| format!("Missing value for --whisper-model\n\n{USAGE}"))?;
+                if value.trim().is_empty() {
+                    return Err(format!("--whisper-model cannot be empty\n\n{USAGE}"));
+                }
+                whisper_model_path = Some(PathBuf::from(value));
+                i += 2;
+            }
+            "--gpu" => {
+                use_gpu = true;
+                i += 1;
+            }
             other => {
                 if let Some(value) = other.strip_prefix("--model-dir=") {
                     if value.trim().is_empty() {
@@ -178,6 +230,18 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
                         return Err(format!("--language cannot be empty\n\n{USAGE}"));
                     }
                     language = value.to_string();
+                    i += 1;
+                } else if let Some(value) = other.strip_prefix("--engine=") {
+                    if value.trim().is_empty() {
+                        return Err(format!("--engine cannot be empty\n\n{USAGE}"));
+                    }
+                    engine = value.to_string();
+                    i += 1;
+                } else if let Some(value) = other.strip_prefix("--whisper-model=") {
+                    if value.trim().is_empty() {
+                        return Err(format!("--whisper-model cannot be empty\n\n{USAGE}"));
+                    }
+                    whisper_model_path = Some(PathBuf::from(value));
                     i += 1;
                 } else if let Some(value) = other.strip_prefix("--skill=") {
                     if value.trim().is_empty() {
@@ -200,8 +264,18 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
         return Err("--skill requires --inject\n\n{USAGE}".to_string());
     }
 
+    let normalized_engine = engine.trim().to_ascii_lowercase();
+    if normalized_engine != "moonshine" && normalized_engine != "whisper" {
+        return Err(format!(
+            "Unknown --engine '{engine}' (expected 'moonshine' or 'whisper')\n\n{USAGE}"
+        ));
+    }
+
     Ok(CliOptions {
+        engine: normalized_engine,
         model_dir: model_dir.unwrap_or_else(default_model_dir),
+        whisper_model_path: whisper_model_path.unwrap_or_else(default_whisper_model_path),
+        use_gpu,
         language,
         json,
         inject,
@@ -336,12 +410,49 @@ fn validate_model_dir(model_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn load_model(model_dir: &Path) -> Result<Box<dyn SpeechModel>, Box<dyn Error>> {
-    // Configure GPU acceleration before loading the model.
+/// Verifies that the Whisper GGML model file exists and is non-empty.
+fn validate_whisper_model(model_path: &Path) -> Result<(), String> {
+    if !model_path.is_file() {
+        return Err(format!(
+            "Whisper model file not found at '{}'. \n\
+             Run `archon voice download --engine whisper` (or download a GGML model there).",
+            model_path.display()
+        ));
+    }
+
+    let size = std::fs::metadata(model_path).map(|m| m.len()).unwrap_or(0);
+    if size == 0 {
+        return Err(format!(
+            "Whisper model file '{}' is empty.",
+            model_path.display()
+        ));
+    }
+
+    Ok(())
+}
+
+fn load_model(
+    is_whisper: bool,
+    model_path: &Path,
+    use_gpu: bool,
+) -> Result<Box<dyn SpeechModel>, Box<dyn Error>> {
+    if is_whisper {
+        // Whisper (whisper.cpp) uses its own accelerator; `use_gpu` is a no-op
+        // fallback to CPU when the crate was built without a GPU backend.
+        let params = WhisperLoadParams {
+            use_gpu,
+            ..Default::default()
+        };
+        return Ok(Box::new(WhisperEngine::load_with_params(
+            model_path, params,
+        )?));
+    }
+
+    // Configure GPU acceleration before loading the Moonshine ONNX model.
     set_ort_accelerator(OrtAccelerator::Auto);
 
     Ok(Box::new(MoonshineModel::load(
-        model_dir,
+        model_path,
         MoonshineVariant::Base,
         &Quantization::FP32,
     )?))
@@ -605,8 +716,19 @@ impl VadSegmenter {
 }
 
 fn run(opts: CliOptions, emitter: &EventEmitter) -> Result<(), Box<dyn Error>> {
-    // 1. Verify the model directory exists before touching ONNX Runtime.
-    validate_model_dir(&opts.model_dir)?;
+    // 1. Resolve the active engine and its model path, then validate before
+    //    touching any inference runtime.
+    let is_whisper = opts.engine == "whisper";
+    let model_path: PathBuf = if is_whisper {
+        opts.whisper_model_path.clone()
+    } else {
+        opts.model_dir.clone()
+    };
+    if is_whisper {
+        validate_whisper_model(&model_path)?;
+    } else {
+        validate_model_dir(&model_path)?;
+    }
 
     // 2. Spawn the stdin control watcher *before* loading the model so a stop
     //    command or parent EOF arriving during `Loading` aborts cleanly without
@@ -641,11 +763,11 @@ fn run(opts: CliOptions, emitter: &EventEmitter) -> Result<(), Box<dyn Error>> {
     });
 
     emitter.emit(&VoiceEvent::Loading {
-        model_dir: opts.model_dir.display().to_string(),
+        model_dir: model_path.display().to_string(),
     });
 
-    // 3. Load the Moonshine model.
-    let mut model = load_model(&opts.model_dir)?;
+    // 3. Load the speech model (Whisper or Moonshine).
+    let mut model = load_model(is_whisper, &model_path, opts.use_gpu)?;
     if stop_requested.load(Ordering::SeqCst) {
         emitter.emit(&VoiceEvent::Stopped);
         return Ok(());
@@ -995,6 +1117,49 @@ mod tests {
         assert!(opts.json);
         assert_eq!(opts.model_dir, PathBuf::from("/tmp/moonshine"));
         assert_eq!(opts.language, "fr");
+    }
+
+    #[test]
+    fn parse_engine_defaults_to_moonshine() {
+        let opts = parse_args(&[]).unwrap();
+        assert_eq!(opts.engine, "moonshine");
+        assert!(!opts.use_gpu);
+        assert_eq!(opts.whisper_model_path, default_whisper_model_path());
+    }
+
+    #[test]
+    fn parse_engine_whisper_with_model_and_gpu() {
+        let opts = parse_args(&args("--engine whisper --whisper-model /opt/w.bin --gpu")).unwrap();
+        assert_eq!(opts.engine, "whisper");
+        assert_eq!(opts.whisper_model_path, PathBuf::from("/opt/w.bin"));
+        assert!(opts.use_gpu);
+    }
+
+    #[test]
+    fn parse_engine_equals_syntax() {
+        let opts = parse_args(&args("--engine=whisper --whisper-model=/opt/w.bin")).unwrap();
+        assert_eq!(opts.engine, "whisper");
+        assert_eq!(opts.whisper_model_path, PathBuf::from("/opt/w.bin"));
+    }
+
+    #[test]
+    fn parse_engine_is_case_insensitive() {
+        let opts = parse_args(&args("--engine WHISPER")).unwrap();
+        assert_eq!(opts.engine, "whisper");
+    }
+
+    #[test]
+    fn parse_engine_invalid_rejected() {
+        let err = parse_args(&args("--engine parakeet")).unwrap_err();
+        assert!(err.contains("moonshine' or 'whisper'"), "got: {err}");
+    }
+
+    #[test]
+    fn parse_engine_empty_rejected() {
+        let err = parse_args(&["--engine".into(), "".into()]).unwrap_err();
+        assert!(err.contains("empty"), "got: {err}");
+        let err = parse_args(&["--engine=".into()]).unwrap_err();
+        assert!(err.contains("empty"), "got: {err}");
     }
 
     #[test]

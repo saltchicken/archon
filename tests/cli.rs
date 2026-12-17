@@ -243,11 +243,24 @@ fn parse_voice_subcommand() {
     assert_eq!(parse_voice(&["status"]).unwrap(), VoiceCommand::Status);
     assert_eq!(
         parse_voice(&["download"]).unwrap(),
-        VoiceCommand::Download { force: false }
+        VoiceCommand::Download {
+            force: false,
+            engine: None
+        }
     );
     assert_eq!(
         parse_voice(&["download", "--force"]).unwrap(),
-        VoiceCommand::Download { force: true }
+        VoiceCommand::Download {
+            force: true,
+            engine: None
+        }
+    );
+    assert_eq!(
+        parse_voice(&["download", "--engine", "whisper"]).unwrap(),
+        VoiceCommand::Download {
+            force: false,
+            engine: Some("whisper".into()),
+        }
     );
     assert!(parse_voice(&["unknown"]).is_err());
 }

@@ -285,6 +285,17 @@ impl Default for IpcSettings {
 pub const DEFAULT_VOICE_MODEL_DIR: &str = "~/.local/share/archon/models/moonshine-base";
 pub const DEFAULT_VOICE_MODEL_URL: &str = "https://blob.handy.computer/moonshine-base.tar.gz";
 
+/// STT engine identifiers accepted by `voice.engine`.
+pub const VOICE_ENGINE_MOONSHINE: &str = "moonshine";
+pub const VOICE_ENGINE_WHISPER: &str = "whisper";
+
+/// Default Whisper (whisper.cpp) GGML model file name and its download URL.
+/// `large-v3-turbo` is the quality/speed sweet spot for technical dictation.
+pub const DEFAULT_WHISPER_MODEL_FILE: &str = "ggml-large-v3-turbo.bin";
+pub const DEFAULT_WHISPER_MODEL_DIR: &str = "~/.local/share/archon/models/whisper";
+pub const DEFAULT_WHISPER_MODEL_URL: &str =
+    "https://huggingface.co/ggml-org/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin";
+
 /// Settings for the managed `archon-voice` dictation sidecar.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -310,6 +321,16 @@ pub struct VoiceSettings {
     /// Grace period (seconds) of silence after the last transcribed utterance
     /// before the session auto-closes when `auto_stop` is enabled. Default is `3`.
     pub auto_stop_delay_secs: u64,
+    /// Speech-to-text engine: `"moonshine"` (default) or `"whisper"`.
+    /// Whisper uses a local whisper.cpp GGML model (see `whisper_model_path`).
+    pub engine: String,
+    /// Path to the Whisper GGML model file (e.g. `ggml-large-v3-turbo.bin`).
+    /// Only used when `engine = "whisper"`. When empty, defaults to
+    /// `$XDG_DATA_HOME/archon/models/whisper/ggml-large-v3-turbo.bin`.
+    pub whisper_model_path: String,
+    /// Use GPU for Whisper inference. Requires a GPU-enabled `transcribe-rs`
+    /// build (`whisper-cuda` / `whisper-metal`); otherwise falls back to CPU.
+    pub whisper_use_gpu: bool,
 }
 
 impl Default for VoiceSettings {
@@ -321,6 +342,9 @@ impl Default for VoiceSettings {
             auto_submit: false,
             auto_stop: true,
             auto_stop_delay_secs: 3,
+            engine: VOICE_ENGINE_MOONSHINE.into(),
+            whisper_model_path: String::new(),
+            whisper_use_gpu: false,
         }
     }
 }
@@ -344,6 +368,44 @@ impl VoiceSettings {
     pub fn resolved_language(&self) -> &str {
         let trimmed = self.language.trim();
         if trimmed.is_empty() { "en" } else { trimmed }
+    }
+
+    /// Returns the normalized engine identifier (`"moonshine"` or `"whisper"`).
+    /// Blank or unrecognized values fall back to Moonshine so existing configs
+    /// keep working unchanged.
+    pub fn resolved_engine(&self) -> &'static str {
+        match self.engine.trim().to_ascii_lowercase().as_str() {
+            VOICE_ENGINE_WHISPER => VOICE_ENGINE_WHISPER,
+            _ => VOICE_ENGINE_MOONSHINE,
+        }
+    }
+
+    /// Whether the configured engine is Whisper.
+    pub fn is_whisper(&self) -> bool {
+        self.resolved_engine() == VOICE_ENGINE_WHISPER
+    }
+
+    /// Resolves the Whisper GGML model file path (falling back to
+    /// `$XDG_DATA_HOME/archon/models/whisper/ggml-large-v3-turbo.bin` or
+    /// [`DEFAULT_WHISPER_MODEL_DIR`] when blank).
+    pub fn resolved_whisper_model_path(&self) -> PathBuf {
+        let raw = self.whisper_model_path.trim();
+        if raw.is_empty() {
+            dirs::data_dir()
+                .map(|d| {
+                    d.join("archon")
+                        .join("models")
+                        .join("whisper")
+                        .join(DEFAULT_WHISPER_MODEL_FILE)
+                })
+                .unwrap_or_else(|| {
+                    expand_tilde(&format!(
+                        "{DEFAULT_WHISPER_MODEL_DIR}/{DEFAULT_WHISPER_MODEL_FILE}"
+                    ))
+                })
+        } else {
+            expand_tilde(raw)
+        }
     }
 }
 

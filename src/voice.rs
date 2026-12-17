@@ -12,7 +12,8 @@
 
 use crate::cli::VoiceCommand;
 use crate::config::{
-    Config, DEFAULT_VOICE_MODEL_URL, VoiceSettings, expand_tilde, format_tilde_path,
+    Config, DEFAULT_VOICE_MODEL_URL, DEFAULT_WHISPER_MODEL_URL, VOICE_ENGINE_MOONSHINE,
+    VOICE_ENGINE_WHISPER, VoiceSettings, expand_tilde, format_tilde_path,
 };
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
@@ -99,10 +100,21 @@ impl VoiceSession {
     /// Validates configuration and spawns the managed `archon-voice` sidecar.
     pub fn start(settings: &VoiceSettings) -> Result<(Self, mpsc::UnboundedReceiver<VoiceEvent>)> {
         let binary = resolve_voice_binary(settings)?;
-        let model_dir = settings.resolved_model_dir();
-        validate_model_dir(&model_dir)?;
 
-        let args = build_sidecar_args(&model_dir, settings.resolved_language());
+        let args = if settings.is_whisper() {
+            let model_path = settings.resolved_whisper_model_path();
+            validate_whisper_model(&model_path)?;
+            build_whisper_sidecar_args(
+                &model_path,
+                settings.resolved_language(),
+                settings.whisper_use_gpu,
+            )
+        } else {
+            let model_dir = settings.resolved_model_dir();
+            validate_model_dir(&model_dir)?;
+            build_sidecar_args(&model_dir, settings.resolved_language())
+        };
+
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         Self::start_with_command(&binary, &arg_refs)
     }
@@ -470,9 +482,6 @@ fn count_model_files(dir: &Path) -> Option<usize> {
 /// Formats a human-readable voice status summary for `/voice status` and
 /// `archon voice status`.
 pub fn format_voice_status(settings: &VoiceSettings, state: VoiceState) -> String {
-    let model_dir = settings.resolved_model_dir();
-    let model_display = format_tilde_path(&model_dir);
-
     let mut out = String::new();
     let _ = writeln!(out, "Voice dictation status: {}", state.badge_label());
 
@@ -488,21 +497,42 @@ pub fn format_voice_status(settings: &VoiceSettings, state: VoiceState) -> Strin
         }
     }
 
-    match count_model_files(&model_dir) {
-        Some(n) if n > 0 => {
-            let _ = writeln!(out, "  Model dir:      {model_display} ({n} entries)");
+    if settings.is_whisper() {
+        let model_path = settings.resolved_whisper_model_path();
+        let display = format_tilde_path(&model_path);
+        let _ = writeln!(out, "  Engine:         whisper");
+        match std::fs::metadata(&model_path) {
+            Ok(m) if m.is_file() && m.len() > 0 => {
+                let mb = m.len() as f64 / (1024.0 * 1024.0);
+                let _ = writeln!(out, "  Model file:     {display} ({mb:.1} MiB)");
+            }
+            _ => {
+                let _ = writeln!(
+                    out,
+                    "  Model file:     {display} (MISSING — run `archon voice download --engine whisper`)"
+                );
+            }
         }
-        Some(_) => {
-            let _ = writeln!(
-                out,
-                "  Model dir:      {model_display} (EMPTY — run `archon voice download`)"
-            );
-        }
-        None => {
-            let _ = writeln!(
-                out,
-                "  Model dir:      {model_display} (MISSING — run `archon voice download`)"
-            );
+    } else {
+        let model_dir = settings.resolved_model_dir();
+        let model_display = format_tilde_path(&model_dir);
+        let _ = writeln!(out, "  Engine:         moonshine");
+        match count_model_files(&model_dir) {
+            Some(n) if n > 0 => {
+                let _ = writeln!(out, "  Model dir:      {model_display} ({n} entries)");
+            }
+            Some(_) => {
+                let _ = writeln!(
+                    out,
+                    "  Model dir:      {model_display} (EMPTY — run `archon voice download`)"
+                );
+            }
+            None => {
+                let _ = writeln!(
+                    out,
+                    "  Model dir:      {model_display} (MISSING — run `archon voice download`)"
+                );
+            }
         }
     }
 
@@ -539,6 +569,46 @@ fn build_sidecar_args(model_dir: &Path, language: &str) -> Vec<String> {
         "--language".to_string(),
         language.to_string(),
     ]
+}
+
+/// Builds the CLI arguments for the managed TUI `archon-voice` sidecar when the
+/// Whisper engine is active.
+fn build_whisper_sidecar_args(model_path: &Path, language: &str, use_gpu: bool) -> Vec<String> {
+    let mut args = vec![
+        "--json".to_string(),
+        "--loop".to_string(),
+        "--engine".to_string(),
+        VOICE_ENGINE_WHISPER.to_string(),
+        "--whisper-model".to_string(),
+        model_path.to_string_lossy().into_owned(),
+        "--language".to_string(),
+        language.to_string(),
+    ];
+    if use_gpu {
+        args.push("--gpu".to_string());
+    }
+    args
+}
+
+/// Verifies that the Whisper GGML model file exists and is non-empty.
+pub fn validate_whisper_model(model_path: &Path) -> Result<()> {
+    if !model_path.is_file() {
+        bail!(
+            "Whisper model file not found at '{}'.\n\
+             Run `archon voice download --engine whisper` (or download a GGML model there).",
+            format_tilde_path(model_path)
+        );
+    }
+
+    let size = std::fs::metadata(model_path).map(|m| m.len()).unwrap_or(0);
+    if size == 0 {
+        bail!(
+            "Whisper model file '{}' is empty.",
+            format_tilde_path(model_path)
+        );
+    }
+
+    Ok(())
 }
 
 /// Finds the extracted model root inside `extract_dir` (either a single nested
@@ -686,12 +756,110 @@ pub async fn download_moonshine_model(dest: &Path, force: bool) -> Result<()> {
     Ok(())
 }
 
+/// Resolves the target engine for a download request: an explicit `--engine`
+/// value wins, otherwise the configured `voice.engine` is used.
+fn resolve_download_engine(
+    explicit: Option<&str>,
+    settings: &VoiceSettings,
+) -> Result<&'static str> {
+    let raw = match explicit {
+        Some(e) => e.trim().to_ascii_lowercase(),
+        None => settings.resolved_engine().to_string(),
+    };
+    match raw.as_str() {
+        VOICE_ENGINE_WHISPER => Ok(VOICE_ENGINE_WHISPER),
+        VOICE_ENGINE_MOONSHINE => Ok(VOICE_ENGINE_MOONSHINE),
+        other => bail!("Unknown voice engine '{other}' (expected 'moonshine' or 'whisper')."),
+    }
+}
+
+/// Downloads the Whisper GGML model file to `dest` (a single-file download,
+/// unlike Moonshine's extracted ONNX directory).
+pub async fn download_whisper_model(dest: &Path, force: bool) -> Result<()> {
+    let already = dest.is_file()
+        && std::fs::metadata(dest)
+            .map(|m| m.len() > 0)
+            .unwrap_or(false);
+    if !force && already {
+        println!(
+            "Whisper model is already installed at '{}' (pass --force to re-download).",
+            format_tilde_path(dest)
+        );
+        return Ok(());
+    }
+
+    let parent = dest
+        .parent()
+        .context("Whisper model path must have a parent directory")?;
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("Failed to create directory '{}'", parent.display()))?;
+
+    // Stage in the same directory so the final `rename` stays on one filesystem.
+    let file_name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("whisper.bin");
+    let staging = dest.with_file_name(format!(".{file_name}.part"));
+
+    println!("Downloading Whisper model from {DEFAULT_WHISPER_MODEL_URL}...");
+    let client = reqwest::Client::new();
+    let resp = client
+        .get(DEFAULT_WHISPER_MODEL_URL)
+        .send()
+        .await
+        .context("Failed to connect to model download server")?
+        .error_for_status()
+        .context("Model download failed")?;
+
+    let total_bytes = resp.content_length();
+    let mut file = tokio::fs::File::create(&staging)
+        .await
+        .with_context(|| format!("Failed to create '{}'", staging.display()))?;
+
+    let mut downloaded: u64 = 0;
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk.context("Error while downloading model file")?;
+        file.write_all(&bytes).await?;
+        downloaded += bytes.len() as u64;
+    }
+    file.flush().await?;
+    drop(file);
+
+    if dest.exists() {
+        std::fs::remove_file(dest)
+            .with_context(|| format!("Failed to replace existing '{}'", dest.display()))?;
+    }
+    std::fs::rename(&staging, dest).with_context(|| {
+        format!(
+            "Failed to move Whisper model into place at '{}'",
+            dest.display()
+        )
+    })?;
+
+    let mb = downloaded as f64 / (1024.0 * 1024.0);
+    if let Some(total) = total_bytes {
+        let total_mb = total as f64 / (1024.0 * 1024.0);
+        println!("Downloaded {mb:.1} / {total_mb:.1} MiB.");
+    } else {
+        println!("Downloaded {mb:.1} MiB.");
+    }
+    println!("Installed Whisper model to '{}'.", format_tilde_path(dest));
+    Ok(())
+}
+
 /// Dispatches `archon voice <subcommand>` from the CLI.
 pub async fn handle_command(cmd: VoiceCommand, config: &Config) -> Result<()> {
     match cmd {
-        VoiceCommand::Download { force } => {
-            let dest = config.voice.resolved_model_dir();
-            download_moonshine_model(&dest, force).await
+        VoiceCommand::Download { force, engine } => {
+            let target = resolve_download_engine(engine.as_deref(), &config.voice)?;
+            if target == VOICE_ENGINE_WHISPER {
+                let dest = config.voice.resolved_whisper_model_path();
+                download_whisper_model(&dest, force).await
+            } else {
+                let dest = config.voice.resolved_model_dir();
+                download_moonshine_model(&dest, force).await
+            }
         }
         VoiceCommand::Status => {
             println!("{}", format_voice_status(&config.voice, VoiceState::Off));
@@ -761,12 +929,24 @@ mod tests {
             auto_submit: true,
             auto_stop: false,
             auto_stop_delay_secs: 5,
+            engine: crate::config::VOICE_ENGINE_WHISPER.into(),
+            whisper_model_path: "/opt/whisper.bin".into(),
+            whisper_use_gpu: true,
         };
         assert_eq!(custom.resolved_model_dir(), PathBuf::from("/opt/moonshine"));
         assert_eq!(custom.resolved_language(), "fr");
         assert!(custom.auto_submit);
         assert!(!custom.auto_stop);
         assert_eq!(custom.auto_stop_delay_secs, 5);
+        assert!(custom.is_whisper());
+        assert_eq!(
+            custom.resolved_engine(),
+            crate::config::VOICE_ENGINE_WHISPER
+        );
+        assert_eq!(
+            custom.resolved_whisper_model_path(),
+            PathBuf::from("/opt/whisper.bin")
+        );
     }
 
     #[test]
@@ -783,6 +963,58 @@ mod tests {
                 "fr",
             ]
         );
+    }
+
+    #[test]
+    fn whisper_sidecar_args_pass_engine_model_and_gpu() {
+        let args = build_whisper_sidecar_args(Path::new("/opt/w.bin"), "en", true);
+        assert_eq!(
+            args,
+            vec![
+                "--json",
+                "--loop",
+                "--engine",
+                "whisper",
+                "--whisper-model",
+                "/opt/w.bin",
+                "--language",
+                "en",
+                "--gpu",
+            ]
+        );
+
+        let no_gpu = build_whisper_sidecar_args(Path::new("/opt/w.bin"), "en", false);
+        assert!(!no_gpu.iter().any(|a| a == "--gpu"));
+    }
+
+    #[test]
+    fn resolve_download_engine_prefers_explicit_then_config() {
+        let moonshine = VoiceSettings::default();
+        assert_eq!(
+            resolve_download_engine(None, &moonshine).unwrap(),
+            "moonshine"
+        );
+        assert_eq!(
+            resolve_download_engine(Some("whisper"), &moonshine).unwrap(),
+            "whisper"
+        );
+        assert_eq!(
+            resolve_download_engine(Some("WHISPER"), &moonshine).unwrap(),
+            "whisper"
+        );
+
+        let whisper = VoiceSettings {
+            engine: "whisper".into(),
+            ..VoiceSettings::default()
+        };
+        assert_eq!(resolve_download_engine(None, &whisper).unwrap(), "whisper");
+        // Explicit moonshine overrides a whisper config.
+        assert_eq!(
+            resolve_download_engine(Some("moonshine"), &whisper).unwrap(),
+            "moonshine"
+        );
+
+        assert!(resolve_download_engine(Some("parakeet"), &moonshine).is_err());
     }
 
     #[test]

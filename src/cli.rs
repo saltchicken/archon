@@ -111,11 +111,15 @@ pub struct SendCommand {
 
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum VoiceCommand {
-    /// Download and extract the Moonshine base model to the configured model directory
+    /// Download and extract the STT model to the configured model directory
     Download {
-        /// Re-download and overwrite an existing model directory
+        /// Re-download and overwrite an existing model
         #[arg(long)]
         force: bool,
+        /// Engine to download for: moonshine (default) or whisper. When omitted,
+        /// uses the `voice.engine` setting.
+        #[arg(long)]
+        engine: Option<String>,
     },
     /// Show voice sidecar binary, model directory, and dictation configuration status
     Status,
