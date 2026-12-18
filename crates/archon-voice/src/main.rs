@@ -58,7 +58,9 @@ Options:
   -h, --help            Show this help and exit
 
 Transcribes microphone input using a local STT engine (Moonshine or Whisper).
-Send `stop` or `{\"cmd\":\"stop\"}` on stdin (or close stdin) to stop cleanly.
+Stop cleanly by sending `stop` or `{\"cmd\":\"stop\"}` on stdin (or closing stdin),
+pressing Ctrl+C, or sending SIGTERM (e.g. `pkill archon-voice`). Cancelling
+releases the microphone immediately and discards any in-progress utterance.
 ";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -499,17 +501,105 @@ impl EventEmitter {
 
 /// Sends a desktop notification via `notify-send`.
 ///
-/// Spawns the process without waiting so it never blocks the main flow.
+/// The `notify-send` round-trip runs in a background thread and is awaited with
+/// a bounded timeout, so a slow or hung D-Bus daemon can never stall the caller
+/// (this is invoked on every transcript/error from the transcription worker).
+/// On timeout we log and continue; the orphaned `notify-send` finishes on its
+/// own or is reaped when the process exits. Failures are logged to stderr and
+/// `/tmp/archon-voice-notify.log` for diagnostics.
+///
 /// Uses critical urgency for errors so the notification persists until
 /// dismissed by the user (dunst `critical` notifications do not auto-expire).
 fn send_notification(title: &str, body: &str, urgent: bool) {
+    use std::time::Duration;
+
     let mut cmd = std::process::Command::new("notify-send");
     cmd.args(["-a", "archon-voice"]);
     if urgent {
         cmd.arg("-u").arg("critical");
     }
     cmd.args([title, body]);
-    let _ = cmd.spawn();
+
+    // `cmd.output()` blocks until the child exits; running it inline would let a
+    // hung notify-send stall the caller indefinitely. Delegate to a thread and
+    // wait with a bounded timeout instead.
+    let (tx, rx) = mpsc::channel::<Result<std::process::Output, std::io::Error>>();
+    let _worker = thread::spawn(move || {
+        let _ = tx.send(cmd.output());
+    });
+
+    match rx.recv_timeout(Duration::from_secs(2)) {
+        Ok(Ok(out)) => {
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                eprintln!(
+                    "[archon-voice] notify-send failed ({}): {}",
+                    out.status,
+                    stderr.trim()
+                );
+                log_notify_error(title, &format!("exit {}: {}", out.status, stderr.trim()));
+            }
+        }
+        Ok(Err(e)) => {
+            eprintln!("[archon-voice] failed to spawn notify-send: {e}");
+            log_notify_error(title, &format!("spawn error: {e}"));
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            eprintln!("[archon-voice] notify-send timed out; continuing without blocking");
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            eprintln!("[archon-voice] notify-send worker exited unexpectedly");
+        }
+    }
+}
+
+/// Appends a notification failure to a log file for post-hoc diagnosis.
+///
+/// The transcript `body` is intentionally NOT written: it can contain sensitive
+/// spoken content, and the log lives in shared `/tmp`. Only non-sensitive
+/// context (title, error reason, D-Bus address) is recorded. On Unix the file
+/// is created owner-only (`0600`) as defense-in-depth.
+fn log_notify_error(title: &str, error: &str) {
+    use std::io::Write;
+    let path = "/tmp/archon-voice-notify.log";
+    if let Some(mut f) = open_notify_log(path) {
+        let dbus = std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap_or_else(|_| "<unset>".into());
+        let _ = writeln!(f, "{} | {} | {error} | DBUS={dbus}", chrono_now(), title);
+    }
+}
+
+/// Opens the notification-failure log for appending, creating it owner-only
+/// (`0600`) on Unix so it is not world-readable on multi-user systems.
+fn open_notify_log(path: &str) -> Option<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(path)
+            .ok()
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .ok()
+    }
+}
+
+/// Returns a short timestamp string without pulling in `chrono`.
+fn chrono_now() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    // Simple epoch-seconds is sufficient for debugging.
+    format!("epoch={secs}")
 }
 
 fn validate_model_dir(model_dir: &Path) -> Result<(), String> {
@@ -859,6 +949,72 @@ impl VadSegmenter {
     }
 }
 
+/// Spawns a background thread that watches for SIGINT (Ctrl+C) and SIGTERM
+/// (e.g. `pkill archon-voice`, or a second compositor hotkey) and translates
+/// either into a graceful cancel: it sets `stop_requested` and sends a
+/// non-flushing `Stop` to the VAD loop so the microphone is released
+/// immediately and any in-progress utterance is discarded (a deliberate cancel
+/// should not inject or announce a half-finished sentence).
+///
+/// A second signal force-exits, covering the case where the graceful stop is
+/// stuck (e.g. a long inference call) — tap cancel once to stop cleanly, twice
+/// to hard-kill. Returns the thread handle so the caller keeps it alive for the
+/// duration of `run()`.
+///
+/// The desktop notification is intentionally NOT sent from this thread: the
+/// main thread may exit (killing all threads) before this thread reaches that
+/// point. Instead, we set `cancelled_by_signal` and the main thread sends the
+/// notification after cleanup, just before returning.
+#[cfg(unix)]
+fn spawn_signal_stop_handler(
+    stop_requested: Arc<AtomicBool>,
+    loop_tx_slot: Arc<Mutex<Option<mpsc::Sender<LoopMsg>>>>,
+    cancelled_by_signal: Arc<AtomicBool>,
+) -> Option<thread::JoinHandle<()>> {
+    use signal_hook::consts::signal::{SIGINT, SIGTERM};
+    use signal_hook::iterator::Signals;
+
+    Some(thread::spawn(move || {
+        let mut signals = match Signals::new([SIGINT, SIGTERM]) {
+            Ok(signals) => signals,
+            Err(e) => {
+                eprintln!("Warning: could not install signal handler: {e}");
+                return;
+            }
+        };
+
+        let mut first = true;
+        for sig in signals.forever() {
+            let name = if sig == SIGINT { "SIGINT" } else { "SIGTERM" };
+            if first {
+                first = false;
+                eprintln!("\n[{name} received — cancelling voice input]");
+                stop_requested.store(true, Ordering::SeqCst);
+                cancelled_by_signal.store(true, Ordering::SeqCst);
+                if let Ok(guard) = loop_tx_slot.lock()
+                    && let Some(ref tx) = *guard
+                {
+                    let _ = tx.send(LoopMsg::Stop { flush: false });
+                }
+            } else {
+                eprintln!("\n[{name} received again — forcing exit]");
+                std::process::exit(130);
+            }
+        }
+    }))
+}
+
+/// Non-Unix fallback: SIGINT/SIGTERM do not exist, so there is no external
+/// signal-based cancel path (the stdin watcher remains the only stop mechanism).
+#[cfg(not(unix))]
+fn spawn_signal_stop_handler(
+    _stop_requested: Arc<AtomicBool>,
+    _loop_tx_slot: Arc<Mutex<Option<mpsc::Sender<LoopMsg>>>>,
+    _cancelled_by_signal: Arc<AtomicBool>,
+) -> Option<thread::JoinHandle<()>> {
+    None
+}
+
 fn run(opts: CliOptions, emitter: &EventEmitter) -> Result<(), Box<dyn Error>> {
     // 0. Pre-flight: if `--inject` is set, verify an Archon IPC listener is
     //    reachable *before* paying for model load + mic capture + inference.
@@ -892,6 +1048,7 @@ fn run(opts: CliOptions, emitter: &EventEmitter) -> Result<(), Box<dyn Error>> {
     // when launched from a compositor hotkey with no terminal) must not
     // trigger an early exit before the microphone is even opened.
     let stop_requested = Arc::new(AtomicBool::new(false));
+    let cancelled_by_signal = Arc::new(AtomicBool::new(false));
     let loop_tx_slot: Arc<Mutex<Option<mpsc::Sender<LoopMsg>>>> = Arc::new(Mutex::new(None));
     if !opts.one_shot {
         let watcher_stop = Arc::clone(&stop_requested);
@@ -921,6 +1078,17 @@ fn run(opts: CliOptions, emitter: &EventEmitter) -> Result<(), Box<dyn Error>> {
             }
         });
     }
+
+    // 2b. Install a SIGINT/SIGTERM handler so the session can be cancelled from
+    //     outside — Ctrl+C in a terminal, or `pkill archon-voice` / a second
+    //     compositor hotkey when launched without a TTY (the common one-shot +
+    //     `--notify` case). This is the only reliable cancel path in one-shot
+    //     mode, where the stdin watcher above is intentionally skipped.
+    let _signal_handler = spawn_signal_stop_handler(
+        Arc::clone(&stop_requested),
+        Arc::clone(&loop_tx_slot),
+        Arc::clone(&cancelled_by_signal),
+    );
 
     emitter.emit(&VoiceEvent::Loading {
         model_dir: model_path.display().to_string(),
@@ -1115,6 +1283,14 @@ fn run(opts: CliOptions, emitter: &EventEmitter) -> Result<(), Box<dyn Error>> {
     // stderr and the process still exited 0).
     if let Some(err) = emitter.inject_error.lock().ok().and_then(|mut g| g.take()) {
         return Err(err.into());
+    }
+
+    // If cancelled by an external signal (SIGINT/SIGTERM), send the "Cancelled"
+    // notification from the main thread. The signal handler thread may already
+    // have been killed by the time we reach here, so doing it here guarantees
+    // the D-Bus round-trip completes before the process exits.
+    if cancelled_by_signal.load(Ordering::SeqCst) && opts.notify {
+        send_notification("Archon Voice", "Cancelled", false);
     }
 
     emitter.emit(&VoiceEvent::Stopped);

@@ -60,10 +60,14 @@ transcribe-rs = { version = "0.3", features = ["onnx", "whisper-cpp"], optional 
 # to silence whisper.cpp/GGML's default stderr logging (model-load dumps, backend
 # init, etc.). Resolves to the same crate instance transcribe-rs already uses.
 whisper-rs = { version = "0.16", optional = true }
+# Clean SIGINT/SIGTERM handling so a standalone `archon-voice` session can be
+# cancelled from outside (Ctrl+C, or `pkill archon-voice` / a second hotkey with
+# no TTY). Unix-only in practice; the non-unix build path simply skips it.
+signal-hook = { version = "0.3", optional = true }
 
 [features]
 default = []
-voice = ["dep:cpal", "dep:earshot", "dep:ort", "dep:transcribe-rs", "dep:whisper-rs"]
+voice = ["dep:cpal", "dep:earshot", "dep:ort", "dep:transcribe-rs", "dep:whisper-rs", "dep:signal-hook"]
 voice-cuda = ["voice", "transcribe-rs/whisper-cuda"]
 voice-vulkan = ["voice", "transcribe-rs/whisper-vulkan"]
 voice-metal = ["voice", "transcribe-rs/whisper-metal"]
