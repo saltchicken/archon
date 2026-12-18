@@ -206,6 +206,7 @@ dependencies = [
  "serde_json",
  "shellexpand",
  "shlex 2.0.1",
+ "signal-hook",
  "similar",
  "tempfile",
  "textwrap",
