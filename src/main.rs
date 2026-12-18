@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use archon::cli::{CliApp, CliArgs, resolve_scratch_dir};
 use archon::config::{
     Config, WorkspaceEnsureOutcome, archon_config_root, ensure_workspace_config, load_dotenv,
@@ -59,12 +59,47 @@ async fn main() -> Result<()> {
     let base_config_path = config_root.join("config.toml");
     let workspaces_path = workspaces_config_path();
 
-    // Load .env from the working directory or ~/.config/archon before reading config
+    // Load .env from the working directory or ~/.config/archon before resolving
+    // the active profile or reading config.
     load_dotenv(".env");
     load_dotenv(config_root.join(".env"));
 
+    // Resolve an optional named config profile from `--profile` or `ARCHON_PROFILE`.
+    // A profile is a config file layered on top of the base `config.toml`; omitting
+    // it (or passing an empty `--profile ""`) uses the base config as the default profile.
+    let profile_name = cli_args
+        .profile
+        .clone()
+        .or_else(|| std::env::var("ARCHON_PROFILE").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let profile_path = match profile_name.as_deref() {
+        Some(name) => {
+            let path = archon::config::profile_config_path(name)?;
+            if !path.exists() {
+                let available = archon::config::list_profiles();
+                let hint = if available.is_empty() {
+                    format!(
+                        "no profiles defined yet (create one in {})",
+                        archon::config::profiles_dir().display()
+                    )
+                } else {
+                    format!("available profiles: {}", available.join(", "))
+                };
+                bail!("Profile '{name}' not found at {}. {}", path.display(), hint);
+            }
+            Some(path)
+        }
+        None => None,
+    };
+
     if let Some(command) = cli_args.command.clone() {
-        let (config, config_err) = Config::load(&base_config_path, &workspaces_path, &cwd);
+        let (config, config_err) = Config::load_with_profile(
+            &base_config_path,
+            &workspaces_path,
+            &cwd,
+            profile_path.as_deref(),
+        );
         if let Some(cfg_err) = config_err {
             eprintln!("{cfg_err}");
             std::process::exit(1);
@@ -129,7 +164,12 @@ async fn main() -> Result<()> {
         }));
     }
 
-    let (mut config, config_err) = Config::load(&base_config_path, &workspaces_path, &cwd);
+    let (mut config, config_err) = Config::load_with_profile(
+        &base_config_path,
+        &workspaces_path,
+        &cwd,
+        profile_path.as_deref(),
+    );
     if cli_args.scratch {
         // `--scratch` must win over any global `app.workspace`, otherwise tools
         // would sandbox to the configured project instead of the isolated scratch dir.
@@ -233,6 +273,7 @@ async fn main() -> Result<()> {
     let (ev_tx, ev_rx) = mpsc::unbounded_channel();
 
     let mut engine = CoreEngine::new(target_model.clone(), config.clone(), ev_tx)?;
+    engine.set_profile_path(profile_path.clone());
     if cli_args.no_save {
         engine.set_save_session(false);
     }

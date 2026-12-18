@@ -172,6 +172,9 @@ pub struct Config {
     pub workspace: Option<String>,
     #[serde(skip)]
     pub workspace_name: Option<String>,
+    /// Active profile name (stem of the loaded profile file), if any.
+    #[serde(skip)]
+    pub profile_name: Option<String>,
     /// True when the model was forced via `--model` (CLI override).
     #[serde(skip)]
     pub cli_model_override: bool,
@@ -847,6 +850,7 @@ impl Default for Config {
             skills: Vec::new(),
             workspace: None,
             workspace_name: None,
+            profile_name: None,
             cli_model_override: false,
             default_model_from_workspace: false,
             cli_allowed_tools: None,
@@ -877,6 +881,61 @@ const DEFAULT_WORKSPACES_TOML: &str = concat!(
 
 pub fn workspaces_config_path() -> PathBuf {
     archon_config_root().join("workspaces.toml")
+}
+
+/// Directory holding named profile config files (`~/.config/archon/profiles/`).
+pub fn profiles_dir() -> PathBuf {
+    archon_config_root().join("profiles")
+}
+
+/// Validates a profile name: non-empty ASCII identifier (`letters`, `digits`,
+/// `-`, `_`), preventing path traversal and mismatched filenames.
+pub fn validate_profile_name(name: &str) -> Result<()> {
+    let t = name.trim();
+    if t.is_empty() {
+        bail!("Profile name cannot be empty.");
+    }
+    if !t
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        bail!(
+            "Invalid profile name '{name}': use a simple identifier (letters, digits, '-', '_')."
+        );
+    }
+    Ok(())
+}
+
+/// Returns the config file path for a named profile under
+/// `~/.config/archon/profiles/` (e.g. `--profile work` -> `profiles/work.toml`).
+pub fn profile_config_path(name: &str) -> Result<PathBuf> {
+    validate_profile_name(name)?;
+    Ok(profiles_dir().join(format!("{}.toml", name.trim())))
+}
+
+/// Lists available profile names (files in `dir`), sorted. Returns an empty
+/// list when the directory does not exist or cannot be read.
+pub fn list_profiles_in(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name())
+        .filter_map(|n| {
+            let s = n.to_string_lossy().into_owned();
+            s.strip_suffix(".toml")
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+/// Lists available profile names from the default profiles directory, sorted.
+pub fn list_profiles() -> Vec<String> {
+    list_profiles_in(&profiles_dir())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1536,6 +1595,19 @@ impl Config {
         workspaces_path: impl AsRef<Path>,
         workspace_dir: impl AsRef<Path>,
     ) -> (Self, Option<String>) {
+        Self::load_with_profile(base_path, workspaces_path, workspace_dir, None)
+    }
+
+    /// Like [`Self::load`], but when `profile_path` is `Some`, that profile config
+    /// file is layered on top of the base `config.toml` and under any per-workspace
+    /// overrides. This lets a named profile override only the settings it cares
+    /// about while reusing the shared base defaults.
+    pub fn load_with_profile(
+        base_path: impl AsRef<Path>,
+        workspaces_path: impl AsRef<Path>,
+        workspace_dir: impl AsRef<Path>,
+        profile_path: Option<&Path>,
+    ) -> (Self, Option<String>) {
         let base_path = base_path.as_ref();
         if !base_path.exists() {
             if let Some(parent) = base_path.parent() {
@@ -1598,8 +1670,25 @@ impl Config {
             None => (None, None, None),
         };
 
-        let base_figment =
+        let mut profile_err: Option<String> = None;
+        let mut active_profile_name: Option<String> = None;
+        let mut base_figment =
             Figment::from(Serialized::defaults(Self::default())).merge(Toml::file(base_path));
+        if let Some(profile) = profile_path {
+            if profile.exists() {
+                base_figment = base_figment.merge(Toml::file(profile));
+                active_profile_name = profile
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+            } else {
+                profile_err = Some(format!(
+                    "Profile file '{}' not found (ignoring profile overrides)",
+                    profile.display()
+                ));
+            }
+        }
         let global_schedules = base_figment
             .clone()
             .extract::<Self>()
@@ -1650,17 +1739,17 @@ impl Config {
             ),
         };
 
-        let err = match (figment_err, ws_parse_err) {
-            (Some(a), Some(b)) => Some(format!("{a}; {b}")),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
+        let err_parts: Vec<String> = [figment_err, ws_parse_err, profile_err]
+            .into_iter()
+            .flatten()
+            .collect();
+        let err = (!err_parts.is_empty()).then(|| err_parts.join("; "));
 
         let ws_key = cfg.workspace_key();
         let (global_memory, workspace_memory) = load_memories(&cfg.app.history_dir, &ws_key);
         cfg.global_memory = global_memory;
         cfg.workspace_memory = workspace_memory;
+        cfg.profile_name = active_profile_name;
         cfg.has_workspace_config = ws_table.is_some();
         cfg.default_model_from_workspace = ws_table
             .as_ref()

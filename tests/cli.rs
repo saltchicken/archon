@@ -239,6 +239,25 @@ fn parse_listen_flag() {
 }
 
 #[test]
+fn parse_profile_flag() {
+    let cli = CliArgs::parse_from(["-P", "work"].into_iter().map(String::from), None).unwrap();
+    assert_eq!(cli.profile.as_deref(), Some("work"));
+
+    let cli = CliArgs::parse_from(
+        ["--profile", "personal"].into_iter().map(String::from),
+        None,
+    )
+    .unwrap();
+    assert_eq!(cli.profile.as_deref(), Some("personal"));
+
+    let cli = CliArgs::parse_from(["--profile", ""].into_iter().map(String::from), None).unwrap();
+    assert_eq!(cli.profile.as_deref(), Some(""));
+
+    let cli = CliArgs::parse_from(["-p", "hi"].into_iter().map(String::from), None).unwrap();
+    assert!(cli.profile.is_none());
+}
+
+#[test]
 fn parse_voice_subcommand() {
     assert_eq!(parse_voice(&["status"]).unwrap(), VoiceCommand::Status);
     assert_eq!(

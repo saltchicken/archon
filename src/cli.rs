@@ -162,6 +162,14 @@ pub struct CliArgs {
     #[arg(long = "scratch", conflicts_with = "workspace")]
     pub scratch: bool,
 
+    /// Use a named config profile layered on top of the base `config.toml`
+    /// (e.g. `--profile work`). Profiles live in `~/.config/archon/profiles/<name>.toml`.
+    /// Omitting this (or passing an empty string `--profile ""` to override
+    /// `ARCHON_PROFILE`) uses the base config as the default profile. Also settable
+    /// via the `ARCHON_PROFILE` environment variable.
+    #[arg(short = 'P', long = "profile")]
+    pub profile: Option<String>,
+
     /// Run in headless CLI mode with the given prompt
     #[arg(short = 'p', long = "prompt")]
     pub prompt: Option<String>,

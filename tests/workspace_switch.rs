@@ -312,4 +312,64 @@ allow_hidden = true
 
     drop(cmd_tx);
     handle.await.unwrap();
+
+    // 4. Verify an active profile persists across runtime workspace switches.
+    let profile_path = tmp.path().join("profiles").join("work.toml");
+    std::fs::create_dir_all(profile_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &profile_path,
+        "[app]\ndefault_model = \"qwen3-prof:8b\"\nmax_files = 321\n",
+    )
+    .unwrap();
+
+    let (prof_cfg_a, prof_err) = Config::load_with_profile(
+        &base_cfg_path,
+        &workspaces_path,
+        &canon_a,
+        Some(&profile_path),
+    );
+    assert!(prof_err.is_none(), "{prof_err:?}");
+    assert_eq!(prof_cfg_a.profile_name.as_deref(), Some("work"));
+    assert_eq!(prof_cfg_a.app.default_model, "qwen3-prof:8b");
+
+    let (cmd_tx2, cmd_rx2) = mpsc::unbounded_channel();
+    let (ev_tx2, mut ev_rx2) = mpsc::unbounded_channel();
+    let mut engine2 = CoreEngine::new(prof_cfg_a.startup_model(), prof_cfg_a, ev_tx2).unwrap();
+    engine2.set_config_paths(base_cfg_path, workspaces_path);
+    engine2.set_profile_path(Some(profile_path));
+    let handle2 = tokio::spawn(engine2.run(cmd_rx2));
+    let _ = drain_until_token_usage(&mut ev_rx2).await;
+
+    cmd_tx2
+        .send(EngineCommand::SwitchWorkspace("beta".into()))
+        .unwrap();
+    let beta_events = drain_until_token_usage(&mut ev_rx2).await;
+    let beta_ws = beta_events
+        .iter()
+        .find_map(|e| match e {
+            EngineEvent::WorkspaceSwitched { config, model, .. } => Some((config, model)),
+            _ => None,
+        })
+        .expect("expected WorkspaceSwitched for beta with profile");
+    assert_eq!(beta_ws.0.profile_name.as_deref(), Some("work"));
+    assert_eq!(beta_ws.0.app.max_files, 321);
+    assert_eq!(beta_ws.1, "qwen3-ws-b:14b"); // workspace model override wins over profile
+
+    cmd_tx2
+        .send(EngineCommand::SwitchWorkspace("nested".into()))
+        .unwrap();
+    let nested_events = drain_until_token_usage(&mut ev_rx2).await;
+    let nested_ws = nested_events
+        .iter()
+        .find_map(|e| match e {
+            EngineEvent::WorkspaceSwitched { config, model, .. } => Some((config, model)),
+            _ => None,
+        })
+        .expect("expected WorkspaceSwitched for nested with profile");
+    assert_eq!(nested_ws.0.profile_name.as_deref(), Some("work"));
+    assert_eq!(nested_ws.0.app.max_files, 321);
+    assert_eq!(nested_ws.1, "qwen3-prof:8b"); // leaving beta restores profile model
+
+    drop(cmd_tx2);
+    handle2.await.unwrap();
 }

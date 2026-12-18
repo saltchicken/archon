@@ -1,5 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-use archon::config::{Config, WorkspaceEnsureOutcome, ensure_workspace_config_with_io};
+use archon::config::{
+    Config, WorkspaceEnsureOutcome, ensure_workspace_config_with_io, list_profiles_in,
+    profile_config_path, validate_profile_name,
+};
 use std::io::Cursor;
 
 #[test]
@@ -420,4 +423,160 @@ fn ipc_settings_defaults_and_toml_overrides() {
     assert!(proj_cfg.ipc.enabled);
     assert_eq!(proj_cfg.ipc.host, "::1");
     assert_eq!(proj_cfg.ipc.port, 48999);
+}
+
+#[test]
+fn profile_name_validation_and_path_resolution() {
+    // Valid names are accepted and map to `<profiles>/<name>.toml`.
+    assert!(validate_profile_name("work").is_ok());
+    assert!(validate_profile_name("my-profile_2").is_ok());
+    let path = profile_config_path("work").unwrap();
+    assert!(
+        path.ends_with("profiles/work.toml"),
+        "unexpected path: {}",
+        path.display()
+    );
+
+    // Traversal, empty, and non-identifier names are rejected.
+    assert!(validate_profile_name("").is_err());
+    assert!(validate_profile_name("   ").is_err());
+    assert!(validate_profile_name(".").is_err());
+    assert!(validate_profile_name("..").is_err());
+    assert!(validate_profile_name("../etc").is_err());
+    assert!(validate_profile_name("a/b").is_err());
+    assert!(validate_profile_name("a\\b").is_err());
+    assert!(validate_profile_name("my profile").is_err());
+    assert!(validate_profile_name(".hidden").is_err());
+    assert!(validate_profile_name("a.b").is_err());
+    assert!(validate_profile_name("bad\0name").is_err());
+    assert!(profile_config_path("../evil").is_err());
+}
+
+#[test]
+fn profile_layers_over_base_and_under_workspace() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base_cfg_path = tmp.path().join("config.toml");
+    let workspaces_path = tmp.path().join("workspaces.toml");
+    let history_dir = tmp.path().join("history");
+
+    let proj_dir = tmp.path().join("my-proj");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let canon_proj = dunce::canonicalize(&proj_dir).unwrap();
+
+    // Base config (the default profile) sets a model and max_files.
+    std::fs::write(
+        &base_cfg_path,
+        format!(
+            r#"
+            [app]
+            history_dir = "{}"
+            default_model = "base-model"
+            max_files = 1000
+            "#,
+            history_dir.display()
+        ),
+    )
+    .unwrap();
+
+    // Profile overrides only the model; max_files should be inherited from base.
+    let profile_path = tmp.path().join("profiles").join("work.toml");
+    std::fs::create_dir_all(profile_path.parent().unwrap()).unwrap();
+    std::fs::write(&profile_path, "[app]\ndefault_model = \"profile-model\"\n").unwrap();
+
+    // Workspace override sets a different model (highest precedence).
+    std::fs::write(
+        &workspaces_path,
+        format!(
+            "[my-proj]\nworkspace = \"{}\"\n\n[my-proj.app]\ndefault_model = \"ws-model\"\n",
+            canon_proj.display()
+        ),
+    )
+    .unwrap();
+
+    // Configured dir: workspace override wins over both base and profile.
+    let (base_cfg, err) = Config::load(&base_cfg_path, &workspaces_path, &proj_dir);
+    assert!(err.is_none(), "{err:?}");
+    assert_eq!(base_cfg.app.default_model, "ws-model");
+    assert_eq!(base_cfg.app.max_files, 1000);
+
+    let (prof_cfg, err) = Config::load_with_profile(
+        &base_cfg_path,
+        &workspaces_path,
+        &proj_dir,
+        Some(&profile_path),
+    );
+    assert!(err.is_none(), "{err:?}");
+    assert_eq!(prof_cfg.app.default_model, "ws-model"); // workspace > profile
+    assert_eq!(prof_cfg.app.max_files, 1000); // inherited from base
+
+    // Unconfigured dir (no workspace override): profile wins over base.
+    let other_dir = tmp.path().join("unconfigured");
+    std::fs::create_dir_all(&other_dir).unwrap();
+
+    let (base_other, err) = Config::load(&base_cfg_path, &workspaces_path, &other_dir);
+    assert!(err.is_none(), "{err:?}");
+    assert_eq!(base_other.app.default_model, "base-model");
+    assert!(base_other.profile_name.is_none());
+
+    let (prof_other, err) = Config::load_with_profile(
+        &base_cfg_path,
+        &workspaces_path,
+        &other_dir,
+        Some(&profile_path),
+    );
+    assert!(err.is_none(), "{err:?}");
+    assert_eq!(prof_other.app.default_model, "profile-model"); // profile > base
+    assert_eq!(prof_other.app.max_files, 1000); // inherited from base
+    assert_eq!(prof_other.profile_name.as_deref(), Some("work"));
+}
+
+#[test]
+fn missing_profile_file_returns_warning() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base_cfg_path = tmp.path().join("config.toml");
+    let workspaces_path = tmp.path().join("workspaces.toml");
+    let history_dir = tmp.path().join("history");
+    let missing_profile = tmp.path().join("profiles").join("ghost.toml");
+    let ws_dir = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+
+    std::fs::write(
+        &base_cfg_path,
+        format!(
+            "[app]\nhistory_dir = \"{}\"\ndefault_model = \"base-model\"\n",
+            history_dir.display()
+        ),
+    )
+    .unwrap();
+
+    let (cfg, err) = Config::load_with_profile(
+        &base_cfg_path,
+        &workspaces_path,
+        &ws_dir,
+        Some(&missing_profile),
+    );
+    let err = err.expect("expected warning when requested profile file is missing");
+    assert!(err.contains("ghost.toml"), "unexpected error: {err}");
+    assert!(err.contains("not found"), "unexpected error: {err}");
+    assert_eq!(cfg.app.default_model, "base-model");
+    assert!(cfg.profile_name.is_none());
+}
+
+#[test]
+fn list_profiles_in_returns_sorted_toml_names() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("profiles");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Non-.toml files and empty names are ignored.
+    std::fs::write(dir.join("zeta.toml"), "x").unwrap();
+    std::fs::write(dir.join("alpha.toml"), "x").unwrap();
+    std::fs::write(dir.join("notes.txt"), "x").unwrap();
+    std::fs::write(dir.join(".toml"), "x").unwrap();
+
+    let names = list_profiles_in(&dir);
+    assert_eq!(names, vec!["alpha".to_string(), "zeta".to_string()]);
+
+    // Missing directory -> empty list.
+    assert!(list_profiles_in(&tmp.path().join("does-not-exist")).is_empty());
 }

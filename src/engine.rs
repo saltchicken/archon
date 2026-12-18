@@ -242,6 +242,7 @@ pub struct CoreEngine {
     config: Config,
     config_path: PathBuf,
     workspaces_path: PathBuf,
+    profile_path: Option<PathBuf>,
     client: Client,
     attachments: Arc<ImageStaging>,
     sessions: Arc<SessionManager>,
@@ -279,6 +280,7 @@ impl CoreEngine {
             config,
             config_path,
             workspaces_path,
+            profile_path: None,
             client,
             attachments,
             sessions,
@@ -305,6 +307,12 @@ impl CoreEngine {
     pub fn set_config_paths(&mut self, config_path: PathBuf, workspaces_path: PathBuf) {
         self.config_path = config_path;
         self.workspaces_path = workspaces_path;
+    }
+
+    /// Sets the active config profile (if any) so that runtime workspace
+    /// switches re-apply the same profile overrides.
+    pub fn set_profile_path(&mut self, profile_path: Option<PathBuf>) {
+        self.profile_path = profile_path;
     }
 
     fn finish_active_task(&mut self) -> bool {

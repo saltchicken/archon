@@ -158,8 +158,12 @@ impl CoreEngine {
         self.flush_save_task().await;
 
         config::load_dotenv(target_dir.join(".env"));
-        let (mut new_config, config_err) =
-            config::Config::load(&self.config_path, &self.workspaces_path, &target_dir);
+        let (mut new_config, config_err) = config::Config::load_with_profile(
+            &self.config_path,
+            &self.workspaces_path,
+            &target_dir,
+            self.profile_path.as_deref(),
+        );
 
         if let Some(ref cli_allowed) = self.config.cli_allowed_tools {
             new_config.restrict_enabled_tools(cli_allowed);

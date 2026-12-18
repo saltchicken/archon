@@ -1,8 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use archon::config::ScheduleConfig;
 use archon::schedule::{
-    quote_systemd_arg, render_service, render_timer, sanitize_unit_component, unit_base_name,
-    workspace_scope,
+    quote_systemd_arg, render_service, render_service_with_profile, render_timer,
+    sanitize_unit_component, unit_base_name, workspace_scope,
 };
 use std::path::Path;
 
@@ -70,4 +70,48 @@ fn render_service_and_timer_produce_valid_systemd_units() {
     assert!(timer.contains("OnCalendar=*-*-* 02:00:00\n"));
     assert!(timer.contains("Persistent=true\n"));
     assert!(timer.contains("Unit=archon-sched-archon--nightly-review.service\n"));
+}
+
+#[test]
+fn render_service_with_profile_includes_profile_flag() {
+    let sched = ScheduleConfig {
+        name: "daily".to_string(),
+        enabled: true,
+        on_calendar: "daily".to_string(),
+        persistent: true,
+        skill: None,
+        prompt: "Check status".to_string(),
+        model: None,
+        system_prompt: None,
+        auto_approve: false,
+        no_tools: true,
+        enabled_tools: None,
+        save_session: false,
+    };
+
+    let with_prof = render_service_with_profile(
+        &sched,
+        "global",
+        Path::new("/home/user"),
+        Path::new("/usr/bin/archon"),
+        Some("work"),
+    );
+    assert!(
+        with_prof.contains(
+            "ExecStart=\"/usr/bin/archon\" --profile \"work\" --no-tools --no-save -p \"Check status\""
+        ),
+        "unexpected unit:\n{with_prof}"
+    );
+
+    let blank_prof = render_service_with_profile(
+        &sched,
+        "global",
+        Path::new("/home/user"),
+        Path::new("/usr/bin/archon"),
+        Some("   "),
+    );
+    assert!(
+        !blank_prof.contains("--profile"),
+        "unexpected --profile in:\n{blank_prof}"
+    );
 }

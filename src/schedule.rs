@@ -175,7 +175,24 @@ pub fn render_service(
     working_dir: &Path,
     exe_path: &Path,
 ) -> String {
+    render_service_with_profile(sched, scope, working_dir, exe_path, None)
+}
+
+/// Like [`render_service`], but when `profile` is `Some`, passes `--profile <name>`
+/// in `ExecStart` so the scheduled run uses the same config profile that defined it.
+pub fn render_service_with_profile(
+    sched: &ScheduleConfig,
+    scope: &str,
+    working_dir: &Path,
+    exe_path: &Path,
+    profile: Option<&str>,
+) -> String {
     let mut args = vec![quote_systemd_arg(&exe_path.to_string_lossy())];
+
+    if let Some(prof) = profile.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--profile".to_string());
+        args.push(quote_systemd_arg(prof));
+    }
 
     if let Some(ref skill) = sched.skill
         && !skill.trim().is_empty()
@@ -447,7 +464,13 @@ fn sync_schedules(config: &Config, global: bool) -> Result<String> {
         let service_name = format!("{base}.service");
         let timer_name = format!("{base}.timer");
 
-        let service_content = render_service(sched, &scope, &working_dir, &exe_path);
+        let service_content = render_service_with_profile(
+            sched,
+            &scope,
+            &working_dir,
+            &exe_path,
+            config.profile_name.as_deref(),
+        );
         let timer_content = render_timer(sched, &scope, &working_dir, &service_name);
 
         fs::write(unit_dir.join(&service_name), service_content)
