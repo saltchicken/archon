@@ -46,9 +46,10 @@ Options:
                         if no instance is listening.
   --submit              With --inject, auto-submit the text instead of staging
                         it in the prompt box (default: stage only).
-  --notify              Send a desktop notification (via notify-send) with
-                        each transcript result and any errors. Useful when
-                        running without a persistent terminal.
+  --notify              Send desktop notifications (via notify-send): a single
+                        'Ready' notification with a Cancel button when listening
+                        starts, plus each transcript result and any errors.
+                        Useful when running without a persistent terminal.
   --skill <NAME>        With --inject, prepend `@<NAME>` to each transcript so
                         Archon activates that skill (e.g. `--skill feature` sends
                         `@feature <transcript>`). Requires --inject.
@@ -373,12 +374,6 @@ struct EventEmitter {
     /// The most recent failed `--inject` delivery, if any. A failed inject is
     /// fatal: `run()` surfaces this so the process exits non-zero.
     inject_error: Arc<Mutex<Option<String>>>,
-    /// Set once we've sent the "ready to listen" notification. `Listening` is
-    /// emitted on every return-to-listen (after an utterance, a cancelled
-    /// burst), so this gate ensures only the *first* ready transition notifies
-    /// and background noise can't spam repeated notifications. Shared across
-    /// the cloned emitters via `Arc`.
-    ready_notified: Arc<AtomicBool>,
     /// When true, send a desktop notification (via `notify-send`) after each
     /// transcript result and on errors, so the caller does not need a
     /// persistent terminal to see the outcome.
@@ -394,7 +389,6 @@ impl EventEmitter {
             skill,
             out: Arc::new(Mutex::new(io::stdout())),
             inject_error: Arc::new(Mutex::new(None)),
-            ready_notified: Arc::new(AtomicBool::new(false)),
             notify,
         }
     }
@@ -429,28 +423,21 @@ impl EventEmitter {
                         "Listening... Speak into your microphone (Ctrl+C or `stop` to quit)."
                     );
                 }
-                // Notify only on the *first* ready transition. `Listening` also fires on
-                // every return-to-listen (after an utterance, a cancelled burst), so gate
-                // with `ready_notified` to avoid spamming repeated "ready" notifications.
-                if self.notify
-                    && self
-                        .ready_notified
-                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                        .is_ok()
-                {
-                    send_notification("Archon Voice", "Ready — speak now", false);
-                }
+                // The single "Ready — speak now" notification (with a Cancel action
+                // button) is sent from `run()` on the first ready transition rather than
+                // here, because wiring up the Cancel button requires access to the
+                // stop-request / loop-channel state that only exists in `run()`.
             }
-            VoiceEvent::Loading { .. } => {
-                if self.notify {
-                    send_notification("Archon Voice", "Loading model…", false);
-                }
-            }
-            // `Speaking` / `Transcribing` / `Stopped` are intentionally silent in the
-            // human-readable path so the only pre-utterance line the user sees is the
-            // `Listening...` banner. The events are still emitted for JSON mode and the
-            // TUI's status indicator.
-            VoiceEvent::Speaking | VoiceEvent::Transcribing | VoiceEvent::Stopped => {}
+            // `Loading` / `Speaking` / `Transcribing` / `Stopped` are intentionally
+            // silent in the human-readable path so the only pre-utterance line the user
+            // sees is the `Listening...` banner. The events are still emitted for JSON
+            // mode and the TUI's status indicator. (The previous "Loading model…"
+            // notification was removed so only a single startup notification appears —
+            // see `send_ready_notification_with_cancel` in `run()`.)
+            VoiceEvent::Loading { .. }
+            | VoiceEvent::Speaking
+            | VoiceEvent::Transcribing
+            | VoiceEvent::Stopped => {}
             VoiceEvent::Transcript { text } => {
                 if let Ok(mut guard) = self.out.lock() {
                     let _ = writeln!(guard, ">> {text}");
@@ -548,6 +535,67 @@ fn send_notification(title: &str, body: &str, urgent: bool) {
             eprintln!("[archon-voice] notify-send timed out; continuing without blocking");
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {
+            eprintln!("[archon-voice] notify-send worker exited unexpectedly");
+        }
+    }
+}
+
+/// Returns `true` if the `notify-send --action` stdout indicates the user clicked
+/// the Cancel button. `notify-send` prints the clicked action's id to stdout on
+/// click (here, `cancel`); an empty or different value means the notification was
+/// dismissed or no action was selected.
+fn cancel_action_selected(stdout: &str) -> bool {
+    stdout.trim() == "cancel"
+}
+
+/// Sends the single startup "Ready — speak now" notification with a **Cancel**
+/// action button, and cancels the voice session if the user clicks it.
+///
+/// `notify-send --action=cancel=Cancel` blocks until the user either clicks the
+/// Cancel button or dismisses the notification; on click it prints the action id
+/// (`cancel`) to stdout and exits. This must be called from a dedicated thread
+/// (the caller must not block): when the user clicks Cancel we trigger the same
+/// graceful-stop path as SIGINT/SIGTERM — set `stop_requested` and send a
+/// non-flushing `Stop` so the microphone is released immediately and any
+/// in-progress utterance is discarded.
+///
+/// Deliberately does NOT set `cancelled_by_signal`, so no redundant "Cancelled"
+/// notification is sent: the user already saw and clicked the Cancel button.
+fn send_ready_notification_with_cancel(
+    stop_requested: Arc<AtomicBool>,
+    loop_tx_slot: Arc<Mutex<Option<mpsc::Sender<LoopMsg>>>>,
+) {
+    use std::process::Stdio;
+
+    let mut cmd = std::process::Command::new("notify-send");
+    cmd.args(["-a", "archon-voice"]);
+    cmd.arg("--action").arg("cancel=Cancel");
+    cmd.args(["--", "Archon Voice", "Ready — speak now"]);
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+
+    let (tx, rx) = mpsc::channel::<Result<std::process::Output, std::io::Error>>();
+    let _worker = thread::spawn(move || {
+        let _ = tx.send(cmd.output());
+    });
+
+    // Block until `notify-send` returns (user clicked Cancel or dismissed it).
+    match rx.recv() {
+        Ok(Ok(out)) => {
+            if cancel_action_selected(&String::from_utf8_lossy(&out.stdout)) {
+                eprintln!("\n[Cancel clicked — cancelling voice input]");
+                stop_requested.store(true, Ordering::SeqCst);
+                if let Ok(guard) = loop_tx_slot.lock()
+                    && let Some(ref tx) = *guard
+                {
+                    let _ = tx.send(LoopMsg::Stop { flush: false });
+                }
+            }
+        }
+        Ok(Err(e)) => {
+            eprintln!("[archon-voice] failed to spawn notify-send: {e}");
+        }
+        Err(_) => {
             eprintln!("[archon-voice] notify-send worker exited unexpectedly");
         }
     }
@@ -1204,6 +1252,21 @@ fn run(opts: CliOptions, emitter: &EventEmitter) -> Result<(), Box<dyn Error>> {
 
     emitter.emit(&VoiceEvent::Listening);
 
+    // When `--notify` is active (non-JSON), show the single startup "Ready — speak
+    // now" notification with a Cancel action button. This replaces the previous
+    // separate "Loading model…" notification, so only ONE notification appears at
+    // startup. `notify-send --action` blocks until the user clicks Cancel or dismisses
+    // it, so run it on its own thread; clicking Cancel triggers the same graceful-stop
+    // path as SIGINT/SIGTERM (releases the mic and discards any in-progress utterance).
+    if opts.notify && !opts.json {
+        let _ready_notify = thread::spawn(move || {
+            send_ready_notification_with_cancel(
+                Arc::clone(&stop_requested),
+                Arc::clone(&loop_tx_slot),
+            );
+        });
+    }
+
     // 7. Non-blocking VAD loop.
     let mut detector = earshot::Detector::default();
     let mut segmenter = VadSegmenter::new();
@@ -1587,6 +1650,17 @@ mod tests {
         assert!(opts.notify);
         assert!(opts.inject);
         assert!(opts.submit);
+    }
+
+    #[test]
+    fn cancel_action_selected_parses_notify_send_stdout() {
+        // notify-send prints the clicked action id to stdout; anything else
+        // (empty, whitespace, a different action) means "not cancelled".
+        assert!(cancel_action_selected("cancel"));
+        assert!(cancel_action_selected("  cancel\n"));
+        assert!(!cancel_action_selected(""));
+        assert!(!cancel_action_selected("   "));
+        assert!(!cancel_action_selected("dismiss"));
     }
 
     #[test]
