@@ -91,7 +91,7 @@ fn config_load_applies_workspaces_toml_overrides_and_allows_unconfigured_dirs() 
             exclude = ["dist/**"]
             max_files = 5000
 
-            # Legacy removed section should be ignored gracefully.
+            # Legacy removed sections should be ignored gracefully.
             [workspace_snapshot]
             file = ["global.md"]
 
@@ -119,6 +119,7 @@ fn config_load_applies_workspaces_toml_overrides_and_allows_unconfigured_dirs() 
             exclude = ["generated/**"]
             max_size = 524288
 
+            # Legacy removed workspace schedules should be ignored gracefully.
             [[my-proj.schedules]]
             name = "proj-job"
             on_calendar = "hourly"
@@ -129,7 +130,7 @@ fn config_load_applies_workspaces_toml_overrides_and_allows_unconfigured_dirs() 
     )
     .unwrap();
 
-    // 1. Configured directory receives overrides and workspace schedules.
+    // 1. Configured directory receives overrides cleanly.
     let (cfg, err) = Config::load(&base_cfg_path, &workspaces_path, &proj_dir);
     assert!(err.is_none(), "unexpected config err: {err:?}");
     assert!(cfg.has_workspace_config);
@@ -144,10 +145,6 @@ fn config_load_applies_workspaces_toml_overrides_and_allows_unconfigured_dirs() 
     assert_eq!(cfg.app.exclude, vec!["generated/**"]);
     assert_eq!(cfg.app.max_size, 524_288);
     assert_eq!(cfg.app.max_files, 5000);
-    assert_eq!(cfg.schedules.len(), 1);
-    assert_eq!(cfg.schedules[0].name, "proj-job");
-    assert_eq!(cfg.global_schedules.len(), 1);
-    assert_eq!(cfg.global_schedules[0].name, "global-job");
 
     // 2. Unconfigured directory runs cleanly with global config without creating any workspace dir.
     let (other_cfg, other_err) = Config::load(&base_cfg_path, &workspaces_path, &other_dir);
@@ -160,8 +157,6 @@ fn config_load_applies_workspaces_toml_overrides_and_allows_unconfigured_dirs() 
     assert_eq!(other_cfg.workspace_name, None);
     assert!(!other_cfg.app.allow_hidden);
     assert_eq!(other_cfg.app.enabled_tools, vec!["read_file", "git"]);
-    assert!(other_cfg.schedules.is_empty());
-    assert_eq!(other_cfg.global_schedules.len(), 1);
     assert!(!tmp.path().join("workspaces").exists());
 }
 

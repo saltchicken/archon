@@ -769,19 +769,6 @@ impl TuiApp {
             ("OFF (blocked)".to_string(), theme::STATUS_DISABLED)
         };
 
-        let sched_badge = |list: &[crate::config::ScheduleConfig]| {
-            let tot = list.len();
-            let on = list.iter().filter(|s| s.enabled).count();
-            let color = if tot == 0 {
-                theme::TAB_GLOBAL_ACTIVE
-            } else if on > 0 {
-                theme::STATUS_ENABLED
-            } else {
-                theme::STATUS_DISABLED
-            };
-            Span::styled(format!("{on}/{tot}"), Style::default().fg(color))
-        };
-
         let lines = vec![
             Line::from(vec![
                 Span::raw("Dir:     "),
@@ -857,12 +844,6 @@ impl TuiApp {
             Line::from(vec![
                 Span::raw("Hidden:  "),
                 Span::styled(hidden_str, Style::default().fg(hidden_color)),
-            ]),
-            Line::from(vec![
-                Span::raw("Sched:   G:"),
-                sched_badge(&self.config.global_schedules),
-                Span::raw(" WS:"),
-                sched_badge(&self.config.schedules),
             ]),
             Line::from(vec![
                 Span::raw("Voice:   "),

@@ -22,7 +22,6 @@ mod process;
 mod read_file;
 mod repo_map;
 pub mod review_verdict;
-mod schedule;
 mod search;
 mod session;
 mod skill;
@@ -1359,7 +1358,6 @@ register_tools! {
     blocking: read_file,
     blocking: repo_map,
     blocking: review_verdict,
-    blocking: schedule,
     blocking: search,
     blocking: session,
     blocking: skill,

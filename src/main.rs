@@ -111,9 +111,6 @@ async fn main() -> Result<()> {
             std::process::exit(1);
         }
         let result = match command {
-            archon::cli::ArchonCommand::Schedule(group) => {
-                archon::schedule::handle_command(group.command, &config)
-            }
             archon::cli::ArchonCommand::Skill(group) => {
                 archon::skills::check::handle_command(group.command, &config)
             }

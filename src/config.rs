@@ -100,49 +100,6 @@ pub fn dotenv_locations_hint() -> String {
         .join(" or ")
 }
 
-fn default_true() -> bool {
-    true
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ScheduleConfig {
-    pub name: String,
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-    pub on_calendar: String,
-    #[serde(default = "default_true")]
-    pub persistent: bool,
-    pub skill: Option<String>,
-    pub prompt: String,
-    pub model: Option<String>,
-    pub system_prompt: Option<String>,
-    pub auto_approve: bool,
-    pub no_tools: bool,
-    #[serde(alias = "allowed_tools", alias = "tools")]
-    pub enabled_tools: Option<Vec<String>>,
-    pub save_session: bool,
-}
-
-impl Default for ScheduleConfig {
-    fn default() -> Self {
-        Self {
-            name: String::new(),
-            enabled: true,
-            on_calendar: String::new(),
-            persistent: true,
-            skill: None,
-            prompt: String::new(),
-            model: None,
-            system_prompt: None,
-            auto_approve: false,
-            no_tools: false,
-            enabled_tools: None,
-            save_session: false,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -162,10 +119,6 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tool_groups: BTreeMap<String, Vec<String>>,
     pub models: Vec<ModelPreset>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub schedules: Vec<ScheduleConfig>,
-    #[serde(skip)]
-    pub global_schedules: Vec<ScheduleConfig>,
     #[serde(skip)]
     pub skills: Vec<SkillDefinition>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -755,8 +708,6 @@ impl Default for AppSettings {
                 "skill:list",
                 "skill:read",
                 "skill:check",
-                "schedule:list",
-                "schedule:logs",
                 "sqlite:tables",
                 "sqlite:schema",
                 "sqlite:query",
@@ -845,8 +796,6 @@ impl Default for Config {
                     cost_per_million_output: None,
                 },
             ],
-            schedules: Vec::new(),
-            global_schedules: Vec::new(),
             skills: Vec::new(),
             workspace: None,
             workspace_name: None,
@@ -872,11 +821,6 @@ const DEFAULT_WORKSPACES_TOML: &str = concat!(
     "# allow_hidden = false\n",
     "# enabled_tools = [\"read_file\", \"edit_file\", \"create_file\", \"search\", \"repo_map\", \"plan\"]\n",
     "# exclude = [\"target/**\", \"Cargo.lock\", \"!.gitignore\"]\n",
-    "#\n",
-    "# [[my-project.schedules]]\n",
-    "# name = \"daily-check\"\n",
-    "# on_calendar = \"daily\"\n",
-    "# prompt = \"Summarize recent changes\"\n",
 );
 
 pub fn workspaces_config_path() -> PathBuf {
@@ -1607,7 +1551,7 @@ impl Config {
     ///
     /// Merge semantics follow Figment (consistent with `workspaces.toml`): tables
     /// (e.g. `[app]`, `[ollama]`, `[tool_groups]`) merge key-by-key, whereas arrays
-    /// (e.g. `[[models]]`, `[[schedules]]`, `app.enabled_tools`, `app.exclude`)
+    /// (e.g. `[[models]]`, `app.enabled_tools`, `app.exclude`)
     /// replace the base array completely. If the profile file is missing, is a
     /// directory, or fails to parse, its overrides are ignored without discarding
     /// the base `config.toml` or `workspaces.toml`, `profile_name` remains `None`,
@@ -1684,14 +1628,12 @@ impl Config {
         let mut active_profile_name: Option<String> = None;
         let mut base_figment =
             Figment::from(Serialized::defaults(Self::default())).merge(Toml::file(base_path));
-        let mut pre_extracted_base: Option<Self> = None;
         if let Some(profile) = profile_path {
             if profile.is_file() {
                 let candidate = base_figment.clone().merge(Toml::file(profile));
                 match candidate.extract::<Self>() {
-                    Ok(cfg) => {
+                    Ok(_) => {
                         base_figment = candidate;
-                        pre_extracted_base = Some(cfg);
                         active_profile_name = profile
                             .file_stem()
                             .and_then(|s| s.to_str())
@@ -1702,8 +1644,7 @@ impl Config {
                         // Only isolate the error to the profile if the base config
                         // itself extracts cleanly; otherwise let the final extract
                         // report the base config error.
-                        if let Ok(base_cfg) = base_figment.clone().extract::<Self>() {
-                            pre_extracted_base = Some(base_cfg);
+                        if base_figment.clone().extract::<Self>().is_ok() {
                             profile_err = Some(format!(
                                 "Profile '{}' error (ignoring profile overrides): {e}",
                                 profile.display()
@@ -1723,18 +1664,6 @@ impl Config {
                 ));
             }
         }
-        let global_schedules = pre_extracted_base
-            .or_else(|| base_figment.clone().extract::<Self>().ok())
-            .map_or_default(|c| c.schedules);
-        let local_schedules = ws_toml_str
-            .as_deref()
-            .and_then(|s| {
-                Figment::from(Serialized::defaults(Self::default()))
-                    .merge(Toml::string(s))
-                    .extract::<Self>()
-                    .ok()
-            })
-            .map_or_default(|c| c.schedules);
 
         let mut merged_figment = base_figment;
         if let Some(ref s) = ws_toml_str {
@@ -1746,8 +1675,6 @@ impl Config {
             .extract::<Self>()
         {
             Ok(mut cfg) => {
-                cfg.schedules = local_schedules;
-                cfg.global_schedules = global_schedules;
                 cfg.workspace_name = ws_name;
                 cfg.profile_name = active_profile_name;
                 if cfg.workspace.as_deref().is_none_or(|s| s.trim().is_empty()) {

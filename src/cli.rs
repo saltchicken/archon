@@ -40,34 +40,6 @@ pub fn resolve_scratch_dir() -> Result<PathBuf> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
-pub enum ScheduleCommand {
-    Sync {
-        #[arg(short, long)]
-        global: bool,
-    },
-    List {
-        #[arg(short, long)]
-        global: bool,
-    },
-    Run {
-        name: String,
-        #[arg(short, long)]
-        global: bool,
-    },
-    Logs {
-        name: Option<String>,
-        #[arg(short = 'n', long, default_value_t = 50)]
-        lines: usize,
-        #[arg(short, long)]
-        global: bool,
-    },
-    Clean {
-        #[arg(short, long)]
-        global: bool,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum SkillCommand {
     Check {
         name: Option<String>,
@@ -80,12 +52,6 @@ pub enum SkillCommand {
         #[arg(short = 'd', long)]
         dir: Option<PathBuf>,
     },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Args)]
-pub struct ScheduleGroup {
-    #[command(subcommand)]
-    pub command: ScheduleCommand,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
@@ -133,7 +99,6 @@ pub struct VoiceGroup {
 
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum ArchonCommand {
-    Schedule(ScheduleGroup),
     Skill(SkillGroup),
     Send(SendCommand),
     Voice(VoiceGroup),
@@ -165,7 +130,7 @@ pub struct CliArgs {
     /// Use a named config profile layered on top of the base `config.toml`
     /// (e.g. `--profile work`). Profiles live in `~/.config/archon/profiles/<name>.toml`.
     /// Tables merge key-by-key over the base config, while arrays (such as
-    /// `[[models]]`, `[[schedules]]`, or `app.enabled_tools`) replace the base
+    /// `[[models]]` or `app.enabled_tools`) replace the base
     /// value completely. Omitting this (or passing an empty string `--profile ""`
     /// to override `ARCHON_PROFILE`) uses the base config as the default profile.
     /// Also settable via the `ARCHON_PROFILE` environment variable.
@@ -253,7 +218,7 @@ pub struct CliArgs {
     /// Positional argument(s): always treated as the prompt (joined with spaces)
     pub positional: Vec<String>,
 
-    /// Subcommand (`schedule`, `skill`, `send`, `voice`)
+    /// Subcommand (`skill`, `send`, `voice`)
     #[command(subcommand)]
     pub command: Option<ArchonCommand>,
 
@@ -380,24 +345,6 @@ impl CliArgs {
         }
 
         Ok(())
-    }
-
-    pub fn parse_schedule_args<I>(args: I) -> Result<ScheduleCommand>
-    where
-        I: IntoIterator<Item = String>,
-    {
-        let full: Vec<String> = ["archon", "schedule"]
-            .into_iter()
-            .map(String::from)
-            .chain(args)
-            .collect();
-        match CliArgs::try_parse_from(full)
-            .map_err(|e| anyhow::anyhow!("{e}"))?
-            .command
-        {
-            Some(ArchonCommand::Schedule(group)) => Ok(group.command),
-            _ => bail!("expected a `schedule` subcommand"),
-        }
     }
 
     pub fn parse_skill_args<I>(args: I) -> Result<SkillCommand>
@@ -1822,8 +1769,8 @@ mod tests {
             vec!["send"],
             vec!["--profile", "work", "send"],
             vec!["send", "--profile", "work"],
-            vec!["-P", "work", "schedule", "sync", "--global"],
-            vec!["schedule", "sync", "--global", "-P", "work"],
+            vec!["-P", "work", "skill", "list"],
+            vec!["skill", "list", "-P", "work"],
             vec!["-w", "/tmp", "skill", "list"],
         ] {
             let mut called = false;
