@@ -76,7 +76,13 @@ async fn main() -> Result<()> {
     let profile_path = match profile_name.as_deref() {
         Some(name) => {
             let path = archon::config::profile_config_path(name)?;
-            if !path.exists() {
+            if path.is_dir() {
+                bail!(
+                    "Profile '{name}' at {} is a directory, not a file.",
+                    path.display()
+                );
+            }
+            if !path.is_file() {
                 let available = archon::config::list_profiles();
                 let hint = if available.is_empty() {
                     format!(
@@ -170,6 +176,12 @@ async fn main() -> Result<()> {
         &cwd,
         profile_path.as_deref(),
     );
+    if profile_path.is_some() && config.profile_name.is_none() {
+        bail!(
+            "{}",
+            config_err.unwrap_or_else(|| "Failed to load requested profile.".to_string())
+        );
+    }
     if cli_args.scratch {
         // `--scratch` must win over any global `app.workspace`, otherwise tools
         // would sandbox to the configured project instead of the isolated scratch dir.

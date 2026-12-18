@@ -568,15 +568,199 @@ fn list_profiles_in_returns_sorted_toml_names() {
     let dir = tmp.path().join("profiles");
     std::fs::create_dir_all(&dir).unwrap();
 
-    // Non-.toml files and empty names are ignored.
+    // Valid files are listed sorted.
     std::fs::write(dir.join("zeta.toml"), "x").unwrap();
     std::fs::write(dir.join("alpha.toml"), "x").unwrap();
+
+    // Non-.toml files, empty stems, invalid profile names, and directories are ignored.
     std::fs::write(dir.join("notes.txt"), "x").unwrap();
     std::fs::write(dir.join(".toml"), "x").unwrap();
+    std::fs::write(dir.join("my profile.toml"), "x").unwrap();
+    std::fs::write(dir.join("a.b.toml"), "x").unwrap();
+    std::fs::write(dir.join(" padded .toml"), "x").unwrap();
+    std::fs::create_dir_all(dir.join("dir_profile.toml")).unwrap();
+
+    #[cfg(unix)]
+    {
+        let target = tmp.path().join("linked-target.toml");
+        std::fs::write(&target, "[app]\nmax_files = 42\n").unwrap();
+        std::os::unix::fs::symlink(&target, dir.join("linked.toml")).unwrap();
+        // Broken symlink should be ignored.
+        std::os::unix::fs::symlink(tmp.path().join("missing.toml"), dir.join("broken.toml"))
+            .unwrap();
+    }
 
     let names = list_profiles_in(&dir);
+    #[cfg(unix)]
+    assert_eq!(
+        names,
+        vec![
+            "alpha".to_string(),
+            "linked".to_string(),
+            "zeta".to_string()
+        ]
+    );
+    #[cfg(not(unix))]
     assert_eq!(names, vec!["alpha".to_string(), "zeta".to_string()]);
 
     // Missing directory -> empty list.
     assert!(list_profiles_in(&tmp.path().join("does-not-exist")).is_empty());
+}
+
+#[test]
+fn broken_profile_toml_preserves_base_and_workspace_and_clears_profile_name() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base_cfg_path = tmp.path().join("config.toml");
+    let workspaces_path = tmp.path().join("workspaces.toml");
+    let history_dir = tmp.path().join("history");
+    let proj_dir = tmp.path().join("proj");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let canon_proj = dunce::canonicalize(&proj_dir).unwrap();
+
+    std::fs::write(
+        &base_cfg_path,
+        format!(
+            "[app]\nhistory_dir = \"{}\"\ndefault_model = \"base-model\"\nmax_files = 777\n",
+            history_dir.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        &workspaces_path,
+        format!(
+            "[proj]\nworkspace = \"{}\"\n\n[proj.app]\nmax_msg_lines = 42\n",
+            canon_proj.display()
+        ),
+    )
+    .unwrap();
+
+    // 1. Invalid TOML syntax in profile must NOT discard base config.toml or workspaces.toml.
+    let bad_syntax = tmp.path().join("profiles").join("bad_syntax.toml");
+    std::fs::create_dir_all(bad_syntax.parent().unwrap()).unwrap();
+    std::fs::write(&bad_syntax, "[app\ndefault_model = \"oops\"\n").unwrap();
+
+    let (cfg, err) = Config::load_with_profile(
+        &base_cfg_path,
+        &workspaces_path,
+        &proj_dir,
+        Some(&bad_syntax),
+    );
+    let err = err.expect("expected warning for malformed profile TOML");
+    assert!(err.contains("bad_syntax.toml"), "unexpected error: {err}");
+    assert_eq!(cfg.app.default_model, "base-model");
+    assert_eq!(cfg.app.max_files, 777);
+    assert_eq!(cfg.app.max_msg_lines, 42);
+    assert!(cfg.profile_name.is_none());
+
+    // 2. Wrong field type in profile is also isolated without resetting base/workspace.
+    let bad_type = tmp.path().join("profiles").join("bad_type.toml");
+    std::fs::write(&bad_type, "[app]\nmax_files = \"not-a-number\"\n").unwrap();
+
+    let (cfg, err) =
+        Config::load_with_profile(&base_cfg_path, &workspaces_path, &proj_dir, Some(&bad_type));
+    let err = err.expect("expected warning for type error in profile TOML");
+    assert!(err.contains("bad_type.toml"), "unexpected error: {err}");
+    assert_eq!(cfg.app.default_model, "base-model");
+    assert_eq!(cfg.app.max_files, 777);
+    assert_eq!(cfg.app.max_msg_lines, 42);
+    assert!(cfg.profile_name.is_none());
+
+    // 3. A directory at the profile path is rejected cleanly.
+    let dir_profile = tmp.path().join("profiles").join("dir_prof.toml");
+    std::fs::create_dir_all(&dir_profile).unwrap();
+    let (cfg, err) = Config::load_with_profile(
+        &base_cfg_path,
+        &workspaces_path,
+        &proj_dir,
+        Some(&dir_profile),
+    );
+    let err = err.expect("expected warning when profile path is a directory");
+    assert!(err.contains("is a directory"), "unexpected error: {err}");
+    assert_eq!(cfg.app.default_model, "base-model");
+    assert!(cfg.profile_name.is_none());
+
+    // 4. When the base config itself fails to parse, fallback defaults must NOT claim
+    //    the profile is active.
+    let broken_base = tmp.path().join("broken_base.toml");
+    std::fs::write(&broken_base, "[app\nbroken = true\n").unwrap();
+    let valid_profile = tmp.path().join("profiles").join("valid.toml");
+    std::fs::write(&valid_profile, "[app]\nmax_files = 123\n").unwrap();
+
+    let (cfg, err) = Config::load_with_profile(
+        &broken_base,
+        &workspaces_path,
+        &proj_dir,
+        Some(&valid_profile),
+    );
+    let err = err.expect("expected error for broken base config");
+    assert!(err.contains("Config error"), "unexpected error: {err}");
+    assert!(
+        cfg.profile_name.is_none(),
+        "profile_name must be None when config extraction falls back to defaults"
+    );
+}
+
+#[test]
+fn profile_table_merges_key_by_key_and_arrays_replace() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base_cfg_path = tmp.path().join("config.toml");
+    let workspaces_path = tmp.path().join("workspaces.toml");
+    let history_dir = tmp.path().join("history");
+    let ws_dir = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+
+    std::fs::write(
+        &base_cfg_path,
+        format!(
+            r#"
+            [app]
+            history_dir = "{}"
+            exclude = ["target/**", "node_modules/**"]
+
+            [tool_groups]
+            base_group = ["read_file", "search"]
+            shared = ["read_file"]
+            "#,
+            history_dir.display()
+        ),
+    )
+    .unwrap();
+
+    let profile_path = tmp.path().join("profiles").join("work.toml");
+    std::fs::create_dir_all(profile_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &profile_path,
+        r#"
+        [app]
+        exclude = ["dist/**"]
+
+        [tool_groups]
+        work_group = ["git"]
+        shared = ["edit_file"]
+        "#,
+    )
+    .unwrap();
+
+    let (cfg, err) = Config::load_with_profile(
+        &base_cfg_path,
+        &workspaces_path,
+        &ws_dir,
+        Some(&profile_path),
+    );
+    assert!(err.is_none(), "{err:?}");
+    // Arrays replace completely (Figment semantics).
+    assert_eq!(cfg.app.exclude, vec!["dist/**".to_string()]);
+    // Tables merge key-by-key.
+    assert_eq!(
+        cfg.tool_groups.get("base_group"),
+        Some(&vec!["read_file".to_string(), "search".to_string()])
+    );
+    assert_eq!(
+        cfg.tool_groups.get("work_group"),
+        Some(&vec!["git".to_string()])
+    );
+    assert_eq!(
+        cfg.tool_groups.get("shared"),
+        Some(&vec!["edit_file".to_string()])
+    );
 }

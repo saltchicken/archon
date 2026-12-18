@@ -255,6 +255,50 @@ fn parse_profile_flag() {
 
     let cli = CliArgs::parse_from(["-p", "hi"].into_iter().map(String::from), None).unwrap();
     assert!(cli.profile.is_none());
+
+    // `--profile` is global, so it works both before and after subcommands.
+    let before = CliArgs::parse_from(
+        ["--profile", "work", "schedule", "sync", "--global"]
+            .into_iter()
+            .map(String::from),
+        None,
+    )
+    .unwrap();
+    assert_eq!(before.profile.as_deref(), Some("work"));
+    assert!(matches!(
+        before.command,
+        Some(archon::cli::ArchonCommand::Schedule(ref g))
+            if g.command == ScheduleCommand::Sync { global: true }
+    ));
+
+    let after = CliArgs::parse_from(
+        ["schedule", "sync", "--global", "--profile", "work"]
+            .into_iter()
+            .map(String::from),
+        None,
+    )
+    .unwrap();
+    assert_eq!(after.profile.as_deref(), Some("work"));
+    assert!(matches!(
+        after.command,
+        Some(archon::cli::ArchonCommand::Schedule(ref g))
+            if g.command == ScheduleCommand::Sync { global: true }
+    ));
+
+    // Piped stdin must not turn a subcommand invocation (with leading `--profile`)
+    // into a headless prompt.
+    let send_with_pipe = CliArgs::parse_from(
+        ["--profile", "work", "send"].into_iter().map(String::from),
+        Some("hello from pipe"),
+    )
+    .unwrap();
+    assert_eq!(send_with_pipe.profile.as_deref(), Some("work"));
+    assert!(matches!(
+        send_with_pipe.command,
+        Some(archon::cli::ArchonCommand::Send(ref s)) if s.text.is_empty()
+    ));
+    assert!(send_with_pipe.prompt.is_none());
+    assert!(!send_with_pipe.headless);
 }
 
 #[test]

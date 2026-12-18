@@ -164,10 +164,12 @@ pub struct CliArgs {
 
     /// Use a named config profile layered on top of the base `config.toml`
     /// (e.g. `--profile work`). Profiles live in `~/.config/archon/profiles/<name>.toml`.
-    /// Omitting this (or passing an empty string `--profile ""` to override
-    /// `ARCHON_PROFILE`) uses the base config as the default profile. Also settable
-    /// via the `ARCHON_PROFILE` environment variable.
-    #[arg(short = 'P', long = "profile")]
+    /// Tables merge key-by-key over the base config, while arrays (such as
+    /// `[[models]]`, `[[schedules]]`, or `app.enabled_tools`) replace the base
+    /// value completely. Omitting this (or passing an empty string `--profile ""`
+    /// to override `ARCHON_PROFILE`) uses the base config as the default profile.
+    /// Also settable via the `ARCHON_PROFILE` environment variable.
+    #[arg(short = 'P', long = "profile", global = true)]
     pub profile: Option<String>,
 
     /// Run in headless CLI mode with the given prompt
@@ -271,23 +273,27 @@ pub struct CliArgs {
 
 impl CliArgs {
     pub fn parse() -> Result<Self> {
-        let raw_args: Vec<String> = env::args().skip(1).collect();
-        let is_subcommand = raw_args
-            .first()
-            .is_some_and(|a| a == "schedule" || a == "skill" || a == "send" || a == "voice");
-        let piped_stdin = if !is_subcommand && !io::stdin().is_terminal() {
+        Self::parse_with_stdin(env::args().skip(1), || {
+            if io::stdin().is_terminal() {
+                return Ok(None);
+            }
             let mut piped = String::new();
             io::stdin().read_to_string(&mut piped)?;
-            Some(piped)
-        } else {
-            None
-        };
-        Self::parse_from(raw_args, piped_stdin.as_deref())
+            Ok(Some(piped))
+        })
     }
 
     pub fn parse_from<I>(args: I, piped_stdin: Option<&str>) -> Result<Self>
     where
         I: IntoIterator<Item = String>,
+    {
+        Self::parse_with_stdin(args, || Ok(piped_stdin.map(str::to_string)))
+    }
+
+    fn parse_with_stdin<I, F>(args: I, read_stdin: F) -> Result<Self>
+    where
+        I: IntoIterator<Item = String>,
+        F: FnOnce() -> Result<Option<String>>,
     {
         let full: Vec<String> = std::iter::once("archon".to_string()).chain(args).collect();
         // Parse via `ArgMatches` so we can detect whether `--session` was present at
@@ -300,18 +306,27 @@ impl CliArgs {
         let mut cli = CliArgs::from_arg_matches(&matches).map_err(|e| anyhow::anyhow!("{e}"))?;
         cli.session_specified = session_specified;
 
-        // Positional arguments are always treated as the prompt (joined with spaces),
-        // so `archon "Tell me a story"` works without `-p`. Use `-m`/`--model` to
-        // select a model explicitly.
-        if cli.prompt.is_none() && !cli.positional.is_empty() {
-            cli.prompt = Some(cli.positional.join(" "));
-        }
+        // Only consume piped stdin when running the main prompt/TUI flow, never
+        // when dispatching a subcommand (which may read stdin itself, e.g.
+        // `echo hi | archon --profile work send`).
+        if cli.command.is_none() {
+            // Positional arguments are always treated as the prompt (joined with spaces),
+            // so `archon "Tell me a story"` works without `-p`. Use `-m`/`--model` to
+            // select a model explicitly.
+            if cli.prompt.is_none() && !cli.positional.is_empty() {
+                cli.prompt = Some(cli.positional.join(" "));
+            }
 
-        if let Some(piped) = piped_stdin.map(str::trim).filter(|s| !s.is_empty()) {
-            cli.prompt = Some(match cli.prompt.take() {
-                Some(existing) => format!("{existing}\n\n{piped}"),
-                None => piped.to_string(),
-            });
+            if let Some(piped) = read_stdin()?
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                cli.prompt = Some(match cli.prompt.take() {
+                    Some(existing) => format!("{existing}\n\n{piped}"),
+                    None => piped.to_string(),
+                });
+            }
         }
 
         // Headless mode is active whenever a prompt is present (from `-p`, a positional, or piped stdin).
@@ -1799,5 +1814,41 @@ mod tests {
             renamed,
             "Session renamed: \"Renamed session\" (20261207_143012_123)"
         );
+    }
+
+    #[test]
+    fn parse_with_stdin_does_not_read_stdin_for_subcommands() {
+        for args in [
+            vec!["send"],
+            vec!["--profile", "work", "send"],
+            vec!["send", "--profile", "work"],
+            vec!["-P", "work", "schedule", "sync", "--global"],
+            vec!["schedule", "sync", "--global", "-P", "work"],
+            vec!["-w", "/tmp", "skill", "list"],
+        ] {
+            let mut called = false;
+            let cli = CliArgs::parse_with_stdin(args.iter().map(|s| (*s).to_string()), || {
+                called = true;
+                Ok(Some("should not be consumed".to_string()))
+            })
+            .unwrap();
+            assert!(!called, "stdin should not be read for subcommand: {args:?}");
+            assert!(cli.command.is_some());
+            assert!(cli.prompt.is_none());
+            assert!(!cli.headless);
+        }
+
+        // Main prompt/TUI mode (no subcommand) DOES read piped stdin.
+        let mut called = false;
+        let cli =
+            CliArgs::parse_with_stdin(["--profile", "work"].into_iter().map(String::from), || {
+                called = true;
+                Ok(Some("piped prompt".to_string()))
+            })
+            .unwrap();
+        assert!(called, "stdin should be read when no subcommand is present");
+        assert_eq!(cli.profile.as_deref(), Some("work"));
+        assert_eq!(cli.prompt.as_deref(), Some("piped prompt"));
+        assert!(cli.headless);
     }
 }

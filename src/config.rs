@@ -913,19 +913,21 @@ pub fn profile_config_path(name: &str) -> Result<PathBuf> {
     Ok(profiles_dir().join(format!("{}.toml", name.trim())))
 }
 
-/// Lists available profile names (files in `dir`), sorted. Returns an empty
-/// list when the directory does not exist or cannot be read.
+/// Lists available profile names (valid `.toml` files in `dir`), sorted.
+/// Ignores directories, non-`.toml` files, and filenames that are not valid
+/// profile identifiers. Returns an empty list when the directory does not
+/// exist or cannot be read.
 pub fn list_profiles_in(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(dir)
         .ok()
         .into_iter()
         .flatten()
         .filter_map(|e| e.ok())
-        .map(|e| e.file_name())
-        .filter_map(|n| {
-            let s = n.to_string_lossy().into_owned();
+        .filter(|e| e.path().is_file())
+        .filter_map(|e| {
+            let s = e.file_name().to_string_lossy().into_owned();
             s.strip_suffix(".toml")
-                .filter(|s| !s.is_empty())
+                .filter(|stem| *stem == stem.trim() && validate_profile_name(stem).is_ok())
                 .map(str::to_string)
         })
         .collect();
@@ -1602,6 +1604,14 @@ impl Config {
     /// file is layered on top of the base `config.toml` and under any per-workspace
     /// overrides. This lets a named profile override only the settings it cares
     /// about while reusing the shared base defaults.
+    ///
+    /// Merge semantics follow Figment (consistent with `workspaces.toml`): tables
+    /// (e.g. `[app]`, `[ollama]`, `[tool_groups]`) merge key-by-key, whereas arrays
+    /// (e.g. `[[models]]`, `[[schedules]]`, `app.enabled_tools`, `app.exclude`)
+    /// replace the base array completely. If the profile file is missing, is a
+    /// directory, or fails to parse, its overrides are ignored without discarding
+    /// the base `config.toml` or `workspaces.toml`, `profile_name` remains `None`,
+    /// and a warning is returned.
     pub fn load_with_profile(
         base_path: impl AsRef<Path>,
         workspaces_path: impl AsRef<Path>,
@@ -1674,14 +1684,38 @@ impl Config {
         let mut active_profile_name: Option<String> = None;
         let mut base_figment =
             Figment::from(Serialized::defaults(Self::default())).merge(Toml::file(base_path));
+        let mut pre_extracted_base: Option<Self> = None;
         if let Some(profile) = profile_path {
-            if profile.exists() {
-                base_figment = base_figment.merge(Toml::file(profile));
-                active_profile_name = profile
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
+            if profile.is_file() {
+                let candidate = base_figment.clone().merge(Toml::file(profile));
+                match candidate.extract::<Self>() {
+                    Ok(cfg) => {
+                        base_figment = candidate;
+                        pre_extracted_base = Some(cfg);
+                        active_profile_name = profile
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                    }
+                    Err(e) => {
+                        // Only isolate the error to the profile if the base config
+                        // itself extracts cleanly; otherwise let the final extract
+                        // report the base config error.
+                        if let Ok(base_cfg) = base_figment.clone().extract::<Self>() {
+                            pre_extracted_base = Some(base_cfg);
+                            profile_err = Some(format!(
+                                "Profile '{}' error (ignoring profile overrides): {e}",
+                                profile.display()
+                            ));
+                        }
+                    }
+                }
+            } else if profile.is_dir() {
+                profile_err = Some(format!(
+                    "Profile path '{}' is a directory, not a file (ignoring profile overrides)",
+                    profile.display()
+                ));
             } else {
                 profile_err = Some(format!(
                     "Profile file '{}' not found (ignoring profile overrides)",
@@ -1689,9 +1723,8 @@ impl Config {
                 ));
             }
         }
-        let global_schedules = base_figment
-            .clone()
-            .extract::<Self>()
+        let global_schedules = pre_extracted_base
+            .or_else(|| base_figment.clone().extract::<Self>().ok())
             .map_or_default(|c| c.schedules);
         let local_schedules = ws_toml_str
             .as_deref()
@@ -1716,6 +1749,7 @@ impl Config {
                 cfg.schedules = local_schedules;
                 cfg.global_schedules = global_schedules;
                 cfg.workspace_name = ws_name;
+                cfg.profile_name = active_profile_name;
                 if cfg.workspace.as_deref().is_none_or(|s| s.trim().is_empty()) {
                     cfg.workspace = Some(canon_ws_str);
                 } else if let Some(ref ws) = cfg.workspace {
@@ -1749,7 +1783,6 @@ impl Config {
         let (global_memory, workspace_memory) = load_memories(&cfg.app.history_dir, &ws_key);
         cfg.global_memory = global_memory;
         cfg.workspace_memory = workspace_memory;
-        cfg.profile_name = active_profile_name;
         cfg.has_workspace_config = ws_table.is_some();
         cfg.default_model_from_workspace = ws_table
             .as_ref()
