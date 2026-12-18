@@ -46,6 +46,9 @@ Options:
                         if no instance is listening.
   --submit              With --inject, auto-submit the text instead of staging
                         it in the prompt box (default: stage only).
+  --notify              Send a desktop notification (via notify-send) with
+                        each transcript result and any errors. Useful when
+                        running without a persistent terminal.
   --skill <NAME>        With --inject, prepend `@<NAME>` to each transcript so
                         Archon activates that skill (e.g. `--skill feature` sends
                         `@feature <transcript>`). Requires --inject.
@@ -71,6 +74,7 @@ struct CliOptions {
     skill: Option<String>,
     one_shot: bool,
     show_help: bool,
+    notify: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -180,6 +184,7 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
     let mut json = false;
     let mut inject = false;
     let mut submit = false;
+    let mut notify = false;
     let mut skill: Option<String> = None;
     let mut one_shot = true;
     let mut show_help = false;
@@ -211,6 +216,10 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
             }
             "--submit" => {
                 submit = true;
+                i += 1;
+            }
+            "--notify" => {
+                notify = true;
                 i += 1;
             }
             "--loop" => {
@@ -336,6 +345,7 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
         skill,
         one_shot,
         show_help,
+        notify,
     })
 }
 
@@ -361,10 +371,14 @@ struct EventEmitter {
     /// The most recent failed `--inject` delivery, if any. A failed inject is
     /// fatal: `run()` surfaces this so the process exits non-zero.
     inject_error: Arc<Mutex<Option<String>>>,
+    /// When true, send a desktop notification (via `notify-send`) after each
+    /// transcript result and on errors, so the caller does not need a
+    /// persistent terminal to see the outcome.
+    notify: bool,
 }
 
 impl EventEmitter {
-    fn new(json: bool, inject: bool, submit: bool, skill: Option<String>) -> Self {
+    fn new(json: bool, inject: bool, submit: bool, skill: Option<String>, notify: bool) -> Self {
         Self {
             json,
             inject,
@@ -372,6 +386,7 @@ impl EventEmitter {
             skill,
             out: Arc::new(Mutex::new(io::stdout())),
             inject_error: Arc::new(Mutex::new(None)),
+            notify,
         }
     }
 
@@ -429,21 +444,55 @@ impl EventEmitter {
                     match send_to_archon(&send_text, self.submit) {
                         Ok(reply) => {
                             eprintln!("  [injected: {reply}]");
+                            if self.notify {
+                                send_notification(
+                                    "Archon Voice",
+                                    &format!("✓ {text}\n(injected: {reply})"),
+                                    false,
+                                );
+                            }
                         }
                         Err(e) => {
                             eprintln!("  [inject failed: {e}]");
+                            if self.notify {
+                                send_notification(
+                                    "Archon Voice",
+                                    &format!("✗ {text}\n{e}"),
+                                    true,
+                                );
+                            }
                             // A failed inject (e.g. no Archon instance listening)
                             // is fatal: record it so `run()` exits non-zero.
                             self.record_inject_error(e);
                         }
                     }
+                } else if self.notify {
+                    send_notification("Archon Voice", &format!("✓ {text}"), false);
                 }
             }
             VoiceEvent::Error { message } => {
                 eprintln!("Error: {message}");
+                if self.notify {
+                    send_notification("Archon Voice", &format!("Error: {message}"), true);
+                }
             }
         }
     }
+}
+
+/// Sends a desktop notification via `notify-send`.
+///
+/// Spawns the process without waiting so it never blocks the main flow.
+/// Uses critical urgency for errors so the notification persists until
+/// dismissed by the user (dunst `critical` notifications do not auto-expire).
+fn send_notification(title: &str, body: &str, urgent: bool) {
+    let mut cmd = std::process::Command::new("notify-send");
+    cmd.args(["-a", "archon-voice"]);
+    if urgent {
+        cmd.arg("-u").arg("critical");
+    }
+    cmd.args([title, body]);
+    let _ = cmd.spawn();
 }
 
 fn validate_model_dir(model_dir: &Path) -> Result<(), String> {
@@ -820,34 +869,41 @@ fn run(opts: CliOptions, emitter: &EventEmitter) -> Result<(), Box<dyn Error>> {
     // 2. Spawn the stdin control watcher *before* loading the model so a stop
     //    command or parent EOF arriving during `Loading` aborts cleanly without
     //    ever opening the microphone.
+    //
+    // In one-shot mode the app manages its own lifetime (stops after the first
+    // transcript), so we skip the watcher: an immediately-closed stdin (e.g.
+    // when launched from a compositor hotkey with no terminal) must not
+    // trigger an early exit before the microphone is even opened.
     let stop_requested = Arc::new(AtomicBool::new(false));
     let loop_tx_slot: Arc<Mutex<Option<mpsc::Sender<LoopMsg>>>> = Arc::new(Mutex::new(None));
-    let watcher_stop = Arc::clone(&stop_requested);
-    let watcher_tx_slot = Arc::clone(&loop_tx_slot);
-    let _stdin_watcher = thread::spawn(move || {
-        let stdin = io::stdin();
-        let mut lock = stdin.lock();
-        let mut line = String::new();
-        loop {
-            line.clear();
-            let flush = match lock.read_line(&mut line) {
-                Ok(0) | Err(_) => false,
-                Ok(_) => {
-                    if !parse_stop_command(&line) {
-                        continue;
+    if !opts.one_shot {
+        let watcher_stop = Arc::clone(&stop_requested);
+        let watcher_tx_slot = Arc::clone(&loop_tx_slot);
+        let _stdin_watcher = thread::spawn(move || {
+            let stdin = io::stdin();
+            let mut lock = stdin.lock();
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let flush = match lock.read_line(&mut line) {
+                    Ok(0) | Err(_) => false,
+                    Ok(_) => {
+                        if !parse_stop_command(&line) {
+                            continue;
+                        }
+                        true
                     }
-                    true
+                };
+                watcher_stop.store(true, Ordering::SeqCst);
+                if let Ok(guard) = watcher_tx_slot.lock()
+                    && let Some(ref tx) = *guard
+                {
+                    let _ = tx.send(LoopMsg::Stop { flush });
                 }
-            };
-            watcher_stop.store(true, Ordering::SeqCst);
-            if let Ok(guard) = watcher_tx_slot.lock()
-                && let Some(ref tx) = *guard
-            {
-                let _ = tx.send(LoopMsg::Stop { flush });
+                break;
             }
-            break;
-        }
-    });
+        });
+    }
 
     emitter.emit(&VoiceEvent::Loading {
         model_dir: model_path.display().to_string(),
@@ -1208,7 +1264,7 @@ fn main() {
         Ok(opts) => opts,
         Err(err) => {
             if json_hint {
-                EventEmitter::new(true, false, false, None)
+                EventEmitter::new(true, false, false, None, false)
                     .emit(&VoiceEvent::Error { message: err });
             } else {
                 eprintln!("{err}");
@@ -1222,7 +1278,7 @@ fn main() {
         std::process::exit(0);
     }
 
-    let emitter = EventEmitter::new(opts.json, opts.inject, opts.submit, opts.skill.clone());
+    let emitter = EventEmitter::new(opts.json, opts.inject, opts.submit, opts.skill.clone(), opts.notify);
     if let Err(err) = run(opts, &emitter) {
         emitter.emit(&VoiceEvent::Error {
             message: err.to_string(),
@@ -1321,6 +1377,17 @@ mod tests {
         assert!(opts.inject);
         assert!(opts.submit);
         assert!(!opts.json);
+    }
+
+    #[test]
+    fn parse_notify_flag() {
+        let opts = parse_args(&args("--notify")).unwrap();
+        assert!(opts.notify);
+        // --notify is independent of --inject.
+        let opts = parse_args(&args("--notify --inject --submit")).unwrap();
+        assert!(opts.notify);
+        assert!(opts.inject);
+        assert!(opts.submit);
     }
 
     #[test]
@@ -1591,7 +1658,7 @@ mod tests {
 
     #[test]
     fn failed_inject_is_recorded_for_fatal_exit() {
-        let emitter = EventEmitter::new(true, true, false, None);
+        let emitter = EventEmitter::new(true, true, false, None, false);
         assert!(emitter.inject_error.lock().unwrap().is_none());
         emitter.record_inject_error("No running Archon instance found".into());
         let fatal = emitter.inject_error.lock().unwrap().clone();
