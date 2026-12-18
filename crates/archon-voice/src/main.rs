@@ -794,6 +794,15 @@ impl VadSegmenter {
 }
 
 fn run(opts: CliOptions, emitter: &EventEmitter) -> Result<(), Box<dyn Error>> {
+    // 0. Pre-flight: if `--inject` is set, verify an Archon IPC listener is
+    //    reachable *before* paying for model load + mic capture + inference.
+    //    Without this the user would wait through the entire transcription
+    //    pipeline only to discover there is no instance to inject into.
+    if opts.inject {
+        let (host, port) = archon_endpoint();
+        check_archon_reachable(&host, port)?;
+    }
+
     // 1. Resolve the active engine and its model path, then validate before
     //    touching any inference runtime.
     let is_whisper = opts.engine == "whisper";
@@ -1074,6 +1083,43 @@ fn archon_endpoint() -> (String, u16) {
         .and_then(|s| s.trim().parse::<u16>().ok())
         .unwrap_or(47810);
     (host, port)
+}
+
+/// Quick TCP connect probe to verify an Archon IPC listener is reachable.
+///
+/// Used as a pre-flight check before starting the expensive
+/// model-load → mic-capture → transcription pipeline so that a missing
+/// Archon instance fails immediately instead of after several seconds of
+/// inference work.
+fn check_archon_reachable(host: &str, port: u16) -> Result<(), String> {
+    use std::net::{TcpStream, ToSocketAddrs};
+    use std::time::Duration;
+
+    const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+    let display_addr = format_host_port(host, port);
+
+    let addrs: Vec<std::net::SocketAddr> = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("Failed to resolve Archon IPC address '{display_addr}': {e}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!(
+            "No socket addresses resolved for Archon IPC endpoint '{display_addr}'."
+        ));
+    }
+
+    let mut last_err = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, PROBE_TIMEOUT) {
+            Ok(_) => return Ok(()),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    let err_detail = last_err.map_or_else(|| "unreachable".to_string(), |e| e.to_string());
+    Err(format!(
+        "No running Archon instance found at '{display_addr}' ({err_detail}).\n\
+         Start Archon with `--listen` (or set `ipc.enabled = true`) first."
+    ))
 }
 
 /// Connects to a running Archon instance's IPC listener and injects `text`.
@@ -1479,6 +1525,30 @@ mod tests {
         let err = send_to_archon_at("hello", false, "127.0.0.1", port).unwrap_err();
         assert!(err.contains("No running Archon instance"), "got: {err}");
         assert!(err.contains("--listen"), "got: {err}");
+    }
+
+    #[test]
+    fn check_archon_reachable_fails_when_nothing_is_listening() {
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let err = check_archon_reachable("127.0.0.1", port).unwrap_err();
+        assert!(err.contains("No running Archon instance"), "got: {err}");
+        assert!(err.contains("--listen"), "got: {err}");
+    }
+
+    #[test]
+    fn check_archon_reachable_succeeds_when_listener_is_up() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Accept in a background thread so the probe's connect succeeds.
+        let server = std::thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            drop(sock);
+        });
+        assert!(check_archon_reachable("127.0.0.1", port).is_ok());
+        server.join().unwrap();
     }
 
     #[test]
