@@ -454,13 +454,6 @@ impl EventEmitter {
                     match send_to_archon(&send_text, self.submit) {
                         Ok(reply) => {
                             eprintln!("  [injected: {reply}]");
-                            if self.notify {
-                                send_notification(
-                                    "Archon Voice",
-                                    &format!("✓ {text}\n(injected: {reply})"),
-                                    false,
-                                );
-                            }
                         }
                         Err(e) => {
                             eprintln!("  [inject failed: {e}]");
