@@ -12,7 +12,7 @@ model = "qwen3.8:27b"
 skill = "git-branch"
 
 [[steps]]
-args = "Prepare an implementation-oriented codebase map for: {{task}}. Use the conversation above to identify what is already verified; call `subagent` only for remaining codebase details, callers/invariants, knowledge notes, or test patterns needed before implementing. If full verified file/symbol context is already established in the conversation, briefly summarize the implementation map without spawning a redundant subagent."
+args = "Prepare an implementation-oriented codebase map for: {{task}}. Use the conversation above to identify what is already verified; call `subagent` only for remaining codebase details, callers/invariants, or test patterns needed before implementing. In the subagent brief, explicitly request a query of the `coder` knowledge collection for gotchas, architecture decisions, and error→fix patterns relevant to the specific crates/symbols this task will touch, and fold any matching notes into the synthesis so the implement step has them in context. If full verified file/symbol context is already established in the conversation, briefly summarize the implementation map without spawning a redundant subagent."
 label = "research"
 skill = "research"
 
