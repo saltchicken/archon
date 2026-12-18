@@ -10,7 +10,6 @@
 
 use super::{CoreEngine, EngineEvent, PlanTaskItem, PlanUpdateKind, TurnConfig};
 use crate::config::Config;
-use crate::provider::Provider;
 use crate::session::ChatMessage;
 use crate::skills::{self, Gate, SkillDefinition, StepContext};
 use crate::tools::review_verdict::ReviewVerdict;
@@ -69,7 +68,7 @@ async fn evaluate_verdict_with_model(
     if review_text.trim().is_empty() {
         return Err("review step produced no text for gate_model evaluation".into());
     }
-    let provider = Provider::from_model(gate_model);
+    let provider = config.provider_for(gate_model);
     let client = provider
         .build_client(config)
         .map_err(|e| format!("failed to build client for gate_model '{gate_model}': {e}"))?;
@@ -269,7 +268,7 @@ impl CoreEngine {
             if model == self.model {
                 continue;
             }
-            let provider = Provider::from_model(&model);
+            let provider = self.config.provider_for(&model);
             if let Err(e) = provider.run_preflight(&model, &self.config).await {
                 self.emit_error(format!(
                     "Multi-step skill '{}' model '{model}' failed preflight: {e}",

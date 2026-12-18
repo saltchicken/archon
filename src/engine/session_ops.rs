@@ -2,7 +2,6 @@ use super::{
     ActiveSessionState, CoreEngine, EngineEvent, PlanTaskItem, PlanUpdateKind, spawn_and_flatten,
 };
 use crate::attachments::ImageStaging;
-use crate::provider::Provider;
 use crate::session::{self, ChatMessage, SessionManager};
 use std::{collections::VecDeque, path::PathBuf, sync::Arc};
 use tracing::{error, info, warn};
@@ -198,7 +197,7 @@ impl CoreEngine {
 
                 let mut model_switch_err = None;
                 if !data.model.is_empty() && data.model != self.model {
-                    let loaded_provider = Provider::from_model(&data.model);
+                    let loaded_provider = self.config.provider_for(&data.model);
                     match loaded_provider.build_client(&self.config) {
                         Ok(new_client) => {
                             self.model.clone_from(&data.model);

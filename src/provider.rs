@@ -11,6 +11,7 @@ use crate::{
 use anyhow::Result;
 use futures_util::{Stream, TryStreamExt};
 use reqwest::{Client, RequestBuilder};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::{fmt::Write as _, io, time::Duration};
 use tokio::sync::mpsc::UnboundedSender;
@@ -211,7 +212,8 @@ pub(crate) fn flatten_tool_schema(val: &mut Value, strip_keys: &[&str], mark_nul
     flatten_schema_node(val, strip_keys, mark_nullable);
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Provider {
     Ollama,
     Gemini,

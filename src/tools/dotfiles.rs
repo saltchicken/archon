@@ -13,7 +13,6 @@ use super::{
     parse_args,
 };
 use crate::config::{Config, expand_tilde};
-use crate::provider::Provider;
 use crate::session::truncate_str;
 use anyhow::{Context, Result, bail};
 use globset::GlobSet;
@@ -898,7 +897,7 @@ fn generate_commit_message(git_dir: &Path, work_tree: &Path, config: &Config) ->
 
     let handle = tokio::runtime::Handle::try_current().ok()?;
     let model = config.startup_model();
-    let provider = Provider::from_model(&model);
+    let provider = config.provider_for(&model);
     let num_ctx = config.context_for_model(&model);
     let cfg = config.clone();
 

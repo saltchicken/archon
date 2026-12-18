@@ -6,7 +6,6 @@ use archon::config::{
 };
 use archon::engine::{CoreEngine, PlanSource};
 use archon::processes::ProcessRegistry;
-use archon::provider::Provider;
 use archon::tools::{canonicalize_workspace_dir, workspace_root_from_config};
 use archon::ui::TuiApp;
 use std::env;
@@ -261,7 +260,7 @@ async fn main() -> Result<()> {
         .model
         .clone()
         .unwrap_or_else(|| config.startup_model());
-    let provider = Provider::from_model(&target_model);
+    let provider = config.provider_for(&target_model);
 
     info!(
         "Targeting model: {} (Provider: {:?})",

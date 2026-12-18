@@ -602,6 +602,11 @@ pub struct ModelPreset {
     /// [`Self::cost_per_million_input`] for a cost to be computed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_per_million_output: Option<f64>,
+    /// Explicit provider override. When set, takes precedence over the
+    /// string-prefix heuristic in `Provider::from_model` (e.g. a role alias
+    /// like `"fast"` can target Gemini instead of defaulting to Ollama).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<crate::provider::Provider>,
 }
 
 impl ModelPreset {
@@ -784,6 +789,7 @@ impl Default for Config {
                     think: None,
                     cost_per_million_input: None,
                     cost_per_million_output: None,
+                    provider: None,
                 },
                 ModelPreset {
                     name: "gemini-4-hydrogen".into(),
@@ -798,6 +804,7 @@ impl Default for Config {
                     think: None,
                     cost_per_million_input: None,
                     cost_per_million_output: None,
+                    provider: None,
                 },
             ],
             skills: Vec::new(),
@@ -1540,6 +1547,16 @@ impl Config {
             .max(1024)
     }
 
+    /// Resolves the [`Provider`] for `model`, preferring an explicit
+    /// `provider` field on the matching preset over the string-prefix
+    /// heuristic in `Provider::from_model`. This lets role aliases (e.g.
+    /// `"fast"`) target any provider regardless of their name.
+    pub fn provider_for(&self, model: &str) -> Provider {
+        self.find_model(model)
+            .and_then(|p| p.provider)
+            .unwrap_or_else(|| Provider::from_model(model))
+    }
+
     pub fn load(
         base_path: impl AsRef<Path>,
         workspaces_path: impl AsRef<Path>,
@@ -2160,5 +2177,152 @@ mod tests {
         let canon = dunce::canonicalize(&dir).unwrap();
         let count = raw.matches(canon.to_string_lossy().as_ref()).count();
         assert_eq!(count, 1, "expected exactly one entry, got {count}: {raw}");
+    }
+
+    // ── provider_for tests ────────────────────────────────────────────────
+
+    #[test]
+    fn provider_for_explicit_gemini_wins_over_heuristic() {
+        let mut cfg = Config::default();
+        // A name that would normally resolve to Ollama via the prefix heuristic.
+        cfg.models.push(ModelPreset {
+            name: "fast".into(),
+            context: 32_768,
+            max_tool_output_size: 16_384,
+            base_url: None,
+            api_model: Some("gemini-2.0-flash".into()),
+            num_predict: None,
+            temperature: None,
+            repeat_penalty: None,
+            num_batch: None,
+            think: None,
+            cost_per_million_input: None,
+            cost_per_million_output: None,
+            provider: Some(Provider::Gemini),
+        });
+        assert_eq!(cfg.provider_for("fast"), Provider::Gemini);
+    }
+
+    #[test]
+    fn provider_for_explicit_ollama_wins_over_heuristic() {
+        let mut cfg = Config::default();
+        // A name that starts with "gemini-" would normally resolve to Gemini.
+        cfg.models.push(ModelPreset {
+            name: "gemini-local".into(),
+            context: 32_768,
+            max_tool_output_size: 16_384,
+            base_url: None,
+            api_model: None,
+            num_predict: None,
+            temperature: None,
+            repeat_penalty: None,
+            num_batch: None,
+            think: None,
+            cost_per_million_input: None,
+            cost_per_million_output: None,
+            provider: Some(Provider::Ollama),
+        });
+        assert_eq!(cfg.provider_for("gemini-local"), Provider::Ollama);
+    }
+
+    #[test]
+    fn provider_for_none_falls_back_to_heuristic() {
+        let mut cfg = Config::default();
+        cfg.models.push(ModelPreset {
+            name: "qwen3.8:27b".into(),
+            context: 32_768,
+            max_tool_output_size: 16_384,
+            base_url: None,
+            api_model: None,
+            num_predict: None,
+            temperature: None,
+            repeat_penalty: None,
+            num_batch: None,
+            think: None,
+            cost_per_million_input: None,
+            cost_per_million_output: None,
+            provider: None,
+        });
+        // "qwen3.8:27b" doesn't start with "gemini-" → Ollama.
+        assert_eq!(cfg.provider_for("qwen3.8:27b"), Provider::Ollama);
+    }
+
+    #[test]
+    fn provider_for_unknown_model_falls_back_to_heuristic() {
+        let cfg = Config::default();
+        // "gemini-4-helium" starts with "gemini-" → Gemini.
+        assert_eq!(cfg.provider_for("gemini-4-helium"), Provider::Gemini);
+        // "some-random-model" doesn't match any prefix → Ollama.
+        assert_eq!(cfg.provider_for("some-random-model"), Provider::Ollama);
+    }
+
+    #[test]
+    fn model_preset_toml_deser_with_provider() {
+        let toml_str = r#"
+            name = "fast"
+            context = 32768
+            max_tool_output_size = 16384
+            provider = "gemini"
+        "#;
+        let preset: ModelPreset = toml::from_str(toml_str).unwrap();
+        assert_eq!(preset.provider, Some(Provider::Gemini));
+    }
+
+    #[test]
+    fn model_preset_toml_deser_without_provider() {
+        let toml_str = r#"
+            name = "qwen3.8:27b"
+            context = 32768
+            max_tool_output_size = 16384
+        "#;
+        let preset: ModelPreset = toml::from_str(toml_str).unwrap();
+        assert_eq!(preset.provider, None);
+    }
+
+    #[test]
+    fn model_preset_serde_round_trip_with_provider() {
+        let preset = ModelPreset {
+            name: "fast".into(),
+            context: 32_768,
+            max_tool_output_size: 16_384,
+            base_url: None,
+            api_model: Some("gemini-2.0-flash".into()),
+            num_predict: None,
+            temperature: None,
+            repeat_penalty: None,
+            num_batch: None,
+            think: None,
+            cost_per_million_input: None,
+            cost_per_million_output: None,
+            provider: Some(Provider::Gemini),
+        };
+        let toml_str = toml::to_string(&preset).unwrap();
+        assert!(toml_str.contains(r#"provider = "gemini""#));
+        let deserialized: ModelPreset = toml::from_str(&toml_str).unwrap();
+        assert_eq!(deserialized.provider, Some(Provider::Gemini));
+    }
+
+    #[test]
+    fn model_preset_serde_round_trip_without_provider() {
+        let preset = ModelPreset {
+            name: "qwen3.8:27b".into(),
+            context: 32_768,
+            max_tool_output_size: 16_384,
+            base_url: None,
+            api_model: None,
+            num_predict: None,
+            temperature: None,
+            repeat_penalty: None,
+            num_batch: None,
+            think: None,
+            cost_per_million_input: None,
+            cost_per_million_output: None,
+            provider: None,
+        };
+        let toml_str = toml::to_string(&preset).unwrap();
+        // skip_serializing_if should omit the field entirely.
+        assert!(!toml_str.contains("provider"));
+        let deserialized: ModelPreset = toml::from_str(&toml_str).unwrap();
+        assert_eq!(deserialized.provider, None);
     }
 }

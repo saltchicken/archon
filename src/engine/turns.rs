@@ -1,5 +1,4 @@
 use super::{CoreEngine, EngineEvent, TurnConfig};
-use crate::provider::Provider;
 use crate::session::{ChatMessage, ThoughtPart};
 use crate::skills;
 use crate::tools::{self, ToolCall};
@@ -454,7 +453,7 @@ impl CoreEngine {
             return;
         }
 
-        let new_provider = Provider::from_model(&model);
+        let new_provider = self.config.provider_for(&model);
         info!(
             "Hot-swapping to model '{}' ({:?}, ctx: {}, tool_max: {})",
             model, new_provider, num_ctx, max_tool_output_size
@@ -499,7 +498,7 @@ impl CoreEngine {
         if model == self.model {
             return Ok(());
         }
-        let new_provider = Provider::from_model(model);
+        let new_provider = self.config.provider_for(model);
         let new_client = new_provider
             .build_client(&self.config)
             .map_err(|e| format!("Failed to build HTTP client for '{model}': {e}"))?;
@@ -541,7 +540,7 @@ impl CoreEngine {
         if target_model == self.model {
             return true;
         }
-        let target_provider = Provider::from_model(&target_model);
+        let target_provider = self.config.provider_for(&target_model);
         if let Err(e) = target_provider
             .run_preflight(&target_model, &self.config)
             .await

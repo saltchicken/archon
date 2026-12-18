@@ -462,6 +462,7 @@ mod tests {
             think: None,
             cost_per_million_input: None,
             cost_per_million_output: None,
+            provider: None,
         });
 
         app.handle_engine_event(EngineEvent::WorkspaceSwitched {

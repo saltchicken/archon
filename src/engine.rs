@@ -262,7 +262,7 @@ impl CoreEngine {
         config: Config,
         tx: UnboundedSender<EngineEvent>,
     ) -> anyhow::Result<Self> {
-        let provider = Provider::from_model(&model);
+        let provider = config.provider_for(&model);
         let attachments = Arc::new(ImageStaging::new()?);
         let sessions = Arc::new(SessionManager::new(
             &config.app.history_dir,

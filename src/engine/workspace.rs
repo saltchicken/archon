@@ -65,7 +65,7 @@ impl CoreEngine {
         desired_model: &str,
         new_config: &Config,
     ) -> Result<(String, Provider, Client, Option<String>), String> {
-        let desired_provider = Provider::from_model(desired_model);
+        let desired_provider = new_config.provider_for(desired_model);
         match desired_provider.build_client(new_config) {
             Ok(client) => Ok((desired_model.to_string(), desired_provider, client, None)),
             Err(e) => {

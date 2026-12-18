@@ -542,7 +542,7 @@ fn append_budget_exhausted_notice(history: &mut Vec<ChatMessage>) {
 pub async fn run_subagent(config: &Config, spec: SubAgentSpec) -> Result<SubAgentResult> {
     let active_model = TOOL_ACTIVE_MODEL.try_with(Clone::clone).ok();
     let model = resolve_subagent_model(config, active_model.as_deref(), spec.model.as_deref());
-    let provider = Provider::from_model(&model);
+    let provider = config.provider_for(&model);
     let client = provider.build_client(config)?;
     let sub_cfg = restricted_config(config, &spec.allowed_tools);
     let system_prompt = build_system_prompt(&spec.allowed_tools);

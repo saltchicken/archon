@@ -653,6 +653,7 @@ gate_model = "known-model"
         repeat_penalty: None,
         cost_per_million_input: None,
         cost_per_million_output: None,
+        provider: None,
     });
 
     let report = check_skills_in_dir(dir, "test", &cfg, true, None);

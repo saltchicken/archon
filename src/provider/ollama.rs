@@ -407,6 +407,7 @@ mod tests {
             think: None,
             cost_per_million_input: None,
             cost_per_million_output: None,
+            provider: None,
         };
         let payload = build_payload("m", &[], "", 4096, Some(&preset), None);
         let opts = &payload["options"];
@@ -431,6 +432,7 @@ mod tests {
             think: None,
             cost_per_million_input: None,
             cost_per_million_output: None,
+            provider: None,
         };
         let payload = build_payload("m", &[], "", 4096, Some(&preset), None);
         let opts = &payload["options"];
@@ -458,6 +460,7 @@ mod tests {
             think: None,
             cost_per_million_input: None,
             cost_per_million_output: None,
+            provider: None,
         };
         let payload = build_payload("m", &[], "", 4096, Some(&preset), None);
         let opts = &payload["options"];
@@ -483,6 +486,7 @@ mod tests {
             think: None,
             cost_per_million_input: None,
             cost_per_million_output: None,
+            provider: None,
         };
 
         // Omitted -> no `think` field in the payload.
