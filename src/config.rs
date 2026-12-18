@@ -504,7 +504,7 @@ pub struct AppSettings {
     pub http_allowed_cidrs: Vec<String>,
     /// When `true`, automatically continue into the next model turn when a
     /// response finishes with no tool calls while active session plan tasks remain.
-    /// Default is `false`.
+    /// Default is `true`.
     #[serde(alias = "task_autoloop")]
     pub plan_autoloop: bool,
     /// Maximum number of consecutive auto-plan-loop turns before the loop stops.
@@ -677,17 +677,20 @@ impl Default for AppSettings {
                 "github_repo:search",
                 "knowledge:query",
                 "knowledge:list",
+                "knowledge:add",
                 "fs:list",
                 "git:status",
                 "git:diff",
                 "git:log",
                 "git:show",
                 "git:blame",
+                "git:branch",
                 "cargo:check",
                 "cargo:clippy",
                 "cargo:test",
                 "cargo:fmt_check",
                 "cargo:metadata",
+                "cargo:build",
                 "system:*",
                 "process:list",
                 "process:output",
@@ -714,6 +717,7 @@ impl Default for AppSettings {
                 "plan:*",
                 "todo:*",
                 "review_verdict",
+                "subagent",
             ]
             .map(String::from)
             .into(),
@@ -721,7 +725,7 @@ impl Default for AppSettings {
             http_allow_private: false,
             read_roots: Vec::new(),
             http_allowed_cidrs: Vec::new(),
-            plan_autoloop: false,
+            plan_autoloop: true,
             plan_autoloop_max_turns: 25,
             workflow_max_iterations: 5,
             plan_show_all: false,
