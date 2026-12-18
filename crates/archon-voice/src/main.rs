@@ -371,6 +371,12 @@ struct EventEmitter {
     /// The most recent failed `--inject` delivery, if any. A failed inject is
     /// fatal: `run()` surfaces this so the process exits non-zero.
     inject_error: Arc<Mutex<Option<String>>>,
+    /// Set once we've sent the "ready to listen" notification. `Listening` is
+    /// emitted on every return-to-listen (after an utterance, a cancelled
+    /// burst), so this gate ensures only the *first* ready transition notifies
+    /// and background noise can't spam repeated notifications. Shared across
+    /// the cloned emitters via `Arc`.
+    ready_notified: Arc<AtomicBool>,
     /// When true, send a desktop notification (via `notify-send`) after each
     /// transcript result and on errors, so the caller does not need a
     /// persistent terminal to see the outcome.
@@ -386,6 +392,7 @@ impl EventEmitter {
             skill,
             out: Arc::new(Mutex::new(io::stdout())),
             inject_error: Arc::new(Mutex::new(None)),
+            ready_notified: Arc::new(AtomicBool::new(false)),
             notify,
         }
     }
@@ -420,14 +427,28 @@ impl EventEmitter {
                         "Listening... Speak into your microphone (Ctrl+C or `stop` to quit)."
                     );
                 }
+                // Notify only on the *first* ready transition. `Listening` also fires on
+                // every return-to-listen (after an utterance, a cancelled burst), so gate
+                // with `ready_notified` to avoid spamming repeated "ready" notifications.
+                if self.notify
+                    && self
+                        .ready_notified
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                {
+                    send_notification("Archon Voice", "Ready — speak now", false);
+                }
             }
-            // `Loading` is intentionally silent in the human-readable path so the
-            // only pre-utterance line the user sees is the `Listening...` banner.
-            // The event is still emitted for JSON mode and the TUI's status indicator.
-            VoiceEvent::Loading { .. }
-            | VoiceEvent::Speaking
-            | VoiceEvent::Transcribing
-            | VoiceEvent::Stopped => {}
+            VoiceEvent::Loading { .. } => {
+                if self.notify {
+                    send_notification("Archon Voice", "Loading model…", false);
+                }
+            }
+            // `Speaking` / `Transcribing` / `Stopped` are intentionally silent in the
+            // human-readable path so the only pre-utterance line the user sees is the
+            // `Listening...` banner. The events are still emitted for JSON mode and the
+            // TUI's status indicator.
+            VoiceEvent::Speaking | VoiceEvent::Transcribing | VoiceEvent::Stopped => {}
             VoiceEvent::Transcript { text } => {
                 if let Ok(mut guard) = self.out.lock() {
                     let _ = writeln!(guard, ">> {text}");
@@ -455,11 +476,7 @@ impl EventEmitter {
                         Err(e) => {
                             eprintln!("  [inject failed: {e}]");
                             if self.notify {
-                                send_notification(
-                                    "Archon Voice",
-                                    &format!("✗ {text}\n{e}"),
-                                    true,
-                                );
+                                send_notification("Archon Voice", &format!("✗ {text}\n{e}"), true);
                             }
                             // A failed inject (e.g. no Archon instance listening)
                             // is fatal: record it so `run()` exits non-zero.
@@ -1278,7 +1295,13 @@ fn main() {
         std::process::exit(0);
     }
 
-    let emitter = EventEmitter::new(opts.json, opts.inject, opts.submit, opts.skill.clone(), opts.notify);
+    let emitter = EventEmitter::new(
+        opts.json,
+        opts.inject,
+        opts.submit,
+        opts.skill.clone(),
+        opts.notify,
+    );
     if let Err(err) = run(opts, &emitter) {
         emitter.emit(&VoiceEvent::Error {
             message: err.to_string(),
