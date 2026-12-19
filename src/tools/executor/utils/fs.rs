@@ -186,12 +186,31 @@ pub fn atomic_write_file(target_path: &Path, content: impl AsRef<[u8]>) -> Resul
     write_res
 }
 
-pub async fn read_capped<R: AsyncRead + Unpin>(
+/// Reads `reader` to EOF, retaining only the first `cap` bytes.
+///
+/// Unlike a naive `Take(reader, cap).read_to_end(...)`, this keeps draining
+/// the stream *after* `cap` bytes so a writer blocked on a full pipe (e.g. a
+/// chatty child process) is never starved; only the first `cap` bytes are kept
+/// in memory and the rest is discarded. This prevents the classic deadlock
+/// where a child blocks writing to a full pipe, the parent stops reading, and
+/// `child.wait()` hangs until the timeout fires (surfacing as a spurious
+/// timeout + SIGKILL of a command that was still making progress).
+pub async fn drain_capped<R: AsyncRead + Unpin>(
     mut reader: R,
     cap: u64,
 ) -> std::io::Result<Vec<u8>> {
     let mut buf = Vec::new();
-    (&mut reader).take(cap).read_to_end(&mut buf).await?;
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = reader.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        if (buf.len() as u64) < cap {
+            let room = (cap - buf.len() as u64) as usize;
+            buf.extend_from_slice(&chunk[..n.min(room)]);
+        }
+    }
     Ok(buf)
 }
 

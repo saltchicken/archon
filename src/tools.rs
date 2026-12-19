@@ -61,7 +61,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 use executor::utils::{
-    fs::read_capped,
+    fs::drain_capped,
     path::{
         build_ancestor_dir_globset, build_globset, ensure_ancestor_within_root, ensure_within_root,
         has_git_dir_component, has_hidden_component, partition_negated_patterns,
@@ -148,7 +148,7 @@ pub(super) async fn run_captured_command(
         .context("Failed to capture stderr")?;
 
     timeout(Duration::from_secs(timeout_secs), async {
-        let (r1, r2) = tokio::join!(read_capped(stdout, cap), read_capped(stderr, cap));
+        let (r1, r2) = tokio::join!(drain_capped(stdout, cap), drain_capped(stderr, cap));
         let status = child.wait().await?;
         Ok::<_, std::io::Error>((r1?, r2?, status))
     })
@@ -1618,12 +1618,32 @@ pub async fn execute_manual(
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
-    use super::{SessionToolState, ToolContext, diff_paths};
+    use super::{Command, SessionToolState, ToolContext, diff_paths};
     use crate::config::Config;
     use std::path::Path;
 
     fn test_tool_ctx(config: &Config) -> ToolContext {
         ToolContext::new(config, None, None, &SessionToolState::default(), 1024).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_captured_command_drains_chatty_output_without_deadlock() {
+        // `head -c 2MiB /dev/zero` writes ~2 MiB to stdout, then exits. With a
+        // small cap, the old stop-at-cap behavior left the child blocked writing
+        // to a full pipe, so `child.wait()` hung until the timeout fired (a
+        // spurious timeout + SIGKILL of a command that was still progressing).
+        // Draining each stream to EOF lets it finish cleanly while we retain only
+        // the first `cap` bytes.
+        let mut cmd = Command::new("head");
+        cmd.arg("-c").arg("2097152").arg("/dev/zero");
+
+        let cap: u64 = 1024;
+        let (out, _err, status) = super::run_captured_command(cmd, "head", cap, 10)
+            .await
+            .expect("chatty command must complete, not time out");
+        assert!(status.success(), "head should exit successfully");
+        assert_eq!(out.len() as u64, cap, "output must be truncated to cap");
     }
 
     #[test]
