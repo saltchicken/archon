@@ -252,7 +252,7 @@ mod tests {
             skill: None,
             one_shot: true,
         };
-        let err = WhisperStt::load(&cfg).await.unwrap_err();
+        let err = WhisperStt::load(&cfg).await.err().unwrap();
         assert!(
             err.to_string().contains("GPU backend"),
             "expected GPU-backend error, got: {err}"
