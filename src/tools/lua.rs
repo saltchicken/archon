@@ -2,7 +2,6 @@
 //!
 //! Wraps the standard Lua toolchain behind validated subactions so the model
 //! never composes raw shell commands:
-//! - `run`        — execute a script with `lua` or `luajit` (foreground, timed)
 //! - `lint`       — `luacheck` (the standard linter; analogous to `cargo clippy`)
 //! - `fmt_check`  — `stylua --check` (formatting check without modifying files)
 //! - `format`     — `stylua` (format in place)
@@ -10,7 +9,7 @@
 //! - `rocks_add`  — `luarocks install <package>` (install a dependency)
 //! - `rocks_list` — `luarocks list` (list installed packages)
 //!
-//! All user-supplied identifiers, paths, and argument lists are validated to
+//! All user-supplied identifiers and paths are validated to
 //! block flag injection (`-…`) and shell metacharacters before being passed to
 //! the underlying binary.
 
@@ -20,11 +19,12 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 
-/// Foreground script execution budget. Lua scripts are typically short-lived
-/// CLI tools; a generous-but-bounded timeout avoids hanging on a stuck script.
-const LUA_RUN_TIMEOUT_SECS: u64 = 120;
+/// Foreground command execution budget for the quick, non-network Lua toolchain
+/// steps (lint, fmt_check, format, rocks_list); a generous-but-bounded timeout
+/// avoids hanging on a stuck process.
+const LUA_FOREGROUND_TIMEOUT_SECS: u64 = 120;
 /// `busted` compiles/loads the whole spec tree (and its dependencies) before
-/// running, so it gets a more generous budget than a single script run.
+/// running, so it gets a more generous budget than the quick foreground steps.
 const LUA_TEST_TIMEOUT_SECS: u64 = 300;
 /// `luarocks install` fetches the rocks index and resolves the dependency graph,
 /// so it is network-bound; give it a generous budget to avoid spurious timeouts.
@@ -35,8 +35,6 @@ pub struct Tool;
 #[derive(Clone, Copy, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 enum LuaAction {
-    /// Execute a Lua script with the `lua` or `luajit` interpreter (`lua <script> [args]`).
-    Run,
     /// Lint Lua files with `luacheck` (analogous to `cargo clippy`).
     Lint,
     /// Check formatting with `stylua --check` without modifying files.
@@ -51,36 +49,11 @@ enum LuaAction {
     RocksList,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-enum LuaInterpreter {
-    /// Standard Lua interpreter (`lua`).
-    #[default]
-    Lua,
-    /// LuaJIT interpreter (`luajit`).
-    Luajit,
-}
-
-impl LuaInterpreter {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Lua => "lua",
-            Self::Luajit => "luajit",
-        }
-    }
-}
-
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LuaArgs {
     /// The Lua action to run.
     action: LuaAction,
-    /// For `run`: the script file path (relative to the workspace). Required.
-    #[serde(default)]
-    script: String,
-    /// For `run`: arguments passed to the script after the script name (split using POSIX shell quoting rules).
-    #[serde(default)]
-    args: String,
     /// For `lint`, `fmt_check`, `format`, and `test`: an optional file or directory path (relative to the workspace) to scope the operation. Defaults to the workspace root.
     #[serde(default)]
     path: String,
@@ -90,9 +63,6 @@ pub struct LuaArgs {
     /// For `rocks_add`: an optional version constraint (e.g. `2.1`, `>=2.0`).
     #[serde(default)]
     version: String,
-    /// For `run`: the interpreter to use — `lua` (default) or `luajit`.
-    #[serde(default)]
-    interpreter: Option<LuaInterpreter>,
 }
 
 /// Validate a LuaRocks package name. Package names are bare identifiers that may
@@ -136,28 +106,10 @@ fn validate_rocks_version(raw: &str) -> Result<Option<String>> {
     Ok(Some(trimmed.to_string()))
 }
 
-/// Split a script-`args` string into argv using POSIX shell quoting rules.
-/// These are passed *after* the script name, so the interpreter never interprets
-/// them as its own flags (leading `-` is allowed). Control characters are
-/// rejected to keep the argv well-formed.
-fn validate_run_args(raw: &str) -> Result<Vec<String>> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(Vec::new());
-    }
-    if trimmed.chars().any(char::is_control) {
-        bail!("Invalid characters in 'args': '{trimmed}'");
-    }
-    shlex::split(trimmed).ok_or_else(|| {
-        anyhow::anyhow!("Unmatched quotes or trailing escape in 'args': '{trimmed}'")
-    })
-}
-
 impl ToolMeta for Tool {
     const NAME: &'static str = "lua";
-    const DESCRIPTION: &'static str = "Executes Lua development commands (run, lint, fmt_check, format, test, rocks_add, rocks_list) within the workspace. Wraps lua/luajit, luacheck, stylua, busted, and luarocks behind validated subactions.";
+    const DESCRIPTION: &'static str = "Executes Lua development commands (lint, fmt_check, format, test, rocks_add, rocks_list) within the workspace. Wraps luacheck, stylua, busted, and luarocks behind validated subactions.";
     const SUBACTIONS: &'static [&'static str] = &[
-        "run",
         "lint",
         "fmt_check",
         "format",
@@ -165,9 +117,10 @@ impl ToolMeta for Tool {
         "rocks_add",
         "rocks_list",
     ];
-    const DEFAULT_ACTION: Option<&'static str> = Some("run");
-    const PARAM_HINT: &'static str = "<run|lint|fmt_check|format|test|rocks_add|rocks_list> [script|path|package] [args=...] [interpreter=lua|luajit]";
-    const SHORT_SUMMARY: &'static str = "Run Lua scripts and the Lua toolchain (luacheck, stylua, busted, luarocks) via validated subactions.";
+    const PARAM_HINT: &'static str =
+        "<lint|fmt_check|format|test|rocks_add|rocks_list> [path|package] [version=...]";
+    const SHORT_SUMMARY: &'static str =
+        "Run the Lua toolchain (luacheck, stylua, busted, luarocks) via validated subactions.";
     type Args = LuaArgs;
 
     fn positional_keys(
@@ -178,7 +131,6 @@ impl ToolMeta for Tool {
             return &["action"];
         }
         match map.get("action").and_then(Value::as_str).unwrap_or("") {
-            "run" => &["script", "args"],
             "rocks_add" => &["package", "version"],
             _ => &["path"],
         }
@@ -190,11 +142,6 @@ impl ToolMeta for Tool {
             return None;
         }
         let detail = match action {
-            "run" => args
-                .get("script")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim(),
             "rocks_add" => args
                 .get("package")
                 .and_then(Value::as_str)
@@ -229,35 +176,6 @@ fn build_command(
     ctx: &ToolContext,
 ) -> Result<(String, Vec<String>, &'static str, u64)> {
     match args.action {
-        LuaAction::Run => {
-            let script = args.script.trim();
-            if script.is_empty() {
-                bail!("'script' is required for lua run");
-            }
-            if script.starts_with('-') {
-                bail!("Security violation: 'script' cannot start with '-': '{script}'");
-            }
-            // The script must exist as a file and stay within the workspace.
-            let canon = ctx.resolve_existing_path(script)?;
-            if !canon.is_file() {
-                bail!("Script path is not a file: '{script}'");
-            }
-            let rel = pathdiff::diff_paths(&canon, &ctx.root)
-                .unwrap_or(canon)
-                .to_string_lossy()
-                .into_owned();
-
-            let interpreter = args.interpreter.unwrap_or_default().as_str();
-            let extra = validate_run_args(&args.args)?;
-            let mut cmd_args: Vec<String> = vec!["--".into(), rel];
-            cmd_args.extend(extra);
-            Ok((
-                interpreter.to_string(),
-                cmd_args,
-                "Script executed with no output.",
-                LUA_RUN_TIMEOUT_SECS,
-            ))
-        }
         LuaAction::Lint => {
             let mut cmd_args: Vec<String> = vec!["--no-color".into()];
             push_scoped_path(&mut cmd_args, &args.path, ctx)?;
@@ -265,7 +183,7 @@ fn build_command(
                 "luacheck".to_string(),
                 cmd_args,
                 "luacheck reported no issues.",
-                LUA_RUN_TIMEOUT_SECS,
+                LUA_FOREGROUND_TIMEOUT_SECS,
             ))
         }
         LuaAction::FmtCheck => {
@@ -275,7 +193,7 @@ fn build_command(
                 "stylua".to_string(),
                 cmd_args,
                 "All files are properly formatted.",
-                LUA_RUN_TIMEOUT_SECS,
+                LUA_FOREGROUND_TIMEOUT_SECS,
             ))
         }
         LuaAction::Format => {
@@ -285,7 +203,7 @@ fn build_command(
                 "stylua".to_string(),
                 cmd_args,
                 "Formatted all Lua files.",
-                LUA_RUN_TIMEOUT_SECS,
+                LUA_FOREGROUND_TIMEOUT_SECS,
             ))
         }
         LuaAction::Test => {
@@ -322,7 +240,7 @@ fn build_command(
             "luarocks".to_string(),
             vec!["list".into()],
             "No packages listed.",
-            LUA_RUN_TIMEOUT_SECS,
+            LUA_FOREGROUND_TIMEOUT_SECS,
         )),
     }
 }
@@ -357,10 +275,7 @@ fn push_scoped_path(cmd_args: &mut Vec<String>, raw: &str, ctx: &ToolContext) ->
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
-    use super::{
-        LuaArgs, LuaInterpreter, build_command, validate_rocks_package, validate_rocks_version,
-        validate_run_args,
-    };
+    use super::{LuaArgs, build_command, validate_rocks_package, validate_rocks_version};
     use crate::config::Config;
     use crate::tools::{SessionToolState, ToolContext};
     use tempfile::TempDir;
@@ -368,12 +283,9 @@ mod tests {
     fn lua_args(action: &str) -> LuaArgs {
         LuaArgs {
             action: serde_json::from_value(serde_json::json!(action)).unwrap(),
-            script: String::new(),
-            args: String::new(),
             path: String::new(),
             package: String::new(),
             version: String::new(),
-            interpreter: None,
         }
     }
 
@@ -392,7 +304,7 @@ mod tests {
         let err = crate::tools::deserialize_tool_args(
             "lua",
             &serde_json::json!({
-                "action": "run",
+                "action": "lint",
                 "crate_name": "foo"
             }),
         )
@@ -404,109 +316,10 @@ mod tests {
         );
         assert!(
             msg.contains(
-                "unknown field `crate_name`, expected one of `action`, `script`, `args`, `path`, `package`, `version`, `interpreter`"
+                "unknown field `crate_name`, expected one of `action`, `path`, `package`, `version`"
             ),
             "unexpected error: {msg}"
         );
-    }
-
-    #[test]
-    fn lua_args_validates_interpreter_enum() {
-        for valid in [
-            serde_json::json!({ "action": "run" }),
-            serde_json::json!({ "action": "run", "interpreter": null }),
-            serde_json::json!({ "action": "run", "interpreter": "lua" }),
-            serde_json::json!({ "action": "run", "interpreter": "luajit" }),
-        ] {
-            crate::tools::deserialize_tool_args("lua", &valid).unwrap();
-        }
-
-        for invalid in ["luajitt", "LuaJIT", "lua5.4", "python", ""] {
-            let err = crate::tools::deserialize_tool_args(
-                "lua",
-                &serde_json::json!({
-                    "action": "run",
-                    "interpreter": invalid
-                }),
-            )
-            .unwrap_err();
-            let msg = format!("{err:#}");
-            assert!(
-                msg.contains("unknown variant"),
-                "expected unknown variant error for {invalid:?}, got: {msg}"
-            );
-        }
-    }
-
-    #[test]
-    fn run_requires_script_and_rejects_flag_injection_and_dirs() {
-        let (_dir, ctx) = test_ctx();
-        let a = lua_args("run");
-        assert!(build_command(&a, &ctx).is_err(), "missing script must fail");
-
-        let mut evil = lua_args("run");
-        evil.script = "--version".into();
-        assert!(
-            build_command(&evil, &ctx).is_err(),
-            "script starting with '-' must be rejected"
-        );
-
-        std::fs::create_dir(ctx.root.join("subdir")).unwrap();
-        let mut dir_arg = lua_args("run");
-        dir_arg.script = "subdir".into();
-        assert!(
-            build_command(&dir_arg, &ctx).is_err(),
-            "directory script path must be rejected"
-        );
-    }
-
-    #[test]
-    fn run_rejects_nonexistent_script() {
-        let (_dir, ctx) = test_ctx();
-        let mut a = lua_args("run");
-        a.script = "does_not_exist.lua".into();
-        assert!(build_command(&a, &ctx).is_err());
-    }
-
-    #[test]
-    fn run_builds_expected_argv_with_interpreter_and_args() {
-        let (_dir, ctx) = test_ctx();
-        std::fs::write(ctx.root.join("hello.lua"), "print('hi')\n").unwrap();
-        std::fs::write(ctx.root.join("-dash.lua"), "print('dash')\n").unwrap();
-
-        let mut a = lua_args("run");
-        a.script = "hello.lua".into();
-        a.args = "--flag \"a b\" --x=1".into();
-        a.interpreter = Some(LuaInterpreter::Luajit);
-        let (program, cmd_args, _, timeout) = build_command(&a, &ctx).unwrap();
-        assert_eq!(program, "luajit");
-        assert_eq!(cmd_args, vec!["--", "hello.lua", "--flag", "a b", "--x=1"]);
-        assert_eq!(timeout, super::LUA_RUN_TIMEOUT_SECS);
-
-        // Default interpreter is `lua`.
-        let mut plain = lua_args("run");
-        plain.script = "hello.lua".into();
-        let (program2, cmd_args2, _, _) = build_command(&plain, &ctx).unwrap();
-        assert_eq!(program2, "lua");
-        assert_eq!(cmd_args2, vec!["--", "hello.lua"]);
-
-        // A leading-dash file passed via `./-dash.lua` stays behind `--`.
-        let mut dash = lua_args("run");
-        dash.script = "./-dash.lua".into();
-        let (program3, cmd_args3, _, _) = build_command(&dash, &ctx).unwrap();
-        assert_eq!(program3, "lua");
-        assert_eq!(cmd_args3, vec!["--", "-dash.lua"]);
-    }
-
-    #[test]
-    fn run_rejects_unmatched_quotes_in_args() {
-        let (_dir, ctx) = test_ctx();
-        std::fs::write(ctx.root.join("hello.lua"), "print('hi')\n").unwrap();
-
-        let mut a = lua_args("run");
-        a.script = "hello.lua".into();
-        a.args = r#"--msg "unterminated"#.into();
-        assert!(build_command(&a, &ctx).is_err());
     }
 
     #[test]
@@ -669,16 +482,5 @@ mod tests {
                 "expected invalid version {bad:?} to be rejected"
             );
         }
-    }
-
-    #[test]
-    fn run_args_splitting() {
-        assert_eq!(validate_run_args("").unwrap(), Vec::<String>::new());
-        assert_eq!(
-            validate_run_args("--a \"b c\" --d=1").unwrap(),
-            vec!["--a", "b c", "--d=1"]
-        );
-        assert!(validate_run_args(r#""unterminated"#).is_err());
-        assert!(validate_run_args("a\nb").is_err());
     }
 }

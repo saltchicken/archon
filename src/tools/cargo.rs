@@ -1,16 +1,9 @@
-use super::{AsyncTool, ToolContext, ToolMeta, executor::utils::http::SsrfPolicy};
-use crate::processes::{ProcessRegistry, SpawnOptions};
+use super::{AsyncTool, ToolContext, ToolMeta};
 use anyhow::{Result, bail};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
-use std::{
-    fmt::Write as _,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    path::Path,
-    time::{Duration, Instant},
-};
-use tokio::net::TcpStream;
+use std::fmt::Write as _;
 
 const CARGO_TIMEOUT_SECS: u64 = 120;
 /// `cargo test` compiles test harnesses (and their dependencies) before running,
@@ -33,14 +26,6 @@ const CARGO_BUILD_TIMEOUT_SECS: u64 = 300;
 /// graph, so they are network-bound; give them a generous budget to avoid
 /// spurious timeouts.
 const CARGO_NETWORK_TIMEOUT_SECS: u64 = 300;
-/// Max time to wait for a `cargo run` target to open its readiness port. This
-/// covers compile + startup (matching the build budget); the wait bails early if
-/// the process exits first.
-const CARGO_RUN_READY_TIMEOUT_SECS: u64 = CARGO_BUILD_TIMEOUT_SECS;
-/// Per-attempt timeout for localhost TCP readiness probes so a dropped packet
-/// or stalled listener cannot hang past the readiness deadline.
-const LOCAL_PORT_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
-
 pub struct Tool;
 
 #[derive(Clone, Copy, Deserialize, JsonSchema)]
@@ -66,8 +51,6 @@ enum CargoAction {
     Tree,
     /// Build the package and all targets (`cargo build --all-targets`).
     Build,
-    /// Build and run a binary as a managed background job (`cargo run`), optionally waiting for it to open a port.
-    Run,
     /// Add a dependency to `Cargo.toml` (`cargo add <name>[@<version>]`).
     Add,
     /// Update dependencies in `Cargo.lock` (`cargo update [<name>] [--precise <version>]`).
@@ -87,7 +70,6 @@ impl CargoAction {
             Self::Info => "info",
             Self::Tree => "tree",
             Self::Build => "build",
-            Self::Run => "run",
             Self::Add => "add",
             Self::Update => "update",
         }
@@ -110,15 +92,6 @@ pub struct CargoArgs {
     /// For `test`: optional test name filter substring (`cargo test <filter>`).
     #[serde(default)]
     filter: String,
-    /// For `run`: arguments passed to the binary after `--` (split using POSIX shell quoting rules).
-    #[serde(default)]
-    args: String,
-    /// For `run`: if set, wait until the process opens this local port (1-65535) before reporting ready.
-    #[serde(
-        default,
-        deserialize_with = "super::executor::utils::serde_helpers::opt_u16"
-    )]
-    port: Option<u16>,
     /// For `test`: return raw, unsummarized Cargo/libtest output instead of a compact summary.
     #[serde(default)]
     raw: bool,
@@ -132,16 +105,16 @@ pub struct CargoArgs {
     #[serde(default)]
     build_dep: bool,
     /// Comma-separated Cargo feature names to enable (`--features <f>`) for
-    /// `check`, `clippy`, `test`, `build`, `run`, `doc`, `tree`, and `add`.
+    /// `check`, `clippy`, `test`, `build`, `doc`, `tree`, and `add`.
     /// Supports `pkg/feature` syntax.
     #[serde(default)]
     features: String,
     /// Enable all available features (`--all-features`) for `check`, `clippy`,
-    /// `test`, `build`, `run`, `doc`, and `tree` (not valid for `add`).
+    /// `test`, `build`, `doc`, and `tree` (not valid for `add`).
     #[serde(default)]
     all_features: bool,
     /// Do not activate the `default` feature (`--no-default-features`) for
-    /// `check`, `clippy`, `test`, `build`, `run`, `doc`, `tree`, and `add`.
+    /// `check`, `clippy`, `test`, `build`, `doc`, `tree`, and `add`.
     #[serde(default)]
     no_default_features: bool,
 }
@@ -218,210 +191,9 @@ fn validate_features(raw: &str) -> Result<Vec<String>> {
     Ok(out)
 }
 
-/// Split an `args` string into the binary's argv using POSIX shell quoting
-/// rules. These are passed after `--`, so cargo never interprets them as its
-/// own flags (leading `-` is allowed). Control characters are rejected to keep
-/// the argv well-formed.
-fn validate_run_args(raw: &str) -> Result<Vec<String>> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(Vec::new());
-    }
-    if trimmed.chars().any(char::is_control) {
-        bail!("Invalid characters in 'args': '{trimmed}'");
-    }
-    shlex::split(trimmed).ok_or_else(|| {
-        anyhow::anyhow!("Unmatched quotes or trailing escape in 'args': '{trimmed}'")
-    })
-}
-
-/// Validate an optional readiness port (1-65535).
-fn validate_port(port: Option<u16>) -> Result<Option<u16>> {
-    match port {
-        None => Ok(None),
-        Some(0) => bail!("'port' must be between 1 and 65535"),
-        Some(p) => Ok(Some(p)),
-    }
-}
-
-/// Kills a spawned background job if the enclosing future is dropped (e.g.
-/// cancelled via `JoinHandle::abort`) before readiness completes.
-struct KillOnDrop {
-    job_id: Option<String>,
-}
-
-impl KillOnDrop {
-    fn new(job_id: String) -> Self {
-        Self {
-            job_id: Some(job_id),
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.job_id = None;
-    }
-}
-
-impl Drop for KillOnDrop {
-    fn drop(&mut self) {
-        if let Some(id) = self.job_id.take()
-            && let Ok(handle) = tokio::runtime::Handle::try_current()
-        {
-            let reg = ProcessRegistry::global();
-            handle.spawn(async move {
-                let _ = reg.kill(&id).await;
-            });
-        }
-    }
-}
-
-/// Probe IPv4 and IPv6 loopback for a TCP listener on `port`, bounding each
-/// connect attempt by `timeout`. Returns the reachable loopback IP if open.
-async fn probe_local_port(port: u16, timeout: Duration) -> Option<IpAddr> {
-    let v4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
-    if tokio::time::timeout(timeout, TcpStream::connect((v4, port)))
-        .await
-        .is_ok_and(|r| r.is_ok())
-    {
-        return Some(v4);
-    }
-    let v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
-    if tokio::time::timeout(timeout, TcpStream::connect((v6, port)))
-        .await
-        .is_ok_and(|r| r.is_ok())
-    {
-        return Some(v6);
-    }
-    None
-}
-
-/// Launch `cargo run` as a managed background job and (optionally) wait for it
-/// to open its readiness port. Returns a message telling the agent how to watch,
-/// talk to, and stop the job.
-async fn spawn_run(args: &CargoArgs, http_policy: &SsrfPolicy, cwd: &Path) -> Result<String> {
-    let (cmd_args, _empty_msg) = build_command_args(args)?;
-    let port = validate_port(args.port)?;
-
-    if let Some(port) = port
-        && probe_local_port(port, LOCAL_PORT_PROBE_TIMEOUT)
-            .await
-            .is_some()
-    {
-        bail!("Port {port} is already in use on localhost before starting `cargo run`.");
-    }
-
-    let reg = ProcessRegistry::global();
-    let job = reg
-        .start_with(&SpawnOptions {
-            command: "cargo".into(),
-            args: cmd_args,
-            cwd: Some(cwd.to_string_lossy().into_owned()),
-            env: vec![],
-            source: "cargo".into(),
-        })
-        .await?;
-
-    match port {
-        Some(port) => {
-            let mut cleanup_guard = KillOnDrop::new(job.id.clone());
-            let host_ip = match wait_for_port_with_timeout(
-                port,
-                Some(&job.id),
-                Duration::from_secs(CARGO_RUN_READY_TIMEOUT_SECS),
-            )
-            .await
-            {
-                Ok(ip) => {
-                    cleanup_guard.disarm();
-                    ip
-                }
-                Err(err) => {
-                    cleanup_guard.disarm();
-                    let _ = reg.kill(&job.id).await;
-                    return Err(err);
-                }
-            };
-            let url_host = match host_ip {
-                IpAddr::V4(v4) => v4.to_string(),
-                IpAddr::V6(v6) => format!("[{v6}]"),
-            };
-            let talk_line = if http_policy.is_ip_allowed(host_ip) {
-                format!("Talk to it:   curl / fetch_url against http://{url_host}:{port}")
-            } else {
-                format!(
-                    "Talk to it:   http://{url_host}:{port} (enable app.http_allow_private or add loopback to app.http_allowed_cidrs to reach it via curl/fetch_url)"
-                )
-            };
-            Ok(format!(
-                "Started `cargo run` as background job {} (pid {}) — ready on port {port}.\n\
-                 Watch output: process action=output|poll id={}\n\
-                 {talk_line}\n\
-                 Stop it:      process action=kill id={}",
-                job.id, job.pid, job.id, job.id
-            ))
-        }
-        None => Ok(format!(
-            "Started `cargo run` as background job {} (pid {}) — running.\n\
-             Watch output: process action=output|poll id={}\n\
-             Stop it:      process action=kill id={}",
-            job.id, job.pid, job.id, job.id
-        )),
-    }
-}
-
-/// Poll until localhost (`127.0.0.1` or `::1`) accepts a TCP connection on `port`,
-/// or the tracked job exits/disappears, or `timeout` elapses. Returns the
-/// loopback IP that accepted the connection. Mirrors the browser tool's CDP
-/// readiness wait.
-async fn wait_for_port_with_timeout(
-    port: u16,
-    job_id: Option<&str>,
-    timeout: Duration,
-) -> Result<IpAddr> {
-    let deadline = Instant::now() + timeout;
-    let reg = ProcessRegistry::global();
-
-    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
-        if let Some(id) = job_id {
-            match reg.list().await.into_iter().find(|j| j.id == id) {
-                Some(j) if j.finished => {
-                    let out = reg.output(id, 30).await.unwrap_or_default();
-                    bail!("Process exited before port {port} was ready (job {id}).\n{out}");
-                }
-                None => {
-                    bail!(
-                        "Process disappeared from registry before port {port} was ready (job {id})."
-                    );
-                }
-                Some(_) => {}
-            }
-        }
-        let probe_budget = remaining.min(LOCAL_PORT_PROBE_TIMEOUT);
-        if let Some(ip) = probe_local_port(port, probe_budget).await {
-            return Ok(ip);
-        }
-        let Some(after_probe) = deadline.checked_duration_since(Instant::now()) else {
-            break;
-        };
-        tokio::time::sleep(after_probe.min(Duration::from_millis(150))).await;
-    }
-
-    let suffix = match job_id {
-        Some(id) => {
-            let out = reg.output(id, 30).await.unwrap_or_default();
-            format!(" (job {id}).\n{out}")
-        }
-        None => ".".to_string(),
-    };
-    bail!(
-        "Timed out after {}s waiting for port {port}{suffix}",
-        timeout.as_secs()
-    );
-}
-
 impl ToolMeta for Tool {
     const NAME: &'static str = "cargo";
-    const DESCRIPTION: &'static str = "Executes Cargo commands (check, clippy, test, fmt_check, fmt, doc, metadata, info, tree, build, run, add, update) within the workspace. `run` launches a binary as a managed background job.";
+    const DESCRIPTION: &'static str = "Executes Cargo commands (check, clippy, test, fmt_check, fmt, doc, metadata, info, tree, build, add, update) within the workspace.";
     const SUBACTIONS: &'static [&'static str] = &[
         "check",
         "clippy",
@@ -433,13 +205,12 @@ impl ToolMeta for Tool {
         "info",
         "tree",
         "build",
-        "run",
         "add",
         "update",
     ];
     const DEFAULT_ACTION: Option<&'static str> = Some("check");
-    const PARAM_HINT: &'static str = "<check|clippy|test|fmt|fmt_check|doc|metadata|info|tree|build|run|add|update> [package] [bin=...] [features=...] [args=...] [port=...]";
-    const SHORT_SUMMARY: &'static str = "Run Cargo commands (check, clippy, test, fmt, doc, build, run, add, update, metadata, info, tree). `run` starts a managed background job.";
+    const PARAM_HINT: &'static str = "<check|clippy|test|fmt|fmt_check|doc|metadata|info|tree|build|add|update> [package] [bin=...] [features=...]";
+    const SHORT_SUMMARY: &'static str = "Run Cargo commands (check, clippy, test, fmt, doc, build, add, update, metadata, info, tree).";
     type Args = CargoArgs;
 
     fn positional_keys(
@@ -469,14 +240,6 @@ impl ToolMeta for Tool {
 
 impl AsyncTool for Tool {
     async fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {
-        if matches!(args.action, CargoAction::Run) {
-            let policy = SsrfPolicy::from_config(
-                ctx.config.app.http_allow_private,
-                &ctx.config.app.http_allowed_cidrs,
-            );
-            return spawn_run(&args, &policy, &ctx.root).await;
-        }
-
         let (cmd_args, empty_msg) = build_command_args(&args)?;
 
         let has_extra_features = args.all_features || !args.features.trim().is_empty();
@@ -628,16 +391,6 @@ fn build_command_args(args: &CargoArgs) -> Result<(Vec<String>, &'static str)> {
             allow_all_features: true,
             empty_msg: "cargo build completed successfully.",
         },
-        CargoAction::Run => ActionSpec {
-            subcommand: "run",
-            extra_base_flags: &["--color", "never"],
-            default_all_targets: false,
-            allow_targets: true,
-            allow_bin: true,
-            allow_features: true,
-            allow_all_features: true,
-            empty_msg: "cargo run started.",
-        },
         CargoAction::Add => ActionSpec {
             subcommand: "add",
             extra_base_flags: &["--color", "never"],
@@ -764,13 +517,6 @@ fn build_command_args(args: &CargoArgs) -> Result<(Vec<String>, &'static str)> {
             }
             if let Some(ver) = validate_identifier(&args.version, "version")? {
                 cmd_args.extend(["--precise".into(), ver.into()]);
-            }
-        }
-        CargoAction::Run => {
-            let extra = validate_run_args(&args.args)?;
-            if !extra.is_empty() {
-                cmd_args.push("--".into());
-                cmd_args.extend(extra);
             }
         }
         _ => {}
@@ -1233,19 +979,7 @@ fn format_test_output(
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
-    use super::{
-        CargoArgs, KillOnDrop, build_command_args, format_test_output, spawn_run, validate_port,
-        wait_for_port_with_timeout,
-    };
-    use crate::{
-        processes::{ProcessRegistry, SpawnOptions},
-        tools::executor::utils::http::SsrfPolicy,
-    };
-    use std::{
-        net::{IpAddr, Ipv4Addr, Ipv6Addr},
-        time::Duration,
-    };
-    use tokio::net::TcpListener;
+    use super::{CargoArgs, build_command_args, format_test_output};
 
     fn cargo_args(
         action: &str,
@@ -1260,8 +994,6 @@ mod tests {
             package: package.into(),
             bin: String::new(),
             filter: String::new(),
-            args: String::new(),
-            port: None,
             raw: false,
             version: version.into(),
             dev,
@@ -1289,7 +1021,7 @@ mod tests {
         );
         assert!(
             msg.contains(
-                "unknown field `crate_name`, expected one of `action`, `package`, `bin`, `filter`, `args`, `port`, `raw`, `version`, `dev`, `build_dep`, `features`, `all_features`, `no_default_features`"
+                "unknown field `crate_name`, expected one of `action`, `package`, `bin`, `filter`, `raw`, `version`, `dev`, `build_dep`, `features`, `all_features`, `no_default_features`"
             ),
             "unexpected error: {msg}"
         );
@@ -1363,269 +1095,6 @@ mod tests {
     }
 
     #[test]
-    fn run_builds_expected_argv() {
-        let mut args = cargo_args("run", "archon", "", false, false, "");
-        args.bin = "cli".into();
-        args.args = "--port 8080 --verbose".into();
-        let (argv, _) = build_command_args(&args).unwrap();
-        assert_eq!(
-            argv,
-            vec![
-                "run",
-                "--color",
-                "never",
-                "--package",
-                "archon",
-                "--bin",
-                "cli",
-                "--",
-                "--port",
-                "8080",
-                "--verbose",
-            ]
-        );
-
-        // No package/bin/args → bare `cargo run`.
-        let plain = cargo_args("run", "", "", false, false, "");
-        assert_eq!(
-            build_command_args(&plain).unwrap().0,
-            vec!["run", "--color", "never"]
-        );
-
-        // Quoted args preserve spaces via shlex splitting; unmatched quotes error.
-        let mut quoted = cargo_args("run", "", "", false, false, "");
-        quoted.args = r#"--msg "hello world" --flag='a b'"#.into();
-        assert_eq!(
-            build_command_args(&quoted).unwrap().0,
-            vec![
-                "run",
-                "--color",
-                "never",
-                "--",
-                "--msg",
-                "hello world",
-                "--flag=a b"
-            ]
-        );
-
-        let mut unclosed = cargo_args("run", "", "", false, false, "");
-        unclosed.args = r#"--msg "unterminated"#.into();
-        assert!(build_command_args(&unclosed).is_err());
-
-        let mut trailing_escape = cargo_args("run", "", "", false, false, "");
-        trailing_escape.args = r"foo\".into();
-        assert!(build_command_args(&trailing_escape).is_err());
-
-        // Control characters in args are rejected.
-        for bad in ["a\nb", "a\x1bb", "a\0b"] {
-            let mut evil = cargo_args("run", "", "", false, false, "");
-            evil.args = bad.into();
-            assert!(
-                build_command_args(&evil).is_err(),
-                "expected error for {bad:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn port_deserialization_and_validation() {
-        assert!(validate_port(Some(0)).is_err());
-        assert_eq!(validate_port(Some(8080)).unwrap(), Some(8080));
-
-        // JSON accepts integer or numeric string.
-        for (raw, expected) in [
-            (
-                serde_json::json!({"action": "run", "port": 8080}),
-                Some(8080),
-            ),
-            (
-                serde_json::json!({"action": "run", "port": "8080"}),
-                Some(8080),
-            ),
-            (serde_json::json!({"action": "run", "port": null}), None),
-            (serde_json::json!({"action": "run"}), None),
-        ] {
-            let parsed: CargoArgs = serde_json::from_value(raw.clone()).unwrap();
-            assert_eq!(parsed.port, expected, "unexpected port for {raw}");
-        }
-
-        // Invalid numeric/string ports fail deserialization.
-        for bad in [
-            serde_json::json!({"action": "run", "port": -1}),
-            serde_json::json!({"action": "run", "port": 70000}),
-            serde_json::json!({"action": "run", "port": "not-a-port"}),
-        ] {
-            assert!(
-                serde_json::from_value::<CargoArgs>(bad.clone()).is_err(),
-                "expected error for {bad}"
-            );
-        }
-
-        // Manual `#cargo run port=8080` parses numeric port into JSON number and deserializes cleanly.
-        let (call, _) = crate::tools::manual::parse_manual_tool_call("cargo run port=8080")
-            .expect("manual call should parse");
-        crate::tools::deserialize_tool_args(&call.function.name, &call.function.arguments)
-            .expect("manual `#cargo run port=8080` should deserialize");
-    }
-
-    #[tokio::test]
-    async fn spawn_run_rejects_invalid_and_occupied_ports_without_spawning() {
-        let reg = ProcessRegistry::global();
-        let cargo_job_ids = || async {
-            reg.list()
-                .await
-                .into_iter()
-                .filter(|j| j.source == "cargo")
-                .map(|j| j.id)
-                .collect::<std::collections::HashSet<String>>()
-        };
-        let before_ids = cargo_job_ids().await;
-        let policy = SsrfPolicy::default();
-
-        let root = std::env::current_dir().unwrap();
-        let mut invalid = cargo_args("run", "", "", false, false, "");
-        invalid.port = Some(0);
-        assert!(spawn_run(&invalid, &policy, &root).await.is_err());
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let occupied_port = listener.local_addr().unwrap().port();
-        let mut occupied = cargo_args("run", "", "", false, false, "");
-        occupied.port = Some(occupied_port);
-        let err = spawn_run(&occupied, &policy, &root)
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("already in use"), "unexpected error: {err}");
-        drop(listener);
-
-        let after_ids = cargo_job_ids().await;
-        assert_eq!(before_ids, after_ids);
-    }
-
-    #[tokio::test]
-    async fn wait_for_port_detects_ipv4_ipv6_timeout_missing_and_early_exit() {
-        // Succeeds on IPv4 listener and reports 127.0.0.1.
-        let v4 = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let v4_port = v4.local_addr().unwrap().port();
-        let ip = wait_for_port_with_timeout(v4_port, None, Duration::from_secs(2))
-            .await
-            .unwrap();
-        assert_eq!(ip, IpAddr::V4(Ipv4Addr::LOCALHOST));
-        drop(v4);
-
-        // Succeeds on IPv6-only listener when available and reports ::1.
-        if let Ok(v6) = TcpListener::bind("[::1]:0").await {
-            let v6_port = v6.local_addr().unwrap().port();
-            let ip = wait_for_port_with_timeout(v6_port, None, Duration::from_secs(2))
-                .await
-                .unwrap();
-            assert_eq!(ip, IpAddr::V6(Ipv6Addr::LOCALHOST));
-            drop(v6);
-        }
-
-        // Bails on timeout when nothing is listening.
-        let unused_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let closed_port = unused_listener.local_addr().unwrap().port();
-        drop(unused_listener);
-        let timeout_err = wait_for_port_with_timeout(closed_port, None, Duration::from_millis(200))
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(
-            timeout_err.contains("Timed out"),
-            "unexpected error: {timeout_err}"
-        );
-
-        // Bails immediately if a tracked job is missing from the registry.
-        let missing_err =
-            wait_for_port_with_timeout(closed_port, Some("no-such-job"), Duration::from_secs(10))
-                .await
-                .unwrap_err()
-                .to_string();
-        assert!(
-            missing_err.contains("disappeared from registry"),
-            "unexpected error: {missing_err}"
-        );
-
-        // Bails early when the tracked job exits before the port opens.
-        let reg = ProcessRegistry::global();
-        let job = reg
-            .start_with(&SpawnOptions {
-                command: "cargo".into(),
-                args: vec!["--version".into()],
-                cwd: None,
-                env: vec![],
-                source: "cargo-test".into(),
-            })
-            .await
-            .unwrap();
-        let exit_err =
-            wait_for_port_with_timeout(closed_port, Some(&job.id), Duration::from_secs(10))
-                .await
-                .unwrap_err()
-                .to_string();
-        let _ = reg.kill(&job.id).await;
-        assert!(
-            exit_err.contains("exited before port"),
-            "unexpected error: {exit_err}"
-        );
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn kill_on_drop_terminates_job_when_waiting_task_is_aborted() {
-        let reg = ProcessRegistry::global();
-        let job = reg
-            .start_with(&SpawnOptions {
-                command: "sleep".into(),
-                args: vec!["60".into()],
-                cwd: None,
-                env: vec![],
-                source: "cargo-test".into(),
-            })
-            .await
-            .unwrap();
-        let job_id = job.id.clone();
-
-        let unused_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let closed_port = unused_listener.local_addr().unwrap().port();
-        drop(unused_listener);
-
-        let wait_id = job_id.clone();
-        let handle = tokio::spawn(async move {
-            let _guard = KillOnDrop::new(wait_id.clone());
-            let _ =
-                wait_for_port_with_timeout(closed_port, Some(&wait_id), Duration::from_secs(60))
-                    .await;
-        });
-
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        handle.abort();
-        let _ = handle.await;
-
-        // Wait briefly for the spawned kill task and drain_task to mark the job finished.
-        let mut finished = false;
-        for _ in 0..40 {
-            if reg
-                .list()
-                .await
-                .into_iter()
-                .find(|j| j.id == job_id)
-                .is_none_or(|j| j.finished)
-            {
-                finished = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        let _ = reg.kill(&job_id).await;
-        assert!(
-            finished,
-            "expected aborted task's KillOnDrop to terminate job {job_id}"
-        );
-    }
-
-    #[test]
     fn test_filter_builds_argv_and_rejects_flag_injection() {
         let mut args = cargo_args("test", "archon", "", false, false, "");
         args.filter = "engine::runner::tests::handles_abort".into();
@@ -1685,25 +1154,6 @@ mod tests {
                 "--features",
                 "voice",
                 "vad_segmenter",
-            ]
-        );
-
-        // `run` places feature flags before `--` binary args.
-        let mut run_args = cargo_args("run", "", "", false, false, "voice");
-        run_args.bin = "archon-voice".into();
-        run_args.args = "--json".into();
-        assert_eq!(
-            build_command_args(&run_args).unwrap().0,
-            vec![
-                "run",
-                "--color",
-                "never",
-                "--bin",
-                "archon-voice",
-                "--features",
-                "voice",
-                "--",
-                "--json",
             ]
         );
 
