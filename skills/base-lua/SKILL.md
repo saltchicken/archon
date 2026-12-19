@@ -23,7 +23,7 @@ args = { action = "map", max_tokens = 8000 }
 
 ## Dependencies & External Modules
 - **Use `lua:rocks_add` for new dependencies** (never hand-edit a manifest). Pass the package name (e.g. `lua-cjson`) and an optional version constraint; omit the version to let LuaRocks resolve the latest compatible release.
-- **Inspect installed modules before writing code against them.** Use `lua:rocks_list` to see what is available, then `read_file` / `search` the module source (often under `.luarocks/` or the system `share/lua` tree) to confirm real function signatures and return shapes. Never guess an external module's API.
+- **Inspect installed modules before writing code against them.** Use `lua:rocks_list` to see what is installed; if external rock directories (such as `~/.luarocks/share/lua` or `/usr/share/lua`) are configured in `app.read_roots`, use `read_file` / `search` there to confirm real function signatures and return shapes rather than guessing an external module's API.
 - **Prefer the standard library** (`table`, `string`, `math`, `os`, `io`, `coroutine`) before reaching for a third-party rock.
 
 ## Verification Protocol (When Modifying Code)

@@ -656,6 +656,7 @@ impl Default for AppSettings {
                 "node_modules/**",
                 "Cargo.lock",
                 ".luarocks/**",
+                "lua_modules/**",
                 "!.gitignore",
             ]
             .map(String::from)
