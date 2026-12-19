@@ -291,11 +291,18 @@ impl From<WireSkillState> for SkillState {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WireTurnConfig {
+    #[serde(default)]
     pub system_prompt: String,
+    #[serde(default)]
     pub num_ctx: u32,
+    #[serde(default = "default_true")]
     pub enable_tools: bool,
     #[serde(default)]
     pub skill: WireSkillState,
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 impl From<&TurnConfig> for WireTurnConfig {
@@ -525,7 +532,9 @@ pub enum WireCommand {
     },
     SwitchModel {
         model: String,
+        #[serde(default)]
         num_ctx: u32,
+        #[serde(default)]
         max_tool_output_size: usize,
     },
     SwitchWorkspace {
@@ -1720,5 +1729,28 @@ mod tests {
         assert_eq!(back.num_ctx, 4096);
         assert!(!back.enable_tools);
         assert_eq!(back.skill.name.as_deref(), Some("coder"));
+    }
+
+    #[test]
+    fn wire_command_switch_model_and_turn_defaults() {
+        let cmd: WireCommand =
+            serde_json::from_str(r#"{"type":"switch_model","model":"gemini-2.5-flash"}"#).unwrap();
+        match cmd {
+            WireCommand::SwitchModel {
+                model,
+                num_ctx,
+                max_tool_output_size,
+            } => {
+                assert_eq!(model, "gemini-2.5-flash");
+                assert_eq!(num_ctx, 0);
+                assert_eq!(max_tool_output_size, 0);
+            }
+            _ => panic!("expected SwitchModel"),
+        }
+
+        let turn: WireTurnConfig = serde_json::from_str("{}").unwrap();
+        assert!(turn.system_prompt.is_empty());
+        assert_eq!(turn.num_ctx, 0);
+        assert!(turn.enable_tools);
     }
 }
