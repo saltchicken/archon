@@ -1,0 +1,75 @@
+# Noctalia plugin manifest — "Archon TUI"
+#
+# An alternative front-end for Archon (the AI coding assistant) that lives in
+# the Noctalia shell instead of a terminal. It bridges to a running/archon
+# headless process and renders the conversation with Noctalia's `ui.*` controls.
+#
+# See README.md for the architecture, feature-parity scope, and the transport
+# abstraction that lets a richer protocol (HTTP/SSE) be swapped in later.
+
+id = "archon/tui"
+name = "Archon TUI"
+version = "0.1.0"
+# Minimum Noctalia plugin API level required. Bump if a specific `noctalia.*`
+# call you rely on needs a higher level (the reference guide is at 59).
+plugin_api = 20
+author = "Archon"
+license = "MIT"
+tags = ["ai", "assistant", "chat", "archon", "productivity"]
+icon = "robot"
+description = "A Noctalia front-end for Archon: chat, streaming output, sessions and model selection as an alternative to the terminal TUI."
+
+# ---------------------------------------------------------------------------
+# Entries
+# ---------------------------------------------------------------------------
+
+# Headless background bridge. Owns the Archon transport (subprocess today,
+# swappable for a richer protocol later) and is the single writer of shared
+# state that the panel/widget/shortcut render from.
+[[service]]
+id = "bridge"
+entry = "service.luau"
+
+# The main chat surface: conversation view, streaming indicator, prompt input,
+# and action buttons (send / stop / new / model).
+[[panel]]
+id = "chat"
+entry = "panel.luau"
+width = 520
+height = 640
+placement = "right"
+
+# Bar widget: compact status (idle / streaming / error + active model).
+# Clicking it opens the chat panel. Also hosts the user-facing settings.
+[[widget]]
+id = "status"
+entry = "widget.luau"
+
+[[widget.setting]]
+key = "archon_bin"
+type = "string"
+label_key = "setting.archon_bin"
+default = "archon"
+
+[[widget.setting]]
+key = "model"
+type = "string"
+label_key = "setting.model"
+default = ""
+
+[[widget.setting]]
+key = "auto_approve"
+type = "bool"
+label_key = "setting.auto_approve"
+default = false
+
+[[widget.setting]]
+key = "transport"
+type = "string"
+label_key = "setting.transport"
+default = "headless"
+
+# Control-center quick tile to open/close the chat panel.
+[[shortcut]]
+id = "toggle"
+entry = "shortcut.luau"
