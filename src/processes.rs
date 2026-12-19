@@ -6,7 +6,7 @@
 //! stop them with [`ProcessRegistry::kill`] / [`ProcessRegistry::clean`].
 //!
 //! Spawning is a purpose-built-tool API: in-process tools call
-//! [`ProcessRegistry::start_with`] directly, while the LLM-facing `process`
+//! [`ProcessRegistry::start_with`] directly, while the LLM-facing `process_monitor`
 //! tool is management-only, so the LLM never specifies arbitrary shell
 //! commands.
 //!
@@ -274,7 +274,7 @@ impl ProcessRegistry {
     /// Start a background job with the given options and return its handle.
     ///
     /// Reserved for purpose-built tools that need to manage long-running
-    /// child processes. The LLM never calls this directly — the `process`
+    /// child processes. The LLM never calls this directly — the `process_monitor`
     /// tool is management-only (list, output, poll, kill, clean).
     ///
     /// The working directory defaults to the workspace root and is validated to

@@ -1,4 +1,4 @@
-//! `process` tool: manage background jobs started by other tools.
+//! `process_monitor` tool: manage background jobs started by other tools.
 //!
 //! Delegates to the process-lifetime [`crate::processes::ProcessRegistry`],
 //! which owns the spawned children. This tool is **management-only** —
@@ -64,7 +64,7 @@ fn require_id(args: &ProcessArgs) -> Result<String> {
 }
 
 impl ToolMeta for Tool {
-    const NAME: &'static str = "process";
+    const NAME: &'static str = "process_monitor";
     const DESCRIPTION: &'static str = "Manage background jobs started by purpose-built tools (list, peek at output, poll for new output, kill, clean). This tool cannot start new processes.";
     const SUBACTIONS: &'static [&'static str] = &["list", "output", "poll", "kill", "clean"];
     const DEFAULT_ACTION: Option<&'static str> = Some("list");

@@ -54,7 +54,7 @@ pub struct NotifyArgs {
     pub timeout_ms: Option<u32>,
     /// Optional action buttons displayed in dunst. When present, the notification
     /// blocks until the user clicks a button or dismisses it. The clicked action's
-    /// `name` is retrieved via the `process` tool (`action: "poll"`).
+    /// `name` is retrieved via the `process_monitor` tool (`action: "poll"`).
     #[serde(default)]
     pub actions: Vec<NotifyAction>,
 }
@@ -63,7 +63,7 @@ pub struct Tool;
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "notify";
-    const DESCRIPTION: &'static str = "Send a desktop notification via notify-send (dunst). Supports optional action buttons (e.g. Retry, Dismiss) that block until the user clicks one; the selected action name is retrievable via the `process` tool (action=poll).";
+    const DESCRIPTION: &'static str = "Send a desktop notification via notify-send (dunst). Supports optional action buttons (e.g. Retry, Dismiss) that block until the user clicks one; the selected action name is retrievable via the `process_monitor` tool (action=poll).";
     const PARAM_HINT: &'static str = "[low|normal|critical] <summary> [body]";
     const SHORT_SUMMARY: &'static str = "Send a desktop notification via notify-send (dunst), optionally with interactive action buttons.";
     type Args = NotifyArgs;
@@ -187,7 +187,7 @@ impl AsyncTool for Tool {
 
             Ok(format!(
                 "Notification sent with actions [{}] (job {}), waiting for user input.\n\n\
-                 Use `process` (action: \"poll\", id: \"{}\") to check which action was clicked.\n\
+                 Use `process_monitor` (action: \"poll\", id: \"{}\") to check which action was clicked.\n\
                  The action name will appear in the output when the user makes a selection.",
                 labels.join(", "),
                 job.id,
