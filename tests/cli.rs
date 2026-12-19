@@ -247,4 +247,3 @@ fn parse_profile_flag() {
     assert!(send_with_pipe.prompt.is_none());
     assert!(!send_with_pipe.headless);
 }
-

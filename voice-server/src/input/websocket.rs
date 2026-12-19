@@ -1,13 +1,17 @@
-/// WebSocket audio input utilities — receives PCM f32 mono frames from a webapp client.
-///
-/// The client sends binary WebSocket frames containing raw f32 samples (little-endian).
-/// Each frame is an arbitrary chunk of audio; the server accumulates and
-/// feeds it through the VAD pipeline.
+//! WebSocket binary PCM audio decoding utilities.
+//!
+//! Clients send binary WebSocket frames containing little-endian `f32` mono PCM
+//! samples (at 16 kHz by default, or at a session-configured sample rate via
+//! `{"type":"config","sample_rate":...}`).
 
-/// Parse a binary WebSocket frame into f32 samples (little-endian).
+/// Decodes a binary WebSocket frame into little-endian `f32` samples.
+///
+/// Any trailing bytes fewer than 4 are ignored.
 pub fn frame_to_samples(data: &[u8]) -> Vec<f32> {
-    data.chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+    data.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| f32::from_le_bytes(c))
         .collect()
 }
 
@@ -17,15 +21,18 @@ mod tests {
 
     #[test]
     fn parse_valid_f32_frame() {
-        let bytes: Vec<u8> = vec![0.5f32].to_vec().iter().flat_map(|v| v.to_le_bytes()).collect();
+        let bytes: Vec<u8> = [0.5f32, -0.25f32]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
         let samples = frame_to_samples(&bytes);
-        assert_eq!(samples, vec![0.5]);
+        assert_eq!(samples, vec![0.5, -0.25]);
     }
 
     #[test]
     fn parse_truncated_frame_ignores_remainder() {
-        // 6 bytes = 1 valid f32 + 2 leftover bytes (ignored)
-        let bytes: Vec<u8> = [0.25f32].to_vec().iter().flat_map(|v| v.to_le_bytes()).chain([0u8, 0u8]).collect();
+        let mut bytes: Vec<u8> = 0.25f32.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&[0u8, 0u8]);
         let samples = frame_to_samples(&bytes);
         assert_eq!(samples.len(), 1);
         assert!((samples[0] - 0.25).abs() < f32::EPSILON);

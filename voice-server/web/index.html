@@ -3,14 +3,16 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Archon Voice — Dictation Test Client</title>
+    <title>Archon Voice — Dictation Client</title>
     <style>
         :root {
             --bg: #1e1e2e;
             --surface: #313244;
             --text: #cdd6f4;
+            --muted: #6c7086;
             --accent: #89b4fa;
             --green: #a6e3a1;
+            --cyan: #94e2d5;
             --red: #f38ba8;
             --yellow: #f9e2af;
         }
@@ -26,70 +28,21 @@
             padding: 2rem;
         }
         h1 { font-size: 1.5rem; margin-bottom: 0.5rem; }
-        .subtitle { color: #6c7086; margin-bottom: 2rem; font-size: 0.85rem; }
+        .subtitle { color: var(--muted); margin-bottom: 2rem; font-size: 0.85rem; }
         .container {
             background: var(--surface);
             border-radius: 12px;
             padding: 2rem;
             width: 100%;
-            max-width: 640px;
-            box-shadow: 0 8px 32px rgba(0,0,0,0.3);
+            max-width: 680px;
+            box-shadow: 0 8px 32px rgba(0, 0, 0, 0.3);
         }
-        .controls {
-            display: flex;
-            gap: 1rem;
-            margin-bottom: 1.5rem;
-            align-items: center;
-        }
-        button {
-            background: var(--accent);
-            color: #1e1e2e;
-            border: none;
-            border-radius: 8px;
-            padding: 0.75rem 1.5rem;
-            font-size: 1rem;
-            font-weight: 600;
-            cursor: pointer;
-            transition: opacity 0.2s;
-        }
-        button:hover { opacity: 0.85; }
-        button:disabled { opacity: 0.4; cursor: not-allowed; }
-        button.stop { background: var(--red); color: #fff; }
-        .status {
-            display: flex;
-            align-items: center;
-            gap: 0.5rem;
-            font-size: 0.85rem;
-        }
-        .dot {
-            width: 10px; height: 10px;
-            border-radius: 50%;
-            background: #6c7086;
-        }
-        .dot.listening { background: var(--green); animation: pulse 1.5s infinite; }
-        .dot.processing { background: var(--yellow); animation: pulse 0.5s infinite; }
-        @keyframes pulse { 50% { opacity: 0.4; } }
-        .transcripts {
-            background: #1e1e2e;
-            border-radius: 8px;
-            padding: 1rem;
-            min-height: 120px;
-            max-height: 300px;
-            overflow-y: auto;
-            font-size: 0.9rem;
-            line-height: 1.6;
-        }
-        .transcript-entry {
-            padding: 0.5rem 0;
-            border-bottom: 1px solid #313244;
-        }
-        .transcript-entry:last-child { border-bottom: none; }
-        .transcript-time { color: #6c7086; font-size: 0.75rem; margin-right: 0.5rem; }
         .config-row {
             display: flex;
             gap: 1rem;
-            margin-bottom: 1.5rem;
+            margin-bottom: 1.25rem;
             flex-wrap: wrap;
+            align-items: flex-end;
         }
         .config-row label {
             font-size: 0.8rem;
@@ -98,8 +51,14 @@
             flex-direction: column;
             gap: 0.25rem;
         }
-        .config-row input {
-            background: #1e1e2e;
+        .config-row label.inline {
+            flex-direction: row;
+            align-items: center;
+            gap: 0.4rem;
+            padding-bottom: 0.45rem;
+        }
+        .config-row input[type="text"] {
+            background: var(--bg);
             border: 1px solid #45475a;
             border-radius: 6px;
             padding: 0.5rem;
@@ -107,30 +66,113 @@
             font-family: inherit;
             font-size: 0.85rem;
         }
+        .controls {
+            display: flex;
+            gap: 0.75rem;
+            margin-bottom: 1.5rem;
+            align-items: center;
+            flex-wrap: wrap;
+        }
+        button {
+            background: var(--accent);
+            color: var(--bg);
+            border: none;
+            border-radius: 8px;
+            padding: 0.7rem 1.3rem;
+            font-family: inherit;
+            font-size: 0.9rem;
+            font-weight: 600;
+            cursor: pointer;
+            transition: opacity 0.2s;
+        }
+        button:hover { opacity: 0.85; }
+        button:disabled { opacity: 0.4; cursor: not-allowed; }
+        button.stop { background: var(--red); color: #fff; }
+        button.secondary { background: #45475a; color: var(--text); }
+        .status {
+            display: flex;
+            align-items: center;
+            gap: 0.5rem;
+            font-size: 0.85rem;
+            margin-left: auto;
+        }
+        .dot {
+            width: 10px;
+            height: 10px;
+            border-radius: 50%;
+            background: var(--muted);
+        }
+        .dot.listening { background: var(--green); animation: pulse 1.5s infinite; }
+        .dot.speaking { background: var(--cyan); animation: pulse 0.6s infinite; }
+        .dot.transcribing { background: var(--yellow); animation: pulse 0.5s infinite; }
+        .dot.error { background: var(--red); }
+        @keyframes pulse { 50% { opacity: 0.4; } }
+        .transcripts {
+            background: var(--bg);
+            border-radius: 8px;
+            padding: 1rem;
+            min-height: 140px;
+            max-height: 320px;
+            overflow-y: auto;
+            font-size: 0.9rem;
+            line-height: 1.6;
+        }
+        .transcript-entry {
+            padding: 0.45rem 0;
+            border-bottom: 1px solid var(--surface);
+        }
+        .transcript-entry:last-child { border-bottom: none; }
+        .transcript-time { color: var(--muted); font-size: 0.75rem; margin-right: 0.5rem; }
+        .transcript-badge {
+            display: inline-block;
+            font-size: 0.7rem;
+            padding: 0.1rem 0.4rem;
+            border-radius: 4px;
+            background: #45475a;
+            color: var(--green);
+            margin-left: 0.5rem;
+        }
         .log {
             margin-top: 1rem;
             font-size: 0.75rem;
-            color: #6c7086;
-            max-height: 100px;
+            color: var(--muted);
+            max-height: 110px;
             overflow-y: auto;
         }
     </style>
 </head>
 <body>
-    <h1>🎙️ Archon Voice</h1>
-    <p class="subtitle">WebSocket dictation test client → voice-server → Archon IPC</p>
+    <h1>Archon Voice</h1>
+    <p class="subtitle">WebSocket dictation client &rarr; voice-server &rarr; Archon IPC</p>
 
     <div class="container">
         <div class="config-row">
-            <label>
+            <label style="flex: 1; min-width: 220px;">
                 Server URL
                 <input type="text" id="server-url" value="ws://127.0.0.1:8765/ws">
+            </label>
+            <label style="min-width: 130px;">
+                Skill (optional)
+                <input type="text" id="skill-name" placeholder="e.g. feature">
+            </label>
+        </div>
+
+        <div class="config-row">
+            <label class="inline">
+                <input type="checkbox" id="opt-inject"> Inject to Archon IPC
+            </label>
+            <label class="inline">
+                <input type="checkbox" id="opt-submit"> Auto-submit
+            </label>
+            <label class="inline">
+                <input type="checkbox" id="opt-one-shot"> One-shot
             </label>
         </div>
 
         <div class="controls">
-            <button id="btn-start">▶ Start Dictation</button>
-            <button id="btn-stop" class="stop" disabled>■ Stop</button>
+            <button id="btn-start">Start Dictation</button>
+            <button id="btn-flush" class="secondary" disabled>Flush</button>
+            <button id="btn-stop" class="stop" disabled>Stop</button>
             <div class="status">
                 <div class="dot" id="status-dot"></div>
                 <span id="status-text">Disconnected</span>
@@ -138,7 +180,7 @@
         </div>
 
         <div class="transcripts" id="transcripts">
-            <em style="color:#6c7086">Transcripts will appear here...</em>
+            <em id="placeholder" style="color:#6c7086">Transcripts will appear here...</em>
         </div>
 
         <div class="log" id="log"></div>
@@ -147,22 +189,35 @@
     <script>
         let ws = null;
         let audioCtx = null;
-        let analyser = null;
         let sourceNode = null;
         let scriptNode = null;
         let stream = null;
-        let isRecording = false;
+        let stopTimer = null;
 
+        const serverUrlInput = document.getElementById('server-url');
+        const skillInput = document.getElementById('skill-name');
+        const injectCheckbox = document.getElementById('opt-inject');
+        const submitCheckbox = document.getElementById('opt-submit');
+        const oneShotCheckbox = document.getElementById('opt-one-shot');
         const btnStart = document.getElementById('btn-start');
+        const btnFlush = document.getElementById('btn-flush');
         const btnStop = document.getElementById('btn-stop');
         const statusDot = document.getElementById('status-dot');
         const statusText = document.getElementById('status-text');
         const transcriptsEl = document.getElementById('transcripts');
         const logEl = document.getElementById('log');
 
+        // Default WebSocket URL matches the current page origin when served by voice-server.
+        if (window.location.protocol === 'http:' || window.location.protocol === 'https:') {
+            const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+            serverUrlInput.value = `${wsProto}//${window.location.host}/ws`;
+        }
+
         function log(msg) {
+            const line = document.createElement('div');
             const time = new Date().toLocaleTimeString();
-            logEl.innerHTML += `<div>[${time}] ${msg}</div>`;
+            line.textContent = `[${time}] ${msg}`;
+            logEl.appendChild(line);
             logEl.scrollTop = logEl.scrollHeight;
         }
 
@@ -171,17 +226,43 @@
             statusText.textContent = text;
         }
 
-        function addTranscript(text) {
-            // Remove placeholder
-            const placeholder = transcriptsEl.querySelector('em');
+        function addTranscript(text, injected, skill) {
+            const placeholder = document.getElementById('placeholder');
             if (placeholder) placeholder.remove();
 
             const entry = document.createElement('div');
             entry.className = 'transcript-entry';
-            const time = new Date().toLocaleTimeString();
-            entry.innerHTML = `<span class="transcript-time">${time}</span>${text}`;
+
+            const timeSpan = document.createElement('span');
+            timeSpan.className = 'transcript-time';
+            timeSpan.textContent = new Date().toLocaleTimeString();
+            entry.appendChild(timeSpan);
+
+            const bodySpan = document.createElement('span');
+            bodySpan.textContent = skill ? `@${skill} ${text}` : text;
+            entry.appendChild(bodySpan);
+
+            if (injected) {
+                const badge = document.createElement('span');
+                badge.className = 'transcript-badge';
+                badge.textContent = 'injected';
+                entry.appendChild(badge);
+            }
+
             transcriptsEl.appendChild(entry);
             transcriptsEl.scrollTop = transcriptsEl.scrollHeight;
+        }
+
+        function sendConfig() {
+            if (!ws || ws.readyState !== WebSocket.OPEN) return;
+            ws.send(JSON.stringify({
+                type: 'config',
+                sample_rate: audioCtx ? Math.round(audioCtx.sampleRate) : 16000,
+                inject: injectCheckbox.checked,
+                submit: submitCheckbox.checked,
+                skill: skillInput.value.trim(),
+                one_shot: oneShotCheckbox.checked,
+            }));
         }
 
         async function startDictation() {
@@ -189,7 +270,6 @@
                 log('Requesting microphone access...');
                 stream = await navigator.mediaDevices.getUserMedia({
                     audio: {
-                        sampleRate: 16000,
                         channelCount: 1,
                         echoCancellation: true,
                         noiseSuppression: true,
@@ -197,38 +277,35 @@
                 });
 
                 audioCtx = new AudioContext({ sampleRate: 16000 });
+                if (audioCtx.state === 'suspended') {
+                    await audioCtx.resume();
+                }
                 sourceNode = audioCtx.createMediaStreamSource(stream);
-                analyser = audioCtx.createAnalyser();
-                analyser.fftSize = 256;
-
-                // Use ScriptProcessorNode for simplicity (deprecated but works everywhere)
-                // In production, prefer AudioWorklet
                 scriptNode = audioCtx.createScriptProcessor(4096, 1, 1);
 
-                const serverUrl = document.getElementById('server-url').value;
-                log(`Connecting to ${serverUrl}...`);
+                const serverUrl = serverUrlInput.value.trim();
+                log(`Connecting to ${serverUrl} (mic @ ${audioCtx.sampleRate} Hz)...`);
 
                 ws = new WebSocket(serverUrl);
 
                 ws.onopen = () => {
                     log('WebSocket connected');
+                    sendConfig();
                     setStatus('listening', 'Listening...');
-                    sourceNode.connect(analyser);
-                    analyser.connect(scriptNode);
+
+                    sourceNode.connect(scriptNode);
                     scriptNode.connect(audioCtx.destination);
 
                     scriptNode.onaudioprocess = (e) => {
                         if (!ws || ws.readyState !== WebSocket.OPEN) return;
                         const data = e.inputBuffer.getChannelData(0);
-                        // Send as binary frame (f32 LE)
-                        const buffer = new ArrayBuffer(data.length * 4);
-                        const view = new Float32Array(buffer);
-                        view.set(data);
-                        ws.send(buffer);
+                        const copy = new Float32Array(data.length);
+                        copy.set(data);
+                        ws.send(copy.buffer);
                     };
 
-                    isRecording = true;
                     btnStart.disabled = true;
+                    btnFlush.disabled = false;
                     btnStop.disabled = false;
                 };
 
@@ -236,10 +313,21 @@
                     try {
                         const msg = JSON.parse(event.data);
                         if (msg.type === 'status') {
-                            setStatus(msg.state, msg.state === 'processing' ? 'Processing...' : 'Listening...');
+                            const labels = {
+                                listening: 'Listening...',
+                                speaking: 'Speaking...',
+                                transcribing: 'Transcribing...',
+                            };
+                            setStatus(msg.state, labels[msg.state] || msg.state);
                         } else if (msg.type === 'transcript') {
-                            addTranscript(msg.text);
+                            addTranscript(msg.text, Boolean(msg.injected), msg.skill || null);
                             log(`Transcript: "${msg.text}"`);
+                            if (oneShotCheckbox.checked) {
+                                stopDictation(false);
+                            }
+                        } else if (msg.type === 'error') {
+                            setStatus('error', 'Error');
+                            log(`Server error: ${msg.message}`);
                         }
                     } catch (err) {
                         log(`Parse error: ${err}`);
@@ -248,42 +336,78 @@
 
                 ws.onclose = () => {
                     log('WebSocket closed');
-                    stopDictation();
+                    cleanupAudioAndUi();
                 };
 
-                ws.onerror = (err) => {
-                    log(`WebSocket error: ${err}`);
+                ws.onerror = () => {
+                    log('WebSocket error');
+                    setStatus('error', 'Connection error');
                 };
-
             } catch (err) {
                 log(`Failed to start: ${err.message}`);
-                alert(`Microphone access denied or failed:\n${err.message}`);
+                cleanupAudioAndUi();
             }
         }
 
-        function stopDictation() {
-            isRecording = false;
-            btnStart.disabled = false;
-            btnStop.disabled = true;
-            setStatus('', 'Stopped');
-
+        function stopMicCapture() {
             if (scriptNode) {
                 scriptNode.onaudioprocess = null;
                 scriptNode.disconnect();
                 scriptNode = null;
             }
             if (sourceNode) { sourceNode.disconnect(); sourceNode = null; }
-            if (analyser) { analyser.disconnect(); analyser = null; }
             if (audioCtx) { audioCtx.close(); audioCtx = null; }
             if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
-            if (ws && ws.readyState === WebSocket.OPEN) {
-                ws.close();
-            }
-            ws = null;
         }
 
+        function cleanupAudioAndUi() {
+            if (stopTimer) {
+                clearTimeout(stopTimer);
+                stopTimer = null;
+            }
+            stopMicCapture();
+            ws = null;
+            btnStart.disabled = false;
+            btnFlush.disabled = true;
+            btnStop.disabled = true;
+            setStatus('', 'Stopped');
+        }
+
+        function stopDictation(flushFirst = true) {
+            stopMicCapture();
+            btnFlush.disabled = true;
+            btnStop.disabled = true;
+
+            if (ws && ws.readyState === WebSocket.OPEN) {
+                const socket = ws;
+                if (flushFirst) {
+                    socket.send(JSON.stringify({ type: 'flush' }));
+                    // Give the server a brief window to deliver the flushed transcript.
+                    stopTimer = setTimeout(() => {
+                        if (socket.readyState === WebSocket.OPEN) {
+                            socket.close();
+                        }
+                    }, 1500);
+                } else {
+                    socket.close();
+                }
+            } else {
+                cleanupAudioAndUi();
+            }
+        }
+
+        // Push live option changes to an active session.
+        [skillInput, injectCheckbox, submitCheckbox, oneShotCheckbox].forEach((el) => {
+            el.addEventListener('change', sendConfig);
+        });
+
         btnStart.addEventListener('click', startDictation);
-        btnStop.addEventListener('click', stopDictation);
+        btnFlush.addEventListener('click', () => {
+            if (ws && ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({ type: 'flush' }));
+            }
+        });
+        btnStop.addEventListener('click', () => stopDictation(true));
     </script>
 </body>
 </html>

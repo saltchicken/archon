@@ -1,134 +1,289 @@
-/// Voice Activity Detection segmenter using `earshot`.
-///
-/// Buffers incoming 16 kHz mono f32 samples, detects speech segments via VAD,
-/// and emits complete utterances ready for transcription.
+//! Voice Activity Detection (VAD) utterance segmenter backed by `earshot`.
+//!
+//! Buffers incoming 16 kHz mono `f32` samples across arbitrary chunk boundaries,
+//! maintains a pre-roll window so initial consonants are preserved, applies
+//! silence hangover, filters out short non-speech bursts (clicks/coughs) based
+//! on actual voiced duration, caps maximum utterance length, and supports clean
+//! flushing on stop/disconnect.
 
+use crate::pipeline::resample::TARGET_SAMPLE_RATE;
 use earshot::Detector;
+use std::collections::VecDeque;
 
-// ─── Tuning constants (tuned for 16 kHz) ─────────────────────────────────────
-const TARGET_SAMPLE_RATE: usize = 16_000;
-const VAD_FRAME_SAMPLES: usize = 256; // ~16 ms per frame
-const PRE_ROLL_FRAMES: usize = 10; // keep ~160 ms of pre-roll
-const SILENCE_HANGOVER_FRAMES: usize = 32; // ~512 ms hangover before cutting
-const MIN_UTTERANCE_SAMPLES: usize = 4_800; // 0.3 s minimum
-const MAX_UTTERANCE_SAMPLES: usize = 480_000; // 30 s cap
+/// Earshot requires 256 samples per frame (16 ms @ 16 kHz).
+pub const VAD_FRAME_SAMPLES: usize = 256;
+/// ~160 ms of audio kept before speech onset.
+pub const PRE_ROLL_FRAMES: usize = 10;
+/// ~512 ms of silence ends an active utterance.
+pub const SILENCE_HANGOVER_FRAMES: usize = 32;
+/// Ignore voiced bursts shorter than 0.3 s (4,800 samples @ 16 kHz).
+pub const MIN_UTTERANCE_SAMPLES: usize = 4_800;
+/// Cap a single utterance at 30 s so memory stays bounded and long speech flushes.
+pub const MAX_UTTERANCE_SAMPLES: usize = 30 * TARGET_SAMPLE_RATE as usize;
+/// Earshot probability threshold above which a frame is considered voiced.
+const VAD_THRESHOLD: f32 = 0.5;
 
-/// State of the VAD segmenter.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VadState {
-    Idle,
-    Speaking,
+/// Events emitted by [`VadSegmenter`] as audio frames are processed.
+#[derive(Debug, Clone, PartialEq)]
+pub enum VadAction {
+    /// Transitioned from idle into active speech.
+    SpeechStarted,
+    /// Speech ended below [`MIN_UTTERANCE_SAMPLES`] of voiced audio (e.g. click/cough).
+    SpeechCancelled,
+    /// A complete utterance (including pre-roll and hangover) ready for STT.
+    Utterance(Vec<f32>),
 }
 
-/// Segments a continuous audio stream into utterances using VAD.
+/// Frame-by-frame VAD utterance segmenter.
 pub struct VadSegmenter {
-    detector: Detector,
-    state: VadState,
-    /// Ring buffer of recent frames for pre-roll.
-    pre_roll: Vec<Vec<f32>>,
-    /// Accumulated speech samples for the current utterance.
-    current: Vec<f32>,
-    /// Frames of silence seen since last voiced frame.
+    /// Heap-allocated because `earshot::Detector` is large on the stack.
+    detector: Box<Detector>,
+    pending: Vec<f32>,
+    pre_roll: VecDeque<[f32; VAD_FRAME_SAMPLES]>,
+    utterance: Vec<f32>,
+    voiced_samples: usize,
+    speaking: bool,
     silence_frames: usize,
 }
 
 impl VadSegmenter {
     pub fn new() -> Self {
-        let detector = Detector::new(TARGET_SAMPLE_RATE as u32);
         Self {
-            detector,
-            state: VadState::Idle,
-            pre_roll: Vec::with_capacity(PRE_ROLL_FRAMES),
-            current: Vec::new(),
+            detector: Detector::default_boxed(),
+            pending: Vec::new(),
+            pre_roll: VecDeque::with_capacity(PRE_ROLL_FRAMES),
+            utterance: Vec::new(),
+            voiced_samples: 0,
+            speaking: false,
             silence_frames: 0,
         }
     }
 
-    /// Push a chunk of 16 kHz mono f32 samples. Returns any completed utterances.
-    pub fn push_samples(&mut self, samples: &[f32]) -> Vec<Vec<f32>> {
-        let mut completed = Vec::new();
-
-        // Process in VAD frames
-        let mut offset = 0;
-        while offset + VAD_FRAME_SAMPLES <= samples.len() {
-            let frame = &samples[offset..offset + VAD_FRAME_SAMPLES];
-            offset += VAD_FRAME_SAMPLES;
-
-            let is_speech = self.detector.process(frame);
-
-            match self.state {
-                VadState::Idle => {
-                    // Maintain pre-roll buffer
-                    self.pre_roll.push(frame.to_vec());
-                    if self.pre_roll.len() > PRE_ROLL_FRAMES {
-                        self.pre_roll.remove(0);
-                    }
-
-                    if is_speech {
-                        self.state = VadState::Speaking;
-                        // Seed current utterance with pre-roll + this frame
-                        for p in &self.pre_roll {
-                            self.current.extend_from_slice(p);
-                        }
-                        self.current.extend_from_slice(frame);
-                        self.silence_frames = 0;
-                    }
-                }
-                VadState::Speaking => {
-                    self.current.extend_from_slice(frame);
-
-                    if is_speech {
-                        self.silence_frames = 0;
-                    } else {
-                        self.silence_frames += 1;
-                    }
-
-                    // Check for utterance completion
-                    let min_len = MIN_UTTERANCE_SAMPLES;
-                    let max_len = MAX_UTTERANCE_SAMPLES;
-
-                    let should_end = (self.silence_frames >= SILENCE_HANGOVER_FRAMES
-                        && self.current.len() >= min_len)
-                        || self.current.len() >= max_len;
-
-                    if should_end {
-                        if self.current.len() >= min_len {
-                            completed.push(std::mem::take(&mut self.current));
-                        } else {
-                            // Too short — discard
-                            self.current.clear();
-                        }
-                        self.state = VadState::Idle;
-                        self.silence_frames = 0;
-                        self.pre_roll.clear();
-                    }
-                }
-            }
-        }
-
-        completed
+    pub fn is_speaking(&self) -> bool {
+        self.speaking
     }
 
-    /// Flush any pending utterance (e.g. on stream end).
-    pub fn flush(&mut self) -> Option<Vec<f32>> {
-        if self.current.len() >= MIN_UTTERANCE_SAMPLES {
-            let seg = std::mem::take(&mut self.current);
-            self.state = VadState::Idle;
+    /// Feeds a chunk of 16 kHz mono `f32` samples through Earshot VAD.
+    pub fn push_samples(&mut self, chunk: &[f32]) -> Vec<VadAction> {
+        let mut actions = Vec::new();
+        self.pending.extend_from_slice(chunk);
+
+        while self.pending.len() >= VAD_FRAME_SAMPLES {
+            let mut frame = [0.0f32; VAD_FRAME_SAMPLES];
+            for (dst, src) in frame
+                .iter_mut()
+                .zip(self.pending.drain(..VAD_FRAME_SAMPLES))
+            {
+                *dst = src;
+            }
+            let is_voice = self.detector.predict_f32(&frame) > VAD_THRESHOLD;
+            self.step_frame(&frame, is_voice, &mut actions);
+        }
+
+        actions
+    }
+
+    /// Feeds samples using a caller-supplied voice predicate (used in unit tests).
+    #[cfg(test)]
+    pub fn push_samples_with<F>(&mut self, chunk: &[f32], mut is_voice_frame: F) -> Vec<VadAction>
+    where
+        F: FnMut(&[f32; VAD_FRAME_SAMPLES]) -> bool,
+    {
+        let mut actions = Vec::new();
+        self.pending.extend_from_slice(chunk);
+
+        while self.pending.len() >= VAD_FRAME_SAMPLES {
+            let mut frame = [0.0f32; VAD_FRAME_SAMPLES];
+            for (dst, src) in frame
+                .iter_mut()
+                .zip(self.pending.drain(..VAD_FRAME_SAMPLES))
+            {
+                *dst = src;
+            }
+            let is_voice = is_voice_frame(&frame);
+            self.step_frame(&frame, is_voice, &mut actions);
+        }
+
+        actions
+    }
+
+    fn step_frame(
+        &mut self,
+        frame: &[f32; VAD_FRAME_SAMPLES],
+        is_voice: bool,
+        actions: &mut Vec<VadAction>,
+    ) {
+        if is_voice {
+            if !self.speaking {
+                self.speaking = true;
+                self.voiced_samples = 0;
+                for prev in &self.pre_roll {
+                    self.utterance.extend_from_slice(prev);
+                }
+                self.pre_roll.clear();
+                actions.push(VadAction::SpeechStarted);
+            }
             self.silence_frames = 0;
-            Some(seg)
+            self.voiced_samples += VAD_FRAME_SAMPLES;
+            self.utterance.extend_from_slice(frame);
+
+            if self.utterance.len() >= MAX_UTTERANCE_SAMPLES {
+                self.speaking = false;
+                self.silence_frames = 0;
+                self.voiced_samples = 0;
+                actions.push(VadAction::Utterance(std::mem::take(&mut self.utterance)));
+            }
+        } else if self.speaking {
+            self.utterance.extend_from_slice(frame);
+            self.silence_frames += 1;
+
+            if self.silence_frames >= SILENCE_HANGOVER_FRAMES
+                || self.utterance.len() >= MAX_UTTERANCE_SAMPLES
+            {
+                self.speaking = false;
+                self.silence_frames = 0;
+                let voiced = self.voiced_samples;
+                self.voiced_samples = 0;
+
+                if voiced >= MIN_UTTERANCE_SAMPLES {
+                    actions.push(VadAction::Utterance(std::mem::take(&mut self.utterance)));
+                } else {
+                    self.utterance.clear();
+                    actions.push(VadAction::SpeechCancelled);
+                }
+            }
         } else {
-            self.current.clear();
+            if self.pre_roll.len() == PRE_ROLL_FRAMES {
+                self.pre_roll.pop_front();
+            }
+            self.pre_roll.push_back(*frame);
+        }
+    }
+
+    /// Flushes any in-progress utterance (only if it met [`MIN_UTTERANCE_SAMPLES`] of voiced audio).
+    pub fn flush(&mut self) -> Option<Vec<f32>> {
+        self.speaking = false;
+        self.silence_frames = 0;
+        let voiced = self.voiced_samples;
+        self.voiced_samples = 0;
+        self.pre_roll.clear();
+        self.pending.clear();
+
+        if voiced >= MIN_UTTERANCE_SAMPLES {
+            Some(std::mem::take(&mut self.utterance))
+        } else {
+            self.utterance.clear();
             None
         }
     }
 
-    pub fn state(&self) -> VadState {
-        self.state
+    /// Resets detector and buffering state cleanly for a new stream.
+    pub fn reset(&mut self) {
+        self.detector.reset();
+        self.pending.clear();
+        self.pre_roll.clear();
+        self.utterance.clear();
+        self.voiced_samples = 0;
+        self.speaking = false;
+        self.silence_frames = 0;
     }
 }
 
 impl Default for VadSegmenter {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+
+    #[test]
+    fn emits_speech_started_and_utterance_without_duplicating_first_frame() {
+        let mut seg = VadSegmenter::new();
+
+        // 2 silent frames into pre-roll.
+        let silent = vec![0.0f32; VAD_FRAME_SAMPLES * 2];
+        assert!(seg.push_samples_with(&silent, |_| false).is_empty());
+
+        // 20 voiced frames (20 * 256 = 5,120 >= 4,800).
+        let voiced = vec![0.5f32; VAD_FRAME_SAMPLES * 20];
+        let actions = seg.push_samples_with(&voiced, |_| true);
+        assert_eq!(actions, vec![VadAction::SpeechStarted]);
+        assert!(seg.is_speaking());
+
+        // Silence hangover completes utterance.
+        let hangover = vec![0.0f32; VAD_FRAME_SAMPLES * SILENCE_HANGOVER_FRAMES];
+        let actions = seg.push_samples_with(&hangover, |_| false);
+        assert_eq!(actions.len(), 1);
+        match &actions[0] {
+            VadAction::Utterance(samples) => {
+                // Exactly 2 pre-roll + 20 voiced + 32 hangover (no duplicate first frame).
+                assert_eq!(
+                    samples.len(),
+                    VAD_FRAME_SAMPLES * (2 + 20 + SILENCE_HANGOVER_FRAMES)
+                );
+            }
+            other => panic!("expected Utterance, got {other:?}"),
+        }
+        assert!(!seg.is_speaking());
+    }
+
+    #[test]
+    fn cancels_short_burst_even_with_full_preroll_and_hangover() {
+        let mut seg = VadSegmenter::new();
+
+        // Fill full pre-roll (10 frames = 2,560 samples).
+        let silent = vec![0.0f32; VAD_FRAME_SAMPLES * PRE_ROLL_FRAMES];
+        assert!(seg.push_samples_with(&silent, |_| false).is_empty());
+
+        // Short 3-frame click (768 voiced samples < 4,800).
+        let click = vec![0.5f32; VAD_FRAME_SAMPLES * 3];
+        assert_eq!(
+            seg.push_samples_with(&click, |_| true),
+            vec![VadAction::SpeechStarted]
+        );
+
+        // Hangover (32 frames = 8,192 samples): total samples = 11,520 > 4,800,
+        // but voiced_samples = 768 < 4,800 -> MUST cancel!
+        let hangover = vec![0.0f32; VAD_FRAME_SAMPLES * SILENCE_HANGOVER_FRAMES];
+        assert_eq!(
+            seg.push_samples_with(&hangover, |_| false),
+            vec![VadAction::SpeechCancelled]
+        );
+        assert!(!seg.is_speaking());
+    }
+
+    #[test]
+    fn preserves_remainder_samples_across_unaligned_chunks() {
+        let mut seg = VadSegmenter::new();
+
+        // Push 100 samples at a time (not divisible by 256): 60 chunks = 6,000 samples = 23 full frames.
+        let mut started = false;
+        for _ in 0..60 {
+            let chunk = vec![0.5f32; 100];
+            for action in seg.push_samples_with(&chunk, |_| true) {
+                if action == VadAction::SpeechStarted {
+                    started = true;
+                }
+            }
+        }
+        assert!(started);
+        assert!(seg.is_speaking());
+
+        let flushed = seg.flush().expect("expected flushed utterance");
+        // 6000 / 256 = 23 full frames = 5888 samples preserved (zero dropped between chunks).
+        assert_eq!(flushed.len(), 23 * VAD_FRAME_SAMPLES);
+    }
+
+    #[test]
+    fn flush_discards_short_in_progress_speech() {
+        let mut seg = VadSegmenter::new();
+        let short = vec![0.5f32; VAD_FRAME_SAMPLES * 2];
+        let _ = seg.push_samples_with(&short, |_| true);
+        assert!(seg.flush().is_none());
+        assert!(!seg.is_speaking());
     }
 }

@@ -1,93 +1,129 @@
-/// Local microphone capture via `cpal`.
+//! Local microphone capture via `cpal`, supporting all standard hardware sample formats.
 
-use anyhow::{Context, Result};
+use crate::pipeline::resample::to_16k_mono;
+use anyhow::{Context, Result, bail};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{SampleFormat, StreamConfig};
-use std::sync::{Arc, Mutex};
+use cpal::{FromSample, SampleFormat, SizedSample, StreamConfig, SupportedStreamConfig};
+use tokio::sync::mpsc;
 
-/// Captures audio from the default input device.
+/// Bounded channel capacity (~64 callback blocks) so the audio callback stays
+/// non-blocking and memory stays bounded even if inference lags behind.
+const AUDIO_CHANNEL_CAPACITY: usize = 64;
+
+/// Active capture session from the default input microphone.
+///
+/// Audio is downmixed and resampled to 16 kHz mono `f32` directly in the
+/// `cpal` callback and delivered asynchronously via an [`mpsc::Receiver`].
+/// Dropping [`MicCapture`] immediately stops and releases the audio device.
 pub struct MicCapture {
-    stream: cpal::Stream,
-    buffer: Arc<Mutex<Vec<f32>>>,
-    sample_rate: u32,
-    channels: u32,
+    _stream: cpal::Stream,
+    rx: mpsc::Receiver<Vec<f32>>,
 }
 
 impl MicCapture {
-    /// Open the default input device and start capturing.
-    pub fn new() -> Result<Self> {
+    /// Opens the default input device and begins streaming 16 kHz mono `f32` chunks.
+    pub fn start() -> Result<Self> {
         let host = cpal::default_host();
         let device = host
             .default_input_device()
-            .context("No input audio device found")?;
+            .context("No default input microphone found")?;
 
-        let config = device.default_input_config().context("Failed to get input config")?;
-        let sample_rate = config.sample_rate.0;
-        let channels = config.channels;
+        let config = device
+            .default_input_config()
+            .context("Failed to query default microphone input config")?;
 
+        let device_name = device.name().unwrap_or_else(|_| "<unknown>".into());
         tracing::info!(
-            "Using mic: {} ({}, {} ch, {} Hz)",
-            device.name()?,
-            config.sample_format,
-            channels,
-            sample_rate
+            "Using microphone: {} ({}, {} ch, {} Hz)",
+            device_name,
+            config.sample_format(),
+            config.channels(),
+            config.sample_rate().0
         );
 
-        let buffer: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::new()));
-        let buf_clone = buffer.clone();
-
-        // cpal requires a sync callback; we push into a shared buffer.
-        let stream_config = StreamConfig {
-            channels,
-            sample_rate: cpal::SampleRate(sample_rate),
-            buffer_size: cpal::BufferSize::Default,
-        };
-
-        let stream = device.build_input_stream(
-            &stream_config,
-            move |data: &[f32], _ctx| {
-                let mut buf = buf_clone.lock().unwrap();
-                buf.extend_from_slice(data);
-            },
-            |err| tracing::error!("Mic stream error: {}", err),
-            None,
-        )
-        .context("Failed to build input stream")?;
-
-        stream.play()?;
+        let (tx, rx) = mpsc::channel::<Vec<f32>>(AUDIO_CHANNEL_CAPACITY);
+        let stream = build_input_stream_for_config(&device, config, tx)?;
+        stream.play().context("Failed to start microphone stream")?;
 
         Ok(Self {
-            stream,
-            buffer,
-            sample_rate,
-            channels,
+            _stream: stream,
+            rx,
         })
     }
 
-    /// Read a block of captured samples (non-blocking drain).
-    pub async fn read_block(&mut self) -> Result<Vec<f32>> {
-        // Yield to let the cpal callback fill the buffer
-        tokio::time::sleep(std::time::Duration::from_millis(16)).await;
-
-        let mut buf = self.buffer.lock().unwrap();
-        if buf.is_empty() {
-            return Ok(Vec::new());
-        }
-        let out = std::mem::take(&mut *buf);
-        Ok(out)
-    }
-
-    pub fn sample_rate(&self) -> u32 {
-        self.sample_rate
-    }
-
-    pub fn channels(&self) -> u32 {
-        self.channels
+    /// Receives the next chunk of 16 kHz mono `f32` audio samples.
+    pub async fn recv(&mut self) -> Option<Vec<f32>> {
+        self.rx.recv().await
     }
 }
 
-impl Drop for MicCapture {
-    fn drop(&mut self) {
-        let _ = self.stream.try_stop();
+fn build_typed_input_stream<T>(
+    device: &cpal::Device,
+    stream_config: &StreamConfig,
+    channels: usize,
+    sample_rate: u32,
+    audio_tx: mpsc::Sender<Vec<f32>>,
+) -> Result<cpal::Stream>
+where
+    T: SizedSample,
+    f32: FromSample<T>,
+{
+    let stream = device
+        .build_input_stream(
+            stream_config,
+            move |data: &[T], _: &cpal::InputCallbackInfo| {
+                let resampled = to_16k_mono(data, channels, sample_rate);
+                if !resampled.is_empty() {
+                    // Non-blocking send: drop chunk if consumer falls far behind
+                    // rather than stalling the real-time audio thread.
+                    let _ = audio_tx.try_send(resampled);
+                }
+            },
+            |err| {
+                tracing::error!("Microphone stream error: {err}");
+            },
+            None,
+        )
+        .context("Failed to build microphone input stream")?;
+
+    Ok(stream)
+}
+
+fn build_input_stream_for_config(
+    device: &cpal::Device,
+    config: SupportedStreamConfig,
+    audio_tx: mpsc::Sender<Vec<f32>>,
+) -> Result<cpal::Stream> {
+    let channels = usize::from(config.channels());
+    let sample_rate = config.sample_rate().0;
+    let sample_format = config.sample_format();
+    let stream_config: StreamConfig = config.into();
+
+    match sample_format {
+        SampleFormat::F32 => {
+            build_typed_input_stream::<f32>(device, &stream_config, channels, sample_rate, audio_tx)
+        }
+        SampleFormat::I16 => {
+            build_typed_input_stream::<i16>(device, &stream_config, channels, sample_rate, audio_tx)
+        }
+        SampleFormat::U16 => {
+            build_typed_input_stream::<u16>(device, &stream_config, channels, sample_rate, audio_tx)
+        }
+        SampleFormat::I32 => {
+            build_typed_input_stream::<i32>(device, &stream_config, channels, sample_rate, audio_tx)
+        }
+        SampleFormat::U32 => {
+            build_typed_input_stream::<u32>(device, &stream_config, channels, sample_rate, audio_tx)
+        }
+        SampleFormat::I8 => {
+            build_typed_input_stream::<i8>(device, &stream_config, channels, sample_rate, audio_tx)
+        }
+        SampleFormat::U8 => {
+            build_typed_input_stream::<u8>(device, &stream_config, channels, sample_rate, audio_tx)
+        }
+        SampleFormat::F64 => {
+            build_typed_input_stream::<f64>(device, &stream_config, channels, sample_rate, audio_tx)
+        }
+        other => bail!("Unsupported microphone sample format: {other}"),
     }
 }

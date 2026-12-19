@@ -1093,5 +1093,4 @@ mod tests {
             "slash command that opens a modal must not be clobbered by the post-submit reset"
         );
     }
-
 }

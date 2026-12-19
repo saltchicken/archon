@@ -58,8 +58,6 @@ pub const STATUS_ENABLED: Color = Color::Green;
 pub const STATUS_DEFERRED: Color = Color::Cyan;
 pub const STATUS_DISABLED: Color = Color::LightRed;
 
-
-
 // ─── Truncated Tool Modal ────────────────────────────────────────────────────
 pub const TRUNCATED_SUMMARY: Color = Color::White;
 pub const TRUNCATED_TOOL_NAME: Color = Color::LightGreen;

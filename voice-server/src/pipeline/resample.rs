@@ -1,54 +1,49 @@
-/// Resample arbitrary PCM audio to 16 kHz mono f32.
-///
-/// Uses linear interpolation for simplicity and low latency.
+//! Linear resampler and channel downmixer to 16 kHz mono `f32`.
 
-/// Convert interleaved multi-channel audio at `src_rate` to 16 kHz mono f32.
-///
-/// # Type parameters
-/// - `T`: source sample type (must implement `Into<f32>`)
-///
-/// # Arguments
-/// - `samples`: interleaved PCM samples (channel0, channel1, ..., channel0, channel1, ...)
-/// - `src_rate`: source sample rate in Hz
-/// - `channels`: number of channels in the source
-pub fn to_16k_mono<T>(samples: &[T], src_rate: u32, channels: u32) -> Vec<f32>
+use cpal::{FromSample, Sample};
+
+/// Target sample rate expected by both Earshot VAD and Whisper.
+pub const TARGET_SAMPLE_RATE: u32 = 16_000;
+
+/// Converts interleaved multi-channel PCM samples at `src_rate` Hz to 16 kHz mono `f32`.
+pub fn to_16k_mono<T>(samples: &[T], channels: usize, src_rate: u32) -> Vec<f32>
 where
-    T: Into<f32>,
+    T: Sample,
+    f32: FromSample<T>,
 {
-    const TARGET_RATE: f64 = 16_000.0;
-
-    if samples.is_empty() || src_rate == 0 || channels == 0 {
+    if samples.is_empty() || channels == 0 || src_rate == 0 {
         return Vec::new();
     }
 
-    // Step 1: Downmix to mono
-    let ch = channels as usize;
-    let frames = samples.len() / ch;
-    let mono: Vec<f32> = (0..frames)
-        .map(|i| {
-            let sum: f32 = (0..ch)
-                .map(|c| samples[i * ch + c].into())
-                .sum::<f32>();
-            sum / ch as f32
-        })
+    let mono: Vec<f32> = samples
+        .chunks_exact(channels)
+        .map(|frame| frame.iter().map(|s| s.to_sample::<f32>()).sum::<f32>() / channels as f32)
         .collect();
 
-    // Step 2: Resample to 16 kHz using linear interpolation
-    let ratio = TARGET_RATE / src_rate as f64;
-    let out_len = ((mono.len() as f64) * ratio) as usize;
-    let mut out = Vec::with_capacity(out_len);
+    resample_mono_f32(&mono, src_rate)
+}
 
-    for i in 0..out_len {
-        let src_pos = (i as f64) / ratio;
-        let idx = src_pos as usize;
-        let frac = (src_pos - idx as f64) as f32;
-
-        let s0 = mono.get(idx).copied().unwrap_or(0.0);
-        let s1 = mono.get(idx + 1).copied().unwrap_or(s0);
-        out.push(s0 + (s1 - s0) * frac);
+/// Linearly resamples mono `f32` audio from `src_rate` Hz to [`TARGET_SAMPLE_RATE`] (16 kHz).
+pub fn resample_mono_f32(mono: &[f32], src_rate: u32) -> Vec<f32> {
+    if mono.is_empty() || src_rate == 0 {
+        return Vec::new();
+    }
+    if src_rate == TARGET_SAMPLE_RATE {
+        return mono.to_vec();
     }
 
-    out
+    let ratio = f64::from(src_rate) / f64::from(TARGET_SAMPLE_RATE);
+    let out_len = (mono.len() as f64 / ratio) as usize;
+    (0..out_len)
+        .map(|i| {
+            let pos = i as f64 * ratio;
+            let idx = pos as usize;
+            let frac = (pos - idx as f64) as f32;
+            let a = mono[idx];
+            let b = *mono.get(idx + 1).unwrap_or(&a);
+            a + (b - a) * frac
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -56,38 +51,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_identity_at_16k() {
-        // 16 kHz input should produce ~same length output
+    fn identity_at_16k_mono() {
         let samples: Vec<f32> = (0..1600).map(|i| (i as f32 * 0.001).sin()).collect();
-        let out = to_16k_mono(&samples, 16000, 1);
-        assert!((out.len() as f64 - 1600.0).abs() < 5.0);
+        let out = to_16k_mono(&samples, 1, 16_000);
+        assert_eq!(out, samples);
     }
 
     #[test]
-    fn test_downsample_48k_to_16k() {
-        let samples: Vec<f32> = vec![0.5f32; 4800]; // 300 ms at 48 kHz
-        let out = to_16k_mono(&samples, 48000, 1);
-        // Expect ~1600 samples (300 ms at 16 kHz)
-        assert!((out.len() as f64 - 1600.0).abs() < 10.0);
-        // Values should be preserved (constant signal)
-        for &v in &out {
-            assert!((v - 0.5).abs() < 0.01);
+    fn downsample_48k_stereo_to_16k_mono() {
+        let mut stereo = Vec::new();
+        for _ in 0..30 {
+            stereo.push(0.25f32);
+            stereo.push(0.75f32);
+        }
+        let out = to_16k_mono(&stereo, 2, 48_000);
+        assert_eq!(out.len(), 10);
+        for v in out {
+            assert!((v - 0.5).abs() < 1e-5, "got {v}");
         }
     }
 
     #[test]
-    fn test_stereo_to_mono() {
-        // Stereo: L=1.0, R=0.0 → mono should be 0.5
-        let samples: Vec<f32> = vec![1.0, 0.0, 1.0, 0.0, 1.0, 0.0];
-        let out = to_16k_mono(&samples, 16000, 2);
-        for &v in &out {
-            assert!((v - 0.5).abs() < 0.01);
-        }
+    fn converts_i16_and_u16_samples() {
+        let i16_in = [i16::MAX / 2, i16::MAX / 2];
+        let out_i16 = to_16k_mono(&i16_in, 1, 16_000);
+        assert_eq!(out_i16.len(), 2);
+        assert!((out_i16[0] - 0.5).abs() < 1e-3, "got {}", out_i16[0]);
+
+        let u16_in = [u16::MAX / 2 + 1, u16::MAX / 2 + 1];
+        let out_u16 = to_16k_mono(&u16_in, 1, 16_000);
+        assert_eq!(out_u16.len(), 2);
+        assert!(out_u16[0].abs() < 1e-3, "got {}", out_u16[0]);
     }
 
     #[test]
-    fn test_empty_input() {
-        let out = to_16k_mono(&[], 44100, 2);
-        assert!(out.is_empty());
+    fn handles_empty_or_zero_params() {
+        assert!(to_16k_mono::<f32>(&[], 2, 44_100).is_empty());
+        assert!(to_16k_mono(&[1.0f32, 2.0], 0, 16_000).is_empty());
+        assert!(to_16k_mono(&[1.0f32, 2.0], 1, 0).is_empty());
     }
 }

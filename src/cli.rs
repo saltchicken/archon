@@ -78,7 +78,8 @@ pub struct SendCommand {
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum ArchonCommand {
     Skill(SkillGroup),
-    Send(SendCommand),}
+    Send(SendCommand),
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -358,7 +359,6 @@ impl CliArgs {
             _ => bail!("expected a `send` subcommand"),
         }
     }
-
 }
 
 pub struct CliApp {
