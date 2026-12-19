@@ -79,9 +79,9 @@ end
 --- in pipe mode Archon emits no ANSI on stdout, but this keeps us safe if that
 --- ever changes.
 local function strip_ansi(s)
-	s = s:gsub("\x1b\\[[0-9;?]*[A-Za-z]", "") -- CSI: ESC [ <params> <letter>
-	s = s:gsub("\x1b\\][^\x07]*\x07", "")     -- OSC: ESC ] ... BEL
-	s = s:gsub("\x1b[@-Z\\-_]", "")           -- Fe / single-char escapes
+	s = s:gsub("\x1b%[[0-9;?]*[A-Za-z]", "") -- CSI: ESC [ <params> <letter>
+	s = s:gsub("\x1b%][^\x07]*\x07", "")     -- OSC: ESC ] ... BEL
+	s = s:gsub("\x1b[@-Z\\-_]", "")          -- Fe / single-char escapes
 	return s
 end
 

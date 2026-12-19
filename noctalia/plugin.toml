@@ -37,7 +37,7 @@ id = "chat"
 entry = "panel.luau"
 width = 520
 height = 640
-placement = "right"
+placement = "floating"
 
 # Bar widget: compact status (idle / streaming / error + active model).
 # Clicking it opens the chat panel. Also hosts the user-facing settings.
