@@ -13,3 +13,4 @@ pub mod skills;
 pub mod subagent;
 pub mod tools;
 pub mod ui;
+pub mod web;

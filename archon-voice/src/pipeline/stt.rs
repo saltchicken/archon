@@ -257,7 +257,8 @@ mod tests {
     #[test]
     fn gpu_backend_flag_matches_build_features() {
         // Documents that the guard is wired to exactly the GPU backend features.
-        let expected = cfg!(feature = "cuda") || cfg!(feature = "vulkan") || cfg!(feature = "metal");
+        let expected =
+            cfg!(feature = "cuda") || cfg!(feature = "vulkan") || cfg!(feature = "metal");
         assert_eq!(gpu_backend_compiled_in(), expected);
     }
 

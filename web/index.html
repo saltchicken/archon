@@ -1,0 +1,1155 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Archon Web</title>
+<style>
+/* ── Catppuccin Mocha Theme ─────────────────────────────────────────── */
+:root {
+  --base: #1e1e2e;
+  --mantle: #181825;
+  --crust: #11111b;
+  --surface0: #313244;
+  --surface1: #45475a;
+  --surface2: #585b70;
+  --overlay0: #6c7086;
+  --overlay1: #7f849c;
+  --overlay2: #9399b2;
+  --subtext0: #a6adc8;
+  --subtext1: #bac2de;
+  --text: #cdd6f4;
+  --blue: #89b4fa;
+  --lavender: #b4befe;
+  --sapphire: #74c7ec;
+  --sky: #89dceb;
+  --teal: #94e2d5;
+  --green: #a6e3a1;
+  --yellow: #f9e2af;
+  --peach: #fab387;
+  --maroon: #eba0ac;
+  --red: #f38ba8;
+  --mauve: #cba6f7;
+  --pink: #f5c2e7;
+  --flamingo: #f2cdcd;
+  --rosewater: #f5e0dc;
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { height: 100%; overflow: hidden; }
+body {
+  font-family: 'JetBrains Mono', 'Fira Code', 'Cascadia Code', monospace;
+  background: var(--base);
+  color: var(--text);
+  font-size: 14px;
+  line-height: 1.6;
+}
+
+/* ── Layout ─────────────────────────────────────────────────────────── */
+#app { display: flex; height: 100vh; }
+
+#sidebar {
+  width: 280px;
+  min-width: 200px;
+  background: var(--mantle);
+  border-right: 1px solid var(--surface0);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+#sidebar-header {
+  padding: 12px 16px;
+  font-weight: bold;
+  color: var(--lavender);
+  border-bottom: 1px solid var(--surface0);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+#sidebar-header .logo { font-size: 18px; }
+
+.sidebar-tabs {
+  display: flex;
+  border-bottom: 1px solid var(--surface0);
+}
+.sidebar-tab {
+  flex: 1;
+  padding: 8px 4px;
+  text-align: center;
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--overlay1);
+  border-bottom: 2px solid transparent;
+  transition: all 0.15s;
+}
+.sidebar-tab.active {
+  color: var(--text);
+  border-bottom-color: var(--blue);
+}
+.sidebar-tab:hover { color: var(--text); }
+
+#sidebar-content { flex: 1; overflow-y: auto; padding: 8px; }
+
+#main {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+/* ── Header ─────────────────────────────────────────────────────────── */
+#chat-header {
+  padding: 10px 20px;
+  background: var(--mantle);
+  border-bottom: 1px solid var(--surface0);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+#session-title { font-weight: bold; color: var(--subtext1); }
+#model-info { font-size: 12px; color: var(--overlay1); display: flex; gap: 12px; align-items: center; }
+#token-usage { color: var(--teal); font-size: 12px; }
+#status-dot {
+  width: 8px; height: 8px; border-radius: 50%;
+  background: var(--green);
+  display: inline-block;
+}
+#status-dot.disconnected { background: var(--red); }
+#status-dot.streaming { background: var(--yellow); animation: pulse 1s infinite; }
+@keyframes pulse { 50% { opacity: 0.4; } }
+
+/* ── Messages ───────────────────────────────────────────────────────── */
+#messages {
+  flex: 1;
+  overflow-y: auto;
+  padding: 16px 20px;
+  scroll-behavior: smooth;
+}
+
+.msg { margin-bottom: 16px; animation: fadeIn 0.2s ease; }
+@keyframes fadeIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+
+.msg-role {
+  font-size: 11px;
+  font-weight: bold;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  margin-bottom: 4px;
+}
+.msg-user .msg-role { color: var(--blue); }
+.msg-assistant .msg-role { color: var(--green); }
+.msg-tool .msg-role { color: var(--peach); }
+.msg-hook .msg-role { color: var(--mauve); }
+.msg-error .msg-role { color: var(--red); }
+.msg-local .msg-role { color: var(--overlay1); }
+
+.msg-content {
+  background: var(--surface0);
+  border-radius: 8px;
+  padding: 12px 16px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-width: 100%;
+}
+.msg-user .msg-content { background: #1e2a3a; }
+.msg-error .msg-content { background: #3a1e2a; border-left: 3px solid var(--red); }
+.msg-tool .msg-content { font-size: 13px; color: var(--subtext0); }
+
+/* Markdown rendering */
+.msg-content h1, .msg-content h2, .msg-content h3 { margin: 12px 0 6px; color: var(--lavender); }
+.msg-content h1 { font-size: 1.3em; }
+.msg-content h2 { font-size: 1.15em; }
+.msg-content h3 { font-size: 1.05em; }
+.msg-content code {
+  background: var(--crust);
+  padding: 2px 5px;
+  border-radius: 4px;
+  font-size: 0.9em;
+}
+.msg-content pre {
+  background: var(--crust);
+  padding: 12px;
+  border-radius: 6px;
+  overflow-x: auto;
+  margin: 8px 0;
+}
+.msg-content pre code { background: none; padding: 0; }
+.msg-content ul, .msg-content ol { padding-left: 20px; margin: 6px 0; }
+.msg-content a { color: var(--sapphire); text-decoration: underline; }
+.msg-content strong { color: var(--yellow); }
+
+/* Streaming cursor */
+.streaming-cursor::after {
+  content: '▊';
+  animation: blink 0.8s infinite;
+  color: var(--green);
+}
+@keyframes blink { 50% { opacity: 0; } }
+
+/* ── Input Area ─────────────────────────────────────────────────────── */
+#input-area {
+  padding: 12px 20px;
+  background: var(--mantle);
+  border-top: 1px solid var(--surface0);
+  display: flex;
+  gap: 8px;
+  align-items: flex-end;
+}
+#prompt-input {
+  flex: 1;
+  background: var(--surface0);
+  border: 1px solid var(--surface1);
+  border-radius: 8px;
+  padding: 10px 14px;
+  color: var(--text);
+  font-family: inherit;
+  font-size: 14px;
+  resize: none;
+  min-height: 40px;
+  max-height: 200px;
+  outline: none;
+  transition: border-color 0.15s;
+}
+#prompt-input:focus { border-color: var(--blue); }
+#prompt-input::placeholder { color: var(--overlay0); }
+
+.btn {
+  padding: 8px 16px;
+  border: none;
+  border-radius: 6px;
+  cursor: pointer;
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: bold;
+  transition: all 0.15s;
+}
+.btn-primary { background: var(--blue); color: var(--crust); }
+.btn-primary:hover { background: var(--sapphire); }
+.btn-primary:disabled { opacity: 0.4; cursor: not-allowed; }
+.btn-danger { background: var(--red); color: var(--crust); }
+.btn-danger:hover { background: var(--maroon); }
+.btn-secondary { background: var(--surface1); color: var(--text); }
+.btn-secondary:hover { background: var(--surface2); }
+.btn-sm { padding: 4px 10px; font-size: 12px; }
+
+/* ── Modals ─────────────────────────────────────────────────────────── */
+.modal-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(0,0,0,0.6);
+  display: none;
+  align-items: center;
+  justify-content: center;
+  z-index: 1000;
+}
+.modal-overlay.active { display: flex; }
+
+.modal {
+  background: var(--mantle);
+  border: 1px solid var(--surface1);
+  border-radius: 12px;
+  padding: 24px;
+  width: 90%;
+  max-width: 600px;
+  max-height: 80vh;
+  overflow-y: auto;
+  box-shadow: 0 20px 60px rgba(0,0,0,0.5);
+}
+.modal h2 { color: var(--lavender); margin-bottom: 16px; font-size: 18px; }
+.modal .preview {
+  background: var(--crust);
+  padding: 12px;
+  border-radius: 6px;
+  margin: 12px 0;
+  max-height: 300px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  font-size: 13px;
+}
+.modal .actions { display: flex; gap: 8px; margin-top: 16px; justify-content: flex-end; }
+
+/* ── Sidebar Items ──────────────────────────────────────────────────── */
+.session-item {
+  padding: 8px 12px;
+  border-radius: 6px;
+  cursor: pointer;
+  margin-bottom: 4px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  transition: background 0.1s;
+}
+.session-item:hover { background: var(--surface0); }
+.session-item.active { background: var(--surface1); }
+.session-item .title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.session-item .pin { color: var(--yellow); font-size: 12px; }
+.session-item .actions { display: none; gap: 4px; }
+.session-item:hover .actions { display: flex; }
+
+.status-row {
+  padding: 6px 12px;
+  display: flex;
+  justify-content: space-between;
+  font-size: 13px;
+}
+.status-row .label { color: var(--overlay1); }
+.status-row .value { color: var(--text); text-align: right; max-width: 60%; overflow: hidden; text-overflow: ellipsis; }
+
+/* ── Plan Display ───────────────────────────────────────────────────── */
+.plan-task {
+  padding: 6px 12px;
+  font-size: 13px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.plan-task .task-id { color: var(--overlay0); font-size: 11px; min-width: 20px; }
+.plan-task .task-title { flex: 1; }
+
+/* ── Memory Editor ──────────────────────────────────────────────────── */
+.memory-editor {
+  width: 100%;
+  min-height: 150px;
+  background: var(--crust);
+  border: 1px solid var(--surface1);
+  border-radius: 6px;
+  padding: 12px;
+  color: var(--text);
+  font-family: inherit;
+  font-size: 13px;
+  resize: vertical;
+}
+.memory-editor:focus { border-color: var(--blue); outline: none; }
+
+.scope-toggle {
+  display: flex;
+  gap: 4px;
+  margin-bottom: 12px;
+}
+.scope-btn {
+  padding: 4px 12px;
+  border-radius: 4px;
+  cursor: pointer;
+  font-size: 12px;
+  background: var(--surface0);
+  color: var(--overlay1);
+  border: none;
+}
+.scope-btn.active { background: var(--blue); color: var(--crust); }
+
+/* ── Tool List ──────────────────────────────────────────────────────── */
+.tool-item {
+  padding: 4px 12px;
+  font-size: 13px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.tool-item .dot { width: 6px; height: 6px; border-radius: 50%; }
+.tool-item .dot.loaded { background: var(--green); }
+.tool-item .dot.disabled { background: var(--red); }
+
+/* ── Scrollbar ──────────────────────────────────────────────────────── */
+::-webkit-scrollbar { width: 8px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: var(--surface1); border-radius: 4px; }
+::-webkit-scrollbar-thumb:hover { background: var(--surface2); }
+
+/* ── Responsive ─────────────────────────────────────────────────────── */
+@media (max-width: 768px) {
+  #sidebar { display: none; }
+  #app { flex-direction: column; }
+}
+
+/* ── Slash command suggestions ──────────────────────────────────────── */
+#slash-suggestions {
+  position: absolute;
+  bottom: 100%;
+  left: 20px;
+  right: 20px;
+  background: var(--mantle);
+  border: 1px solid var(--surface1);
+  border-radius: 8px;
+  margin-bottom: 4px;
+  max-height: 200px;
+  overflow-y: auto;
+  display: none;
+  z-index: 100;
+}
+#slash-suggestions.active { display: block; }
+.slash-item {
+  padding: 8px 12px;
+  cursor: pointer;
+  font-size: 13px;
+  display: flex;
+  gap: 8px;
+}
+.slash-item:hover, .slash-item.selected { background: var(--surface0); }
+.slash-item .cmd { color: var(--blue); min-width: 80px; }
+.slash-item .desc { color: var(--overlay1); }
+
+/* ── Workflow progress ──────────────────────────────────────────────── */
+.workflow-progress {
+  padding: 8px 16px;
+  background: var(--surface0);
+  border-radius: 6px;
+  margin-bottom: 12px;
+  font-size: 13px;
+}
+.workflow-progress .step { color: var(--yellow); }
+</style>
+</head>
+<body>
+<div id="app">
+  <!-- ── Sidebar ─────────────────────────────────────────────────── -->
+  <aside id="sidebar">
+    <div id="sidebar-header"><span class="logo">⚡</span> Archon</div>
+    <div class="sidebar-tabs">
+      <div class="sidebar-tab active" data-tab="sessions">Sessions</div>
+      <div class="sidebar-tab" data-tab="status">Status</div>
+      <div class="sidebar-tab" data-tab="plan">Plan</div>
+    </div>
+    <div id="sidebar-content">
+      <div id="tab-sessions"></div>
+      <div id="tab-status" style="display:none"></div>
+      <div id="tab-plan" style="display:none"></div>
+    </div>
+  </aside>
+
+  <!-- ── Main Chat Area ──────────────────────────────────────────── -->
+  <main id="main">
+    <header id="chat-header">
+      <div style="display:flex;align-items:center;gap:10px">
+        <span id="status-dot"></span>
+        <span id="session-title">New Session</span>
+      </div>
+      <div id="model-info">
+        <span id="token-usage"></span>
+        <span id="model-name"></span>
+      </div>
+    </header>
+
+    <div id="messages"></div>
+
+    <div id="input-area" style="position:relative">
+      <div id="slash-suggestions"></div>
+      <textarea id="prompt-input" placeholder="Type a message… (Enter to send, Shift+Enter for newline, / for commands)" rows="1"></textarea>
+      <button class="btn btn-primary" id="send-btn">Send</button>
+      <button class="btn btn-danger" id="cancel-btn" style="display:none">Stop</button>
+    </div>
+  </main>
+</div>
+
+<!-- ── Tool Approval Modal ─────────────────────────────────────────── -->
+<div class="modal-overlay" id="modal-tool-approval">
+  <div class="modal">
+    <h2>🔧 Tool Approval Required</h2>
+    <div class="preview" id="approval-preview"></div>
+    <input type="text" id="approval-feedback" placeholder="Optional feedback for the model…" style="width:100%;padding:8px 12px;background:var(--surface0);border:1px solid var(--surface1);border-radius:6px;color:var(--text);font-family:inherit;margin-top:8px">
+    <label style="display:flex;align-items:center;gap:6px;margin-top:8px;font-size:13px;color:var(--subtext0)">
+      <input type="checkbox" id="approval-always" style="accent-color:var(--blue)"> Always approve this tool type
+    </label>
+    <div class="actions">
+      <button class="btn btn-secondary" id="approval-reject">Reject</button>
+      <button class="btn btn-primary" id="approval-approve">Approve</button>
+    </div>
+  </div>
+</div>
+
+<!-- ── Truncated Tool Modal ────────────────────────────────────────── -->
+<div class="modal-overlay" id="modal-truncated-tool">
+  <div class="modal">
+    <h2>📄 Large Tool Output</h2>
+    <p style="color:var(--overlay1);margin-bottom:8px;font-size:13px" id="truncated-info"></p>
+    <div class="preview" id="truncated-preview"></div>
+    <div class="actions">
+      <button class="btn btn-secondary" data-action="discard">Discard</button>
+      <button class="btn btn-secondary" data-action="condense_truncated">Condense (trunc.)</button>
+      <button class="btn btn-secondary" data-action="condense_full">Condense (full)</button>
+      <button class="btn btn-primary" data-action="proceed_truncated">Use Truncated</button>
+      <button class="btn btn-primary" data-action="proceed_full">Use Full</button>
+    </div>
+  </div>
+</div>
+
+<!-- ── Memory Modal ────────────────────────────────────────────────── -->
+<div class="modal-overlay" id="modal-memory">
+  <div class="modal">
+    <h2>🧠 Memory Editor</h2>
+    <div class="scope-toggle">
+      <button class="scope-btn active" data-scope="global">Global</button>
+      <button class="scope-btn" data-scope="workspace">Workspace</button>
+    </div>
+    <textarea class="memory-editor" id="memory-text" placeholder="One fact per line…"></textarea>
+    <div class="actions">
+      <button class="btn btn-secondary" id="memory-close">Cancel</button>
+      <button class="btn btn-primary" id="memory-save">Save</button>
+    </div>
+  </div>
+</div>
+
+<!-- ── Model Switcher Modal ────────────────────────────────────────── -->
+<div class="modal-overlay" id="modal-model">
+  <div class="modal">
+    <h2>🤖 Switch Model</h2>
+    <input type="text" id="model-input" placeholder="Model name (e.g. claude-sonnet-4-20250514)" style="width:100%;padding:8px 12px;background:var(--surface0);border:1px solid var(--surface1);border-radius:6px;color:var(--text);font-family:inherit">
+    <div class="actions">
+      <button class="btn btn-secondary" id="model-close">Cancel</button>
+      <button class="btn btn-primary" id="model-switch">Switch</button>
+    </div>
+  </div>
+</div>
+
+<script>
+// ─────────────────────────────────────────────────────────────────────
+// Archon Web — WebSocket bridge + UI state machine
+// ─────────────────────────────────────────────────────────────────────
+
+const WS_URL = `ws://${location.host}/ws`;
+let ws = null;
+let connected = false;
+let streaming = false;
+let currentStreamEl = null;
+let currentStreamText = '';
+let currentThoughtEl = null;
+let currentThoughtText = '';
+
+// State
+let sessions = [];
+let skills = [];
+let globalMemory = { enabled: true, items: [] };
+let workspaceMemory = { enabled: true, items: [] };
+let modelInfo = { model: '', num_ctx: 0, max_tool_output_size: 0 };
+let sessionTools = { loaded: [], force_enabled: [], force_disabled: [] };
+let planTasks = [];
+let pinnedPages = [];
+let attachments = [];
+let queuedMessages = [];
+
+// ── WebSocket Connection ─────────────────────────────────────────────
+function connect() {
+  ws = new WebSocket(WS_URL);
+  ws.onopen = () => {
+    connected = true;
+    setStatus('connected');
+    // Request initial state
+    send({ type: 'refresh_sessions' });
+    send({ type: 'list_pinned_pages' });
+  };
+  ws.onclose = () => {
+    connected = false;
+    setStatus('disconnected');
+    setTimeout(connect, 2000);
+  };
+  ws.onerror = () => { /* onclose will fire */ };
+  ws.onmessage = (e) => handleEvent(JSON.parse(e.data));
+}
+
+function send(cmd) {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify(cmd));
+  }
+}
+
+function setStatus(state) {
+  const dot = document.getElementById('status-dot');
+  dot.className = state;
+}
+
+// ── Event Handler ────────────────────────────────────────────────────
+function handleEvent(ev) {
+  switch (ev.type) {
+    case 'chat_updated': onChatUpdated(ev); break;
+    case 'stream_started': onStreamStarted(); break;
+    case 'stream_chunk': onStreamChunk(ev.text); break;
+    case 'stream_thought_chunk': onThoughtChunk(ev.text); break;
+    case 'stream_done': onStreamDone(ev); break;
+    case 'stream_error': onError(ev.message); break;
+    case 'error': onError(ev.message); break;
+    case 'tool_started': onToolStarted(ev); break;
+    case 'tool_completed': onToolCompleted(); break;
+    case 'tool_exec_finished': onToolExecFinished(ev); break;
+    case 'hook_completed': onHookCompleted(ev); break;
+    case 'hooks_finished': break;
+    case 'tool_approval_requested': onApprovalRequested(ev); break;
+    case 'truncated_tool_resolution_requested': onTruncatedTool(ev); break;
+    case 'tool_condensed': onToolCondensed(ev); break;
+    case 'chat_compacted': onChatCompacted(ev); break;
+    case 'token_usage_updated': onTokenUsage(ev); break;
+    case 'sessions_listed': onSessionsListed(ev.sessions); break;
+    case 'skills_updated': skills = ev.skills; break;
+    case 'memory_updated': onMemoryUpdated(ev); break;
+    case 'model_config_updated': onModelConfig(ev); break;
+    case 'workspace_switched': onWorkspaceSwitched(ev); break;
+    case 'session_tools_updated': sessionTools = ev.state; renderStatusTab(); break;
+    case 'pinned_pages_updated': pinnedPages = ev.pages; break;
+    case 'message_preserve_updated': break;
+    case 'plan_updated': onPlanUpdated(ev); break;
+    case 'attachments_updated': attachments = ev.attachments; break;
+    case 'queued_interjections_updated': queuedMessages = ev.messages; break;
+    case 'workflow_step': onWorkflowStep(ev); break;
+    case 'workflow_completed': onWorkflowCompleted(ev); break;
+    case 'workflow_failed': onWorkflowFailed(ev); break;
+  }
+}
+
+// ── Chat Events ──────────────────────────────────────────────────────
+function onChatUpdated(ev) {
+  document.getElementById('session-title').textContent = ev.session_title;
+  renderMessages(ev.messages);
+  queuedMessages = ev.queued_messages;
+}
+
+function renderMessages(messages) {
+  const container = document.getElementById('messages');
+  container.innerHTML = '';
+  for (const msg of messages) {
+    appendMessage(msg, false);
+  }
+  scrollBottom();
+}
+
+function appendMessage(msg, animate = true) {
+  const container = document.getElementById('messages');
+  const div = document.createElement('div');
+  div.className = `msg msg-${msg.role}`;
+  if (!animate) div.style.animation = 'none';
+
+  const roleDiv = document.createElement('div');
+  roleDiv.className = 'msg-role';
+  roleDiv.textContent = msg.tool_name || msg.role;
+  div.appendChild(roleDiv);
+
+  const contentDiv = document.createElement('div');
+  contentDiv.className = 'msg-content';
+  if (msg.role === 'assistant') {
+    contentDiv.innerHTML = renderMarkdown(msg.content);
+  } else {
+    contentDiv.textContent = msg.content;
+  }
+  div.appendChild(contentDiv);
+  container.appendChild(div);
+  return div;
+}
+
+function onStreamStarted() {
+  streaming = true;
+  setStatus('streaming');
+  document.getElementById('send-btn').style.display = 'none';
+  document.getElementById('cancel-btn').style.display = '';
+  currentStreamText = '';
+  currentStreamEl = null;
+  currentThoughtText = '';
+  currentThoughtEl = null;
+}
+
+function onStreamChunk(text) {
+  if (!currentStreamEl) {
+    currentStreamEl = appendMessage({ role: 'assistant', content: '' }, true);
+    const contentDiv = currentStreamEl.querySelector('.msg-content');
+    contentDiv.classList.add('streaming-cursor');
+  }
+  currentStreamText += text;
+  const contentDiv = currentStreamEl.querySelector('.msg-content');
+  contentDiv.innerHTML = renderMarkdown(currentStreamText);
+  scrollBottom();
+}
+
+function onThoughtChunk(text) {
+  if (!currentThoughtEl) {
+    currentThoughtEl = document.createElement('div');
+    currentThoughtEl.className = 'msg msg-local';
+    currentThoughtEl.style.opacity = '0.6';
+    const roleDiv = document.createElement('div');
+    roleDiv.className = 'msg-role';
+    roleDiv.textContent = 'thoughts';
+    currentThoughtEl.appendChild(roleDiv);
+    const contentDiv = document.createElement('div');
+    contentDiv.className = 'msg-content';
+    contentDiv.style.fontSize = '12px';
+    contentDiv.style.color = 'var(--overlay1)';
+    currentThoughtEl.appendChild(contentDiv);
+    document.getElementById('messages').appendChild(currentThoughtEl);
+  }
+  currentThoughtText += text;
+  currentThoughtEl.querySelector('.msg-content').textContent = currentThoughtText;
+}
+
+function onStreamDone(ev) {
+  streaming = false;
+  setStatus('connected');
+  document.getElementById('send-btn').style.display = '';
+  document.getElementById('cancel-btn').style.display = 'none';
+  if (currentStreamEl) {
+    const contentDiv = currentStreamEl.querySelector('.msg-content');
+    contentDiv.classList.remove('streaming-cursor');
+  }
+  // Refresh full chat from server
+  send({ type: 'refresh_sessions' });
+}
+
+function onError(message) {
+  appendMessage({ role: 'error', content: message }, true);
+  scrollBottom();
+}
+
+// ── Tool Events ──────────────────────────────────────────────────────
+function onToolStarted(ev) {
+  const label = ev.label || ev.summary;
+  const progress = ev.total > 1 ? ` (${ev.index + 1}/${ev.total})` : '';
+  appendMessage({ role: 'local', content: `⏳ Running tool: ${label}${progress}…` }, true);
+  scrollBottom();
+}
+
+function onToolCompleted() { /* handled by tool_exec_finished */ }
+
+function onToolExecFinished(ev) {
+  const src = ev.source;
+  let label = '';
+  if (src.kind === 'model') label = src.tool_name;
+  else if (src.kind === 'manual_shell') label = 'shell';
+  else if (src.kind === 'manual_tool') label = src.tool_name;
+
+  const content = ev.output.is_error ? `❌ ${ev.output.truncated_output}` : ev.output.truncated_output;
+  appendMessage({ role: 'tool', tool_name: label, content }, true);
+  scrollBottom();
+}
+
+function onHookCompleted(ev) {
+  const prefix = ev.after_turn ? '↩️' : '🪝';
+  appendMessage({ role: 'hook', tool_name: ev.summary, content: `${prefix} ${ev.output}` }, true);
+  scrollBottom();
+}
+
+// ── Approval Modals ──────────────────────────────────────────────────
+function onApprovalRequested(ev) {
+  document.getElementById('approval-preview').textContent = ev.formatted_preview;
+  document.getElementById('approval-feedback').value = '';
+  document.getElementById('approval-always').checked = false;
+  document.getElementById('modal-tool-approval').classList.add('active');
+}
+
+document.getElementById('approval-approve').onclick = () => {
+  const feedback = document.getElementById('approval-feedback').value;
+  const always = document.getElementById('approval-always').checked;
+  document.getElementById('modal-tool-approval').classList.remove('active');
+  send({ type: 'resolve_tool', approved: true, always_approve: always, feedback, turn: defaultTurn() });
+};
+
+document.getElementById('approval-reject').onclick = () => {
+  const feedback = document.getElementById('approval-feedback').value;
+  document.getElementById('modal-tool-approval').classList.remove('active');
+  send({ type: 'resolve_tool', approved: false, always_approve: false, feedback, turn: defaultTurn() });
+};
+
+function onTruncatedTool(ev) {
+  document.getElementById('truncated-info').textContent =
+    `${ev.tool_name}: ${ev.raw_bytes} bytes (max ${ev.max_size}, full cap ${ev.full_cap_bytes})`;
+  document.getElementById('truncated-preview').textContent = ev.preview;
+  document.getElementById('modal-truncated-tool').classList.add('active');
+}
+
+document.querySelectorAll('#modal-truncated-tool [data-action]').forEach(btn => {
+  btn.onclick = () => {
+    const action = btn.dataset.action;
+    document.getElementById('modal-truncated-tool').classList.remove('active');
+    send({ type: 'resolve_truncated_tool', action, guide_prompt: '', turn: defaultTurn() });
+  };
+});
+
+function onToolCondensed(ev) {
+  if (ev.result.ok) {
+    appendMessage({ role: 'local', content: `📝 Tool output condensed: ${ev.result.value}` }, true);
+  } else {
+    onError(`Condense failed: ${ev.result.value}`);
+  }
+}
+
+function onChatCompacted(ev) {
+  if (ev.res.ok) {
+    appendMessage({ role: 'local', content: `🗜️ Chat compacted (${ev.prompt_tokens}→${ev.eval_tokens} tokens)` }, true);
+  } else {
+    onError(`Compact failed: ${ev.res.value}`);
+  }
+}
+
+// ── Status Events ────────────────────────────────────────────────────
+function onTokenUsage(ev) {
+  const el = document.getElementById('token-usage');
+  const est = ev.is_estimate ? '~' : '';
+  el.textContent = `${est}${ev.tokens.toLocaleString()} tok`;
+}
+
+function onSessionsListed(list) {
+  sessions = list;
+  renderSessionsTab();
+}
+
+function onMemoryUpdated(ev) {
+  globalMemory = ev.global_memory;
+  workspaceMemory = ev.workspace_memory;
+}
+
+function onModelConfig(ev) {
+  modelInfo = ev;
+  document.getElementById('model-name').textContent = ev.model;
+}
+
+function onWorkspaceSwitched(ev) {
+  modelInfo = { model: ev.model, num_ctx: ev.num_ctx, max_tool_output_size: ev.max_tool_output_size };
+  document.getElementById('model-name').textContent = ev.model;
+  appendMessage({ role: 'local', content: `🔄 Switched workspace` }, true);
+}
+
+function onPlanUpdated(ev) {
+  planTasks = ev.tasks;
+  renderPlanTab();
+}
+
+// ── Workflow Events ──────────────────────────────────────────────────
+function onWorkflowStep(ev) {
+  const div = document.createElement('div');
+  div.className = 'workflow-progress';
+  div.innerHTML = `🔄 <span class="step">${escapeHtml(ev.label)}</span> (${ev.index + 1}/${ev.total}) — skill: ${escapeHtml(ev.skill)}`;
+  document.getElementById('messages').appendChild(div);
+  scrollBottom();
+}
+
+function onWorkflowCompleted(ev) {
+  appendMessage({ role: 'local', content: `✅ Workflow "${ev.name}" completed (${ev.iterations} iterations)` }, true);
+}
+
+function onWorkflowFailed(ev) {
+  onError(`Workflow "${ev.name}" failed: ${ev.reason}`);
+}
+
+// ── Sidebar Rendering ────────────────────────────────────────────────
+function renderSessionsTab() {
+  const container = document.getElementById('tab-sessions');
+  if (sessions.length === 0) {
+    container.innerHTML = '<p style="color:var(--overlay0);padding:12px;font-size:13px">No sessions yet</p>';
+    return;
+  }
+  container.innerHTML = sessions.map((s, i) => `
+    <div class="session-item" data-idx="${i}">
+      <span class="title">${escapeHtml(s.title)}</span>
+      ${s.pinned ? '<span class="pin">📌</span>' : ''}
+      <span class="actions">
+        <button class="btn btn-sm btn-secondary" onclick="loadSession(${i})" title="Load">▶</button>
+        <button class="btn btn-sm btn-secondary" onclick="forkSession(${i})" title="Fork">⑂</button>
+      </span>
+    </div>
+  `).join('');
+}
+
+function renderStatusTab() {
+  const container = document.getElementById('tab-status');
+  let html = '';
+  html += `<div class="status-row"><span class="label">Model</span><span class="value">${modelInfo.model || '—'}</span></div>`;
+  html += `<div class="status-row"><span class="label">Context</span><span class="value">${modelInfo.num_ctx ? modelInfo.num_ctx.toLocaleString() : '—'}</span></div>`;
+  html += `<div class="status-row"><span class="label">Max Tool Out</span><span class="value">${modelInfo.max_tool_output_size ? modelInfo.max_tool_output_size.toLocaleString() + ' B' : '—'}</span></div>`;
+  html += `<hr style="border-color:var(--surface0);margin:8px 0">`;
+  html += `<p style="padding:4px 12px;font-size:12px;color:var(--overlay1)">Tools</p>`;
+  if (sessionTools.loaded.length > 0) {
+    for (const t of sessionTools.loaded) {
+      html += `<div class="tool-item"><span class="dot loaded"></span>${escapeHtml(t)}</div>`;
+    }
+  } else {
+    html += `<p style="padding:4px 12px;font-size:12px;color:var(--overlay0)">No dynamic tools</p>`;
+  }
+  if (sessionTools.force_disabled.length > 0) {
+    for (const t of sessionTools.force_disabled) {
+      html += `<div class="tool-item"><span class="dot disabled"></span>${escapeHtml(t)}</div>`;
+    }
+  }
+  container.innerHTML = html;
+}
+
+function renderPlanTab() {
+  const container = document.getElementById('tab-plan');
+  if (planTasks.length === 0) {
+    container.innerHTML = '<p style="color:var(--overlay0);padding:12px;font-size:13px">No active plan</p>';
+    return;
+  }
+  container.innerHTML = planTasks.map(t => `
+    <div class="plan-task">
+      <span class="task-id">#${t.id}</span>
+      <span class="task-title">${escapeHtml(t.title)}</span>
+    </div>
+  `).join('');
+}
+
+// ── Sidebar Tabs ─────────────────────────────────────────────────────
+document.querySelectorAll('.sidebar-tab').forEach(tab => {
+  tab.onclick = () => {
+    document.querySelectorAll('.sidebar-tab').forEach(t => t.classList.remove('active'));
+    tab.classList.add('active');
+    const name = tab.dataset.tab;
+    document.getElementById('tab-sessions').style.display = name === 'sessions' ? '' : 'none';
+    document.getElementById('tab-status').style.display = name === 'status' ? '' : 'none';
+    document.getElementById('tab-plan').style.display = name === 'plan' ? '' : 'none';
+  };
+});
+
+// ── Session Actions ──────────────────────────────────────────────────
+function loadSession(idx) {
+  send({ type: 'load_session', id: sessions[idx].id });
+}
+function forkSession(idx) {
+  send({ type: 'fork_session', index: idx });
+}
+
+// ── Input Handling ───────────────────────────────────────────────────
+const input = document.getElementById('prompt-input');
+const sendBtn = document.getElementById('send-btn');
+const cancelBtn = document.getElementById('cancel-btn');
+
+input.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey) {
+    e.preventDefault();
+    handleSend();
+  }
+  // Slash command suggestions
+  if (e.key === '/' || (e.target.value.startsWith('/') && e.target.selectionStart === e.target.value.length)) {
+    showSlashSuggestions(e.target.value);
+  }
+});
+
+sendBtn.onclick = handleSend;
+cancelBtn.onclick = () => send({ type: 'cancel_stream' });
+
+function handleSend() {
+  const text = input.value.trim();
+  if (!text || streaming) return;
+
+  // Slash commands
+  if (text.startsWith('/')) {
+    handleSlashCommand(text);
+    input.value = '';
+    autoResize();
+    return;
+  }
+
+  send({ type: 'send_prompt', prompt: text, turn: defaultTurn() });
+  input.value = '';
+  autoResize();
+}
+
+function defaultTurn() {
+  return { system_prompt: '', num_ctx: modelInfo.num_ctx || 8192, enable_tools: true, skill: {} };
+}
+
+// ── Slash Commands ───────────────────────────────────────────────────
+const SLASH_COMMANDS = [
+  { cmd: '/reset', desc: 'Clear the chat' },
+  { cmd: '/compact', desc: 'Compact chat history' },
+  { cmd: '/sessions', desc: 'List sessions' },
+  { cmd: '/memory', desc: 'Edit memory' },
+  { cmd: '/model', desc: 'Switch model' },
+  { cmd: '/plan', desc: 'Show plan' },
+  { cmd: '/tools', desc: 'Manage tools' },
+  { cmd: '/clear-images', desc: 'Clear attached images' },
+  { cmd: '/paste', desc: 'Paste image from clipboard' },
+  { cmd: '/auto-approve', desc: 'Toggle auto-approve all tools' },
+];
+
+function showSlashSuggestions(prefix) {
+  const container = document.getElementById('slash-suggestions');
+  const matches = SLASH_COMMANDS.filter(c => c.cmd.startsWith(prefix));
+  if (matches.length === 0 || prefix.length < 1) {
+    container.classList.remove('active');
+    return;
+  }
+  container.innerHTML = matches.map(m => `
+    <div class="slash-item" data-cmd="${m.cmd}">
+      <span class="cmd">${m.cmd}</span>
+      <span class="desc">${m.desc}</span>
+    </div>
+  `).join('');
+  container.classList.add('active');
+  container.querySelectorAll('.slash-item').forEach(item => {
+    item.onclick = () => {
+      input.value = item.dataset.cmd + ' ';
+      container.classList.remove('active');
+      input.focus();
+    };
+  });
+}
+
+function handleSlashCommand(text) {
+  const parts = text.split(/\s+/);
+  const cmd = parts[0].toLowerCase();
+  const arg = parts.slice(1).join(' ');
+
+  switch (cmd) {
+    case '/reset': send({ type: 'reset_chat' }); break;
+    case '/compact':
+      send({ type: 'compact_chat', skill: null, instructions: arg || null });
+      break;
+    case '/sessions':
+      send({ type: 'refresh_sessions' });
+      // Switch to sessions tab
+      document.querySelector('[data-tab="sessions"]').click();
+      break;
+    case '/memory':
+      openMemoryModal();
+      break;
+    case '/model':
+      if (arg) {
+        send({ type: 'switch_model', model: arg, num_ctx: modelInfo.num_ctx || 8192, max_tool_output_size: modelInfo.max_tool_output_size || 1024 });
+      } else {
+        openModelModal();
+      }
+      break;
+    case '/plan':
+      document.querySelector('[data-tab="plan"]').click();
+      break;
+    case '/tools':
+      if (arg.startsWith('+')) {
+        const tools = arg.slice(1).split(',').map(s => s.trim()).filter(Boolean);
+        send({ type: 'manage_session_tools', action: { action: 'update', add: tools, remove: [] } });
+      } else if (arg.startsWith('-')) {
+        const tools = arg.slice(1).split(',').map(s => s.trim()).filter(Boolean);
+        send({ type: 'manage_session_tools', action: { action: 'update', add: [], remove: tools } });
+      } else if (arg === 'reset') {
+        send({ type: 'manage_session_tools', action: { action: 'reset' } });
+      } else {
+        send({ type: 'manage_session_tools', action: { action: 'list' } });
+      }
+      break;
+    case '/clear-images': send({ type: 'clear_images' }); break;
+    case '/paste': send({ type: 'paste_clipboard' }); break;
+    case '/auto-approve':
+      send({ type: 'set_auto_approve_all', value: arg !== 'off' });
+      break;
+    default:
+      // Not a recognized slash command — send as regular prompt
+      send({ type: 'send_prompt', prompt: text, turn: defaultTurn() });
+  }
+}
+
+// ── Memory Modal ─────────────────────────────────────────────────────
+let memoryScope = 'global';
+
+function openMemoryModal() {
+  memoryScope = 'global';
+  updateMemoryEditor();
+  document.getElementById('modal-memory').classList.add('active');
+}
+
+function updateMemoryEditor() {
+  const mem = memoryScope === 'global' ? globalMemory : workspaceMemory;
+  document.getElementById('memory-text').value = mem.items.join('\n');
+  document.querySelectorAll('.scope-btn').forEach(b => {
+    b.classList.toggle('active', b.dataset.scope === memoryScope);
+  });
+}
+
+document.querySelectorAll('.scope-btn').forEach(btn => {
+  btn.onclick = () => { memoryScope = btn.dataset.scope; updateMemoryEditor(); };
+});
+
+document.getElementById('memory-save').onclick = () => {
+  const text = document.getElementById('memory-text').value;
+  const items = text.split('\n').map(s => s.trim()).filter(Boolean);
+  send({
+    type: 'set_memory',
+    scope: memoryScope === 'global' ? 'global' : 'workspace',
+    memory: { enabled: true, items }
+  });
+  document.getElementById('modal-memory').classList.remove('active');
+};
+
+document.getElementById('memory-close').onclick = () => {
+  document.getElementById('modal-memory').classList.remove('active');
+};
+
+// ── Model Modal ──────────────────────────────────────────────────────
+function openModelModal() {
+  document.getElementById('model-input').value = modelInfo.model || '';
+  document.getElementById('modal-model').classList.add('active');
+}
+
+document.getElementById('model-switch').onclick = () => {
+  const model = document.getElementById('model-input').value.trim();
+  if (model) {
+    send({ type: 'switch_model', model, num_ctx: modelInfo.num_ctx || 8192, max_tool_output_size: modelInfo.max_tool_output_size || 1024 });
+  }
+  document.getElementById('modal-model').classList.remove('active');
+};
+
+document.getElementById('model-close').onclick = () => {
+  document.getElementById('modal-model').classList.remove('active');
+};
+
+// ── Utilities ────────────────────────────────────────────────────────
+function scrollBottom() {
+  const el = document.getElementById('messages');
+  el.scrollTop = el.scrollHeight;
+}
+
+function escapeHtml(s) {
+  const div = document.createElement('div');
+  div.textContent = s;
+  return div.innerHTML;
+}
+
+function autoResize() {
+  input.style.height = 'auto';
+  input.style.height = Math.min(input.scrollHeight, 200) + 'px';
+}
+input.addEventListener('input', autoResize);
+
+// Close slash suggestions on click elsewhere
+document.addEventListener('click', (e) => {
+  if (!e.target.closest('#input-area')) {
+    document.getElementById('slash-suggestions').classList.remove('active');
+  }
+});
+
+// ── Minimal Markdown Renderer ────────────────────────────────────────
+function renderMarkdown(text) {
+  if (!text) return '';
+  let html = escapeHtml(text);
+
+  // Code blocks (``` ... ```)
+  html = html.replace(/```(\w*)\n([\s\S]*?)```/g, (_, lang, code) => {
+    return `<pre><code class="lang-${lang}">${code}</code></pre>`;
+  });
+
+  // Inline code
+  html = html.replace(/`([^`\n]+)`/g, '<code>$1</code>');
+
+  // Bold
+  html = html.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+
+  // Italic (single *)
+  html = html.replace(/(?<!\*)\*([^*\n]+)\*(?!\*)/g, '<em>$1</em>');
+
+  // Headers
+  html = html.replace(/^### (.+)$/gm, '<h3>$1</h3>');
+  html = html.replace(/^## (.+)$/gm, '<h2>$1</h2>');
+  html = html.replace(/^# (.+)$/gm, '<h1>$1</h1>');
+
+  // Unordered lists
+  html = html.replace(/^- (.+)$/gm, '<li>$1</li>');
+  html = html.replace(/(<li>[\s\S]*?<\/li>)(?!\s*<li>)/g, '<ul>$1</ul>');
+
+  // Ordered lists (use sentinel to avoid clashing with <ul> wrapping above)
+  html = html.replace(/^\d+\. (.+)$/gm, '<oli>$1</oli>');
+  html = html.replace(/(<oli>[\s\S]*?<\/oli>)(?!\s*<oli>)/g, '<ol>$1</ol>');
+  html = html.replace(/<\/?oli>/g, (m) => m === '<oli>' ? '<li>' : '</li>');
+
+  // Links [text](url)
+  html = html.replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+
+  return html;
+}
+
+// ── Init ─────────────────────────────────────────────────────────────
+connect();
+input.focus();
+</script>
+</body>
+</html>
