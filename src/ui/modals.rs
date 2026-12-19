@@ -297,7 +297,7 @@ impl TuiApp {
         f.render_widget(Clear, area);
 
         let footer_lines = vec![hint_line(
-            " [⏎] Send   [⇧⏎] Newline   [↑/↓] History   [Tab] Complete   [^D] Voice   [Esc] Close",
+            " [⏎] Send   [⇧⏎] Newline   [↑/↓] History   [Tab] Complete   [Esc] Close",
         )];
 
         let chunks = Layout::default()
@@ -309,19 +309,6 @@ impl TuiApp {
             self.text_area.set_block(
                 titled_block(title).border_style(Style::default().fg(theme::BORDER_PROMPT_HINT)),
             );
-        } else if self.voice_state.is_active() {
-            let voice_color = super::render::voice_state_color(self.voice_state);
-            let title = Line::from(vec![
-                Span::raw(" Prompt │ "),
-                Span::styled(
-                    format!("[{}] ", self.voice_state.badge_label()),
-                    Style::default()
-                        .fg(voice_color)
-                        .add_modifier(Modifier::BOLD),
-                ),
-            ]);
-            self.text_area
-                .set_block(titled_block(title).border_style(Style::default().fg(voice_color)));
         } else {
             self.text_area.set_block(
                 titled_block(" Prompt ").border_style(Style::default().fg(theme::BORDER_PROMPT)),

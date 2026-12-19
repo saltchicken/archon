@@ -15,7 +15,6 @@ use crate::{
     ipc::InjectMessage,
     session::{ChatMessage, PinnedPage, SessionSummary},
     tools::SessionToolState,
-    voice::{VoiceEvent, VoiceSession, VoiceState},
 };
 use anyhow::Result;
 use crossterm::{
@@ -292,14 +291,7 @@ pub struct TuiApp {
     pub(super) tool_feedback: String,
     pub(super) truncated_guide_prompt: String,
 
-    pub(super) voice_session: Option<VoiceSession>,
-    pub(super) voice_rx: Option<UnboundedReceiver<VoiceEvent>>,
-    pub(super) voice_state: VoiceState,
-    /// Deadline at which an active dictation session auto-closes if no further
-    /// speech arrives (grace period after the last transcribed utterance).
-    /// `None` when no grace window is pending.
-    pub(super) voice_auto_stop_at: Option<tokio::time::Instant>,
-    pub(super) ipc_listener: Option<tokio::net::TcpListener>,
+    ipc_listener: Option<tokio::net::TcpListener>,
 }
 
 fn create_editor_area(title: &'static str, initial: &str) -> TextArea<'static> {
@@ -440,10 +432,6 @@ impl TuiApp {
             pending_truncated: None,
             tool_feedback: String::new(),
             truncated_guide_prompt: String::new(),
-            voice_session: None,
-            voice_rx: None,
-            voice_state: VoiceState::Off,
-            voice_auto_stop_at: None,
             ipc_listener: None,
         }
     }
@@ -709,47 +697,8 @@ impl TuiApp {
                         }
                     }
                 }
-                maybe_voice = async {
-                    match self.voice_rx.as_mut() {
-                        Some(rx) => rx.recv().await,
-                        None => std::future::pending::<Option<VoiceEvent>>().await,
-                    }
-                } => {
-                    match maybe_voice {
-                        Some(ev) => {
-                            self.handle_voice_event(ev);
-                            dirty = true;
-                        }
-                        None => {
-                            self.voice_rx = None;
-                            self.voice_session = None;
-                            self.voice_state = VoiceState::Off;
-                            dirty = true;
-                        }
-                    }
-                }
-                _ = async {
-                    match self.voice_auto_stop_at {
-                        Some(deadline) => tokio::time::sleep_until(deadline).await,
-                        None => std::future::pending::<()>().await,
-                    }
-                } => {
-                    // Grace period elapsed with no further speech — release the
-                    // microphone instead of holding it open indefinitely.
-                    self.voice_auto_stop_at = None;
-                    if self.config.voice.auto_stop && self.voice_state.is_active() {
-                        self.stop_voice();
-                    }
-                    dirty = true;
-                }
             }
         }
-
-        if let Some(mut session) = self.voice_session.take() {
-            session.shutdown_now().await;
-        }
-        self.voice_rx = None;
-        self.voice_state = VoiceState::Off;
 
         restore_terminal(terminal.backend_mut(), keyboard_enhanced);
         Ok(())

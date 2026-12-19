@@ -76,33 +76,9 @@ pub struct SendCommand {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
-pub enum VoiceCommand {
-    /// Download and extract the STT model to the configured model directory
-    Download {
-        /// Re-download and overwrite an existing model
-        #[arg(long)]
-        force: bool,
-        /// Engine to download for: moonshine (default) or whisper. When omitted,
-        /// uses the `voice.engine` setting.
-        #[arg(long)]
-        engine: Option<String>,
-    },
-    /// Show voice sidecar binary, model directory, and dictation configuration status
-    Status,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Args)]
-pub struct VoiceGroup {
-    #[command(subcommand)]
-    pub command: VoiceCommand,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum ArchonCommand {
     Skill(SkillGroup),
-    Send(SendCommand),
-    Voice(VoiceGroup),
-}
+    Send(SendCommand),}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -218,7 +194,7 @@ pub struct CliArgs {
     /// Positional argument(s): always treated as the prompt (joined with spaces)
     pub positional: Vec<String>,
 
-    /// Subcommand (`skill`, `send`, `voice`)
+    /// Subcommand (`skill`, `send`)
     #[command(subcommand)]
     pub command: Option<ArchonCommand>,
 
@@ -383,23 +359,6 @@ impl CliArgs {
         }
     }
 
-    pub fn parse_voice_args<I>(args: I) -> Result<VoiceCommand>
-    where
-        I: IntoIterator<Item = String>,
-    {
-        let full: Vec<String> = ["archon", "voice"]
-            .into_iter()
-            .map(String::from)
-            .chain(args)
-            .collect();
-        match CliArgs::try_parse_from(full)
-            .map_err(|e| anyhow::anyhow!("{e}"))?
-            .command
-        {
-            Some(ArchonCommand::Voice(group)) => Ok(group.command),
-            _ => bail!("expected a `voice` subcommand"),
-        }
-    }
 }
 
 pub struct CliApp {

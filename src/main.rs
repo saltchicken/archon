@@ -132,9 +132,6 @@ async fn main() -> Result<()> {
                 println!("{reply}");
                 Ok(())
             }
-            archon::cli::ArchonCommand::Voice(group) => {
-                archon::voice::handle_command(group.command, &config).await
-            }
         };
         if let Err(e) = result {
             eprintln!("{e}");

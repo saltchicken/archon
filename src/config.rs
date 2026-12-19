@@ -113,7 +113,6 @@ pub struct Config {
     pub browser: BrowserSettings,
     pub knowledge: KnowledgeSettings,
     pub ipc: IpcSettings,
-    pub voice: VoiceSettings,
     pub ollama: EndpointSettings,
     pub gemini: EndpointSettings,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -238,20 +237,6 @@ impl Default for IpcSettings {
     }
 }
 
-pub const DEFAULT_VOICE_MODEL_DIR: &str = "~/.local/share/archon/models/moonshine-base";
-pub const DEFAULT_VOICE_MODEL_URL: &str = "https://blob.handy.computer/moonshine-base.tar.gz";
-
-/// STT engine identifiers accepted by `voice.engine`.
-pub const VOICE_ENGINE_MOONSHINE: &str = "moonshine";
-pub const VOICE_ENGINE_WHISPER: &str = "whisper";
-
-/// Default Whisper (whisper.cpp) GGML model file name and its download URL.
-/// `large-v3-turbo` is the quality/speed sweet spot for technical dictation.
-pub const DEFAULT_WHISPER_MODEL_FILE: &str = "ggml-large-v3-turbo.bin";
-pub const DEFAULT_WHISPER_MODEL_DIR: &str = "~/.local/share/archon/models/whisper";
-pub const DEFAULT_WHISPER_MODEL_URL: &str =
-    "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin";
-
 /// Settings for the `subagent` tool: an isolated agent loop that runs in a
 /// fresh context window with a restricted (read-only by default) toolset and
 /// returns only its final summary to the parent conversation.
@@ -298,121 +283,6 @@ impl Default for SubAgentSettings {
             ]
             .map(String::from)
             .into(),
-        }
-    }
-}
-
-/// Settings for the managed `archon-voice` dictation sidecar.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct VoiceSettings {
-    /// Directory containing the Moonshine base ONNX model files.
-    /// When empty, defaults to `$XDG_DATA_HOME/archon/models/moonshine-base`
-    /// (or `~/.local/share/archon/models/moonshine-base`).
-    pub model_dir: String,
-    /// Optional explicit path to the `archon-voice` sidecar binary.
-    /// When empty, Archon searches next to the current `archon` executable,
-    /// then `$PATH`.
-    pub binary_path: String,
-    /// Transcription language code (BCP-47, default `"en"`).
-    pub language: String,
-    /// When `true`, transcribed utterances auto-submit when the TUI is idle.
-    /// Default is `false` (stage-only dictation in the prompt box for review).
-    pub auto_submit: bool,
-    /// When `true` (default), the dictation session auto-closes after a grace
-    /// period of silence following the last transcribed utterance, releasing the
-    /// microphone instead of staying open. Set to `false` to keep listening
-    /// indefinitely until manually toggled off (`^D` / `/voice off`).
-    pub auto_stop: bool,
-    /// Grace period (seconds) of silence after the last transcribed utterance
-    /// before the session auto-closes when `auto_stop` is enabled. Default is `3`.
-    pub auto_stop_delay_secs: u64,
-    /// Speech-to-text engine: `"moonshine"` (default) or `"whisper"`.
-    /// Whisper uses a local whisper.cpp GGML model (see `whisper_model_path`).
-    pub engine: String,
-    /// Path to the Whisper GGML model file (e.g. `ggml-large-v3-turbo.bin`).
-    /// Only used when `engine = "whisper"`. When empty, defaults to
-    /// `$XDG_DATA_HOME/archon/models/whisper/ggml-large-v3-turbo.bin`.
-    pub whisper_model_path: String,
-    /// Use GPU for Whisper inference (default `true`). Requires a GPU-enabled
-    /// build (`--features voice-cuda` / `voice-vulkan` / `voice-metal`) and a
-    /// compatible GPU at runtime; ignored (CPU inference) when built without a
-    /// GPU backend.
-    pub whisper_use_gpu: bool,
-}
-
-impl Default for VoiceSettings {
-    fn default() -> Self {
-        Self {
-            model_dir: String::new(),
-            binary_path: String::new(),
-            language: "en".into(),
-            auto_submit: false,
-            auto_stop: true,
-            auto_stop_delay_secs: 3,
-            engine: VOICE_ENGINE_MOONSHINE.into(),
-            whisper_model_path: String::new(),
-            whisper_use_gpu: true,
-        }
-    }
-}
-
-impl VoiceSettings {
-    /// Resolves the configured Moonshine model directory (falling back to
-    /// `$XDG_DATA_HOME/archon/models/moonshine-base` or
-    /// [`DEFAULT_VOICE_MODEL_DIR`] when blank).
-    pub fn resolved_model_dir(&self) -> PathBuf {
-        let raw = self.model_dir.trim();
-        if raw.is_empty() {
-            dirs::data_dir()
-                .map(|d| d.join("archon").join("models").join("moonshine-base"))
-                .unwrap_or_else(|| expand_tilde(DEFAULT_VOICE_MODEL_DIR))
-        } else {
-            expand_tilde(raw)
-        }
-    }
-
-    /// Returns the effective language code, falling back to `"en"` when blank.
-    pub fn resolved_language(&self) -> &str {
-        let trimmed = self.language.trim();
-        if trimmed.is_empty() { "en" } else { trimmed }
-    }
-
-    /// Returns the normalized engine identifier (`"moonshine"` or `"whisper"`).
-    /// Blank or unrecognized values fall back to Moonshine so existing configs
-    /// keep working unchanged.
-    pub fn resolved_engine(&self) -> &'static str {
-        match self.engine.trim().to_ascii_lowercase().as_str() {
-            VOICE_ENGINE_WHISPER => VOICE_ENGINE_WHISPER,
-            _ => VOICE_ENGINE_MOONSHINE,
-        }
-    }
-
-    /// Whether the configured engine is Whisper.
-    pub fn is_whisper(&self) -> bool {
-        self.resolved_engine() == VOICE_ENGINE_WHISPER
-    }
-
-    /// Resolves the Whisper GGML model file path (falling back to
-    /// `$XDG_DATA_HOME/archon/models/whisper/ggml-large-v3-turbo.bin` or
-    /// [`DEFAULT_WHISPER_MODEL_DIR`] when blank).
-    pub fn resolved_whisper_model_path(&self) -> PathBuf {
-        let raw = self.whisper_model_path.trim();
-        if raw.is_empty() {
-            dirs::data_dir()
-                .map(|d| {
-                    d.join("archon")
-                        .join("models")
-                        .join("whisper")
-                        .join(DEFAULT_WHISPER_MODEL_FILE)
-                })
-                .unwrap_or_else(|| {
-                    expand_tilde(&format!(
-                        "{DEFAULT_WHISPER_MODEL_DIR}/{DEFAULT_WHISPER_MODEL_FILE}"
-                    ))
-                })
-        } else {
-            expand_tilde(raw)
         }
     }
 }
@@ -772,7 +642,6 @@ impl Default for Config {
             browser: BrowserSettings::default(),
             knowledge: KnowledgeSettings::default(),
             ipc: IpcSettings::default(),
-            voice: VoiceSettings::default(),
             ollama: EndpointSettings {
                 api_key: String::new(),
                 base_url: "http://localhost:11434".into(),

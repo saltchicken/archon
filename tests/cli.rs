@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-use archon::cli::{CliArgs, SendCommand, SkillCommand, VoiceCommand};
+use archon::cli::{CliArgs, SendCommand, SkillCommand};
 use archon::engine::PlanSource;
 use std::path::PathBuf;
 
@@ -9,10 +9,6 @@ fn parse_skill(args: &[&str]) -> anyhow::Result<SkillCommand> {
 
 fn parse_send(args: &[&str]) -> anyhow::Result<SendCommand> {
     CliArgs::parse_send_args(args.iter().map(|s| (*s).to_string()))
-}
-
-fn parse_voice(args: &[&str]) -> anyhow::Result<VoiceCommand> {
-    CliArgs::parse_voice_args(args.iter().map(|s| (*s).to_string()))
 }
 
 #[test]
@@ -252,29 +248,3 @@ fn parse_profile_flag() {
     assert!(!send_with_pipe.headless);
 }
 
-#[test]
-fn parse_voice_subcommand() {
-    assert_eq!(parse_voice(&["status"]).unwrap(), VoiceCommand::Status);
-    assert_eq!(
-        parse_voice(&["download"]).unwrap(),
-        VoiceCommand::Download {
-            force: false,
-            engine: None
-        }
-    );
-    assert_eq!(
-        parse_voice(&["download", "--force"]).unwrap(),
-        VoiceCommand::Download {
-            force: true,
-            engine: None
-        }
-    );
-    assert_eq!(
-        parse_voice(&["download", "--engine", "whisper"]).unwrap(),
-        VoiceCommand::Download {
-            force: false,
-            engine: Some("whisper".into()),
-        }
-    );
-    assert!(parse_voice(&["unknown"]).is_err());
-}

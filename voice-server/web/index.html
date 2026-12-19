@@ -1,0 +1,289 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Archon Voice — Dictation Test Client</title>
+    <style>
+        :root {
+            --bg: #1e1e2e;
+            --surface: #313244;
+            --text: #cdd6f4;
+            --accent: #89b4fa;
+            --green: #a6e3a1;
+            --red: #f38ba8;
+            --yellow: #f9e2af;
+        }
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body {
+            font-family: 'JetBrains Mono', 'Fira Code', monospace;
+            background: var(--bg);
+            color: var(--text);
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            min-height: 100vh;
+            padding: 2rem;
+        }
+        h1 { font-size: 1.5rem; margin-bottom: 0.5rem; }
+        .subtitle { color: #6c7086; margin-bottom: 2rem; font-size: 0.85rem; }
+        .container {
+            background: var(--surface);
+            border-radius: 12px;
+            padding: 2rem;
+            width: 100%;
+            max-width: 640px;
+            box-shadow: 0 8px 32px rgba(0,0,0,0.3);
+        }
+        .controls {
+            display: flex;
+            gap: 1rem;
+            margin-bottom: 1.5rem;
+            align-items: center;
+        }
+        button {
+            background: var(--accent);
+            color: #1e1e2e;
+            border: none;
+            border-radius: 8px;
+            padding: 0.75rem 1.5rem;
+            font-size: 1rem;
+            font-weight: 600;
+            cursor: pointer;
+            transition: opacity 0.2s;
+        }
+        button:hover { opacity: 0.85; }
+        button:disabled { opacity: 0.4; cursor: not-allowed; }
+        button.stop { background: var(--red); color: #fff; }
+        .status {
+            display: flex;
+            align-items: center;
+            gap: 0.5rem;
+            font-size: 0.85rem;
+        }
+        .dot {
+            width: 10px; height: 10px;
+            border-radius: 50%;
+            background: #6c7086;
+        }
+        .dot.listening { background: var(--green); animation: pulse 1.5s infinite; }
+        .dot.processing { background: var(--yellow); animation: pulse 0.5s infinite; }
+        @keyframes pulse { 50% { opacity: 0.4; } }
+        .transcripts {
+            background: #1e1e2e;
+            border-radius: 8px;
+            padding: 1rem;
+            min-height: 120px;
+            max-height: 300px;
+            overflow-y: auto;
+            font-size: 0.9rem;
+            line-height: 1.6;
+        }
+        .transcript-entry {
+            padding: 0.5rem 0;
+            border-bottom: 1px solid #313244;
+        }
+        .transcript-entry:last-child { border-bottom: none; }
+        .transcript-time { color: #6c7086; font-size: 0.75rem; margin-right: 0.5rem; }
+        .config-row {
+            display: flex;
+            gap: 1rem;
+            margin-bottom: 1.5rem;
+            flex-wrap: wrap;
+        }
+        .config-row label {
+            font-size: 0.8rem;
+            color: #a6adc8;
+            display: flex;
+            flex-direction: column;
+            gap: 0.25rem;
+        }
+        .config-row input {
+            background: #1e1e2e;
+            border: 1px solid #45475a;
+            border-radius: 6px;
+            padding: 0.5rem;
+            color: var(--text);
+            font-family: inherit;
+            font-size: 0.85rem;
+        }
+        .log {
+            margin-top: 1rem;
+            font-size: 0.75rem;
+            color: #6c7086;
+            max-height: 100px;
+            overflow-y: auto;
+        }
+    </style>
+</head>
+<body>
+    <h1>🎙️ Archon Voice</h1>
+    <p class="subtitle">WebSocket dictation test client → voice-server → Archon IPC</p>
+
+    <div class="container">
+        <div class="config-row">
+            <label>
+                Server URL
+                <input type="text" id="server-url" value="ws://127.0.0.1:8765/ws">
+            </label>
+        </div>
+
+        <div class="controls">
+            <button id="btn-start">▶ Start Dictation</button>
+            <button id="btn-stop" class="stop" disabled>■ Stop</button>
+            <div class="status">
+                <div class="dot" id="status-dot"></div>
+                <span id="status-text">Disconnected</span>
+            </div>
+        </div>
+
+        <div class="transcripts" id="transcripts">
+            <em style="color:#6c7086">Transcripts will appear here...</em>
+        </div>
+
+        <div class="log" id="log"></div>
+    </div>
+
+    <script>
+        let ws = null;
+        let audioCtx = null;
+        let analyser = null;
+        let sourceNode = null;
+        let scriptNode = null;
+        let stream = null;
+        let isRecording = false;
+
+        const btnStart = document.getElementById('btn-start');
+        const btnStop = document.getElementById('btn-stop');
+        const statusDot = document.getElementById('status-dot');
+        const statusText = document.getElementById('status-text');
+        const transcriptsEl = document.getElementById('transcripts');
+        const logEl = document.getElementById('log');
+
+        function log(msg) {
+            const time = new Date().toLocaleTimeString();
+            logEl.innerHTML += `<div>[${time}] ${msg}</div>`;
+            logEl.scrollTop = logEl.scrollHeight;
+        }
+
+        function setStatus(state, text) {
+            statusDot.className = 'dot' + (state ? ` ${state}` : '');
+            statusText.textContent = text;
+        }
+
+        function addTranscript(text) {
+            // Remove placeholder
+            const placeholder = transcriptsEl.querySelector('em');
+            if (placeholder) placeholder.remove();
+
+            const entry = document.createElement('div');
+            entry.className = 'transcript-entry';
+            const time = new Date().toLocaleTimeString();
+            entry.innerHTML = `<span class="transcript-time">${time}</span>${text}`;
+            transcriptsEl.appendChild(entry);
+            transcriptsEl.scrollTop = transcriptsEl.scrollHeight;
+        }
+
+        async function startDictation() {
+            try {
+                log('Requesting microphone access...');
+                stream = await navigator.mediaDevices.getUserMedia({
+                    audio: {
+                        sampleRate: 16000,
+                        channelCount: 1,
+                        echoCancellation: true,
+                        noiseSuppression: true,
+                    }
+                });
+
+                audioCtx = new AudioContext({ sampleRate: 16000 });
+                sourceNode = audioCtx.createMediaStreamSource(stream);
+                analyser = audioCtx.createAnalyser();
+                analyser.fftSize = 256;
+
+                // Use ScriptProcessorNode for simplicity (deprecated but works everywhere)
+                // In production, prefer AudioWorklet
+                scriptNode = audioCtx.createScriptProcessor(4096, 1, 1);
+
+                const serverUrl = document.getElementById('server-url').value;
+                log(`Connecting to ${serverUrl}...`);
+
+                ws = new WebSocket(serverUrl);
+
+                ws.onopen = () => {
+                    log('WebSocket connected');
+                    setStatus('listening', 'Listening...');
+                    sourceNode.connect(analyser);
+                    analyser.connect(scriptNode);
+                    scriptNode.connect(audioCtx.destination);
+
+                    scriptNode.onaudioprocess = (e) => {
+                        if (!ws || ws.readyState !== WebSocket.OPEN) return;
+                        const data = e.inputBuffer.getChannelData(0);
+                        // Send as binary frame (f32 LE)
+                        const buffer = new ArrayBuffer(data.length * 4);
+                        const view = new Float32Array(buffer);
+                        view.set(data);
+                        ws.send(buffer);
+                    };
+
+                    isRecording = true;
+                    btnStart.disabled = true;
+                    btnStop.disabled = false;
+                };
+
+                ws.onmessage = (event) => {
+                    try {
+                        const msg = JSON.parse(event.data);
+                        if (msg.type === 'status') {
+                            setStatus(msg.state, msg.state === 'processing' ? 'Processing...' : 'Listening...');
+                        } else if (msg.type === 'transcript') {
+                            addTranscript(msg.text);
+                            log(`Transcript: "${msg.text}"`);
+                        }
+                    } catch (err) {
+                        log(`Parse error: ${err}`);
+                    }
+                };
+
+                ws.onclose = () => {
+                    log('WebSocket closed');
+                    stopDictation();
+                };
+
+                ws.onerror = (err) => {
+                    log(`WebSocket error: ${err}`);
+                };
+
+            } catch (err) {
+                log(`Failed to start: ${err.message}`);
+                alert(`Microphone access denied or failed:\n${err.message}`);
+            }
+        }
+
+        function stopDictation() {
+            isRecording = false;
+            btnStart.disabled = false;
+            btnStop.disabled = true;
+            setStatus('', 'Stopped');
+
+            if (scriptNode) {
+                scriptNode.onaudioprocess = null;
+                scriptNode.disconnect();
+                scriptNode = null;
+            }
+            if (sourceNode) { sourceNode.disconnect(); sourceNode = null; }
+            if (analyser) { analyser.disconnect(); analyser = null; }
+            if (audioCtx) { audioCtx.close(); audioCtx = null; }
+            if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
+            if (ws && ws.readyState === WebSocket.OPEN) {
+                ws.close();
+            }
+            ws = null;
+        }
+
+        btnStart.addEventListener('click', startDictation);
+        btnStop.addEventListener('click', stopDictation);
+    </script>
+</body>
+</html>
