@@ -1,11 +1,11 @@
 [package]
-name = "voice-server"
+name = "archon-voice"
 version = "0.1.0"
 edition = "2024"
 description = "Standalone voice-to-text server for Archon — Whisper STT + VAD, WebSocket & HTTP"
 
 [[bin]]
-name = "voice-server"
+name = "archon-voice"
 path = "src/main.rs"
 
 [features]

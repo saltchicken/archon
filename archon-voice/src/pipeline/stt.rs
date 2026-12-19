@@ -24,10 +24,11 @@ pub struct WhisperStt {
 impl WhisperStt {
     /// Validates the model file, silences whisper.cpp/GGML stderr logs, and loads the model.
     pub async fn load(cfg: &ServerConfig) -> Result<Self> {
-        // Fail fast if `--gpu` was requested but this binary has no GPU backend
-        // compiled in. Without this, whisper-rs silently falls back to CPU and the
-        // misconfiguration is invisible (high CPU, no GPU utilization).
+        // GPU is mandatory: fail fast if this binary has no GPU backend compiled in.
+        // Without this, whisper-rs silently falls back to CPU and the misconfiguration
+        // is invisible (high CPU, no GPU utilization) — exactly what we must avoid.
         ensure_gpu_backend_available(cfg)?;
+        tracing::info!("GPU backend(s) compiled in: {}", gpu_backend_features());
 
         let model_path = cfg.resolved_model_path();
         validate_whisper_model(&model_path)?;
@@ -102,29 +103,58 @@ impl WhisperStt {
     }
 }
 
+/// The GPU backend features this binary was compiled with (e.g. `["cuda"]`).
+fn enabled_gpu_backends() -> Vec<&'static str> {
+    let mut v = Vec::new();
+    if cfg!(feature = "cuda") {
+        v.push("cuda");
+    }
+    if cfg!(feature = "vulkan") {
+        v.push("vulkan");
+    }
+    if cfg!(feature = "metal") {
+        v.push("metal");
+    }
+    v
+}
+
 /// Returns `true` if this binary was built with at least one GPU backend
 /// (CUDA, Vulkan, or Metal).
 ///
-/// These voice-server features are what enable the corresponding backend inside
+/// These archon-voice features are what enable the corresponding backend inside
 /// `whisper-rs`. When none is enabled, `use_gpu(true)` is a no-op and inference
 /// runs on the CPU — so we surface that as a hard error instead of a silent
 /// fallback.
 pub fn gpu_backend_compiled_in() -> bool {
-    cfg!(feature = "cuda") || cfg!(feature = "vulkan") || cfg!(feature = "metal")
+    !enabled_gpu_backends().is_empty()
 }
 
-/// Bails with an actionable error when `--gpu` is requested but the binary was
-/// built without any GPU backend feature.
+/// Human-readable list of the GPU backend features compiled into this binary
+/// (e.g. `"cuda"`, `"vulkan,metal"`, or `"none (CPU-only)"`).
+pub fn gpu_backend_features() -> String {
+    let v = enabled_gpu_backends();
+    if v.is_empty() {
+        "none (CPU-only)".to_string()
+    } else {
+        v.join(",")
+    }
+}
+
+/// Bails with an actionable error when the binary was built without any GPU
+/// backend feature. GPU is mandatory for archon-voice: a CPU-only build is not
+/// supported because inference would be prohibitively slow.
 pub fn ensure_gpu_backend_available(cfg: &ServerConfig) -> Result<()> {
     if cfg.gpu && !gpu_backend_compiled_in() {
         bail!(
-            "--gpu was requested, but this binary was built WITHOUT a GPU backend.\n\
-             whisper-rs would silently fall back to CPU. Rebuild with the CUDA feature \
-             and run that binary, e.g.:\n\
-               cargo build --release -p voice-server --features cuda\n\
-               ./target/release/voice-server server --gpu\n\
-             (Note: `cargo run` must also pass `--release --features cuda`, otherwise it \
-             rebuilds a CPU-only debug binary.)"
+            "archon-voice requires a GPU backend, but this binary was built WITHOUT one\n\
+             (no CUDA/Vulkan/Metal feature enabled). A CPU-only build is not supported —\n\
+             inference would be prohibitively slow. Rebuild with the CUDA feature and run\n\
+             that binary, e.g.:\n\
+               cargo build --release -p archon-voice --features cuda\n\
+               ./target/release/archon-voice server\n\
+             (or: cargo install --path archon-voice --features cuda)\n\
+             Note: `cargo run` must also pass `--release --features cuda`, otherwise it\n\
+             rebuilds a CPU-only debug binary."
         );
     }
     Ok(())
@@ -229,6 +259,24 @@ mod tests {
         // Documents that the guard is wired to exactly the GPU backend features.
         let expected = cfg!(feature = "cuda") || cfg!(feature = "vulkan") || cfg!(feature = "metal");
         assert_eq!(gpu_backend_compiled_in(), expected);
+    }
+
+    #[test]
+    fn gpu_backend_features_reports_enabled_backends() {
+        let s = gpu_backend_features();
+        if cfg!(feature = "cuda") {
+            assert!(s.contains("cuda"), "expected cuda in '{s}'");
+        }
+        if cfg!(feature = "vulkan") {
+            assert!(s.contains("vulkan"), "expected vulkan in '{s}'");
+        }
+        if cfg!(feature = "metal") {
+            assert!(s.contains("metal"), "expected metal in '{s}'");
+        }
+        // A CPU-only build must be explicit about it.
+        if !gpu_backend_compiled_in() {
+            assert!(s.contains("CPU-only"), "expected 'CPU-only' in '{s}'");
+        }
     }
 
     #[tokio::test]

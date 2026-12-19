@@ -21,7 +21,7 @@ pub enum ServerState {
     Transcribing,
 }
 
-/// Structured event sent from `voice-server` to a WebSocket client.
+/// Structured event sent from `archon-voice` to a WebSocket client.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerEvent {

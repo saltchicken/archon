@@ -19,7 +19,7 @@ pub struct AppState {
 /// `127.0.0.1`, or `[::1]`) over HTTP/HTTPS.
 ///
 /// Restricting CORS to loopback origins allows a local webapp (or dev server on
-/// any port) to call `voice-server`, while preventing arbitrary external sites
+/// any port) to call `archon-voice`, while preventing arbitrary external sites
 /// from sending audio or injecting prompts into Archon.
 pub fn is_loopback_origin(origin: &HeaderValue) -> bool {
     let Ok(raw) = origin.to_str() else {

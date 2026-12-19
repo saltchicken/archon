@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "voice-server",
+    name = "archon-voice",
     version,
     about = "Standalone voice-to-text server for Archon (Whisper STT + Earshot VAD)"
 )]
@@ -33,10 +33,6 @@ struct Cli {
     /// Target language (BCP-47, e.g. "en", "de", or "auto")
     #[arg(short, long, global = true, default_value = "en")]
     language: String,
-
-    /// Use GPU acceleration (requires building with --features cuda|vulkan|metal)
-    #[arg(long, global = true)]
-    gpu: bool,
 
     /// Archon IPC host for text injection
     #[arg(
@@ -112,7 +108,9 @@ impl Cli {
             port: self.port,
             model_path: self.model,
             language: self.language,
-            gpu: self.gpu,
+            // GPU is mandatory: archon-voice only runs on a GPU backend. A CPU-only
+            // build refuses to start (see `stt::ensure_gpu_backend_available`).
+            gpu: true,
             archon_host: self.archon_host,
             archon_port: self.archon_port,
             inject: self.inject,
@@ -172,7 +170,7 @@ async fn shutdown_signal() {
 
 async fn run_server(cfg: config::ServerConfig) -> Result<()> {
     let addr = output::archon_ipc::format_host_port(&cfg.host, cfg.port);
-    tracing::info!("Starting voice-server on {addr}");
+    tracing::info!("Starting archon-voice on {addr}");
 
     let stt = pipeline::stt::WhisperStt::load(&cfg).await?;
     tracing::info!("Whisper engine ready");
@@ -196,7 +194,7 @@ async fn run_server(cfg: config::ServerConfig) -> Result<()> {
         .await
         .context("HTTP server failed")?;
 
-    tracing::info!("voice-server stopped cleanly");
+    tracing::info!("archon-voice stopped cleanly");
     Ok(())
 }
 
@@ -368,13 +366,13 @@ mod tests {
 
     #[test]
     fn cli_parses_one_shot_default_and_loop_override() {
-        let one_shot = Cli::try_parse_from(["voice-server", "mic"]).unwrap();
+        let one_shot = Cli::try_parse_from(["archon-voice", "mic"]).unwrap();
         one_shot.validate().unwrap();
         let (cfg, mode) = one_shot.into_config();
         assert!(matches!(mode, Mode::Mic));
         assert!(cfg.one_shot);
 
-        let looping = Cli::try_parse_from(["voice-server", "mic", "--loop"]).unwrap();
+        let looping = Cli::try_parse_from(["archon-voice", "mic", "--loop"]).unwrap();
         looping.validate().unwrap();
         let (cfg, _) = looping.into_config();
         assert!(!cfg.one_shot);
@@ -382,30 +380,30 @@ mod tests {
 
     #[test]
     fn cli_validates_inject_submit_and_skill() {
-        let bad_submit = Cli::try_parse_from(["voice-server", "mic", "--submit"]).unwrap();
+        let bad_submit = Cli::try_parse_from(["archon-voice", "mic", "--submit"]).unwrap();
         assert!(bad_submit.validate().is_err());
 
-        let bad_skill = Cli::try_parse_from(["voice-server", "mic", "--skill", "feature"]).unwrap();
+        let bad_skill = Cli::try_parse_from(["archon-voice", "mic", "--skill", "feature"]).unwrap();
         assert!(bad_skill.validate().is_err());
 
         let empty_skill =
-            Cli::try_parse_from(["voice-server", "mic", "--inject", "--skill", "   "]).unwrap();
+            Cli::try_parse_from(["archon-voice", "mic", "--inject", "--skill", "   "]).unwrap();
         assert!(empty_skill.validate().is_err());
 
         let valid = Cli::try_parse_from([
-            "voice-server",
+            "archon-voice",
             "mic",
             "--inject",
             "--submit",
             "--skill",
             "feature",
-            "--gpu",
         ])
         .unwrap();
         valid.validate().unwrap();
         let (cfg, _) = valid.into_config();
         assert!(cfg.inject);
         assert!(cfg.submit);
+        // GPU is mandatory and no longer a CLI flag.
         assert!(cfg.gpu);
         assert_eq!(cfg.skill.as_deref(), Some("feature"));
         assert_eq!(cfg.format_for_archon("run tests"), "@feature run tests");

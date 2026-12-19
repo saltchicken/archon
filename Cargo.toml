@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "voice-server"]
+members = [".", "archon-voice"]
 default-members = ["."]
 
 [package]

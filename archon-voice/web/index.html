@@ -143,7 +143,7 @@
 </head>
 <body>
     <h1>Archon Voice</h1>
-    <p class="subtitle">WebSocket dictation client &rarr; voice-server &rarr; Archon IPC</p>
+    <p class="subtitle">WebSocket dictation client &rarr; archon-voice &rarr; Archon IPC</p>
 
     <div class="container">
         <div class="config-row">
@@ -207,7 +207,7 @@
         const transcriptsEl = document.getElementById('transcripts');
         const logEl = document.getElementById('log');
 
-        // Default WebSocket URL matches the current page origin when served by voice-server.
+        // Default WebSocket URL matches the current page origin when served by archon-voice.
         if (window.location.protocol === 'http:' || window.location.protocol === 'https:') {
             const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
             serverUrlInput.value = `${wsProto}//${window.location.host}/ws`;
