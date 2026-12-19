@@ -209,6 +209,7 @@ macro_rules! impl_opt_numeric {
 impl_opt_numeric!(opt_u64, u64, "u64");
 impl_opt_numeric!(opt_usize, usize, "usize");
 impl_opt_numeric!(opt_u32, u32, "u32");
+impl_opt_numeric!(opt_u16, u16, "u16");
 impl_opt_numeric!(opt_i64, i64, "i64");
 
 #[cfg(test)]
@@ -226,6 +227,8 @@ mod tests {
         b: Option<usize>,
         #[serde(default, deserialize_with = "opt_u32")]
         c: Option<u32>,
+        #[serde(default, deserialize_with = "opt_u16")]
+        e: Option<u16>,
         #[serde(default, deserialize_with = "opt_i64")]
         d: Option<i64>,
     }
@@ -233,24 +236,26 @@ mod tests {
     #[test]
     fn numeric_accepts_json_number() {
         let args: NumArgs = serde_json::from_value(serde_json::json!({
-            "a": 42, "b": 10, "c": 7, "d": -3
+            "a": 42, "b": 10, "c": 7, "e": 8080, "d": -3
         }))
         .unwrap();
         assert_eq!(args.a, Some(42));
         assert_eq!(args.b, Some(10));
         assert_eq!(args.c, Some(7));
+        assert_eq!(args.e, Some(8080));
         assert_eq!(args.d, Some(-3));
     }
 
     #[test]
     fn numeric_accepts_numeric_string() {
         let args: NumArgs = serde_json::from_value(serde_json::json!({
-            "a": "42", "b": "10", "c": "7", "d": "-3"
+            "a": "42", "b": "10", "c": "7", "e": "8080", "d": "-3"
         }))
         .unwrap();
         assert_eq!(args.a, Some(42));
         assert_eq!(args.b, Some(10));
         assert_eq!(args.c, Some(7));
+        assert_eq!(args.e, Some(8080));
         assert_eq!(args.d, Some(-3));
     }
 

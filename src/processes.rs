@@ -5,10 +5,10 @@
 //! turns with [`ProcessRegistry::poll`] / [`ProcessRegistry::output`], or
 //! stop them with [`ProcessRegistry::kill`] / [`ProcessRegistry::clean`].
 //!
-//! Spawning is a purpose-built-tool API: in-process tools call
-//! [`ProcessRegistry::start_with`] directly, while the LLM-facing `process_monitor`
-//! tool is management-only, so the LLM never specifies arbitrary shell
-//! commands.
+//! Spawning is performed through [`ProcessRegistry::start_with`]: purpose-built
+//! tools (such as `browser` and `notify`) call it directly, and the opt-in
+//! `process_runner` tool (disabled by default) exposes explicit, approval-gated
+//! spawning when enabled. The `process_monitor` tool itself is management-only.
 //!
 //! There is exactly one [`ProcessRegistry`] per `archon` invocation. Background
 //! jobs live for the lifetime of the binary (one OS process = one job table), so
@@ -273,9 +273,9 @@ impl ProcessRegistry {
 
     /// Start a background job with the given options and return its handle.
     ///
-    /// Reserved for purpose-built tools that need to manage long-running
-    /// child processes. The LLM never calls this directly — the `process_monitor`
-    /// tool is management-only (list, output, poll, kill, clean).
+    /// Called by purpose-built tools (`browser`, `notify`) and by the opt-in
+    /// `process_runner` tool (disabled by default). The `process_monitor` tool
+    /// is management-only (list, output, poll, kill, clean).
     ///
     /// The working directory defaults to the workspace root and is validated to
     /// stay within it. The command inherits the ambient environment (so `PATH`

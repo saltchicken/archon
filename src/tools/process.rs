@@ -3,9 +3,9 @@
 //! Delegates to the process-lifetime [`crate::processes::ProcessRegistry`],
 //! which owns the spawned children. This tool is **management-only** —
 //! the LLM can `list`, `output`, `poll`, `kill`, and `clean` jobs, but
-//! cannot start new ones. Spawning is reserved for purpose-built tools that
-//! call [`ProcessRegistry::start_with`] directly, ensuring the LLM never
-//! specifies arbitrary shell commands.
+//! cannot start new ones. Spawning happens via purpose-built tools (such as
+//! `browser` and `notify`) or via the separate, opt-in `process_runner` tool
+//! when explicitly enabled.
 //!
 //! `kill` and `clean` are gated behind approval; `list`, `output`, and `poll`
 //! are read-only / follow actions (auto-approved by default).

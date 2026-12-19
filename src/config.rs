@@ -112,6 +112,7 @@ pub struct Config {
     pub workspace_memory: Memory,
     pub browser: BrowserSettings,
     pub knowledge: KnowledgeSettings,
+    pub process_runner: ProcessRunnerSettings,
     pub ipc: IpcSettings,
     pub ollama: EndpointSettings,
     pub gemini: EndpointSettings,
@@ -210,6 +211,43 @@ impl KnowledgeSettings {
             raw
         };
         expand_tilde(effective)
+    }
+}
+
+/// Settings for the opt-in `process_runner` tool.
+///
+/// `process_runner` is disabled by default (not in `AppSettings::default().enabled_tools`).
+/// When explicitly enabled, these settings constrain which executables may be run
+/// and bound execution/readiness timeouts.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProcessRunnerSettings {
+    /// Optional allowlist of permitted executables. Bare names (e.g. `"cargo"`,
+    /// `"python3"`) match against the executable's filename; entries containing
+    /// a path separator (e.g. `"./target/debug/app"`) match against the command
+    /// path. `"*"` matches any command. Empty means any command not matched by
+    /// `denied_commands` is allowed (still subject to user approval).
+    pub allowed_commands: Vec<String>,
+    /// Optional denylist of blocked executables (e.g. `["sh", "bash", "fish", "zsh"]`).
+    /// Takes precedence over `allowed_commands`. Bare names match against the
+    /// executable's filename (and canonicalized target filename when a path is given).
+    pub denied_commands: Vec<String>,
+    /// Default timeout in seconds for foreground `run` calls when `timeout_secs`
+    /// is omitted. Default is `60`.
+    pub default_timeout_secs: u64,
+    /// Hard upper bound in seconds for foreground `run` timeouts and `spawn`
+    /// port-readiness waits. Default is `300`.
+    pub max_timeout_secs: u64,
+}
+
+impl Default for ProcessRunnerSettings {
+    fn default() -> Self {
+        Self {
+            allowed_commands: Vec::new(),
+            denied_commands: Vec::new(),
+            default_timeout_secs: 60,
+            max_timeout_secs: 300,
+        }
     }
 }
 
@@ -535,6 +573,7 @@ impl Default for AppSettings {
             max_files: 10_000,
             enabled_tools: crate::tools::ALL_TOOL_NAMES
                 .iter()
+                .filter(|&&t| !crate::tools::OPT_IN_TOOLS.contains(&t))
                 .map(|&s| String::from(s))
                 .collect(),
             core_tools: [
@@ -641,6 +680,7 @@ impl Default for Config {
             workspace_memory: Memory::empty(),
             browser: BrowserSettings::default(),
             knowledge: KnowledgeSettings::default(),
+            process_runner: ProcessRunnerSettings::default(),
             ipc: IpcSettings::default(),
             ollama: EndpointSettings {
                 api_key: String::new(),
@@ -1689,6 +1729,41 @@ mod tests {
             deserialized.allowed_tools,
             vec!["search", "knowledge:query", "git:status"]
         );
+    }
+
+    #[test]
+    fn process_runner_settings_defaults_and_opt_in_enabled_tools() {
+        let cfg = Config::default();
+        assert!(cfg.process_runner.allowed_commands.is_empty());
+        assert!(cfg.process_runner.denied_commands.is_empty());
+        assert_eq!(cfg.process_runner.default_timeout_secs, 60);
+        assert_eq!(cfg.process_runner.max_timeout_secs, 300);
+        assert!(
+            !cfg.app.enabled_tools.iter().any(|t| t == "process_runner"),
+            "process_runner must be opt-in (excluded from default enabled_tools)"
+        );
+        assert!(
+            !cfg.app
+                .auto_approve
+                .iter()
+                .any(|r| r.starts_with("process_runner")),
+            "process_runner must never be auto-approved by default"
+        );
+
+        let partial = r#"
+[process_runner]
+allowed_commands = ["cargo", "python3"]
+denied_commands = ["bash", "fish"]
+default_timeout_secs = 30
+"#;
+        let parsed: Config = toml::from_str(partial).unwrap();
+        assert_eq!(
+            parsed.process_runner.allowed_commands,
+            vec!["cargo", "python3"]
+        );
+        assert_eq!(parsed.process_runner.denied_commands, vec!["bash", "fish"]);
+        assert_eq!(parsed.process_runner.default_timeout_secs, 30);
+        assert_eq!(parsed.process_runner.max_timeout_secs, 300);
     }
 
     #[test]

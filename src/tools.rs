@@ -20,6 +20,7 @@ mod memory;
 mod notify;
 pub mod plan;
 mod process;
+mod process_runner;
 mod read_file;
 mod repo_map;
 pub mod review_verdict;
@@ -43,6 +44,12 @@ pub use manual::parse_manual_tool_call;
 
 pub const LOAD_TOOLS_NAME: &str = executor::load_tools::Tool::NAME;
 pub const ASK_USER_NAME: &str = ask_user::Tool::NAME;
+
+/// Opt-in tools excluded from `AppSettings::default().enabled_tools`.
+/// These tools are only exposed to the model when explicitly added to
+/// `enabled_tools` (config, workspace override, profile) or activated via
+/// `/tools +<name>`.
+pub const OPT_IN_TOOLS: &[&str] = &[process_runner::Tool::NAME];
 
 use crate::config::{Config, expand_tilde};
 use anyhow::{Context, Result, bail};
@@ -1085,6 +1092,11 @@ impl<'a> TurnToolSet<'a> {
             .collect()
     }
 
+    /// All tools enabled for this turn in canonical order.
+    pub fn enabled(&self) -> Vec<String> {
+        self.filter_all(|_| true)
+    }
+
     /// Regular tools immediately active without `load_tools`:
     /// turn-eligible `core_tools` plus any tools explicitly declared by an active skill.
     pub fn core(&self) -> Vec<String> {
@@ -1357,6 +1369,7 @@ register_tools! {
     async: notify,
     blocking: plan,
     async: process,
+    async: process_runner,
     blocking: read_file,
     blocking: repo_map,
     blocking: review_verdict,
@@ -2055,7 +2068,7 @@ mod tests {
         assert!(out_disabled.truncated_output.contains("Disabled tool(s)"));
         assert!(out_disabled.truncated_output.contains("curl"));
 
-        // 2. Rejects unknown tool/group.
+        // 2. Rejects unknown tool/group without leaking disabled tools (like `curl` or `process_runner`).
         let call_unknown = super::ToolCall {
             function: super::ToolFunction {
                 name: super::LOAD_TOOLS_NAME.into(),
@@ -2066,6 +2079,18 @@ mod tests {
         let out_unknown = super::execute(&call_unknown, &cfg, None, None, &st, 4096, 8192).await;
         assert!(out_unknown.is_error);
         assert!(out_unknown.truncated_output.contains("Unknown tool/group"));
+        assert!(out_unknown.truncated_output.contains("git"));
+        assert!(out_unknown.truncated_output.contains("@web"));
+        assert!(
+            !out_unknown.truncated_output.contains("curl"),
+            "unknown-tool error must not leak disabled tool `curl`: {}",
+            out_unknown.truncated_output
+        );
+        assert!(
+            !out_unknown.truncated_output.contains("process_runner"),
+            "unknown-tool error must not leak disabled tool `process_runner`: {}",
+            out_unknown.truncated_output
+        );
 
         // 3. Activates enabled `@web` members (`fetch_url`, `browser`) and skips disabled `curl`.
         let call_web = super::ToolCall {

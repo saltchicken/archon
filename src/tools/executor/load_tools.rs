@@ -1,8 +1,10 @@
 //! Meta-tool for activating deferred tools on demand during a session.
 
-use super::groups::{format_valid_tools_and_groups, resolve_tool_group};
+use super::groups::{all_group_names, resolve_tool_group};
 use crate::config::Config;
-use crate::tools::{ALL_TOOL_NAMES, BlockingTool, SessionToolState, ToolContext, ToolMeta};
+use crate::tools::{
+    ALL_TOOL_NAMES, BlockingTool, SessionToolState, ToolContext, ToolMeta, TurnToolSet,
+};
 use anyhow::{Result, bail};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -28,6 +30,40 @@ pub struct LoadToolsResolution {
 fn push_unique(vec: &mut Vec<String>, item: String) {
     if !vec.iter().any(|existing| existing == &item) {
         vec.push(item);
+    }
+}
+
+fn format_available_tools_and_groups(
+    config: &Config,
+    session_tools: &SessionToolState,
+    active_skill: Option<&str>,
+) -> String {
+    let available_tools = TurnToolSet::new(config, session_tools, active_skill).enabled();
+    let available_groups: Vec<String> = all_group_names(&config.tool_groups)
+        .into_iter()
+        .filter(|group| {
+            resolve_tool_group(group, &config.tool_groups).is_some_and(|members| {
+                members.iter().any(|m| {
+                    ALL_TOOL_NAMES.contains(&m.as_str())
+                        && crate::tools::is_tool_enabled_for_turn(
+                            m,
+                            config,
+                            session_tools,
+                            active_skill,
+                        )
+                })
+            })
+        })
+        .collect();
+
+    if available_groups.is_empty() {
+        format!("Available tools: {}.", available_tools.join(", "))
+    } else {
+        format!(
+            "Available tools: {}. Available groups: {}.",
+            available_tools.join(", "),
+            available_groups.join(", ")
+        )
     }
 }
 
@@ -131,7 +167,7 @@ pub fn resolve_load_tools_request(
             parts.push(format!(
                 "Unknown tool/group(s): {}. {}",
                 unknown.join(", "),
-                format_valid_tools_and_groups(&config.tool_groups)
+                format_available_tools_and_groups(config, session_tools, active_skill)
             ));
         }
         if !disabled.is_empty() {
