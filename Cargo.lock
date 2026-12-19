@@ -179,6 +179,7 @@ version = "0.3.0"
 dependencies = [
  "anyhow",
  "arboard",
+ "axum",
  "base64 0.23.1",
  "chrono",
  "clap",
