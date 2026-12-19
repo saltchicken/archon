@@ -14,6 +14,7 @@ mod github_issues;
 mod github_repo;
 mod knowledge;
 pub mod loop_guard;
+mod lua;
 mod manual;
 mod memory;
 mod notify;
@@ -1351,6 +1352,7 @@ register_tools! {
     async: github_repo,
     async: github_issues,
     async: knowledge,
+    async: lua,
     blocking: memory,
     async: notify,
     blocking: plan,

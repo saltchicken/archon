@@ -651,9 +651,15 @@ impl Default for AppSettings {
             auto_compact_snapshot: true,
             allow_hidden: false,
             git_root: true,
-            exclude: ["target/**", "node_modules/**", "Cargo.lock", "!.gitignore"]
-                .map(String::from)
-                .into(),
+            exclude: [
+                "target/**",
+                "node_modules/**",
+                "Cargo.lock",
+                ".luarocks/**",
+                "!.gitignore",
+            ]
+            .map(String::from)
+            .into(),
             max_size: 1_048_576,
             max_files: 10_000,
             enabled_tools: crate::tools::ALL_TOOL_NAMES
@@ -696,6 +702,10 @@ impl Default for AppSettings {
                 "cargo:fmt_check",
                 "cargo:metadata",
                 "cargo:build",
+                "lua:lint",
+                "lua:fmt_check",
+                "lua:test",
+                "lua:rocks_list",
                 "system:*",
                 "process:list",
                 "process:output",

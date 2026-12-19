@@ -48,7 +48,7 @@ const MAX_TOTAL_TARGET_ERRORS: usize = 5;
 const MAX_NUDGES_BEFORE_ABORT: usize = 2;
 
 /// Tools that mutate state and should reset the loop guard *upon success*.
-const MUTATING_TOOLS: &[&str] = &["edit_file", "create_file", "fs", "git", "cargo"];
+const MUTATING_TOOLS: &[&str] = &["edit_file", "create_file", "fs", "git", "cargo", "lua"];
 /// Tools that inspect file content and clear the "blind retry" streak for a target.
 const READ_TOOLS: &[&str] = &["read_file", "search", "repo_map", "dotfiles", "skill"];
 
