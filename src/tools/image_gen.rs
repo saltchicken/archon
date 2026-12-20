@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use std::fmt::Write as _;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const DEFAULT_SERVER_URL: &str = "http://127.0.0.1:8188";
+const DEFAULT_SERVER_URL: &str = "http://localhost:8188";
 const CLIENT_ID: &str = "archon";
 /// Per-request timeout for the ComfyUI HTTP calls (submit + each poll). The
 /// actual generation runs server-side; we only submit and poll, so this stays short.
@@ -113,7 +113,7 @@ pub struct ImageGenArgs {
     /// Filename prefix for the saved image (default `image_gen`).
     #[serde(default)]
     filename_prefix: String,
-    /// ComfyUI server base URL (default http://127.0.0.1:8188).
+    /// ComfyUI server base URL (default http://localhost:8188).
     #[serde(default)]
     server_url: String,
 }
@@ -514,6 +514,7 @@ fn format_generate_result(base: &Url, p: &Resolved, images: &[(String, String, S
         let url = view_url(base, filename, subfolder, typ);
         let _ = writeln!(out, "  image: {filename}");
         let _ = writeln!(out, "    view: {url}");
+    let _ = writeln!(out, "    (present as bare URL line — terminal auto-linkifies; do not wrap in markdown link or code block)");
     }
     out.trim_end().to_string()
 }
@@ -556,11 +557,16 @@ async fn run_models(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
     }
     let parsed: Value = serde_json::from_str(&text)
         .with_context(|| format!("Invalid JSON from ComfyUI object_info: {text}"))?;
+    // ComfyUI's object_info returns `ckpt_name` as a two-element array:
+    //   [ ["model_a.safetensors", "model_b.safetensors", ...], {"tooltip": "..."} ]
+    // We need the first element (the actual list of filenames).
     let names = parsed
         .get("CheckpointLoaderSimple")
         .and_then(|v| v.get("input"))
         .and_then(|v| v.get("required"))
         .and_then(|v| v.get("ckpt_name"))
+        .and_then(Value::as_array)
+        .and_then(|outer| outer.first())
         .and_then(Value::as_array)
         .map(|arr| {
             arr.iter()
@@ -798,9 +804,9 @@ mod tests {
 
     #[test]
     fn view_url_includes_filename_type_and_subfolder() {
-        let base = Url::parse("http://127.0.0.1:8188").unwrap();
+        let base = Url::parse("http://localhost:8188").unwrap();
         let url = view_url(&base, "image_gen_00001_.png", "portraits", "output");
-        assert!(url.starts_with("http://127.0.0.1:8188/view?"));
+        assert!(url.starts_with("http://localhost:8188/view?"));
         assert!(url.contains("filename=image_gen_00001_.png"));
         assert!(url.contains("subfolder=portraits"));
         assert!(url.contains("type=output"));
