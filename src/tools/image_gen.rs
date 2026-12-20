@@ -17,6 +17,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const DEFAULT_SERVER_URL: &str = "http://localhost:8188";
@@ -216,6 +217,17 @@ struct Resolved {
     scheduler: String,
     denoise: f64,
     filename_prefix: String,
+}
+
+/// A single generated image plus where (if anywhere) it was saved locally.
+#[derive(Debug)]
+struct SavedImage {
+    filename: String,
+    subfolder: String,
+    typ: String,
+    /// Absolute path in the workspace if the bytes were downloaded and written;
+    /// `None` when the download failed (fall back to the ComfyUI `/view` URL).
+    local_path: Option<PathBuf>,
 }
 
 fn resolve_params(args: &ImageGenArgs) -> Result<Resolved> {
@@ -449,7 +461,20 @@ async fn run_generate(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> 
             if let Some(outputs) = entry.get("outputs") {
                 let images = extract_images(outputs);
                 if !images.is_empty() {
-                    return Ok(format_generate_result(&base, &params, &images));
+                    let mut saved: Vec<SavedImage> = Vec::with_capacity(images.len());
+                    for (filename, subfolder, typ) in images {
+                        let local_path = download_and_save(
+                            &client, &base, &filename, &subfolder, &typ, &ctx.root,
+                        )
+                        .await;
+                        saved.push(SavedImage {
+                            filename,
+                            subfolder,
+                            typ,
+                            local_path,
+                        });
+                    }
+                    return Ok(format_generate_result(&base, &params, &saved));
                 }
             }
         }
@@ -494,7 +519,7 @@ fn extract_images(outputs: &Value) -> Vec<(String, String, String)> {
     out
 }
 
-fn format_generate_result(base: &Url, p: &Resolved, images: &[(String, String, String)]) -> String {
+fn format_generate_result(base: &Url, p: &Resolved, images: &[SavedImage]) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "Generated {} image(s) via ComfyUI.", images.len());
     let _ = writeln!(out, "  model: {}", p.model);
@@ -510,14 +535,24 @@ fn format_generate_result(base: &Url, p: &Resolved, images: &[(String, String, S
     }
     let _ = writeln!(out, "  filename_prefix: {}", p.filename_prefix);
     out.push('\n');
-    for (filename, subfolder, typ) in images {
-        let url = view_url(base, filename, subfolder, typ);
-        let _ = writeln!(out, "  image: {filename}");
-        let _ = writeln!(out, "    view: {url}");
-        let _ = writeln!(
-            out,
-            "    (present as bare URL line — terminal auto-linkifies; do not wrap in markdown link or code block)"
-        );
+    for img in images {
+        if let Some(local) = &img.local_path {
+            // Saved into the workspace — the TUI detects the image path and
+            // opens it with mpv on Enter (see ui/open.rs).
+            let _ = writeln!(out, "  image: {}", local.display());
+            let _ = writeln!(
+                out,
+                "    (saved locally — press Enter in the TUI to open with mpv)"
+            );
+        } else {
+            let url = view_url(base, &img.filename, &img.subfolder, &img.typ);
+            let _ = writeln!(out, "  image: {}", img.filename);
+            let _ = writeln!(out, "    view: {url}");
+            let _ = writeln!(
+                out,
+                "    (could not download locally — open the URL in a browser)"
+            );
+        }
     }
     out.trim_end().to_string()
 }
@@ -537,6 +572,54 @@ fn view_url(base: &Url, filename: &str, subfolder: &str, typ: &str) -> String {
         q.append_pair("type", typ);
     }
     url.to_string()
+}
+
+/// Resolve a destination path inside `root` for a downloaded image, rejecting
+/// absolute paths and any `..` traversal so an LLM- or server-supplied filename
+/// cannot write outside the workspace. Pure and unit-testable.
+fn dest_path(root: &Path, filename: &str) -> Result<PathBuf> {
+    let name = filename.trim();
+    if name.is_empty() || Path::new(name).is_absolute() {
+        bail!("Refusing to write image outside the workspace: '{name}'");
+    }
+    if Path::new(name)
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        bail!("Refusing to write image outside the workspace (traversal): '{name}'");
+    }
+    Ok(root.join(name))
+}
+
+/// Download a generated image from ComfyUI's `/view` endpoint and write it into
+/// the workspace root so the TUI can open it locally (with `mpv`) instead of
+/// relying on a browser. Best-effort: returns `None` on any failure so callers
+/// can fall back to the remote `/view` URL.
+async fn download_and_save(
+    client: &Client,
+    base: &Url,
+    filename: &str,
+    subfolder: &str,
+    typ: &str,
+    root: &Path,
+) -> Option<PathBuf> {
+    let url = view_url(base, filename, subfolder, typ);
+    let resp = client
+        .get(url)
+        .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = resp.bytes().await.ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let dest = dest_path(root, filename).ok()?;
+    tokio::fs::write(&dest, &bytes).await.ok()?;
+    Some(dest)
 }
 
 async fn run_models(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
@@ -842,6 +925,68 @@ mod tests {
                 "temp".to_string()
             )
         );
+    }
+
+    #[test]
+    fn format_generate_result_shows_local_path_when_saved() {
+        let base = Url::parse("http://localhost:8188").unwrap();
+        let p = resolved("m.safetensors", "a cat", "blurry");
+        let img = SavedImage {
+            filename: "image_gen_00004_.png".to_string(),
+            subfolder: String::new(),
+            typ: "output".to_string(),
+            local_path: Some(PathBuf::from("/home/user/workspace/image_gen_00004_.png")),
+        };
+        let out = format_generate_result(&base, &p, &[img]);
+        // Local path is surfaced so the TUI can open it with mpv.
+        assert!(
+            out.contains("/home/user/workspace/image_gen_00004_.png"),
+            "unexpected: {out}"
+        );
+        assert!(out.contains("saved locally"), "unexpected: {out}");
+        // No remote /view URL is emitted when the file was saved locally.
+        assert!(!out.contains("/view?"), "unexpected: {out}");
+    }
+
+    #[test]
+    fn format_generate_result_falls_back_to_url_when_not_saved() {
+        let base = Url::parse("http://localhost:8188").unwrap();
+        let p = resolved("m.safetensors", "a cat", "blurry");
+        let img = SavedImage {
+            filename: "image_gen_00004_.png".to_string(),
+            subfolder: String::new(),
+            typ: "output".to_string(),
+            local_path: None,
+        };
+        let out = format_generate_result(&base, &p, &[img]);
+        // Filename + remote /view URL are emitted as the fallback.
+        assert!(out.contains("image_gen_00004_.png"), "unexpected: {out}");
+        assert!(
+            out.contains("/view?filename=image_gen_00004_.png"),
+            "unexpected: {out}"
+        );
+        assert!(
+            out.contains("could not download locally"),
+            "unexpected: {out}"
+        );
+    }
+
+    #[test]
+    fn dest_path_accepts_relative_and_rejects_absolute_or_traversal() {
+        let root = Path::new("/home/user/workspace");
+        // Normal relative filename is accepted and joined under the workspace.
+        assert_eq!(
+            dest_path(root, "image_gen_00004_.png").unwrap(),
+            PathBuf::from("/home/user/workspace/image_gen_00004_.png")
+        );
+        // Absolute paths are rejected.
+        assert!(dest_path(root, "/etc/cron.d/evil").is_err());
+        // Any `..` traversal is rejected.
+        assert!(dest_path(root, "../../evil.png").is_err());
+        assert!(dest_path(root, "a/../../evil.png").is_err());
+        // Empty / whitespace-only names are rejected.
+        assert!(dest_path(root, "").is_err());
+        assert!(dest_path(root, "   ").is_err());
     }
 
     #[test]
