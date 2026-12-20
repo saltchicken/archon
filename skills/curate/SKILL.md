@@ -16,14 +16,17 @@ args = { action = "list" }
 
 # Knowledge Curation
 
-You are reviewing the project's knowledge base. The hook above listed all
-indexed sources. Use that inventory as your starting point.
+You are reviewing the project's knowledge base. The hook above returned a
+compact summary of collections, scopes, and counts. Use that overview as your
+starting point.
 
 ## Workflow
 
-1. **Survey** — Read the source list from the hook output. Note collections,
-   scopes, chunk counts, and timestamps. If a specific collection was requested
-   in `{{args}}`, focus there.
+1. **Survey** — Read the collection summary from the hook output, then call
+   `knowledge` with `action = "list"` and `collection = "<name>"` for each
+   collection you want to inspect to see its individual sources, IDs, chunk
+   counts, and timestamps. If a specific collection was requested in `{{args}}`,
+   focus there.
 
 2. **Verify against codebase** — For each entry that looks potentially stale,
    use `read_file`, `search`, or `repo_map` to check whether the referenced

@@ -24,13 +24,13 @@ pub struct Tool;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum KnowledgeAction {
-    /// Full-text search indexed knowledge via SQLite FTS5 BM25 ranking.
+    /// Full-text search indexed knowledge via SQLite FTS5 BM25 ranking. Use directly for lookups — do not call `list` before or alongside `query`.
     Query,
     /// Store a note or lesson directly into a collection.
     Add,
     /// Index a local file, directory, or HTTP(S) URL into a collection.
     Ingest,
-    /// List indexed sources (optionally filtered by collection and scope).
+    /// Only for explicit inventory, curation, or finding IDs to `remove` (not for lookups). Without `collection`, returns a compact per-collection summary; pass `collection` to list its individual sources.
     List,
     /// Remove a source by ID, or remove all sources in a collection.
     Remove,
@@ -47,12 +47,12 @@ pub enum KnowledgeScope {
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct KnowledgeArgs {
-    /// Operation to perform: `query`, `add`, `ingest`, `list`, or `remove`.
+    /// Operation to perform: `query`, `add`, `ingest`, `list`, or `remove`. Use `query` directly for lookups; reserve `list` for explicit inventory, curation, or finding IDs to `remove`.
     pub action: KnowledgeAction,
     /// Search query string (required for `query`).
     #[serde(default)]
     pub query: Option<String>,
-    /// Collection name (required for `add` and `ingest`; optional filter for `query`, `list`, and `remove`).
+    /// Collection name (required for `add` and `ingest`; optional filter for `query` and `remove`; for `list`, omit for a compact collection summary or specify to list individual sources in that collection).
     #[serde(default)]
     pub collection: Option<String>,
     /// Scope: `global` or `workspace`. For `query`, `list`, and `remove`, omitting targets both global and the current workspace. For `add` and `ingest`, defaults to `global`.
@@ -108,6 +108,14 @@ struct SourceSummary {
     title: String,
     locator: String,
     updated_at: String,
+    chunk_count: i64,
+}
+
+#[derive(Debug, Clone)]
+struct CollectionSummary {
+    collection: String,
+    scope: String,
+    source_count: i64,
     chunk_count: i64,
 }
 
@@ -541,6 +549,44 @@ fn list_sources(
     Ok(rows)
 }
 
+fn list_collections(
+    conn: &Connection,
+    scope: Option<KnowledgeScope>,
+    workspace_key: &str,
+) -> Result<Vec<CollectionSummary>> {
+    let scope_mode = scope_filter_mode(scope);
+
+    let mut stmt = conn.prepare(
+        "SELECT
+             s.collection,
+             s.scope,
+             COUNT(DISTINCT s.id) AS source_count,
+             COUNT(c.id) AS chunk_count
+         FROM knowledge_sources s
+         LEFT JOIN knowledge_chunks c ON c.source_id = s.id
+         WHERE (
+             (?1 = 'both' AND s.scope IN ('', ?2))
+             OR (?1 = 'global' AND s.scope = '')
+             OR (?1 = 'workspace' AND s.scope = ?2)
+         )
+         GROUP BY s.collection, s.scope
+         ORDER BY s.collection ASC, s.scope ASC",
+    )?;
+
+    let rows = stmt
+        .query_map(params![scope_mode, workspace_key], |row| {
+            Ok(CollectionSummary {
+                collection: row.get(0)?,
+                scope: row.get(1)?,
+                source_count: row.get(2)?,
+                chunk_count: row.get(3)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    Ok(rows)
+}
+
 fn delete_by_id(
     conn: &Connection,
     id: &str,
@@ -908,6 +954,45 @@ fn format_query_results(hits: &[QueryHit]) -> String {
     out.trim_end().to_string()
 }
 
+fn format_collection_summary(collections: &[CollectionSummary], workspace_key: &str) -> String {
+    if collections.is_empty() {
+        return "No indexed knowledge sources found.".to_string();
+    }
+
+    let total_sources: i64 = collections.iter().map(|c| c.source_count).sum();
+    let total_chunks: i64 = collections.iter().map(|c| c.chunk_count).sum();
+    let total_source_word = if total_sources == 1 {
+        "source"
+    } else {
+        "sources"
+    };
+    let total_chunk_word = if total_chunks == 1 { "chunk" } else { "chunks" };
+
+    let mut out = format!(
+        "Knowledge collections ({total_sources} {total_source_word}, {total_chunks} {total_chunk_word}):\n"
+    );
+    for c in collections {
+        let scope_label = format_scope_label(&c.scope, workspace_key);
+        let source_word = if c.source_count == 1 {
+            "source"
+        } else {
+            "sources"
+        };
+        let chunk_word = if c.chunk_count == 1 {
+            "chunk"
+        } else {
+            "chunks"
+        };
+        let _ = writeln!(
+            out,
+            "- [{} | {}] {} {}, {} {}",
+            c.collection, scope_label, c.source_count, source_word, c.chunk_count, chunk_word
+        );
+    }
+    out.push_str("\nPass `collection` with `action: \"list\"` to view individual sources, or use `action: \"query\"` to search.");
+    out
+}
+
 fn format_source_list(sources: &[SourceSummary], workspace_key: &str) -> String {
     if sources.is_empty() {
         return "No indexed knowledge sources found.".to_string();
@@ -1099,13 +1184,12 @@ async fn run_ingest(args: KnowledgeArgs, ctx: &ToolContext) -> Result<String> {
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "knowledge";
-    const DESCRIPTION: &'static str = "Query, add, ingest, list, or remove local knowledge chunks stored in a dedicated SQLite FTS5 BM25 database (`knowledge.db`, configurable via `knowledge.db_path`). Supports collections, global or workspace scoping, direct note storage (`add`), and Markdown-aware indexing of local files, directories, or HTTP(S) URLs (`ingest`).";
+    const DESCRIPTION: &'static str = "Search, store, ingest, list, or remove local knowledge chunks in a dedicated SQLite FTS5 BM25 database (`knowledge.db`, configurable via `knowledge.db_path`). For lookups, call `query` directly — do NOT call `list` before or alongside `query`. Use `list` only for explicit inventory, curation, or finding IDs to `remove` (without `collection`, it returns a compact collection summary; pass `collection` to list individual sources). Supports collections, global or workspace scoping, direct note storage (`add`), and Markdown-aware indexing of local files, directories, or HTTP(S) URLs (`ingest`).";
     const SUBACTIONS: &'static [&'static str] = &["query", "add", "ingest", "list", "remove"];
     const DEFAULT_ACTION: Option<&'static str> = Some("list");
     const PARAM_HINT: &'static str =
         "<query|add|ingest|list|remove> [args...] [collection=...] [scope=global|workspace]";
-    const SHORT_SUMMARY: &'static str =
-        "Query, add, ingest, list, or remove local knowledge chunks via SQLite FTS5 BM25.";
+    const SHORT_SUMMARY: &'static str = "Search, add, ingest, list, or remove local knowledge chunks via SQLite FTS5 BM25 (use `query` directly for lookups).";
     type Args = KnowledgeArgs;
 
     fn positional_keys(
@@ -1230,8 +1314,14 @@ impl AsyncTool for Tool {
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
                 let conn = open_knowledge_db(&ctx.config.knowledge)?;
-                let sources = list_sources(&conn, collection, args.scope, &workspace_key)?;
-                Ok(format_source_list(&sources, &workspace_key))
+                if let Some(collection) = collection {
+                    let sources =
+                        list_sources(&conn, Some(collection), args.scope, &workspace_key)?;
+                    Ok(format_source_list(&sources, &workspace_key))
+                } else {
+                    let collections = list_collections(&conn, args.scope, &workspace_key)?;
+                    Ok(format_collection_summary(&collections, &workspace_key))
+                }
             }
 
             KnowledgeAction::Remove => {
@@ -1551,12 +1641,96 @@ SSRF checks run before requests.
         .unwrap();
         assert!(q_ws.contains("[ops | Deploy Checklist > Deployment]"));
 
-        // 6. List shows both sources with chunk counts
-        let list_res = Tool::execute(
+        // 6. List with no collection (and whitespace-only collection) returns compact collection summary
+        // Add a second source to `rust` (global) and a workspace-scoped `rust` source to exercise
+        // GROUP BY aggregation, plural "N sources", and same-name cross-scope grouping.
+        Tool::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Add,
+                query: None,
+                collection: Some("rust".into()),
+                scope: Some(KnowledgeScope::Global),
+                content: Some("# Ownership\n\nEach value has a single owner.".into()),
+                title: Some("Rust Ownership".into()),
+                target: None,
+                id: None,
+                limit: None,
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+        Tool::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Add,
+                query: None,
+                collection: Some("rust".into()),
+                scope: Some(KnowledgeScope::Workspace),
+                content: Some("# Crate Layout\n\nWorkspace-specific module notes.".into()),
+                title: Some("Workspace Rust".into()),
+                target: None,
+                id: None,
+                limit: None,
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+        for blank_col in [None, Some("   ".into())] {
+            let list_summary = Tool::execute(
+                KnowledgeArgs {
+                    action: KnowledgeAction::List,
+                    query: None,
+                    collection: blank_col,
+                    scope: None,
+                    content: None,
+                    title: None,
+                    target: None,
+                    id: None,
+                    limit: None,
+                },
+                &ctx,
+            )
+            .await
+            .unwrap();
+            assert!(list_summary.contains("Knowledge collections (4 sources, 5 chunks):"));
+            assert!(list_summary.contains("- [ops | workspace] 1 source, 1 chunk"));
+            assert!(list_summary.contains("- [rust | global] 2 sources, 3 chunks"));
+            assert!(list_summary.contains("- [rust | workspace] 1 source, 1 chunk"));
+            assert!(!list_summary.contains("Rust Lifetimes"));
+            assert!(!list_summary.contains("note:rust-lifetimes"));
+            assert!(list_summary.contains("Pass `collection`"));
+        }
+
+        // 6b. Summary respects scope filter
+        let global_summary = Tool::execute(
             KnowledgeArgs {
                 action: KnowledgeAction::List,
                 query: None,
                 collection: None,
+                scope: Some(KnowledgeScope::Global),
+                content: None,
+                title: None,
+                target: None,
+                id: None,
+                limit: None,
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(global_summary.contains("Knowledge collections (2 sources, 3 chunks):"));
+        assert!(global_summary.contains("- [rust | global] 2 sources, 3 chunks"));
+        assert!(!global_summary.contains("[ops | workspace]"));
+        assert!(!global_summary.contains("[rust | workspace]"));
+
+        // 6c. List with collection returns individual sources in that collection
+        let list_rust = Tool::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::List,
+                query: None,
+                collection: Some("rust".into()),
                 scope: None,
                 content: None,
                 title: None,
@@ -1568,9 +1742,13 @@ SSRF checks run before requests.
         )
         .await
         .unwrap();
-        assert!(list_res.contains("Indexed knowledge sources (2):"));
-        assert!(list_res.contains("2 chunks"));
-        assert!(list_res.contains("1 chunk"));
+        assert!(list_rust.contains("Indexed knowledge sources (3):"));
+        assert!(list_rust.contains("Rust Lifetimes"));
+        assert!(list_rust.contains("Rust Ownership"));
+        assert!(list_rust.contains("Workspace Rust"));
+        assert!(list_rust.contains("2 chunks"));
+        assert!(list_rust.contains("note:rust-lifetimes"));
+        assert!(!list_rust.contains("Deploy Checklist"));
 
         // 7. Delete global note by deterministic ID and verify FTS5 cascade + integrity
         let rust_id = deterministic_source_id("rust", "", "note:rust-lifetimes");
@@ -1610,6 +1788,25 @@ SSRF checks run before requests.
         .unwrap();
         assert!(after_rm.contains("No matching knowledge chunks found."));
 
+        // Clean up the extra `rust` sources before verifying empty state
+        let rm_rust = Tool::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Remove,
+                query: None,
+                collection: Some("rust".into()),
+                scope: None,
+                content: None,
+                title: None,
+                target: None,
+                id: None,
+                limit: None,
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(rm_rust.contains("Removed 2 knowledge source(s)"));
+
         // 8. Delete remaining collection respecting scope
         let rm_col = Tool::execute(
             KnowledgeArgs {
@@ -1628,6 +1825,25 @@ SSRF checks run before requests.
         .await
         .unwrap();
         assert!(rm_col.contains("Removed 1 knowledge source(s)"));
+
+        // Verify empty collection summary message after deleting all sources
+        let empty_summary = Tool::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::List,
+                query: None,
+                collection: None,
+                scope: None,
+                content: None,
+                title: None,
+                target: None,
+                id: None,
+                limit: None,
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(empty_summary, "No indexed knowledge sources found.");
 
         // Verify FTS5 index integrity after deletes
         let conn = open_knowledge_db(&ctx.config.knowledge).unwrap();
