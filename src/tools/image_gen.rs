@@ -68,6 +68,23 @@ enum ImageGenAction {
 
 // ── Args ─────────────────────────────────────────────────────────────────────
 
+/// A single LoRA to stack in the `krea2` action (multi-LoRA support).
+///
+/// Multiple entries are chained in order (`LoraLoaderModelOnly` → next), and
+/// each entry's optional `trigger` phrase is appended to the prompt.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LoraSpec {
+    /// LoRA filename (e.g. `krea/characters/char_meriel.safetensors`).
+    name: String,
+    /// LoRA model strength (default `0.8` when omitted).
+    #[serde(default)]
+    strength: Option<f64>,
+    /// Trigger phrase appended to the prompt for this LoRA (optional).
+    #[serde(default)]
+    trigger: String,
+}
+
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ImageGenArgs {
@@ -153,6 +170,12 @@ pub struct ImageGenArgs {
     /// (defaults to `"muted minimalist sketch style"` for the default LoRA).
     #[serde(default)]
     lora_trigger: String,
+    /// Multiple LoRAs to stack in `krea2`. When non-empty this takes
+    /// precedence over the single `lora`/`lora_name`/`lora_strength`/
+    /// `lora_trigger` fields. Entries are chained in order and each entry's
+    /// optional `trigger` is appended to the prompt.
+    #[serde(default)]
+    loras: Vec<LoraSpec>,
 }
 
 /// A single generated image plus where (if anywhere) it was saved locally.
@@ -248,6 +271,14 @@ fn resolve_edit_params(args: &ImageGenArgs) -> Result<ResolvedEdit> {
 
 // ── Krea2 Turbo action ───────────────────────────────────────────────────────
 
+/// A fully-resolved LoRA entry for the Krea2 Turbo generation action.
+#[derive(Debug)]
+struct ResolvedLora {
+    name: String,
+    strength: f64,
+    trigger: String,
+}
+
 /// Fully-resolved parameters for the Krea2 Turbo generation action.
 #[derive(Debug)]
 struct ResolvedKrea2 {
@@ -255,9 +286,8 @@ struct ResolvedKrea2 {
     clip_name: String,
     vae_name: String,
     prompt: String,
-    lora_name: Option<String>,
-    lora_strength: f64,
-    lora_trigger: String,
+    /// Ordered list of LoRAs to chain (empty = no LoRA). Multi-LoRA support.
+    loras: Vec<ResolvedLora>,
     width: u32,
     height: u32,
     seed: u64,
@@ -269,34 +299,59 @@ struct ResolvedKrea2 {
     filename_prefix: String,
 }
 
-/// Resolve Krea2 Turbo parameters from args, applying defaults from `krea2.json`.
-fn resolve_krea2_params(args: &ImageGenArgs) -> Result<ResolvedKrea2> {
-    if args.prompt.trim().is_empty() {
-        bail!("A non-empty `prompt` is required for image_gen krea2.");
+/// Resolve the ordered LoRA list for `krea2` from args.
+///
+/// The multi-LoRA `loras` array takes precedence when non-empty; otherwise the
+/// legacy single-LoRA fields (`lora`/`lora_name`/`lora_strength`/
+/// `lora_trigger`) are honored for backward compatibility.
+fn resolve_loras(args: &ImageGenArgs) -> Vec<ResolvedLora> {
+    // Multi-LoRA takes precedence when provided (skip blank names).
+    if !args.loras.is_empty() {
+        return args
+            .loras
+            .iter()
+            .filter(|l| !l.name.trim().is_empty())
+            .map(|l| ResolvedLora {
+                name: l.name.trim().to_string(),
+                strength: l.strength.unwrap_or(KREA2_DEFAULT_LORA_STRENGTH),
+                trigger: l.trigger.trim().to_string(),
+            })
+            .collect();
     }
 
+    // Fall back to the single-LoRA fields.
     let requested_lora = args.lora_name.trim();
     let lora_enabled = match args.lora {
         Some(flag) => flag,
         None => !requested_lora.is_empty(),
     };
-    let (lora_name, lora_trigger) = if lora_enabled {
-        let name = if requested_lora.is_empty() {
-            KREA2_DEFAULT_LORA.to_string()
-        } else {
-            requested_lora.to_string()
-        };
-        let trigger = if !args.lora_trigger.trim().is_empty() {
-            args.lora_trigger.trim().to_string()
-        } else if name == KREA2_DEFAULT_LORA {
-            KREA2_DEFAULT_LORA_TRIGGER.to_string()
-        } else {
-            String::new()
-        };
-        (Some(name), trigger)
+    if !lora_enabled {
+        return Vec::new();
+    }
+    let name = if requested_lora.is_empty() {
+        KREA2_DEFAULT_LORA.to_string()
     } else {
-        (None, String::new())
+        requested_lora.to_string()
     };
+    let trigger = if !args.lora_trigger.trim().is_empty() {
+        args.lora_trigger.trim().to_string()
+    } else if name == KREA2_DEFAULT_LORA {
+        KREA2_DEFAULT_LORA_TRIGGER.to_string()
+    } else {
+        String::new()
+    };
+    vec![ResolvedLora {
+        name,
+        strength: args.lora_strength.unwrap_or(KREA2_DEFAULT_LORA_STRENGTH),
+        trigger,
+    }]
+}
+
+/// Resolve Krea2 Turbo parameters from args, applying defaults from `krea2.json`.
+fn resolve_krea2_params(args: &ImageGenArgs) -> Result<ResolvedKrea2> {
+    if args.prompt.trim().is_empty() {
+        bail!("A non-empty `prompt` is required for image_gen krea2.");
+    }
 
     Ok(ResolvedKrea2 {
         unet_name: if args.unet_name.trim().is_empty() {
@@ -315,9 +370,7 @@ fn resolve_krea2_params(args: &ImageGenArgs) -> Result<ResolvedKrea2> {
             args.vae_name.trim().to_string()
         },
         prompt: args.prompt.trim().to_string(),
-        lora_name,
-        lora_strength: args.lora_strength.unwrap_or(KREA2_DEFAULT_LORA_STRENGTH),
-        lora_trigger,
+        loras: resolve_loras(args),
         width: args.width.unwrap_or(DEFAULT_WIDTH),
         height: args.height.unwrap_or(DEFAULT_HEIGHT),
         seed: args.seed.unwrap_or_else(random_seed),
@@ -432,80 +485,99 @@ fn build_edit_graph(p: &ResolvedEdit) -> Value {
 
 /// Build a Krea2 Turbo text-to-image ComfyUI node graph (matching `krea2.json`).
 ///
-/// The optional LoRA node (`LoraLoaderModelOnly`) is only inserted when enabled
-/// so ComfyUI skips it unconditionally regardless of `ComfySwitchNode`
-/// lazy-evaluation support.
+/// Zero or more `LoraLoaderModelOnly` nodes are chained in order between the
+/// `UNETLoader` and the `KSampler`. Node IDs are assigned dynamically so any
+/// number of LoRAs can be stacked without colliding with the fixed tail nodes.
+/// Each LoRA's optional trigger phrase is appended to the prompt (comma-separated).
 fn build_krea2_graph(p: &ResolvedKrea2) -> Value {
     let mut graph = serde_json::Map::new();
+    let mut next_id = 1usize;
+    let mut new_id = || {
+        let id = next_id.to_string();
+        next_id += 1;
+        id
+    };
+
+    // Base loaders.
+    let unet_id = new_id();
     graph.insert(
-        "1".into(),
+        unet_id.clone(),
         json!({
             "class_type": "UNETLoader",
             "inputs": { "unet_name": p.unet_name, "weight_dtype": "default" }
         }),
     );
+    let clip_id = new_id();
     graph.insert(
-        "2".into(),
+        clip_id.clone(),
         json!({
             "class_type": "CLIPLoader",
             "inputs": { "clip_name": p.clip_name, "type": "krea2", "device": "default" }
         }),
     );
+    let vae_id = new_id();
     graph.insert(
-        "3".into(),
+        vae_id.clone(),
         json!({
             "class_type": "VAELoader",
             "inputs": { "vae_name": p.vae_name }
         }),
     );
 
-    let model_out = if let Some(lora) = &p.lora_name {
+    // LoRA chain: each node feeds the next; the final output is the model input.
+    let mut model_out = json!([unet_id, 0]);
+    for lora in &p.loras {
+        let lora_id = new_id();
         graph.insert(
-            "4".into(),
+            lora_id.clone(),
             json!({
                 "class_type": "LoraLoaderModelOnly",
                 "inputs": {
-                    "lora_name": lora,
-                    "strength_model": p.lora_strength,
-                    "model": ["1", 0]
+                    "lora_name": lora.name,
+                    "strength_model": lora.strength,
+                    "model": model_out
                 }
             }),
         );
-        json!(["4", 0])
-    } else {
-        json!(["1", 0])
-    };
+        model_out = json!([lora_id, 0]);
+    }
 
-    let has_trigger = p.lora_name.is_some() && !p.lora_trigger.is_empty();
-    let prompt_input = if has_trigger {
-        json!(format!("{}, {}", p.prompt, p.lora_trigger))
-    } else {
-        json!(p.prompt)
-    };
+    // Concatenate any non-empty trigger phrases onto the base prompt.
+    let mut prompt_text = p.prompt.clone();
+    for lora in &p.loras {
+        if !lora.trigger.is_empty() {
+            prompt_text.push_str(", ");
+            prompt_text.push_str(&lora.trigger);
+        }
+    }
 
+    let text_id = new_id();
     graph.insert(
-        "7".into(),
+        text_id.clone(),
         json!({
             "class_type": "CLIPTextEncode",
-            "inputs": { "text": prompt_input, "clip": ["2", 0] }
+            "inputs": { "text": prompt_text, "clip": [clip_id, 0] }
         }),
     );
+    let zero_id = new_id();
     graph.insert(
-        "8".into(),
+        zero_id.clone(),
         json!({
             "class_type": "ConditioningZeroOut",
-            "inputs": { "conditioning": ["7", 0] }
+            "inputs": { "conditioning": [text_id, 0] }
         }),
     );
+    let latent_id = new_id();
     graph.insert(
-        "9".into(),
+        latent_id.clone(),
         json!({
             "class_type": "EmptyLatentImage",
             "inputs": { "width": p.width, "height": p.height, "batch_size": 1 }
         }),
     );
+    let sampler_id = new_id();
     graph.insert(
-        "10".into(),
+        sampler_id.clone(),
         json!({
             "class_type": "KSampler",
             "inputs": {
@@ -516,26 +588,29 @@ fn build_krea2_graph(p: &ResolvedKrea2) -> Value {
                 "scheduler": p.scheduler,
                 "denoise": p.denoise,
                 "model": model_out,
-                "positive": ["7", 0],
-                "negative": ["8", 0],
-                "latent_image": ["9", 0]
+                "positive": [text_id, 0],
+                "negative": [zero_id, 0],
+                "latent_image": [latent_id, 0]
             }
         }),
     );
+    let decode_id = new_id();
     graph.insert(
-        "11".into(),
+        decode_id.clone(),
         json!({
             "class_type": "VAEDecode",
-            "inputs": { "samples": ["10", 0], "vae": ["3", 0] }
+            "inputs": { "samples": [sampler_id, 0], "vae": [vae_id, 0] }
         }),
     );
+    let save_id = new_id();
     graph.insert(
-        "12".into(),
+        save_id,
         json!({
             "class_type": "SaveImage",
-            "inputs": { "filename_prefix": p.filename_prefix, "images": ["11", 0] }
+            "inputs": { "filename_prefix": p.filename_prefix, "images": [decode_id, 0] }
         }),
     );
+
     Value::Object(graph)
 }
 
@@ -822,10 +897,18 @@ fn format_krea2_result(base: &Url, p: &ResolvedKrea2, images: &[SavedImage]) -> 
     let _ = writeln!(out, "  unet: {}", p.unet_name);
     let _ = writeln!(out, "  clip: {}", p.clip_name);
     let _ = writeln!(out, "  vae: {}", p.vae_name);
-    if let Some(lora) = &p.lora_name {
-        let _ = writeln!(out, "  lora: {} (strength={})", lora, p.lora_strength);
-        if !p.lora_trigger.is_empty() {
-            let _ = writeln!(out, "  lora_trigger: {}", p.lora_trigger);
+    if !p.loras.is_empty() {
+        let _ = writeln!(out, "  loras ({}):", p.loras.len());
+        for lora in &p.loras {
+            if lora.trigger.is_empty() {
+                let _ = writeln!(out, "    - {} (strength={})", lora.name, lora.strength);
+            } else {
+                let _ = writeln!(
+                    out,
+                    "    - {} (strength={}, trigger={})",
+                    lora.name, lora.strength, lora.trigger
+                );
+            }
         }
     }
     let _ = writeln!(out, "  size: {}x{}  seed: {}", p.width, p.height, p.seed);
@@ -1009,11 +1092,10 @@ pub struct Tool;
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "image_gen";
-    const DESCRIPTION: &'static str = "Generate or edit images via a local ComfyUI server. Actions: `edit` (apply an edit instruction to the attached TUI image using Qwen Image 2.1), `krea2` (generate an image using the Krea2 Turbo workflow with optional LoRA). Encapsulates the full ComfyUI submit/poll flow.";
+    const DESCRIPTION: &'static str = "Generate or edit images via a local ComfyUI server. Actions: `edit` (apply an edit instruction to the attached TUI image using Qwen Image 2.1), `krea2` (generate an image using the Krea2 Turbo workflow with optional LoRA — one or more, stacked via the `loras` array). Encapsulates the full ComfyUI submit/poll flow.";
     const SUBACTIONS: &'static [&'static str] = &["edit", "krea2"];
     const DEFAULT_ACTION: Option<&'static str> = None;
-    const PARAM_HINT: &'static str =
-        "<edit|krea2> [prompt=...] [image=...] [width=..] [height=..] [seed=..] [lora=..]";
+    const PARAM_HINT: &'static str = "<edit|krea2> [prompt=...] [image=...] [width=..] [height=..] [seed=..] [lora=.. | loras=[{name,strength,trigger},...]]";
     const SHORT_SUMMARY: &'static str =
         "Generate or edit images via ComfyUI (edit with Qwen Image 2.1, krea2 turbo).";
     type Args = ImageGenArgs;
@@ -1610,9 +1692,7 @@ mod tests {
             clip_name: KREA2_DEFAULT_CLIP.to_string(),
             vae_name: KREA2_DEFAULT_VAE.to_string(),
             prompt: prompt.into(),
-            lora_name: None,
-            lora_strength: KREA2_DEFAULT_LORA_STRENGTH,
-            lora_trigger: String::new(),
+            loras: Vec::new(),
             width: DEFAULT_WIDTH,
             height: DEFAULT_HEIGHT,
             seed: 594361197674106,
@@ -1631,6 +1711,9 @@ mod tests {
         let g = build_krea2_graph(&p);
         let obj = g.as_object().unwrap();
 
+        // No LoRA → exactly 9 nodes (loaders + text/zero/latent/sampler/decode/save).
+        assert_eq!(obj.len(), 9);
+
         assert_eq!(obj["1"]["class_type"], "UNETLoader");
         assert_eq!(obj["1"]["inputs"]["unet_name"], KREA2_DEFAULT_UNET);
         assert_eq!(obj["2"]["class_type"], "CLIPLoader");
@@ -1639,55 +1722,111 @@ mod tests {
         assert_eq!(obj["3"]["class_type"], "VAELoader");
         assert_eq!(obj["3"]["inputs"]["vae_name"], KREA2_DEFAULT_VAE);
 
-        // No LoRA node when LoRA is disabled.
-        assert!(!obj.contains_key("4"));
+        // No LoRA node anywhere in the graph.
+        for node in obj.values() {
+            assert_ne!(node["class_type"], "LoraLoaderModelOnly");
+        }
 
         // CLIPTextEncode consumes the raw prompt directly; ConditioningZeroOut is negative.
-        assert_eq!(obj["7"]["class_type"], "CLIPTextEncode");
+        assert_eq!(obj["4"]["class_type"], "CLIPTextEncode");
         assert_eq!(
-            obj["7"]["inputs"]["text"],
+            obj["4"]["inputs"]["text"],
             "a martini glass with ink doodles"
         );
-        assert_eq!(obj["8"]["class_type"], "ConditioningZeroOut");
-        assert_eq!(obj["8"]["inputs"]["conditioning"], json!(["7", 0]));
+        assert_eq!(obj["4"]["inputs"]["clip"], json!(["2", 0]));
+        assert_eq!(obj["5"]["class_type"], "ConditioningZeroOut");
+        assert_eq!(obj["5"]["inputs"]["conditioning"], json!(["4", 0]));
 
         // KSampler reads UNET directly when LoRA is disabled.
-        let ks = &obj["10"]["inputs"];
+        let ks = &obj["7"]["inputs"];
         assert_eq!(ks["model"], json!(["1", 0]));
-        assert_eq!(ks["positive"], json!(["7", 0]));
-        assert_eq!(ks["negative"], json!(["8", 0]));
-        assert_eq!(ks["latent_image"], json!(["9", 0]));
+        assert_eq!(ks["positive"], json!(["4", 0]));
+        assert_eq!(ks["negative"], json!(["5", 0]));
+        assert_eq!(ks["latent_image"], json!(["6", 0]));
         assert_eq!(ks["steps"], 8);
         assert_eq!(ks["cfg"], 1.0);
         assert_eq!(ks["sampler_name"], "euler");
         assert_eq!(ks["scheduler"], "simple");
 
-        assert_eq!(obj["12"]["class_type"], "SaveImage");
-        assert_eq!(obj["12"]["inputs"]["filename_prefix"], "Krea2_turbo");
+        assert_eq!(obj["9"]["class_type"], "SaveImage");
+        assert_eq!(obj["9"]["inputs"]["filename_prefix"], "Krea2_turbo");
     }
 
     #[test]
     fn build_krea2_graph_with_lora_appends_trigger_to_prompt() {
         let mut p = resolved_krea2("a forest cabin");
-        p.lora_name = Some(KREA2_DEFAULT_LORA.to_string());
-        p.lora_strength = 0.75;
-        p.lora_trigger = KREA2_DEFAULT_LORA_TRIGGER.to_string();
+        p.loras = vec![ResolvedLora {
+            name: KREA2_DEFAULT_LORA.to_string(),
+            strength: 0.75,
+            trigger: KREA2_DEFAULT_LORA_TRIGGER.to_string(),
+        }];
 
         let g = build_krea2_graph(&p);
         let obj = g.as_object().unwrap();
 
+        // One LoRA → 10 nodes; the LoRA sits at id "4" between UNET and CLIPTextEncode.
+        assert_eq!(obj.len(), 10);
         assert_eq!(obj["4"]["class_type"], "LoraLoaderModelOnly");
         assert_eq!(obj["4"]["inputs"]["lora_name"], KREA2_DEFAULT_LORA);
         assert_eq!(obj["4"]["inputs"]["strength_model"], 0.75);
         assert_eq!(obj["4"]["inputs"]["model"], json!(["1", 0]));
-        assert_eq!(obj["10"]["inputs"]["model"], json!(["4", 0]));
 
-        // Trigger phrase is appended to the raw prompt (no TextGenerateV2 node).
-        assert!(!obj.contains_key("5"));
-        assert!(!obj.contains_key("6"));
+        // KSampler (id "8") reads the LoRA output.
+        assert_eq!(obj["8"]["inputs"]["model"], json!(["4", 0]));
+
+        // Trigger phrase is appended to the raw prompt (CLIPTextEncode at id "5").
         assert_eq!(
-            obj["7"]["inputs"]["text"],
+            obj["5"]["inputs"]["text"],
             "a forest cabin, muted minimalist sketch style"
+        );
+    }
+
+    #[test]
+    fn build_krea2_graph_chains_multiple_loras_in_order() {
+        let mut p = resolved_krea2("a woman with green eyes");
+        p.loras = vec![
+            ResolvedLora {
+                name: "krea/Krea2_jackOpose9.safetensors".to_string(),
+                strength: 0.76,
+                trigger: String::new(),
+            },
+            ResolvedLora {
+                name: "krea/characters/char_meriel.safetensors".to_string(),
+                strength: 1.0,
+                trigger: "char_meriel".to_string(),
+            },
+        ];
+
+        let g = build_krea2_graph(&p);
+        let obj = g.as_object().unwrap();
+
+        // Two LoRAs → 11 nodes; ids "4" and "5" are the chained LoRA loaders.
+        assert_eq!(obj.len(), 11);
+        assert_eq!(obj["4"]["class_type"], "LoraLoaderModelOnly");
+        assert_eq!(
+            obj["4"]["inputs"]["lora_name"],
+            "krea/Krea2_jackOpose9.safetensors"
+        );
+        assert_eq!(obj["4"]["inputs"]["strength_model"], 0.76);
+        // First LoRA feeds off the UNET.
+        assert_eq!(obj["4"]["inputs"]["model"], json!(["1", 0]));
+
+        assert_eq!(obj["5"]["class_type"], "LoraLoaderModelOnly");
+        assert_eq!(
+            obj["5"]["inputs"]["lora_name"],
+            "krea/characters/char_meriel.safetensors"
+        );
+        assert_eq!(obj["5"]["inputs"]["strength_model"], 1.0);
+        // Second LoRA chains off the first.
+        assert_eq!(obj["5"]["inputs"]["model"], json!(["4", 0]));
+
+        // KSampler (id "9") reads the final LoRA output.
+        assert_eq!(obj["9"]["inputs"]["model"], json!(["5", 0]));
+
+        // Only the non-empty trigger is appended to the prompt (CLIPTextEncode at id "6").
+        assert_eq!(
+            obj["6"]["inputs"]["text"],
+            "a woman with green eyes, char_meriel"
         );
     }
 
@@ -1703,7 +1842,7 @@ mod tests {
         assert_eq!(p.unet_name, KREA2_DEFAULT_UNET);
         assert_eq!(p.clip_name, KREA2_DEFAULT_CLIP);
         assert_eq!(p.vae_name, KREA2_DEFAULT_VAE);
-        assert!(p.lora_name.is_none());
+        assert!(p.loras.is_empty());
         assert_eq!(p.steps, 8);
         assert_eq!(p.cfg, 1.0);
         assert_eq!(p.sampler_name, "euler");
@@ -1718,9 +1857,10 @@ mod tests {
         }))
         .unwrap();
         let p_def = resolve_krea2_params(&lora_default).unwrap();
-        assert_eq!(p_def.lora_name.as_deref(), Some(KREA2_DEFAULT_LORA));
-        assert_eq!(p_def.lora_trigger, KREA2_DEFAULT_LORA_TRIGGER);
-        assert_eq!(p_def.lora_strength, 0.8);
+        assert_eq!(p_def.loras.len(), 1);
+        assert_eq!(p_def.loras[0].name, KREA2_DEFAULT_LORA);
+        assert_eq!(p_def.loras[0].trigger, KREA2_DEFAULT_LORA_TRIGGER);
+        assert_eq!(p_def.loras[0].strength, 0.8);
 
         // Passing a custom `lora_name` auto-enables LoRA without default trigger pollution.
         let lora_custom: ImageGenArgs = serde_json::from_value(json!({
@@ -1731,12 +1871,10 @@ mod tests {
         }))
         .unwrap();
         let p_custom = resolve_krea2_params(&lora_custom).unwrap();
-        assert_eq!(
-            p_custom.lora_name.as_deref(),
-            Some("custom/my_style.safetensors")
-        );
-        assert_eq!(p_custom.lora_strength, 0.6);
-        assert_eq!(p_custom.lora_trigger, "");
+        assert_eq!(p_custom.loras.len(), 1);
+        assert_eq!(p_custom.loras[0].name, "custom/my_style.safetensors");
+        assert_eq!(p_custom.loras[0].strength, 0.6);
+        assert_eq!(p_custom.loras[0].trigger, "");
 
         // `lora: false` explicitly disables even when `lora_name` is set.
         let lora_off: ImageGenArgs = serde_json::from_value(json!({
@@ -1746,7 +1884,52 @@ mod tests {
             "lora_name": "custom/my_style.safetensors"
         }))
         .unwrap();
-        assert!(resolve_krea2_params(&lora_off).unwrap().lora_name.is_none());
+        assert!(resolve_krea2_params(&lora_off).unwrap().loras.is_empty());
+    }
+
+    #[test]
+    fn resolve_krea2_params_multi_lora_array_takes_precedence() {
+        // The `loras` array wins over the single-LoRA fields when non-empty.
+        let args: ImageGenArgs = serde_json::from_value(json!({
+            "action": "krea2",
+            "prompt": "a woman with green eyes",
+            "lora_name": "should_be_ignored.safetensors",
+            "loras": [
+                { "name": "krea/Krea2_jackOpose9.safetensors", "strength": 0.76 },
+                { "name": "krea/characters/char_meriel.safetensors", "strength": 1.0, "trigger": "char_meriel" }
+            ]
+        }))
+        .unwrap();
+        let p = resolve_krea2_params(&args).unwrap();
+        assert_eq!(p.loras.len(), 2);
+        assert_eq!(p.loras[0].name, "krea/Krea2_jackOpose9.safetensors");
+        assert_eq!(p.loras[0].strength, 0.76);
+        assert_eq!(p.loras[0].trigger, "");
+        assert_eq!(p.loras[1].name, "krea/characters/char_meriel.safetensors");
+        assert_eq!(p.loras[1].strength, 1.0);
+        assert_eq!(p.loras[1].trigger, "char_meriel");
+
+        // Omitted strength falls back to the default.
+        let args2: ImageGenArgs = serde_json::from_value(json!({
+            "action": "krea2",
+            "prompt": "a woman with green eyes",
+            "loras": [ { "name": "krea/characters/char_meriel.safetensors" } ]
+        }))
+        .unwrap();
+        let p2 = resolve_krea2_params(&args2).unwrap();
+        assert_eq!(p2.loras.len(), 1);
+        assert_eq!(p2.loras[0].strength, KREA2_DEFAULT_LORA_STRENGTH);
+
+        // Blank names are filtered out.
+        let args3: ImageGenArgs = serde_json::from_value(json!({
+            "action": "krea2",
+            "prompt": "a woman with green eyes",
+            "loras": [ { "name": "   " }, { "name": "real.safetensors" } ]
+        }))
+        .unwrap();
+        let p3 = resolve_krea2_params(&args3).unwrap();
+        assert_eq!(p3.loras.len(), 1);
+        assert_eq!(p3.loras[0].name, "real.safetensors");
     }
 
     #[test]
@@ -1760,8 +1943,11 @@ mod tests {
     fn format_krea2_result_includes_details_and_lora_when_enabled() {
         let base = Url::parse("http://localhost:8188").unwrap();
         let mut p = resolved_krea2("a quiet alley");
-        p.lora_name = Some(KREA2_DEFAULT_LORA.to_string());
-        p.lora_trigger = KREA2_DEFAULT_LORA_TRIGGER.to_string();
+        p.loras = vec![ResolvedLora {
+            name: KREA2_DEFAULT_LORA.to_string(),
+            strength: 0.8,
+            trigger: KREA2_DEFAULT_LORA_TRIGGER.to_string(),
+        }];
         let img = SavedImage {
             filename: "Krea2_turbo_00001_.png".to_string(),
             subfolder: String::new(),
@@ -1778,6 +1964,43 @@ mod tests {
         );
         assert!(
             out.contains("/tmp/Krea2_turbo_00001_.png"),
+            "unexpected: {out}"
+        );
+    }
+
+    #[test]
+    fn format_krea2_result_lists_multiple_loras() {
+        let base = Url::parse("http://localhost:8188").unwrap();
+        let mut p = resolved_krea2("a woman with green eyes");
+        p.loras = vec![
+            ResolvedLora {
+                name: "krea/Krea2_jackOpose9.safetensors".to_string(),
+                strength: 0.76,
+                trigger: String::new(),
+            },
+            ResolvedLora {
+                name: "krea/characters/char_meriel.safetensors".to_string(),
+                strength: 1.0,
+                trigger: "char_meriel".to_string(),
+            },
+        ];
+        let img = SavedImage {
+            filename: "Krea2_turbo_00001_.png".to_string(),
+            subfolder: String::new(),
+            typ: "output".to_string(),
+            local_path: Some(PathBuf::from("/tmp/Krea2_turbo_00001_.png")),
+            download_error: None,
+        };
+        let out = format_krea2_result(&base, &p, &[img]);
+        assert!(out.contains("loras (2):"), "unexpected: {out}");
+        assert!(
+            out.contains("krea/Krea2_jackOpose9.safetensors (strength=0.76)"),
+            "unexpected: {out}"
+        );
+        assert!(
+            out.contains(
+                "krea/characters/char_meriel.safetensors (strength=1, trigger=char_meriel)"
+            ),
             "unexpected: {out}"
         );
     }
