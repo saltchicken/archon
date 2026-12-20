@@ -9,8 +9,10 @@
 
 use super::{
     AsyncTool, ToolContext, ToolMeta,
+    executor::progress::TOOL_PROGRESS_TX,
     executor::utils::http::{SsrfPolicy, build_pinned_client, validate_public_url},
 };
+use crate::engine::EngineEvent;
 use anyhow::{Context, Result, bail};
 use reqwest::{Client, Url};
 use schemars::JsonSchema;
@@ -141,6 +143,14 @@ pub struct ImageGenArgs {
     /// ComfyUI server base URL (default http://localhost:8188).
     #[serde(default)]
     server_url: String,
+    /// How long (seconds) to keep polling for the generation to finish before
+    /// giving up (default 180). Raise this for high-resolution or many-step runs
+    /// that take longer than the default.
+    #[serde(
+        default,
+        deserialize_with = "super::executor::utils::serde_helpers::opt_u64"
+    )]
+    timeout_secs: Option<u64>,
     // ── Edit-specific fields ────────────────────────────────────────────────
     /// Input image filename on the ComfyUI server. When omitted, the most
     /// recent TUI attachment is uploaded automatically.
@@ -656,6 +666,26 @@ fn random_seed() -> u64 {
     nanos ^ (std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
+/// Resolve the generation poll timeout from args, falling back to the default.
+fn resolve_timeout_secs(args: &ImageGenArgs) -> u64 {
+    args.timeout_secs.unwrap_or(GENERATE_POLL_TIMEOUT_SECS)
+}
+
+/// Emit a live progress event to the UI so long generations don't look frozen.
+///
+/// No-ops when no task-local progress channel is scoped (e.g. in tests or when
+/// run outside an engine-spawned tool task), mirroring `subagent::emit_progress`.
+fn emit_progress(summary: String) {
+    let _ = TOOL_PROGRESS_TX.try_with(|tx| {
+        let _ = tx.send(EngineEvent::ToolStarted {
+            summary,
+            label: None,
+            index: 0,
+            total: 0,
+        });
+    });
+}
+
 /// Upload a local image file to ComfyUI's `/upload/image` endpoint and return
 /// the server-side filename that can be referenced in a `LoadImage` node.
 async fn upload_image(client: &Client, base: &Url, local_path: &Path) -> Result<String> {
@@ -714,7 +744,15 @@ fn comfy_status_error_detail(status: &Value) -> String {
 
 /// Submit a workflow graph to ComfyUI, poll until completion, and download all
 /// output images. Shared by all generation actions.
-async fn submit_and_collect(client: &Client, base: &Url, graph: Value) -> Result<Vec<SavedImage>> {
+///
+/// `timeout_secs` bounds how long we keep polling; live progress events are
+/// emitted while waiting so the TUI doesn't look frozen during long runs.
+async fn submit_and_collect(
+    client: &Client,
+    base: &Url,
+    graph: Value,
+    timeout_secs: u64,
+) -> Result<Vec<SavedImage>> {
     // 1. Submit the workflow.
     let prompt_url = base
         .join("prompt")
@@ -742,12 +780,15 @@ async fn submit_and_collect(client: &Client, base: &Url, graph: Value) -> Result
         .and_then(Value::as_str)
         .ok_or_else(|| anyhow::anyhow!("ComfyUI /prompt response missing 'prompt_id': {text}"))?
         .to_string();
+    emit_progress(format!("submitted (prompt_id={prompt_id})"));
 
     // 2. Poll until the workflow completes (or times out).
     let history_url = base
         .join(&format!("history/{prompt_id}"))
         .with_context(|| "Failed to build /history URL")?;
-    let deadline = Instant::now() + Duration::from_secs(GENERATE_POLL_TIMEOUT_SECS);
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let started = Instant::now();
+    let mut last_emitted_secs: u64 = 0;
     loop {
         let resp = client
             .get(history_url.clone())
@@ -815,8 +856,14 @@ async fn submit_and_collect(client: &Client, base: &Url, graph: Value) -> Result
         }
         if Instant::now() >= deadline {
             bail!(
-                "Timed out after {GENERATE_POLL_TIMEOUT_SECS}s waiting for ComfyUI to finish (prompt_id={prompt_id}). The image may still be rendering — check the ComfyUI UI or retry."
+                "Timed out after {timeout_secs}s waiting for ComfyUI to finish (prompt_id={prompt_id}). The image may still be rendering — check the ComfyUI UI or retry. You can raise `timeout_secs` for high-resolution or many-step runs."
             );
+        }
+        // Emit periodic progress so long generations don't look frozen in the TUI.
+        let elapsed = started.elapsed().as_secs();
+        if elapsed >= last_emitted_secs + 5 {
+            emit_progress(format!("sampling... {elapsed}s elapsed"));
+            last_emitted_secs = elapsed;
         }
         tokio::time::sleep(Duration::from_millis(GENERATE_POLL_INTERVAL_MS)).await;
     }
@@ -854,7 +901,7 @@ async fn run_edit(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
     }
 
     let graph = build_edit_graph(&params);
-    let saved = submit_and_collect(&client, &base, graph).await?;
+    let saved = submit_and_collect(&client, &base, graph, resolve_timeout_secs(args)).await?;
     Ok(format_edit_result(&base, &params, &saved))
 }
 
@@ -864,7 +911,7 @@ async fn run_krea2(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
     let graph = build_krea2_graph(&params);
 
     let (client, base) = build_client(&args.server_url, ctx).await?;
-    let saved = submit_and_collect(&client, &base, graph).await?;
+    let saved = submit_and_collect(&client, &base, graph, resolve_timeout_secs(args)).await?;
     Ok(format_krea2_result(&base, &params, &saved))
 }
 
@@ -1286,6 +1333,54 @@ mod tests {
             msg.contains("unknown field `bogus_field`"),
             "unexpected error: {msg}"
         );
+    }
+
+    #[test]
+    fn resolve_timeout_secs_defaults_and_overrides() {
+        // Omitted → default 180s.
+        let args: ImageGenArgs = serde_json::from_value(json!({
+            "action": "krea2",
+            "prompt": "x"
+        }))
+        .unwrap();
+        assert_eq!(resolve_timeout_secs(&args), GENERATE_POLL_TIMEOUT_SECS);
+
+        // Explicit override is honored.
+        let args2: ImageGenArgs = serde_json::from_value(json!({
+            "action": "krea2",
+            "prompt": "x",
+            "timeout_secs": 300
+        }))
+        .unwrap();
+        assert_eq!(resolve_timeout_secs(&args2), 300);
+    }
+
+    #[tokio::test]
+    async fn emit_progress_forwards_events_when_task_local_scoped() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        TOOL_PROGRESS_TX
+            .scope(tx, async {
+                emit_progress("sampling... 5s elapsed".into());
+            })
+            .await;
+
+        let ev = rx
+            .try_recv()
+            .expect("expected a ToolStarted progress event");
+        match ev {
+            EngineEvent::ToolStarted {
+                summary,
+                label,
+                index,
+                total,
+            } => {
+                assert_eq!(summary, "sampling... 5s elapsed");
+                assert!(label.is_none());
+                assert_eq!(index, 0);
+                assert_eq!(total, 0);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
     }
 
     #[test]
