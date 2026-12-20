@@ -3,8 +3,9 @@
 //! URLs (and `.svg` files, which `mpv` cannot render) are handed to the browser
 //! via the OS default handler (`xdg-open` on Linux, `open` on macOS). Local
 //! raster image references are opened directly with `mpv` (see `IMAGE_OPENER`)
-//! with `--image-display-duration=inf` and `--` so static images stay open and
-//! leading `-` filenames cannot be parsed as options.
+//! with `--title` (see `IMAGE_WINDOW_TITLE`, so window managers can target this
+//! instance), `--image-display-duration=inf`, and `--` so static images stay
+//! open and leading `-` filenames cannot be parsed as options.
 
 use super::LinkTarget;
 use anyhow::{Context, Result};
@@ -13,6 +14,13 @@ use anyhow::{Context, Result};
 /// the system default handler so images don't open in the browser. Change this
 /// to point at a different viewer (e.g. `"eog"`, `"nomacs"`) if preferred.
 const IMAGE_OPENER: &str = "mpv";
+
+/// Window title applied to the image viewer so a window manager can target
+/// *this* mpv instance specifically. Matching on `class` would hit every mpv
+/// window (mpv always reports class `mpv`), but only Archon sets this title —
+/// keep in sync with the matching `windowrule` in
+/// `~/.config/hypr/config/windowrules.lua`.
+const IMAGE_WINDOW_TITLE: &str = "Archon Image Viewer";
 
 const fn browser_opener() -> &'static str {
     #[cfg(target_os = "macos")]
@@ -108,7 +116,9 @@ fn resolve_launch_command_with_home(
                 Some((
                     IMAGE_OPENER,
                     vec![
+                        format!("--title={IMAGE_WINDOW_TITLE}"),
                         "--image-display-duration=inf".to_string(),
+                        "--autofit=1920x1080".to_string(),
                         "--".to_string(),
                         path,
                     ],
@@ -185,7 +195,13 @@ mod tests {
         assert_eq!(prog, IMAGE_OPENER);
         assert_eq!(
             args,
-            vec!["--image-display-duration=inf", "--", "ComfyUI_00042_.png"]
+            vec![
+                format!("--title={IMAGE_WINDOW_TITLE}"),
+                "--image-display-duration=inf".to_string(),
+                "--autofit=1920x1080".to_string(),
+                "--".to_string(),
+                "ComfyUI_00042_.png".to_string()
+            ]
         );
     }
 
@@ -200,9 +216,11 @@ mod tests {
         assert_eq!(
             args,
             vec![
-                "--image-display-duration=inf",
-                "--",
-                "--script=/tmp/evil.png"
+                format!("--title={IMAGE_WINDOW_TITLE}"),
+                "--image-display-duration=inf".to_string(),
+                "--autofit=1920x1080".to_string(),
+                "--".to_string(),
+                "--script=/tmp/evil.png".to_string()
             ]
         );
     }
@@ -218,9 +236,11 @@ mod tests {
         assert_eq!(
             args,
             vec![
-                "--image-display-duration=inf",
-                "--",
-                "/home/tester/Pictures/shot.webp"
+                format!("--title={IMAGE_WINDOW_TITLE}"),
+                "--image-display-duration=inf".to_string(),
+                "--autofit=1920x1080".to_string(),
+                "--".to_string(),
+                "/home/tester/Pictures/shot.webp".to_string()
             ]
         );
     }
