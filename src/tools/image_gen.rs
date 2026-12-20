@@ -66,8 +66,6 @@ enum ImageGenAction {
     Krea2,
     /// List the models (checkpoints) available on the ComfyUI server.
     Models,
-    /// List the built-in style presets and their sampling defaults.
-    Styles,
 }
 
 // ── Args ─────────────────────────────────────────────────────────────────────
@@ -75,7 +73,7 @@ enum ImageGenAction {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ImageGenArgs {
-    /// The image_gen action to run (`edit`, `krea2`, `models`, or `styles`).
+    /// The image_gen action to run (`edit`, `krea2`, or `models`).
     action: ImageGenAction,
     /// Text prompt describing the edit instruction to apply (required for
     /// `edit` and `krea2`).
@@ -158,76 +156,6 @@ pub struct ImageGenArgs {
     #[serde(default)]
     lora_trigger: String,
 }
-
-// ── Style presets ────────────────────────────────────────────────────────────
-
-/// A named style preset: prompt modifiers plus sampling defaults. Explicit
-/// `steps`/`cfg`/`sampler_name`/`scheduler` args always override these.
-struct StylePreset {
-    name: &'static str,
-    description: &'static str,
-    /// Positive-prompt modifiers appended to the user's prompt.
-    positive: &'static str,
-    /// Negative-prompt terms appended to the user's negative prompt.
-    negative: &'static str,
-    cfg: f64,
-    steps: u32,
-    sampler_name: &'static str,
-    scheduler: &'static str,
-}
-
-const STYLES: &[StylePreset] = &[
-    StylePreset {
-        name: "standard",
-        description: "Neutral baseline with no style modifiers.",
-        positive: "",
-        negative: "lowres, blurry, watermark, text, signature",
-        cfg: 7.0,
-        steps: 20,
-        sampler_name: "euler",
-        scheduler: "normal",
-    },
-    StylePreset {
-        name: "anime",
-        description: "Anime / illustration look with vibrant colors and clean lines.",
-        positive: "anime style, vibrant colors, clean line art, detailed illustration",
-        negative: "photorealistic, 3d render, realistic skin, photo",
-        cfg: 6.5,
-        steps: 25,
-        sampler_name: "dpmpp_2m",
-        scheduler: "karras",
-    },
-    StylePreset {
-        name: "photo",
-        description: "Photorealistic with natural lighting and sharp focus.",
-        positive: "photorealistic, high detail, natural lighting, sharp focus, 8k uhd",
-        negative: "anime, cartoon, illustration, painting, lowres",
-        cfg: 4.5,
-        steps: 30,
-        sampler_name: "dpmpp_2m_sde_gpu",
-        scheduler: "karras",
-    },
-    StylePreset {
-        name: "illustration",
-        description: "Clean digital illustration / concept art.",
-        positive: "digital illustration, clean lines, detailed, professional concept art",
-        negative: "photorealistic, 3d render, blurry",
-        cfg: 6.0,
-        steps: 25,
-        sampler_name: "dpmpp_2m",
-        scheduler: "karras",
-    },
-    StylePreset {
-        name: "oil_painting",
-        description: "Classical oil painting with textured brushstrokes.",
-        positive: "oil painting, textured brushstrokes, classical fine art, rich colors",
-        negative: "photorealistic, digital, 3d render, photo",
-        cfg: 7.0,
-        steps: 30,
-        sampler_name: "euler",
-        scheduler: "normal",
-    },
-];
 
 /// A single generated image plus where (if anywhere) it was saved locally.
 #[derive(Debug)]
@@ -786,7 +714,7 @@ async fn submit_and_collect(client: &Client, base: &Url, graph: Value) -> Result
     }
 }
 
-// ── Actions: edit / krea2 / models / styles ─────────────────────────────────
+// ── Actions: edit / krea2 / models ──────────────────────────────────────────
 
 /// Run the Qwen Image 2.1 image-editing action.
 ///
@@ -1062,26 +990,6 @@ async fn run_models(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
     Ok(out.trim_end().to_string())
 }
 
-fn run_styles() -> String {
-    let mut out = String::new();
-    let _ = writeln!(out, "Available style presets (pass via `style=`):");
-    for s in STYLES {
-        let _ = writeln!(out, "  - {} — {}", s.name, s.description);
-        let _ = writeln!(
-            out,
-            "      cfg={} steps={} sampler={} scheduler={}",
-            s.cfg, s.steps, s.sampler_name, s.scheduler
-        );
-        if !s.positive.is_empty() {
-            let _ = writeln!(out, "      positive: {}", s.positive);
-        }
-        if !s.negative.is_empty() {
-            let _ = writeln!(out, "      negative: {}", s.negative);
-        }
-    }
-    out.trim_end().to_string()
-}
-
 // ── Tool wiring ──────────────────────────────────────────────────────────────
 
 fn format_prompt_label(action: &str, args: &Value) -> String {
@@ -1111,11 +1019,13 @@ pub struct Tool;
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "image_gen";
-    const DESCRIPTION: &'static str = "Generate or edit images via a local ComfyUI server. Actions: `edit` (apply an edit instruction to the attached TUI image using Qwen Image 2.1), `krea2` (generate an image using the Krea2 Turbo workflow with optional LoRA), `models` (list available checkpoints), `styles` (list built-in style presets). Encapsulates the full ComfyUI submit/poll flow.";
-    const SUBACTIONS: &'static [&'static str] = &["edit", "krea2", "models", "styles"];
+    const DESCRIPTION: &'static str = "Generate or edit images via a local ComfyUI server. Actions: `edit` (apply an edit instruction to the attached TUI image using Qwen Image 2.1), `krea2` (generate an image using the Krea2 Turbo workflow with optional LoRA), `models` (list available checkpoints). Encapsulates the full ComfyUI submit/poll flow.";
+    const SUBACTIONS: &'static [&'static str] = &["edit", "krea2", "models"];
     const DEFAULT_ACTION: Option<&'static str> = None;
-    const PARAM_HINT: &'static str = "<edit|krea2|models|styles> [prompt=...] [image=...] [width=..] [height=..] [seed=..] [lora=..]";
-    const SHORT_SUMMARY: &'static str = "Generate or edit images via ComfyUI (edit with Qwen Image 2.1, krea2 turbo, list models, list styles).";
+    const PARAM_HINT: &'static str =
+        "<edit|krea2|models> [prompt=...] [image=...] [width=..] [height=..] [seed=..] [lora=..]";
+    const SHORT_SUMMARY: &'static str =
+        "Generate or edit images via ComfyUI (edit with Qwen Image 2.1, krea2 turbo, list models).";
     type Args = ImageGenArgs;
 
     fn positional_keys(
@@ -1125,26 +1035,18 @@ impl ToolMeta for Tool {
         if !map.contains_key("action") && Self::SUBACTIONS.contains(&token) {
             return &["action"];
         }
-        match map
-            .get("action")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-        {
+        match map.get("action").and_then(Value::as_str).unwrap_or("") {
             "edit" => &["prompt", "image"],
             "krea2" => &["prompt"],
-            "models" | "styles" => &[],
+            "models" => &[],
             _ => &["prompt"],
         }
     }
 
     fn header_label(args: &Value) -> Option<String> {
-        let action = args
-            .get("action")
-            .and_then(Value::as_str)
-            .unwrap_or("");
+        let action = args.get("action").and_then(Value::as_str).unwrap_or("");
         match action {
             "models" => Some("models".to_string()),
-            "styles" => Some("styles".to_string()),
             "edit" => Some(format_prompt_label("edit", args)),
             "krea2" => Some(format_prompt_label("krea2", args)),
             _ => Some(action.to_string()),
@@ -1162,7 +1064,6 @@ impl AsyncTool for Tool {
             ImageGenAction::Edit => run_edit(&args, ctx).await,
             ImageGenAction::Krea2 => run_krea2(&args, ctx).await,
             ImageGenAction::Models => run_models(&args, ctx).await,
-            ImageGenAction::Styles => Ok(run_styles()),
         }
     }
 }
@@ -1171,17 +1072,6 @@ impl AsyncTool for Tool {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
-
-    #[test]
-    fn style_presets_have_sane_defaults() {
-        for s in STYLES {
-            assert!(!s.name.is_empty());
-            assert!(s.steps > 0);
-            assert!(s.cfg > 0.0);
-            assert!(!s.sampler_name.is_empty());
-            assert!(!s.scheduler.is_empty());
-        }
-    }
 
     #[test]
     fn view_url_includes_filename_type_and_subfolder() {
@@ -1538,10 +1428,7 @@ mod tests {
         let mut empty = serde_json::Map::new();
         assert_eq!(Tool::positional_keys("edit", &empty), &["action"]);
         // A non-action token defaults to the fallback positional order.
-        assert_eq!(
-            Tool::positional_keys("a cat", &empty),
-            &["prompt"]
-        );
+        assert_eq!(Tool::positional_keys("a cat", &empty), &["prompt"]);
 
         empty.insert("action".into(), json!("edit"));
         assert_eq!(

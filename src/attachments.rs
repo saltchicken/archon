@@ -33,11 +33,13 @@ pub fn copy_text_to_clipboard(text: &str) -> Result<()> {
 /// offering the raw file bytes under an auto-detected MIME type, then falls
 /// back to `arboard` which handles pixel conversion and also works on X11.
 pub fn copy_image_to_clipboard(path: &Path) -> Result<()> {
-    let bytes = fs::read(path)
-        .with_context(|| format!("Cannot read image: {}", path.display()))?;
+    let bytes = fs::read(path).with_context(|| format!("Cannot read image: {}", path.display()))?;
 
     if CopyOptions::new()
-        .copy(CopySource::Bytes(bytes.clone().into_boxed_slice()), CopyMimeType::Autodetect)
+        .copy(
+            CopySource::Bytes(bytes.clone().into_boxed_slice()),
+            CopyMimeType::Autodetect,
+        )
         .is_ok()
     {
         return Ok(());
@@ -49,11 +51,13 @@ pub fn copy_image_to_clipboard(path: &Path) -> Result<()> {
     let width = rgba.width() as usize;
     let height = rgba.height() as usize;
     arboard::Clipboard::new()
-        .and_then(|mut cb| cb.set_image(arboard::ImageData {
-            width,
-            height,
-            bytes: std::borrow::Cow::Owned(rgba.into_raw()),
-        }))
+        .and_then(|mut cb| {
+            cb.set_image(arboard::ImageData {
+                width,
+                height,
+                bytes: std::borrow::Cow::Owned(rgba.into_raw()),
+            })
+        })
         .context("Failed to copy image to clipboard")
 }
 
