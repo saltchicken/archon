@@ -168,13 +168,16 @@ where
 }
 
 // ── Numeric deserializers (LLM tolerance) ─────────────────────────────────────
-// LLMs sometimes emit numeric JSON values as strings (e.g. `"8"` instead of `8`).
-// These helpers accept both a JSON number and a numeric string.
+// LLMs sometimes emit numeric JSON values as strings (e.g. `"8"` instead of `8`),
+// and large integers (> 2^53) can arrive as scientific-notation strings
+// (e.g. `"9.876543210987654e+15"`) after an f64 round-trip. These helpers accept
+// a JSON number, a plain numeric string, or a whole non-negative float/sci-notation
+// string.
 
 macro_rules! impl_opt_numeric {
     ($name:ident, $ty:ty, $ty_name:expr) => {
         /// Deserializes a JSON value into `Option<$ty>`, accepting `null`,
-        /// a JSON number, or a numeric string (e.g. `"42"`).
+        /// a JSON number, or a numeric string (e.g. `"42"`, `"9.8765e15"`).
         pub fn $name<'de, D>(deserializer: D) -> Result<Option<$ty>, D::Error>
         where
             D: serde::Deserializer<'de>,
@@ -182,18 +185,32 @@ macro_rules! impl_opt_numeric {
             let v = Option::<serde_json::Value>::deserialize(deserializer)?;
             match v {
                 None => Ok(None),
-                Some(serde_json::Value::Number(n)) => n
-                    .as_i64()
-                    .and_then(|i| <$ty>::try_from(i).ok())
-                    .map(Some)
-                    .ok_or_else(|| {
+                Some(serde_json::Value::Number(n)) => {
+                    // Prefer the unsigned path so the full u64 range is accepted,
+                    // then fall back to i64 for signed targets / negative values.
+                    let parsed = n
+                        .as_u64()
+                        .and_then(|u| <$ty>::try_from(u).ok())
+                        .or_else(|| n.as_i64().and_then(|i| <$ty>::try_from(i).ok()));
+                    parsed.map(Some).ok_or_else(|| {
                         serde::de::Error::invalid_value(
                             serde::de::Unexpected::Other("number"),
                             &$ty_name,
                         )
-                    }),
+                    })
+                }
                 Some(serde_json::Value::String(s)) => {
-                    s.trim().parse::<$ty>().map(Some).map_err(|_| {
+                    let t = s.trim();
+                    // 1) plain integer literal (e.g. "42"); 2) float / scientific
+                    //    notation (e.g. "9.876543210987654e+15") — accept only whole,
+                    //    non-negative values so no precision is silently lost.
+                    let parsed = t.parse::<$ty>().ok().or_else(|| {
+                        t.parse::<f64>()
+                            .ok()
+                            .filter(|f| f.is_finite() && *f >= 0.0 && f.fract() == 0.0)
+                            .and_then(|f| <$ty>::try_from(f as u64).ok())
+                    });
+                    parsed.map(Some).ok_or_else(|| {
                         serde::de::Error::invalid_value(serde::de::Unexpected::Str(&s), &$ty_name)
                     })
                 }
@@ -281,6 +298,31 @@ mod tests {
     fn numeric_rejects_non_numeric_string() {
         let result: Result<NumArgs, _> =
             serde_json::from_value(serde_json::json!({ "a": "hello" }));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn numeric_accepts_scientific_notation_string() {
+        // Large seeds (> 2^53) can arrive as sci-notation strings after an f64 round-trip.
+        let args: NumArgs = serde_json::from_value(serde_json::json!({
+            "a": "9.876543210987654e+15"
+        }))
+        .unwrap();
+        assert_eq!(args.a, Some(9876543210987654));
+    }
+
+    #[test]
+    fn numeric_accepts_u64_beyond_i64_max() {
+        // Values in (i64::MAX, u64::MAX] must be accepted for unsigned targets.
+        let big: u64 = 17_000_000_000_000_000_000;
+        let args: NumArgs = serde_json::from_value(serde_json::json!({ "a": big })).unwrap();
+        assert_eq!(args.a, Some(big));
+    }
+
+    #[test]
+    fn numeric_rejects_non_whole_float_string() {
+        // Fractional values are not valid integer seeds — must be rejected.
+        let result: Result<NumArgs, _> = serde_json::from_value(serde_json::json!({ "a": "42.5" }));
         assert!(result.is_err());
     }
 
