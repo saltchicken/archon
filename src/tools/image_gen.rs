@@ -164,6 +164,10 @@ struct SavedImage {
     /// Absolute path in the system temp dir if the bytes were downloaded and
     /// written; `None` when the download failed (fall back to the ComfyUI `/view` URL).
     local_path: Option<PathBuf>,
+    /// Human-readable reason the local download failed (set only when
+    /// `local_path` is `None`) so the result can tell the user *why* instead of
+    /// a generic "could not download" line.
+    download_error: Option<String>,
 }
 
 // ── Edit action ─────────────────────────────────────────────────────────────
@@ -612,6 +616,27 @@ async fn upload_image(client: &Client, base: &Url, local_path: &Path) -> Result<
         .ok_or_else(|| anyhow::anyhow!("ComfyUI /upload/image response missing 'name': {text}"))
 }
 
+/// Extract the most informative human-readable error message from a ComfyUI
+/// `/history` status object. Prefers the `execution_error` entry's
+/// `exception_message` (e.g. "Model not found: ..."), falling back to the raw
+/// JSON so no diagnostic detail is lost when the shape is unexpected.
+fn comfy_status_error_detail(status: &Value) -> String {
+    if let Some(messages) = status.get("messages").and_then(Value::as_array) {
+        // Scan newest-first so the terminal error wins over earlier lifecycle events.
+        for msg in messages.iter().rev() {
+            if msg.get(0).and_then(Value::as_str) == Some("execution_error")
+                && let Some(detail) = msg
+                    .get(1)
+                    .and_then(|v| v.get("exception_message"))
+                    .and_then(Value::as_str)
+            {
+                return detail.to_string();
+            }
+        }
+    }
+    status.to_string()
+}
+
 /// Submit a workflow graph to ComfyUI, poll until completion, and download all
 /// output images. Shared by all generation actions.
 async fn submit_and_collect(client: &Client, base: &Url, graph: Value) -> Result<Vec<SavedImage>> {
@@ -672,10 +697,10 @@ async fn submit_and_collect(client: &Client, base: &Url, graph: Value) -> Result
                 .and_then(Value::as_str)
                 && (status_str == "error" || status_str == "failure")
             {
-                let detail = entry
-                    .get("status")
-                    .map(|s| s.to_string())
-                    .unwrap_or_default();
+                let detail = match entry.get("status") {
+                    Some(s) => comfy_status_error_detail(s),
+                    None => String::new(),
+                };
                 bail!("ComfyUI generation failed (prompt_id={prompt_id}): {detail}");
             }
             if let Some(outputs) = entry.get("outputs") {
@@ -683,7 +708,7 @@ async fn submit_and_collect(client: &Client, base: &Url, graph: Value) -> Result
                 if !images.is_empty() {
                     let mut saved: Vec<SavedImage> = Vec::with_capacity(images.len());
                     for (filename, subfolder, typ) in images {
-                        let local_path = download_and_save(
+                        match download_and_save(
                             client,
                             base,
                             &filename,
@@ -691,13 +716,23 @@ async fn submit_and_collect(client: &Client, base: &Url, graph: Value) -> Result
                             &typ,
                             std::env::temp_dir().as_path(),
                         )
-                        .await;
-                        saved.push(SavedImage {
-                            filename,
-                            subfolder,
-                            typ,
-                            local_path,
-                        });
+                        .await
+                        {
+                            Ok(path) => saved.push(SavedImage {
+                                filename,
+                                subfolder,
+                                typ,
+                                local_path: Some(path),
+                                download_error: None,
+                            }),
+                            Err(e) => saved.push(SavedImage {
+                                filename,
+                                subfolder,
+                                typ,
+                                local_path: None,
+                                download_error: Some(format!("{e:#}")),
+                            }),
+                        }
                     }
                     return Ok(saved);
                 }
@@ -773,6 +808,9 @@ fn format_saved_images(out: &mut String, base: &Url, images: &[SavedImage]) {
                 out,
                 "    (could not download locally — open the URL in a browser)"
             );
+            if let Some(reason) = &img.download_error {
+                let _ = writeln!(out, "    reason: {reason}");
+            }
         }
     }
 }
@@ -902,8 +940,9 @@ fn dest_path(root: &Path, filename: &str) -> Result<PathBuf> {
 
 /// Download a generated image from ComfyUI's `/view` endpoint and write it into
 /// the system temp dir so the TUI can embed it directly in the conversation
-/// window instead of relying on a browser. Best-effort: returns `None` on any
-/// failure so callers can fall back to the remote `/view` URL.
+/// window instead of relying on a browser. Returns a specific, human-readable
+/// error on any failure so callers can report *why* the download failed rather
+/// than silently falling back to the remote `/view` URL.
 async fn download_and_save(
     client: &Client,
     base: &Url,
@@ -911,27 +950,34 @@ async fn download_and_save(
     subfolder: &str,
     typ: &str,
     root: &Path,
-) -> Option<PathBuf> {
+) -> Result<PathBuf> {
     let url = view_url(base, filename, subfolder, typ);
     let resp = client
         .get(url)
         .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
         .send()
         .await
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
+        .with_context(|| format!("network request to ComfyUI /view failed for '{filename}'"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        bail!("ComfyUI /view returned HTTP {status} for '{filename}'");
     }
-    let bytes = resp.bytes().await.ok()?;
+    let bytes = resp.bytes().await.with_context(|| {
+        format!("failed to read image body from ComfyUI /view for '{filename}'")
+    })?;
     if bytes.is_empty() {
-        return None;
+        bail!("ComfyUI /view returned an empty body for '{filename}'");
     }
-    let dest = dest_path(root, filename).ok()?;
+    let dest = dest_path(root, filename)?;
     if let Some(parent) = dest.parent() {
-        tokio::fs::create_dir_all(parent).await.ok()?;
+        tokio::fs::create_dir_all(parent)
+            .await
+            .with_context(|| format!("failed to create directory {}", parent.display()))?;
     }
-    tokio::fs::write(&dest, &bytes).await.ok()?;
-    Some(dest)
+    tokio::fs::write(&dest, &bytes)
+        .await
+        .with_context(|| format!("failed to write image to {}", dest.display()))?;
+    Ok(dest)
 }
 
 // ── Tool wiring ──────────────────────────────────────────────────────────────
@@ -1069,6 +1115,81 @@ mod tests {
         // Empty / whitespace-only names are rejected.
         assert!(dest_path(root, "").is_err());
         assert!(dest_path(root, "   ").is_err());
+    }
+
+    #[test]
+    fn comfy_status_error_detail_prefers_execution_error_message() {
+        let status = json!({
+            "status_str": "error",
+            "completed": false,
+            "messages": [
+                ["execution_start", {"prompt_id": "abc"}],
+                ["execution_cached", {"nodes": []}],
+                ["execution_error", {
+                    "prompt_id": "abc",
+                    "node_id": "1",
+                    "node_type": "UNETLoader",
+                    "exception_message": "Model not found: qwen_image_2.1.safetensors",
+                    "exception_type": "ValueError"
+                }]
+            ]
+        });
+        assert_eq!(
+            comfy_status_error_detail(&status),
+            "Model not found: qwen_image_2.1.safetensors"
+        );
+
+        // No execution_error entry → falls back to the raw JSON so nothing is lost.
+        let status2 = json!({ "status_str": "error", "messages": [["execution_start", {}]] });
+        assert!(comfy_status_error_detail(&status2).contains("status_str"));
+
+        // No messages array at all → raw JSON fallback.
+        let status3 = json!({ "status_str": "failure" });
+        assert!(comfy_status_error_detail(&status3).contains("failure"));
+    }
+
+    #[test]
+    fn format_saved_images_reports_download_failure_reason() {
+        let base = Url::parse("http://localhost:8188").unwrap();
+        let img = SavedImage {
+            filename: "Krea2_turbo_00001_.png".to_string(),
+            subfolder: String::new(),
+            typ: "output".to_string(),
+            local_path: None,
+            download_error: Some(
+                "ComfyUI /view returned HTTP 404 for 'Krea2_turbo_00001_.png'".to_string(),
+            ),
+        };
+        let mut out = String::new();
+        format_saved_images(&mut out, &base, &[img]);
+        assert!(
+            out.contains("could not download locally"),
+            "unexpected: {out}"
+        );
+        assert!(
+            out.contains("reason: ComfyUI /view returned HTTP 404"),
+            "expected the specific failure reason: {out}"
+        );
+        assert!(
+            out.contains("view: http://localhost:8188/view?"),
+            "fallback /view URL should still be shown: {out}"
+        );
+
+        // When no reason is recorded, the generic line appears without a reason line.
+        let img_noreason = SavedImage {
+            filename: "x.png".to_string(),
+            subfolder: String::new(),
+            typ: "output".to_string(),
+            local_path: None,
+            download_error: None,
+        };
+        let mut out2 = String::new();
+        format_saved_images(&mut out2, &base, &[img_noreason]);
+        assert!(
+            out2.contains("could not download locally"),
+            "unexpected: {out2}"
+        );
+        assert!(!out2.contains("reason:"), "no reason line expected: {out2}");
     }
 
     #[test]
@@ -1286,6 +1407,7 @@ mod tests {
             subfolder: String::new(),
             typ: "output".to_string(),
             local_path: Some(PathBuf::from("/tmp/image_edit_00001_.png")),
+            download_error: None,
         };
         let out_auto = format_edit_result(&base, &p, std::slice::from_ref(&img));
         assert!(
@@ -1645,6 +1767,7 @@ mod tests {
             subfolder: String::new(),
             typ: "output".to_string(),
             local_path: Some(PathBuf::from("/tmp/Krea2_turbo_00001_.png")),
+            download_error: None,
         };
         let out = format_krea2_result(&base, &p, &[img]);
         assert!(out.contains("Krea2 Turbo"), "unexpected: {out}");
