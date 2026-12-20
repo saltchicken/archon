@@ -561,6 +561,7 @@ mod tests {
             session_tools: crate::tools::SessionToolState::default(),
             config: cfg,
             attachments: None,
+            bg_tasks: None,
         }
     }
 

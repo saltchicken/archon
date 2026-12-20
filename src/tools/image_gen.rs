@@ -12,7 +12,7 @@ use super::{
     executor::progress::TOOL_PROGRESS_TX,
     executor::utils::http::{SsrfPolicy, build_pinned_client, validate_public_url},
 };
-use crate::engine::EngineEvent;
+use crate::engine::{BackgroundTaskSpec, EngineEvent};
 use anyhow::{Context, Result, bail};
 use reqwest::{Client, Url};
 use schemars::JsonSchema;
@@ -186,6 +186,12 @@ pub struct ImageGenArgs {
     /// optional `trigger` is appended to the prompt.
     #[serde(default)]
     loras: Vec<LoraSpec>,
+    /// Wait synchronously for `krea2` generation to finish before returning.
+    /// Defaults to `false` in interactive sessions (submits to ComfyUI and
+    /// polls/downloads in the background so chat stays responsive). In headless
+    /// CLI, subagents, hooks, and tests, `krea2` always runs synchronously.
+    #[serde(default)]
+    wait: Option<bool>,
 }
 
 /// A single generated image plus where (if anywhere) it was saved locally.
@@ -742,18 +748,13 @@ fn comfy_status_error_detail(status: &Value) -> String {
     status.to_string()
 }
 
-/// Submit a workflow graph to ComfyUI, poll until completion, and download all
-/// output images. Shared by all generation actions.
+/// Submit a workflow graph to ComfyUI's `/prompt` endpoint and return the
+/// assigned `prompt_id`.
 ///
-/// `timeout_secs` bounds how long we keep polling; live progress events are
-/// emitted while waiting so the TUI doesn't look frozen during long runs.
-async fn submit_and_collect(
-    client: &Client,
-    base: &Url,
-    graph: Value,
-    timeout_secs: u64,
-) -> Result<Vec<SavedImage>> {
-    // 1. Submit the workflow.
+/// Running submission synchronously before handing off polling ensures that
+/// connectivity, SSRF, and ComfyUI validation errors fail fast as direct tool
+/// errors even for backgrounded generations.
+async fn submit_prompt(client: &Client, base: &Url, graph: Value) -> Result<String> {
     let prompt_url = base
         .join("prompt")
         .with_context(|| "Failed to build /prompt URL")?;
@@ -775,14 +776,29 @@ async fn submit_and_collect(
     }
     let parsed: Value = serde_json::from_str(&text)
         .with_context(|| format!("Invalid JSON from ComfyUI /prompt: {text}"))?;
-    let prompt_id = parsed
+    parsed
         .get("prompt_id")
         .and_then(Value::as_str)
-        .ok_or_else(|| anyhow::anyhow!("ComfyUI /prompt response missing 'prompt_id': {text}"))?
-        .to_string();
-    emit_progress(format!("submitted (prompt_id={prompt_id})"));
+        .map(ToString::to_string)
+        .ok_or_else(|| anyhow::anyhow!("ComfyUI /prompt response missing 'prompt_id': {text}"))
+}
 
-    // 2. Poll until the workflow completes (or times out).
+/// Poll ComfyUI `/history/{prompt_id}` until the generation finishes (or times
+/// out), then download all output images to the system temp dir.
+///
+/// `on_progress` receives periodic human-readable status updates (routed either
+/// to `TOOL_PROGRESS_TX` for synchronous calls or `BackgroundProgress` for
+/// background tasks).
+async fn poll_and_download<F>(
+    client: &Client,
+    base: &Url,
+    prompt_id: &str,
+    timeout_secs: u64,
+    mut on_progress: F,
+) -> Result<Vec<SavedImage>>
+where
+    F: FnMut(String),
+{
     let history_url = base
         .join(&format!("history/{prompt_id}"))
         .with_context(|| "Failed to build /history URL")?;
@@ -805,7 +821,7 @@ async fn submit_and_collect(
             bail!("ComfyUI /history returned HTTP {status}: {text}");
         }
         let hist: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-        if let Some(entry) = hist.get(prompt_id.as_str()) {
+        if let Some(entry) = hist.get(prompt_id) {
             // Surface a hard failure early instead of polling to the deadline.
             if let Some(status_str) = entry
                 .get("status")
@@ -859,14 +875,30 @@ async fn submit_and_collect(
                 "Timed out after {timeout_secs}s waiting for ComfyUI to finish (prompt_id={prompt_id}). The image may still be rendering — check the ComfyUI UI or retry. You can raise `timeout_secs` for high-resolution or many-step runs."
             );
         }
-        // Emit periodic progress so long generations don't look frozen in the TUI.
+        // Emit periodic progress so long generations don't look frozen.
         let elapsed = started.elapsed().as_secs();
         if elapsed >= last_emitted_secs + 5 {
-            emit_progress(format!("sampling... {elapsed}s elapsed"));
+            on_progress(format!("sampling... {elapsed}s elapsed"));
             last_emitted_secs = elapsed;
         }
         tokio::time::sleep(Duration::from_millis(GENERATE_POLL_INTERVAL_MS)).await;
     }
+}
+
+/// Submit a workflow graph to ComfyUI, poll until completion, and download all
+/// output images synchronously.
+///
+/// `timeout_secs` bounds how long we keep polling; live progress events are
+/// emitted while waiting so the TUI doesn't look frozen during long runs.
+async fn submit_and_collect(
+    client: &Client,
+    base: &Url,
+    graph: Value,
+    timeout_secs: u64,
+) -> Result<Vec<SavedImage>> {
+    let prompt_id = submit_prompt(client, base, graph).await?;
+    emit_progress(format!("submitted (prompt_id={prompt_id})"));
+    poll_and_download(client, base, &prompt_id, timeout_secs, emit_progress).await
 }
 
 // ── Actions: edit / krea2 ───────────────────────────────────────────────────
@@ -906,13 +938,66 @@ async fn run_edit(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
 }
 
 /// Run the Krea2 Turbo text-to-image action.
+///
+/// When an engine [`crate::engine::BackgroundTaskSpawner`] is available in
+/// `ctx.bg_tasks` (interactive TUI / Web sessions) and `args.wait` is not
+/// `Some(true)`, this submits the workflow to ComfyUI synchronously and hands
+/// off polling + download to a background Tokio task so the conversation turn
+/// finishes immediately. Otherwise it falls back to synchronous execution.
 async fn run_krea2(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
     let params = resolve_krea2_params(args)?;
     let graph = build_krea2_graph(&params);
 
     let (client, base) = build_client(&args.server_url, ctx).await?;
-    let saved = submit_and_collect(&client, &base, graph, resolve_timeout_secs(args)).await?;
+    let timeout_secs = resolve_timeout_secs(args);
+
+    let run_in_background = !args.wait.unwrap_or(false);
+    if run_in_background
+        && let Some(spawner) = ctx.bg_tasks.as_ref()
+        && let Some(session_id) = ctx.session_id.clone()
+    {
+        let prompt_id = submit_prompt(&client, &base, graph).await?;
+        let label = format_prompt_label_str("krea2", &params.prompt);
+        let queued_summary = format_krea2_queued(&params);
+        let prompt_id_bg = prompt_id.clone();
+
+        let job_id = spawner.spawn(
+            BackgroundTaskSpec {
+                session_id,
+                tool_name: "image_gen:krea2".to_string(),
+                label,
+                include_in_context: true,
+            },
+            move |progress| async move {
+                progress.report(format!("submitted (prompt_id={prompt_id_bg})"));
+                let saved =
+                    poll_and_download(&client, &base, &prompt_id_bg, timeout_secs, |status| {
+                        progress.report(status)
+                    })
+                    .await?;
+                Ok(format_krea2_result(&base, &params, &saved))
+            },
+        );
+
+        return Ok(format!(
+            "Queued Krea2 Turbo generation in background (job={job_id}, prompt_id={prompt_id}).\n{queued_summary}\n\nThe generated image will appear in chat automatically once rendering finishes."
+        ));
+    }
+
+    let saved = submit_and_collect(&client, &base, graph, timeout_secs).await?;
     Ok(format_krea2_result(&base, &params, &saved))
+}
+
+fn format_krea2_queued(p: &ResolvedKrea2) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "  size: {}x{}  seed: {}", p.width, p.height, p.seed);
+    let _ = writeln!(
+        out,
+        "  sampling: steps={} cfg={} sampler={} scheduler={} denoise={}",
+        p.steps, p.cfg, p.sampler_name, p.scheduler, p.denoise
+    );
+    let _ = writeln!(out, "  prompt: {}", p.prompt);
+    out.trim_end().to_string()
 }
 
 fn format_saved_images(out: &mut String, base: &Url, images: &[SavedImage]) {
@@ -1112,12 +1197,8 @@ async fn download_and_save(
 
 // ── Tool wiring ──────────────────────────────────────────────────────────────
 
-fn format_prompt_label(action: &str, args: &Value) -> String {
-    let prompt = args
-        .get("prompt")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim();
+fn format_prompt_label_str(action: &str, prompt: &str) -> String {
+    let prompt = prompt.trim();
     if prompt.is_empty() {
         action.to_string()
     } else {
@@ -1135,11 +1216,16 @@ fn format_prompt_label(action: &str, args: &Value) -> String {
     }
 }
 
+fn format_prompt_label(action: &str, args: &Value) -> String {
+    let prompt = args.get("prompt").and_then(Value::as_str).unwrap_or("");
+    format_prompt_label_str(action, prompt)
+}
+
 pub struct Tool;
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "image_gen";
-    const DESCRIPTION: &'static str = "Generate or edit images via a local ComfyUI server. Actions: `edit` (apply an edit instruction to the attached TUI image using Qwen Image 2.1), `krea2` (generate an image using the Krea2 Turbo workflow with optional LoRA — one or more, stacked via the `loras` array). Encapsulates the full ComfyUI submit/poll flow.";
+    const DESCRIPTION: &'static str = "Generate or edit images via a local ComfyUI server. Actions: `edit` (apply an edit instruction to the attached TUI image using Qwen Image 2.1), `krea2` (generate an image using the Krea2 Turbo workflow with optional LoRA — one or more, stacked via the `loras` array). In interactive sessions, `krea2` submits immediately and polls/downloads asynchronously in the background so the image appears in chat automatically when finished (pass `wait=true` to block until completion).";
     const SUBACTIONS: &'static [&'static str] = &["edit", "krea2"];
     const DEFAULT_ACTION: Option<&'static str> = None;
     const PARAM_HINT: &'static str = "<edit|krea2> [prompt=...] [image=...] [width=..] [height=..] [seed=..] [lora=.. | loras=[{name,strength,trigger},...]]";
@@ -1691,6 +1777,7 @@ mod tests {
             session_tools: crate::tools::SessionToolState::default(),
             config: cfg,
             attachments: None,
+            bg_tasks: None,
             max_output_size: 0,
         };
 
@@ -2115,5 +2202,304 @@ mod tests {
             Tool::header_label(&json!({ "action": "krea2", "prompt": "a quiet alley" })).as_deref(),
             Some("krea2 [a quiet alley]")
         );
+    }
+
+    fn test_krea2_ctx(
+        session_id: Option<&str>,
+        bg_tasks: Option<crate::engine::BackgroundTaskSpawner>,
+    ) -> ToolContext {
+        let mut cfg = crate::config::Config::default();
+        cfg.app.http_allow_private = true;
+        ToolContext {
+            root: std::env::temp_dir(),
+            active_skill: None,
+            session_id: session_id.map(String::from),
+            session_tools: crate::tools::SessionToolState::default(),
+            config: cfg,
+            attachments: None,
+            bg_tasks,
+            max_output_size: 4096,
+        }
+    }
+
+    #[tokio::test]
+    async fn run_krea2_async_submits_immediately_and_delivers_image_in_background() {
+        use crate::engine::{BackgroundTaskEvent, BackgroundTaskSpawner};
+        use axum::{
+            Router,
+            routing::{get, post},
+        };
+        use tokio::sync::watch;
+
+        let unique_png = format!("archon_krea2_async_test_{}.png", std::process::id());
+        let png_for_hist = unique_png.clone();
+        let (release_tx, release_rx) = watch::channel(false);
+
+        let app = Router::new()
+            .route(
+                "/prompt",
+                post(|| async { axum::Json(json!({ "prompt_id": "krea2-prompt-1" })) }),
+            )
+            .route(
+                "/history/krea2-prompt-1",
+                get(move || {
+                    let mut rx = release_rx.clone();
+                    let fname = png_for_hist.clone();
+                    async move {
+                        let _ = rx.wait_for(|&ready| ready).await;
+                        axum::Json(json!({
+                            "krea2-prompt-1": {
+                                "outputs": {
+                                    "9": {
+                                        "images": [
+                                            { "filename": fname, "subfolder": "", "type": "output" }
+                                        ]
+                                    }
+                                }
+                            }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/view",
+                get(|| async { b"\x89PNG\r\n\x1a\nmock-krea2-bytes".to_vec() }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let (spawner, mut bg_rx) = BackgroundTaskSpawner::new();
+        let ctx = test_krea2_ctx(Some("sess-krea2"), Some(spawner.clone()));
+        let args: ImageGenArgs = serde_json::from_value(json!({
+            "action": "krea2",
+            "prompt": "a neon fox in rain",
+            "seed": 42,
+            "server_url": format!("http://{addr}")
+        }))
+        .unwrap();
+
+        // Must return immediately while /history is still blocked on `release_tx`.
+        let ack = run_krea2(&args, &ctx).await.unwrap();
+        assert!(ack.contains("Queued Krea2 Turbo"), "unexpected: {ack}");
+        assert!(ack.contains("bg-1"), "unexpected: {ack}");
+        assert!(ack.contains("krea2-prompt-1"), "unexpected: {ack}");
+        assert!(ack.contains("seed: 42"), "unexpected: {ack}");
+        assert_eq!(spawner.active_count(), 1);
+
+        // Unblock ComfyUI history polling and wait for the background completion.
+        let _ = release_tx.send(true);
+        let mut finished = None;
+        while let Some(ev) = bg_rx.recv().await {
+            if let BackgroundTaskEvent::Finished { .. } = ev {
+                finished = Some(ev);
+                break;
+            }
+        }
+        let expected_path = std::env::temp_dir().join(&unique_png);
+        match finished.expect("expected Finished event") {
+            BackgroundTaskEvent::Finished {
+                id,
+                session_id,
+                tool_name,
+                label,
+                output,
+                include_in_context,
+            } => {
+                assert_eq!(id, "bg-1");
+                assert_eq!(session_id, "sess-krea2");
+                assert_eq!(tool_name, "image_gen:krea2");
+                assert_eq!(label, "krea2 [a neon fox in rain]");
+                assert!(include_in_context);
+                let body = output.expect("expected Ok output");
+                assert!(
+                    body.contains("Generated 1 image(s) via Krea2 Turbo"),
+                    "{body}"
+                );
+                assert!(
+                    body.contains(&expected_path.display().to_string()),
+                    "expected saved path in output: {body}"
+                );
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert!(expected_path.exists(), "expected downloaded PNG on disk");
+        let _ = std::fs::remove_file(&expected_path);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn run_krea2_runs_synchronously_when_wait_true_or_spawner_absent() {
+        use crate::engine::BackgroundTaskSpawner;
+        use axum::{
+            Router,
+            routing::{get, post},
+        };
+
+        let unique_png = format!("archon_krea2_sync_test_{}.png", std::process::id());
+        let png_for_hist = unique_png.clone();
+
+        let app = Router::new()
+            .route(
+                "/prompt",
+                post(|| async { axum::Json(json!({ "prompt_id": "krea2-sync-1" })) }),
+            )
+            .route(
+                "/history/krea2-sync-1",
+                get(move || {
+                    let fname = png_for_hist.clone();
+                    async move {
+                        axum::Json(json!({
+                            "krea2-sync-1": {
+                                "outputs": {
+                                    "9": {
+                                        "images": [
+                                            { "filename": fname, "subfolder": "", "type": "output" }
+                                        ]
+                                    }
+                                }
+                            }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/view",
+                get(|| async { b"\x89PNG\r\n\x1a\nmock-sync-bytes".to_vec() }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let expected_path = std::env::temp_dir().join(&unique_png);
+
+        // 1. Headless / no spawner → synchronous fallback.
+        let ctx_no_bg = test_krea2_ctx(Some("sess-sync"), None);
+        let args_default: ImageGenArgs = serde_json::from_value(json!({
+            "action": "krea2",
+            "prompt": "a mossy stone",
+            "server_url": format!("http://{addr}")
+        }))
+        .unwrap();
+        let out1 = run_krea2(&args_default, &ctx_no_bg).await.unwrap();
+        assert!(
+            out1.contains("Generated 1 image(s) via Krea2 Turbo"),
+            "{out1}"
+        );
+        assert!(expected_path.exists());
+        let _ = std::fs::remove_file(&expected_path);
+
+        // 2. Spawner present, but `wait: true` → synchronous, spawns 0 bg tasks.
+        let (spawner, mut bg_rx) = BackgroundTaskSpawner::new();
+        let ctx_with_bg = test_krea2_ctx(Some("sess-sync"), Some(spawner.clone()));
+        let args_wait: ImageGenArgs = serde_json::from_value(json!({
+            "action": "krea2",
+            "prompt": "a mossy stone",
+            "wait": true,
+            "server_url": format!("http://{addr}")
+        }))
+        .unwrap();
+        let out2 = run_krea2(&args_wait, &ctx_with_bg).await.unwrap();
+        assert!(
+            out2.contains("Generated 1 image(s) via Krea2 Turbo"),
+            "{out2}"
+        );
+        assert_eq!(spawner.active_count(), 0);
+        assert!(bg_rx.try_recv().is_err());
+
+        let _ = std::fs::remove_file(&expected_path);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn run_krea2_async_fails_fast_on_prompt_error_and_surfaces_bg_execution_error() {
+        use crate::engine::{BackgroundTaskEvent, BackgroundTaskSpawner};
+        use axum::{
+            Router,
+            http::StatusCode,
+            routing::{get, post},
+        };
+
+        // 1. Synchronous submission failure returns Err immediately with 0 bg tasks.
+        let err_app = Router::new().route(
+            "/prompt",
+            post(|| async { (StatusCode::BAD_REQUEST, "invalid node graph") }),
+        );
+        let listener1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr1 = listener1.local_addr().unwrap();
+        let server1 = tokio::spawn(async move {
+            let _ = axum::serve(listener1, err_app).await;
+        });
+
+        let (spawner1, mut bg_rx1) = BackgroundTaskSpawner::new();
+        let ctx1 = test_krea2_ctx(Some("sess-err"), Some(spawner1.clone()));
+        let args1: ImageGenArgs = serde_json::from_value(json!({
+            "action": "krea2",
+            "prompt": "broken",
+            "server_url": format!("http://{addr1}")
+        }))
+        .unwrap();
+        let err = run_krea2(&args1, &ctx1).await.unwrap_err().to_string();
+        assert!(err.contains("HTTP 400"), "{err}");
+        assert_eq!(spawner1.active_count(), 0);
+        assert!(bg_rx1.try_recv().is_err());
+        server1.abort();
+
+        // 2. ComfyUI execution error during background poll surfaces via Finished(Err).
+        let bg_err_app = Router::new()
+            .route(
+                "/prompt",
+                post(|| async { axum::Json(json!({ "prompt_id": "krea2-fail-1" })) }),
+            )
+            .route(
+                "/history/krea2-fail-1",
+                get(|| async {
+                    axum::Json(json!({
+                        "krea2-fail-1": {
+                            "status": {
+                                "status_str": "error",
+                                "messages": [
+                                    ["execution_error", {
+                                        "exception_message": "Model not found: krea2_turbo"
+                                    }]
+                                ]
+                            }
+                        }
+                    }))
+                }),
+            );
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let server2 = tokio::spawn(async move {
+            let _ = axum::serve(listener2, bg_err_app).await;
+        });
+
+        let (spawner2, mut bg_rx2) = BackgroundTaskSpawner::new();
+        let ctx2 = test_krea2_ctx(Some("sess-err"), Some(spawner2));
+        let args2: ImageGenArgs = serde_json::from_value(json!({
+            "action": "krea2",
+            "prompt": "missing model",
+            "server_url": format!("http://{addr2}")
+        }))
+        .unwrap();
+        let ack = run_krea2(&args2, &ctx2).await.unwrap();
+        assert!(ack.contains("Queued Krea2 Turbo"), "{ack}");
+
+        let mut finished_err = None;
+        while let Some(ev) = bg_rx2.recv().await {
+            if let BackgroundTaskEvent::Finished { output, .. } = ev {
+                finished_err = Some(output.unwrap_err());
+                break;
+            }
+        }
+        let msg = finished_err.expect("expected Finished(Err)");
+        assert!(msg.contains("Model not found: krea2_turbo"), "{msg}");
+        server2.abort();
     }
 }

@@ -272,6 +272,7 @@ mod tests {
             session_tools: SessionToolState::default(),
             config: cfg,
             attachments: None,
+            bg_tasks: None,
         }
     }
 

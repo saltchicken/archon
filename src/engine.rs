@@ -1,3 +1,4 @@
+pub mod background;
 mod compaction;
 pub mod context_tokens;
 mod handlers;
@@ -9,6 +10,10 @@ mod turns;
 mod workflow;
 mod workspace;
 
+pub use background::{
+    BackgroundProgress, BackgroundTaskEvent, BackgroundTaskSnapshot, BackgroundTaskSpawner,
+    BackgroundTaskSpec,
+};
 pub use protocol::{
     EngineCommand, EngineEvent, PlanSource, PlanTaskItem, PlanUpdateKind, SessionToolsAction,
     SkillState, ToolExecSource, TruncatedToolAction, TurnConfig,
@@ -251,7 +256,11 @@ pub struct CoreEngine {
     active_max_tool_output_size: usize,
     token_calibration: TokenCalibration,
     save_session: bool,
+    allow_background_tasks: bool,
     inflight: InFlightState,
+    bg_spawner: BackgroundTaskSpawner,
+    bg_rx: UnboundedReceiver<BackgroundTaskEvent>,
+    pending_bg_completions: Vec<background::CompletedBgTask>,
     save_task: Option<JoinHandle<()>>,
     tx: UnboundedSender<EngineEvent>,
 }
@@ -273,6 +282,7 @@ impl CoreEngine {
         let active_max_tool_output_size = config.max_tool_output_for_model(&model);
         let config_path = crate::config::archon_config_root().join("config.toml");
         let workspaces_path = crate::config::workspaces_config_path();
+        let (bg_spawner, bg_rx) = BackgroundTaskSpawner::new();
 
         Ok(Self {
             model,
@@ -294,7 +304,11 @@ impl CoreEngine {
             active_max_tool_output_size,
             token_calibration: TokenCalibration::new(),
             save_session: true,
+            allow_background_tasks: true,
             inflight: InFlightState::default(),
+            bg_spawner,
+            bg_rx,
+            pending_bg_completions: Vec::new(),
             save_task: None,
             tx,
         })
@@ -302,6 +316,17 @@ impl CoreEngine {
 
     pub fn set_save_session(&mut self, save: bool) {
         self.save_session = save;
+    }
+
+    /// Enable or disable asynchronous background tool execution (disabled in
+    /// headless CLI mode so one-shot invocations wait for completion instead of
+    /// exiting before background tasks finish).
+    pub fn set_allow_background_tasks(&mut self, allow: bool) {
+        self.allow_background_tasks = allow;
+    }
+
+    pub(super) fn background_spawner(&self) -> Option<BackgroundTaskSpawner> {
+        self.allow_background_tasks.then(|| self.bg_spawner.clone())
     }
 
     pub fn set_config_paths(&mut self, config_path: PathBuf, workspaces_path: PathBuf) {
@@ -500,12 +525,22 @@ impl CoreEngine {
                         self.finish_active_task();
                     }
                 },
+                maybe_bg = self.bg_rx.recv() => {
+                    if let Some(ev) = maybe_bg {
+                        self.handle_background_event(ev).await;
+                    }
+                }
             }
+            self.flush_pending_bg_completions().await;
         }
 
         self.finish_active_task();
 
         info!("Shutting down CoreEngine, terminating background jobs...");
+        let aborted_bg = self.bg_spawner.abort_all();
+        if aborted_bg > 0 {
+            info!("Shutting down: aborted {aborted_bg} running background tool task(s)");
+        }
         ProcessRegistry::global().shutdown().await;
         crate::tools::browser::BrowserRegistry::global()
             .shutdown()

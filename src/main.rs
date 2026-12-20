@@ -282,6 +282,9 @@ async fn main() -> Result<()> {
     if cli_args.no_save {
         engine.set_save_session(false);
     }
+    if cli_args.headless {
+        engine.set_allow_background_tasks(false);
+    }
     let engine_handle = tokio::spawn(engine.run(cmd_rx));
 
     let res = if cli_args.headless {

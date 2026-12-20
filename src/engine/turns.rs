@@ -68,6 +68,9 @@ impl CoreEngine {
         if skipped > 0 {
             info!("Skipped {skipped} remaining tool call(s) due to queued user interjection");
         }
+        // Flush any completed background tool results chronologically before
+        // appending the user's queued follow-up so the next turn sees them.
+        self.drain_bg_completions_into_current_session();
         if self
             .inflight
             .queued_interjections
@@ -386,6 +389,7 @@ impl CoreEngine {
             return;
         }
 
+        self.drain_bg_completions_into_current_session();
         self.session.auto_plan_turns = 0;
         self.turn = turn.clone();
         self.session.messages.push(user_msg);
@@ -940,6 +944,7 @@ mod tests {
             session_tools: tools::SessionToolState::default(),
             config: cfg,
             attachments: None,
+            bg_tasks: None,
         };
         <tools::plan::Tool as tools::BlockingTool>::execute(
             tools::plan::PlanArgs {

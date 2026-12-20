@@ -2,7 +2,7 @@
 command = "comfy"
 description = "ComfyUI helper — default surfaces the image-gen reference notes from the knowledge base; `@comfy last` fetches the most recent run from the local history API."
 name = "comfy"
-tools = ["curl", "knowledge"]
+tools = ["curl", "knowledge", "image_gen"]
 +++
 # ComfyUI Helper
 

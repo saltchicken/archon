@@ -500,6 +500,7 @@ impl CoreEngine {
         let max_out = self.active_max_tool_output_size;
         let full_cap = self.context_padded_capture_limit();
         let attachments = Arc::clone(&self.attachments);
+        let bg_tasks = self.background_spawner();
         let source = ToolExecSource::Model {
             tool_name: call.function.name.clone(),
             summary: sig,
@@ -513,7 +514,8 @@ impl CoreEngine {
                     .with_active_skill(active_skill.as_deref())
                     .with_session_id(Some(session_id.as_str()))
                     .with_session_tools(&session_tools)
-                    .with_attachments(Some(&attachments)),
+                    .with_attachments(Some(&attachments))
+                    .with_bg_tasks(bg_tasks.as_ref()),
             )
             .await;
             if let Some(fb) = feedback.filter(|s| !s.is_empty()) {
@@ -960,6 +962,9 @@ impl CoreEngine {
         let max_out = self.active_max_tool_output_size;
         let full_cap = self.context_padded_capture_limit();
         let attachments = Arc::clone(&self.attachments);
+        let bg_tasks = self
+            .background_spawner()
+            .map(|s| s.with_include_in_context(include_in_context));
         let source = ToolExecSource::ManualTool {
             tool_name: call.function.name.clone(),
             summary,
@@ -974,7 +979,8 @@ impl CoreEngine {
                     .with_active_skill(active_skill.as_deref())
                     .with_session_id(Some(session_id.as_str()))
                     .with_session_tools(&session_tools)
-                    .with_attachments(Some(&attachments)),
+                    .with_attachments(Some(&attachments))
+                    .with_bg_tasks(bg_tasks.as_ref()),
             )
             .await;
             let _ = tx.send(EngineEvent::ToolExecFinished(source, res));

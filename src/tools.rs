@@ -54,6 +54,7 @@ pub const OPT_IN_TOOLS: &[&str] = &[process_runner::Tool::NAME];
 
 use crate::attachments::ImageStaging;
 use crate::config::{Config, expand_tilde};
+use crate::engine::BackgroundTaskSpawner;
 use anyhow::{Context, Result, bail};
 use globset::GlobSet;
 use ignore::{DirEntry, WalkBuilder};
@@ -323,6 +324,10 @@ pub struct ToolContext {
     /// consume attached images (e.g. `image_gen` edit) query paths lazily via
     /// [`Self::attachment_paths`] so non-image tools incur zero filesystem I/O.
     pub attachments: Option<Arc<ImageStaging>>,
+    /// Optional spawner for engine-managed asynchronous background tasks.
+    /// `Some` in interactive sessions (TUI/Web), `None` in headless CLI,
+    /// subagents, hooks, and tests so tools fall back to synchronous execution.
+    pub bg_tasks: Option<BackgroundTaskSpawner>,
 }
 
 impl ToolContext {
@@ -341,11 +346,17 @@ impl ToolContext {
             session_tools: session_tools.clone(),
             config: config.clone(),
             attachments: None,
+            bg_tasks: None,
         })
     }
 
     pub fn with_attachments(mut self, attachments: Option<Arc<ImageStaging>>) -> Self {
         self.attachments = attachments;
+        self
+    }
+
+    pub fn with_bg_tasks(mut self, bg_tasks: Option<BackgroundTaskSpawner>) -> Self {
+        self.bg_tasks = bg_tasks;
         self
     }
 
@@ -1329,7 +1340,8 @@ macro_rules! register_tools {
                 env.session_tools,
                 max_output_size,
             )?
-            .with_attachments(env.attachments.cloned());
+            .with_attachments(env.attachments.cloned())
+            .with_bg_tasks(env.bg_tasks.cloned());
             match name {
                 LOAD_TOOLS_NAME => register_tools!(@run blocking, load_tools::Tool, args, ctx),
                 $( $mod::Tool::NAME => register_tools!(@run $kind, $mod::Tool, args, ctx), )*
@@ -1499,6 +1511,7 @@ pub struct ToolExecEnv<'a> {
     pub max_size: usize,
     pub full_cap: usize,
     pub attachments: Option<&'a Arc<ImageStaging>>,
+    pub bg_tasks: Option<&'a BackgroundTaskSpawner>,
 }
 
 impl<'a> ToolExecEnv<'a> {
@@ -1511,6 +1524,7 @@ impl<'a> ToolExecEnv<'a> {
             max_size,
             full_cap,
             attachments: None,
+            bg_tasks: None,
         }
     }
 
@@ -1531,6 +1545,11 @@ impl<'a> ToolExecEnv<'a> {
 
     pub fn with_attachments(mut self, attachments: Option<&'a Arc<ImageStaging>>) -> Self {
         self.attachments = attachments;
+        self
+    }
+
+    pub fn with_bg_tasks(mut self, bg_tasks: Option<&'a BackgroundTaskSpawner>) -> Self {
+        self.bg_tasks = bg_tasks;
         self
     }
 }

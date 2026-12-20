@@ -982,6 +982,7 @@ mod tests {
             session_tools: tools::SessionToolState::default(),
             config: cfg.clone(),
             attachments: None,
+            bg_tasks: None,
         };
         <tools::plan::Tool as tools::BlockingTool>::execute(
             tools::plan::PlanArgs {
@@ -1275,6 +1276,7 @@ mod tests {
             session_tools: tools::SessionToolState::default(),
             config: cfg.clone(),
             attachments: None,
+            bg_tasks: None,
         };
         <tools::plan::Tool as tools::BlockingTool>::execute(
             tools::plan::PlanArgs {
@@ -1328,6 +1330,7 @@ mod tests {
             session_tools: st.clone(),
             config: fx.cfg.clone(),
             attachments: None,
+            bg_tasks: None,
         };
         <tools::plan::Tool as tools::BlockingTool>::execute(
             tools::plan::PlanArgs {
@@ -1446,6 +1449,7 @@ mod tests {
             session_tools: st.clone(),
             config: fx.cfg.clone(),
             attachments: None,
+            bg_tasks: None,
         };
         <tools::plan::Tool as tools::BlockingTool>::execute(
             tools::plan::PlanArgs {

@@ -284,6 +284,7 @@ impl CoreEngine {
             session_tools: self.session.tools.clone(),
             config: self.config.clone(),
             attachments: None,
+            bg_tasks: None,
         };
 
         // Serialize the import as a `plan` add tool call so it enters model
@@ -430,6 +431,7 @@ mod tests {
             session_tools: tools::SessionToolState::default(),
             config: engine.config.clone(),
             attachments: None,
+            bg_tasks: None,
         }
     }
 

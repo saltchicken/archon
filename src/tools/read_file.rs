@@ -556,6 +556,7 @@ mod tests {
             session_tools: SessionToolState::default(),
             config: Config::default(),
             attachments: None,
+            bg_tasks: None,
         }
     }
 
