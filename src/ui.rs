@@ -1,5 +1,6 @@
 mod commands;
 mod events;
+mod images;
 mod input;
 pub mod markdown;
 mod modals;
@@ -155,12 +156,10 @@ pub(super) struct PreserveButton {
     pub x_range: std::ops::Range<usize>,
 }
 
-/// A clickable reference detected in rendered message content. URLs open in
-/// the browser; local raster images open in `mpv` (and `.svg` in the browser).
+/// A clickable URL reference detected in rendered message content (opens in the browser).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum LinkTarget {
     Url(String),
-    Image(String),
 }
 
 pub(super) struct Link {
@@ -282,6 +281,8 @@ pub struct TuiApp {
     pub(super) preserve_buttons: Vec<PreserveButton>,
     pub(super) preserve_flash: Option<(usize, std::time::Instant)>,
     pub(super) links: Vec<Link>,
+    pub(super) inline_images: images::InlineImageCache,
+    pub(super) embedded_images: Vec<images::EmbeddedImagePlacement>,
     pub(super) last_mouse_pos: Option<Position>,
     pub(super) hovered_header_msg: Option<usize>,
 
@@ -426,6 +427,8 @@ impl TuiApp {
             preserve_buttons: Vec::new(),
             preserve_flash: None,
             links: Vec::new(),
+            inline_images: images::InlineImageCache::default(),
+            embedded_images: Vec::new(),
             last_mouse_pos: None,
             hovered_header_msg: None,
             status_view: StatusView::default(),
@@ -458,6 +461,15 @@ impl TuiApp {
     pub fn with_ipc_listener(mut self, listener: Option<tokio::net::TcpListener>) -> Self {
         self.ipc_listener = listener;
         self
+    }
+
+    pub(super) fn workspace_root(&self) -> std::path::PathBuf {
+        self.config
+            .workspace
+            .as_deref()
+            .map(std::path::PathBuf::from)
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| std::path::PathBuf::from("."))
     }
 
     pub(super) fn chat_area_block<'a>(&self, title: impl Into<Line<'a>>) -> Block<'a> {
@@ -568,18 +580,38 @@ impl TuiApp {
         let mut stdout = io::stdout();
 
         let keyboard_enhanced = supports_keyboard_enhancement().unwrap_or(false);
-        execute!(
+        if let Err(e) = execute!(stdout, EnterAlternateScreen) {
+            let _ = disable_raw_mode();
+            return Err(e.into());
+        }
+
+        // Query terminal graphics capabilities (Kitty/Sixel/iTerm2/Halfblocks)
+        // and cell pixel size while on the alternate screen and BEFORE enabling
+        // mouse/focus capture or crossterm's EventStream so stdin replies are
+        // never raced or leaked onto the primary screen.
+        self.inline_images
+            .set_picker(images::query_terminal_picker());
+        let (img_tx, img_rx) = tokio::sync::mpsc::unbounded_channel();
+        self.inline_images.set_sender(img_tx);
+        let mut img_rx = Some(img_rx);
+
+        if let Err(e) = execute!(
             stdout,
-            EnterAlternateScreen,
             EnableMouseCapture,
             EnableBracketedPaste,
             EnableFocusChange
-        )?;
-        if keyboard_enhanced {
-            execute!(
+        ) {
+            restore_terminal(&mut stdout, false);
+            return Err(e.into());
+        }
+        if keyboard_enhanced
+            && let Err(e) = execute!(
                 stdout,
                 PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-            )?;
+            )
+        {
+            restore_terminal(&mut stdout, false);
+            return Err(e.into());
         }
 
         let mut terminal = Terminal::new(CrosstermBackend::new(stdout))?;
@@ -695,6 +727,30 @@ impl TuiApp {
                             }
                         }
                         None => break 'main_loop,
+                    }
+                }
+                maybe_img = async {
+                    match img_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending::<Option<images::ImageLoadResult>>().await,
+                    }
+                } => {
+                    match maybe_img {
+                        Some(res) => {
+                            if self.inline_images.apply_loaded(res) {
+                                dirty = true;
+                            }
+                            if let Some(rx) = img_rx.as_mut() {
+                                while let Ok(next_res) = rx.try_recv() {
+                                    if self.inline_images.apply_loaded(next_res) {
+                                        dirty = true;
+                                    }
+                                }
+                            }
+                        }
+                        None => {
+                            img_rx = None;
+                        }
                     }
                 }
                 maybe_inject = async {

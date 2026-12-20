@@ -1009,12 +1009,9 @@ fn format_saved_images(out: &mut String, base: &Url, images: &[SavedImage]) {
     for img in images {
         if let Some(local) = &img.local_path {
             // Saved to the system temp dir — the TUI detects the image path and
-            // opens it with mpv on Enter (see ui/open.rs).
+            // embeds the image inline in the conversation window (see ui/images.rs).
             let _ = writeln!(out, "  image: {}", local.display());
-            let _ = writeln!(
-                out,
-                "    (saved locally — press Enter in the TUI to open with mpv)"
-            );
+            let _ = writeln!(out, "    (saved locally — rendered inline in the TUI)");
         } else {
             let url = view_url(base, &img.filename, &img.subfolder, &img.typ);
             let _ = writeln!(out, "  image: {}", img.filename);
@@ -1171,9 +1168,9 @@ fn dest_path(root: &Path, filename: &str) -> Result<PathBuf> {
 }
 
 /// Download a generated image from ComfyUI's `/view` endpoint and write it into
-/// the system temp dir so the TUI can open it locally (with `mpv`) instead of
-/// relying on a browser. Best-effort: returns `None` on any failure so callers
-/// can fall back to the remote `/view` URL.
+/// the system temp dir so the TUI can embed it directly in the conversation
+/// window instead of relying on a browser. Best-effort: returns `None` on any
+/// failure so callers can fall back to the remote `/view` URL.
 async fn download_and_save(
     client: &Client,
     base: &Url,
@@ -1559,12 +1556,16 @@ mod tests {
             local_path: Some(PathBuf::from("/tmp/image_gen_00004_.png")),
         };
         let out = format_generate_result(&base, &p, &[img]);
-        // Local path is surfaced so the TUI can open it with mpv.
+        // Local path is surfaced so the TUI can embed it inline.
         assert!(
             out.contains("/tmp/image_gen_00004_.png"),
             "unexpected: {out}"
         );
-        assert!(out.contains("saved locally"), "unexpected: {out}");
+        assert!(
+            out.contains("rendered inline in the TUI"),
+            "unexpected: {out}"
+        );
+        assert!(!out.contains("mpv"), "unexpected: {out}");
         // No remote /view URL is emitted when the file was saved locally.
         assert!(!out.contains("/view?"), "unexpected: {out}");
     }
@@ -2083,7 +2084,10 @@ mod tests {
 
         // CLIPTextEncode consumes the raw prompt directly; ConditioningZeroOut is negative.
         assert_eq!(obj["7"]["class_type"], "CLIPTextEncode");
-        assert_eq!(obj["7"]["inputs"]["text"], "a martini glass with ink doodles");
+        assert_eq!(
+            obj["7"]["inputs"]["text"],
+            "a martini glass with ink doodles"
+        );
         assert_eq!(obj["8"]["class_type"], "ConditioningZeroOut");
         assert_eq!(obj["8"]["inputs"]["conditioning"], json!(["7", 0]));
 

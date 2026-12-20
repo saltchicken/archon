@@ -230,6 +230,13 @@ impl TuiApp {
         self.session_is_fork = is_fork;
         self.session_is_pinned = is_pinned;
 
+        if session_changed {
+            self.inline_images.clear();
+            self.embedded_images.clear();
+        } else {
+            self.inline_images.on_messages_changed();
+        }
+
         let is_reset_or_reload = session_changed
             || messages.len() < self.messages.len()
             || self
@@ -272,8 +279,13 @@ impl TuiApp {
         let total_slots = self.messages.len() + 1 + self.queued_messages.len();
         self.msg_states.resize(total_slots, MsgUiState::default());
 
+        let workspace_root = self.workspace_root();
         for (i, m) in self.messages.iter().enumerate().skip(prev_msg_count) {
-            if matches!(m.role.as_str(), "tool" | "hook") {
+            let auto_expand_image_tool = m.role == "tool"
+                && !m.is_error
+                && matches!(m.tool_name.as_deref(), Some("image_gen" | "browser"))
+                && super::images::text_has_existing_local_image(&m.content, &workspace_root);
+            if matches!(m.role.as_str(), "tool" | "hook") && !auto_expand_image_tool {
                 self.msg_states[i].collapsed = true;
             }
         }
@@ -410,6 +422,8 @@ impl TuiApp {
         self.session_output_tokens = 0;
         self.styled_messages.clear();
         self.msg_states.clear();
+        self.inline_images.clear();
+        self.embedded_images.clear();
         self.copied_code_flash = None;
         self.fork_flash = None;
         self.preserve_flash = None;
@@ -528,5 +542,64 @@ mod tests {
         });
         assert!(app.active_turn_skill.is_none());
         assert!(app.messages.is_empty());
+    }
+
+    #[test]
+    fn tool_message_with_existing_local_image_starts_expanded_while_other_tools_collapse() {
+        let dir = tempfile::tempdir().unwrap();
+        let img_path = dir.path().join("image_gen_00001_.png");
+        image::ImageBuffer::from_fn(8, 8, |_, _| image::Rgba([255u8, 0, 0, 255]))
+            .save(&img_path)
+            .unwrap();
+
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let cfg = Config {
+            workspace: Some(dir.path().to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let mut app = TuiApp::new("test-model".into(), cfg, cmd_tx);
+
+        let messages = vec![
+            ChatMessage::new_tool(
+                "read_file",
+                format!("README mentions {}", img_path.display()),
+                false,
+                false,
+            ),
+            ChatMessage::new_hook("repo_map:tree", img_path.display().to_string(), false),
+            ChatMessage::new_tool(
+                "image_gen",
+                format!(
+                    "Generated 1 image(s) via ComfyUI.\n\n  image: {}\n    (saved locally — rendered inline in the TUI)",
+                    img_path.display()
+                ),
+                false,
+                false,
+            ),
+        ];
+
+        app.handle_engine_event(EngineEvent::ChatUpdated {
+            session_id: "sess-img".into(),
+            session_title: "Image Session".into(),
+            is_fork: false,
+            is_pinned: false,
+            messages,
+            queued_messages: Vec::new(),
+            num_ctx: 8192,
+            system_prompt: String::new(),
+        });
+
+        assert!(
+            app.msg_states[0].collapsed,
+            "read_file mentioning an existing workspace image must stay collapsed"
+        );
+        assert!(
+            app.msg_states[1].collapsed,
+            "hook output mentioning an existing workspace image must stay collapsed"
+        );
+        assert!(
+            !app.msg_states[2].collapsed,
+            "image-producing tool outputs should start expanded so the embedded image is visible"
+        );
     }
 }

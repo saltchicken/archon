@@ -27,8 +27,6 @@ pub const BADGE_CODE_COPY: Color = Color::Yellow;
 pub const BADGE_FLASH_SUCCESS: Color = Color::Green;
 /// Clickable URL rendered inline in message content (opens in the browser).
 pub const HYPERLINK: Color = Color::LightCyan;
-/// Clickable image file/URL reference (opens in the system image viewer).
-pub const IMAGE_LINK: Color = Color::LightMagenta;
 /// Animated "Thinking…" processing indicator shown while the model reasons
 /// before any visible text streams in.
 pub const STREAMING_THINKING: Color = Color::LightCyan;

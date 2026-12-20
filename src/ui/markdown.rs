@@ -15,11 +15,24 @@ pub(super) struct LineLink {
     pub target: LinkTarget,
 }
 
-/// Rendered markdown lines paired with their cached clickable link regions.
+/// A local raster image reference detected on a rendered markdown line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct LineImage {
+    /// 0-based line index within the rendered block (anchored to the last
+    /// wrapped line of the path occurrence so wrapped paths are neither split
+    /// nor duplicated).
+    pub line_idx: usize,
+    /// Raw path string extracted from the text (may be relative or `~/...`).
+    pub raw_path: String,
+}
+
+/// Rendered markdown lines paired with their cached clickable URL link regions
+/// and detected local raster image references.
 #[derive(Default, Clone)]
 pub(crate) struct RenderedMarkdown {
     pub(super) lines: Vec<Line<'static>>,
     pub(super) links: Vec<LineLink>,
+    pub(super) images: Vec<LineImage>,
 }
 
 impl RenderedMarkdown {
@@ -32,11 +45,16 @@ impl RenderedMarkdown {
 struct StyledSegment {
     span: Span<'static>,
     link: Option<LinkTarget>,
+    image: Option<String>,
 }
 
 impl StyledSegment {
     fn plain(span: Span<'static>) -> Self {
-        Self { span, link: None }
+        Self {
+            span,
+            link: None,
+            image: None,
+        }
     }
 }
 
@@ -338,6 +356,7 @@ fn push_merged_segment(
     text: &str,
     style: Style,
     link: Option<&LinkTarget>,
+    image: Option<&str>,
 ) {
     if text.is_empty() {
         return;
@@ -345,27 +364,29 @@ fn push_merged_segment(
     if let Some(last) = target.last_mut()
         && last.span.style == style
         && last.link.as_ref() == link
+        && last.image.as_deref() == image
     {
         last.span.content.to_mut().push_str(text);
     } else {
         target.push(StyledSegment {
             span: Span::styled(text.to_string(), style),
             link: link.cloned(),
+            image: image.map(ToString::to_string),
         });
     }
 }
 
-/// The kind of a clickable reference detected in inline text.
+/// The kind of reference detected in inline text.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LinkKind {
     Url,
     Image,
 }
 
-/// True if `t` looks like a local image file reference (a path or bare
-/// filename ending in a known image extension with a real filename stem).
+/// True if `t` looks like a local raster image file reference (a path or bare
+/// filename ending in a known raster image extension with a real filename stem).
 fn is_image_ref(t: &str) -> bool {
-    const EXTS: [&str; 7] = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg"];
+    const EXTS: [&str; 6] = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"];
     let Some(ext) = EXTS.iter().find(|&&ext| {
         t.len() > ext.len()
             && t.as_bytes()[t.len() - ext.len()..].eq_ignore_ascii_case(ext.as_bytes())
@@ -471,10 +492,9 @@ fn find_url_in_token(token: &str) -> Option<(usize, usize)> {
 /// token, trimming surrounding quotes, brackets, emphasis delimiters, and
 /// trailing sentence punctuation so the returned range is the clean path.
 fn find_image_in_token(token: &str) -> Option<(usize, usize)> {
-    // Handle inline markdown image/link syntax such as `![alt](shot.png)` or `[img](a/b.png)`.
-    let mut start = if (token.starts_with('[') || token.starts_with("!["))
-        && let Some(idx) = token.find("](")
-    {
+    // Handle inline markdown image/link syntax such as `![alt](shot.png)`,
+    // `[img](a/b.png)`, or the tail token of `![alt with spaces](a/b.png)`.
+    let mut start = if let Some(idx) = token.find("](") {
         idx + 2
     } else {
         0
@@ -547,26 +567,68 @@ fn find_link_ranges(text: &str) -> Vec<(usize, usize, LinkKind)> {
     ranges
 }
 
-/// Re-style any link substrings (URLs / image references) in an already-built
-/// span sequence and attach their full [`LinkTarget`] to each link segment so
-/// targets survive line wrapping intact.
+/// Extract all local raster image path candidates from prose lines of `text`,
+/// skipping fenced code blocks, diff hunks, and `Parameters:` blocks.
+pub(super) fn extract_image_refs(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut fence: Option<(char, usize)> = None;
+    let mut in_params = false;
+    let mut in_diff_hunk = false;
+
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim_start();
+        if let Some((f_ch, f_len)) = fence {
+            if is_closing_fence(raw_line, f_ch, f_len) {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some((f_ch, f_len, _)) = parse_opening_fence(raw_line) {
+            fence = Some((f_ch, f_len));
+            in_params = false;
+            in_diff_hunk = false;
+            continue;
+        }
+        if is_diff_hunk_header(raw_line) {
+            in_diff_hunk = true;
+            in_params = false;
+            continue;
+        }
+        if in_diff_hunk {
+            if is_diff_body_line(raw_line) {
+                continue;
+            }
+            in_diff_hunk = false;
+        }
+        if trimmed.is_empty() {
+            in_params = false;
+            continue;
+        }
+        if trimmed == "Parameters:" {
+            in_params = true;
+            continue;
+        }
+        if in_params {
+            continue;
+        }
+        for (s, e, kind) in find_link_ranges(raw_line) {
+            if kind == LinkKind::Image {
+                out.push(raw_line[s..e].to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Re-style any URL substrings in an already-built span sequence and attach
+/// clickable [`LinkTarget`]s (for URLs) or embedded image paths (for local
+/// raster images) to each matching segment so targets survive line wrapping.
 fn restyle_links(spans: Vec<Span<'static>>) -> Vec<StyledSegment> {
     let full: String = spans.iter().map(|s| s.content.as_ref()).collect();
     let ranges = find_link_ranges(&full);
     if ranges.is_empty() {
         return spans.into_iter().map(StyledSegment::plain).collect();
     }
-
-    let targets: Vec<(usize, usize, LinkKind, LinkTarget)> = ranges
-        .into_iter()
-        .map(|(s, e, kind)| {
-            let target = match kind {
-                LinkKind::Url => LinkTarget::Url(full[s..e].to_string()),
-                LinkKind::Image => LinkTarget::Image(full[s..e].to_string()),
-            };
-            (s, e, kind, target)
-        })
-        .collect();
 
     let mut out: Vec<StyledSegment> = Vec::new();
     let mut offset = 0usize;
@@ -576,37 +638,41 @@ fn restyle_links(spans: Vec<Span<'static>>) -> Vec<StyledSegment> {
         let span_end = offset + len;
         offset = span_end;
 
-        let overlapping: Vec<(usize, usize, LinkKind, &LinkTarget)> = targets
+        let overlapping: Vec<(usize, usize, LinkKind, &str)> = ranges
             .iter()
-            .filter(|(s, e, _, _)| *s < span_end && *e > span_start)
-            .map(|(s, e, k, t)| ((*s).max(span_start), (*e).min(span_end), *k, t))
+            .filter(|(s, e, _)| *s < span_end && *e > span_start)
+            .map(|(s, e, k)| ((*s).max(span_start), (*e).min(span_end), *k, &full[*s..*e]))
             .collect();
 
         if overlapping.is_empty() {
-            push_merged_segment(&mut out, span.content.as_ref(), span.style, None);
+            push_merged_segment(&mut out, span.content.as_ref(), span.style, None, None);
             continue;
         }
 
         let mut cursor = span_start;
-        for (s, e, kind, target) in overlapping {
+        for (s, e, kind, full_target) in overlapping {
             if s > cursor {
-                push_merged_segment(&mut out, &full[cursor..s], span.style, None);
+                push_merged_segment(&mut out, &full[cursor..s], span.style, None, None);
             }
-            let link_style = match kind {
-                LinkKind::Url => span
-                    .style
-                    .fg(theme::HYPERLINK)
-                    .add_modifier(Modifier::UNDERLINED),
-                LinkKind::Image => span
-                    .style
-                    .fg(theme::IMAGE_LINK)
-                    .add_modifier(Modifier::UNDERLINED),
-            };
-            push_merged_segment(&mut out, &full[s..e], link_style, Some(target));
+            match kind {
+                LinkKind::Url => {
+                    let link_style = span
+                        .style
+                        .fg(theme::HYPERLINK)
+                        .add_modifier(Modifier::UNDERLINED);
+                    let target = LinkTarget::Url(full_target.to_string());
+                    push_merged_segment(&mut out, &full[s..e], link_style, Some(&target), None);
+                }
+                LinkKind::Image => {
+                    // Local raster images are embedded inline in the conversation
+                    // window rather than treated as clickable external-viewer links.
+                    push_merged_segment(&mut out, &full[s..e], span.style, None, Some(full_target));
+                }
+            }
             cursor = e;
         }
         if cursor < span_end {
-            push_merged_segment(&mut out, &full[cursor..span_end], span.style, None);
+            push_merged_segment(&mut out, &full[cursor..span_end], span.style, None, None);
         }
     }
     out
@@ -744,14 +810,15 @@ fn wrap_styled_segments(
                       is_space: bool,
                       seg: &str,
                       style: Style,
-                      link: Option<&LinkTarget>| {
+                      link: Option<&LinkTarget>,
+                      image: Option<&str>| {
         if let Some((last_space, last_vec)) = pieces.last_mut()
             && *last_space == is_space
         {
-            push_merged_segment(last_vec, seg, style, link);
+            push_merged_segment(last_vec, seg, style, link, image);
         } else {
             let mut v = Vec::new();
-            push_merged_segment(&mut v, seg, style, link);
+            push_merged_segment(&mut v, seg, style, link, image);
             pieces.push((is_space, v));
         }
     };
@@ -760,6 +827,7 @@ fn wrap_styled_segments(
         let s = segment.span.content.as_ref();
         let style = segment.span.style;
         let link = segment.link.as_ref();
+        let image = segment.image.as_deref();
         let mut start = 0usize;
         let mut cur_is_space: Option<bool> = None;
 
@@ -767,7 +835,7 @@ fn wrap_styled_segments(
             let is_space = ch == ' ';
             if let Some(prev_space) = cur_is_space {
                 if prev_space != is_space {
-                    push_piece(&mut pieces, prev_space, &s[start..idx], style, link);
+                    push_piece(&mut pieces, prev_space, &s[start..idx], style, link, image);
                     start = idx;
                     cur_is_space = Some(is_space);
                 }
@@ -777,7 +845,7 @@ fn wrap_styled_segments(
         }
 
         if let Some(prev_space) = cur_is_space {
-            push_piece(&mut pieces, prev_space, &s[start..], style, link);
+            push_piece(&mut pieces, prev_space, &s[start..], style, link, image);
         }
     }
 
@@ -801,7 +869,13 @@ fn wrap_styled_segments(
                         taken.push(ch);
                         cur_width += cw;
                     }
-                    push_merged_segment(&mut cur_line, &taken, sp.span.style, sp.link.as_ref());
+                    push_merged_segment(
+                        &mut cur_line,
+                        &taken,
+                        sp.span.style,
+                        sp.link.as_ref(),
+                        sp.image.as_deref(),
+                    );
                 }
             } else if !cur_line.is_empty() {
                 for sp in piece_segs {
@@ -810,6 +884,7 @@ fn wrap_styled_segments(
                         &sp.span.content,
                         sp.span.style,
                         sp.link.as_ref(),
+                        sp.image.as_deref(),
                     );
                 }
             }
@@ -826,6 +901,7 @@ fn wrap_styled_segments(
                     &sp.span.content,
                     sp.span.style,
                     sp.link.as_ref(),
+                    sp.image.as_deref(),
                 );
             }
             for sp in piece_segs {
@@ -834,6 +910,7 @@ fn wrap_styled_segments(
                     &sp.span.content,
                     sp.span.style,
                     sp.link.as_ref(),
+                    sp.image.as_deref(),
                 );
             }
             cur_width += space_width + word_width;
@@ -853,6 +930,7 @@ fn wrap_styled_segments(
                     &sp.span.content,
                     sp.span.style,
                     sp.link.as_ref(),
+                    sp.image.as_deref(),
                 );
             }
             cur_width = word_width;
@@ -863,7 +941,13 @@ fn wrap_styled_segments(
                     let mut buf = [0u8; 4];
                     let cw = display_width(ch.encode_utf8(&mut buf));
                     if cur_width + cw > max_width && cur_width > 0 {
-                        push_merged_segment(&mut cur_line, &chunk, sp.span.style, sp.link.as_ref());
+                        push_merged_segment(
+                            &mut cur_line,
+                            &chunk,
+                            sp.span.style,
+                            sp.link.as_ref(),
+                            sp.image.as_deref(),
+                        );
                         chunk.clear();
                         lines.push(std::mem::take(&mut cur_line));
                         cur_width = 0;
@@ -871,7 +955,13 @@ fn wrap_styled_segments(
                     chunk.push(ch);
                     cur_width += cw;
                 }
-                push_merged_segment(&mut cur_line, &chunk, sp.span.style, sp.link.as_ref());
+                push_merged_segment(
+                    &mut cur_line,
+                    &chunk,
+                    sp.span.style,
+                    sp.link.as_ref(),
+                    sp.image.as_deref(),
+                );
             }
         }
     }
@@ -1599,7 +1689,9 @@ impl MarkdownParserState {
         is_thought: bool,
         out: &mut Vec<Line<'static>>,
         mut out_links: Option<&mut Vec<LineLink>>,
+        mut out_images: Option<&mut Vec<LineImage>>,
     ) {
+        let initial_image_count = out_images.as_ref().map_or(0, |v| v.len());
         let border_style = Style::default().fg(theme::MD_CODE_BORDER);
         let thought_style = Style::default()
             .fg(theme::MD_THOUGHT)
@@ -1722,6 +1814,28 @@ impl MarkdownParserState {
                     col += w;
                 }
             }
+            if let Some(ref mut images) = out_images {
+                for seg in &formatted {
+                    if let Some(ref raw_path) = seg.image {
+                        // Only coalesce with entries added in this `style_wrapped`
+                        // batch so uncommitted stream tail passes never mutate
+                        // committed entries, while wrapped continuation lines of
+                        // the same path anchor once to the last wrapped line.
+                        if images.len() > initial_image_count
+                            && let Some(last) = images.last_mut()
+                            && last.raw_path == *raw_path
+                            && (last.line_idx == line_idx || last.line_idx + 1 == line_idx)
+                        {
+                            last.line_idx = line_idx;
+                        } else {
+                            images.push(LineImage {
+                                line_idx,
+                                raw_path: raw_path.clone(),
+                            });
+                        }
+                    }
+                }
+            }
 
             out.push(Line::from(
                 formatted.into_iter().map(|s| s.span).collect::<Vec<_>>(),
@@ -1735,8 +1849,10 @@ pub(crate) struct MarkdownStreamCache {
     committed_bytes: usize,
     committed_line_count: usize,
     committed_link_count: usize,
+    committed_image_count: usize,
     pub(super) lines: Vec<Line<'static>>,
     pub(super) links: Vec<LineLink>,
+    pub(super) images: Vec<LineImage>,
     state: MarkdownParserState,
     wrapped_scratch: Vec<WrappedLine>,
 }
@@ -1746,8 +1862,10 @@ impl MarkdownStreamCache {
         self.committed_bytes = 0;
         self.committed_line_count = 0;
         self.committed_link_count = 0;
+        self.committed_image_count = 0;
         self.lines.clear();
         self.links.clear();
+        self.images.clear();
         self.state = MarkdownParserState::default();
         self.wrapped_scratch.clear();
     }
@@ -1761,6 +1879,7 @@ impl MarkdownStreamCache {
         if raw_text.trim().is_empty() {
             self.lines.clear();
             self.links.clear();
+            self.images.clear();
             return;
         }
         if raw_text.len() < self.committed_bytes {
@@ -1769,6 +1888,7 @@ impl MarkdownStreamCache {
 
         self.lines.truncate(self.committed_line_count);
         self.links.truncate(self.committed_link_count);
+        self.images.truncate(self.committed_image_count);
 
         let remaining = &raw_text[self.committed_bytes..];
         let mut offset = 0usize;
@@ -1785,6 +1905,7 @@ impl MarkdownStreamCache {
                     is_thought,
                     &mut self.lines,
                     Some(&mut self.links),
+                    Some(&mut self.images),
                 );
             }
             offset = line_end + 1;
@@ -1792,6 +1913,7 @@ impl MarkdownStreamCache {
         self.committed_bytes += offset;
         self.committed_line_count = self.lines.len();
         self.committed_link_count = self.links.len();
+        self.committed_image_count = self.images.len();
 
         let tail = &raw_text[self.committed_bytes..];
         let sanitized_tail = super::render::sanitize_line(tail);
@@ -1808,6 +1930,7 @@ impl MarkdownStreamCache {
                     is_thought,
                     &mut self.lines,
                     Some(&mut self.links),
+                    Some(&mut self.images),
                 );
             }
         }
@@ -1956,14 +2079,38 @@ fn render_markdown_with_mode(
 ) -> RenderedMarkdown {
     let mut state = MarkdownParserState::default();
     let mut wrapped = Vec::new();
-    for line in content.lines() {
-        state.feed_line(line, options, &mut wrapped);
-    }
-    state.flush(options, &mut wrapped);
-    let mut lines = Vec::with_capacity(wrapped.len());
+    let mut lines = Vec::new();
     let mut links = Vec::new();
-    state.style_wrapped(&wrapped, is_thought, &mut lines, Some(&mut links));
-    RenderedMarkdown { lines, links }
+    let mut images = Vec::new();
+    for line in content.lines() {
+        wrapped.clear();
+        state.feed_line(line, options, &mut wrapped);
+        if !wrapped.is_empty() {
+            state.style_wrapped(
+                &wrapped,
+                is_thought,
+                &mut lines,
+                Some(&mut links),
+                Some(&mut images),
+            );
+        }
+    }
+    wrapped.clear();
+    state.flush(options, &mut wrapped);
+    if !wrapped.is_empty() {
+        state.style_wrapped(
+            &wrapped,
+            is_thought,
+            &mut lines,
+            Some(&mut links),
+            Some(&mut images),
+        );
+    }
+    RenderedMarkdown {
+        lines,
+        links,
+        images,
+    }
 }
 
 pub(super) fn render_markdown_with_links(
@@ -2323,80 +2470,99 @@ mod tests {
     }
 
     #[test]
-    fn prose_image_filename_becomes_image_link_span() {
+    fn prose_image_filename_is_extracted_as_inline_image_not_link() {
         let opts = textwrap::Options::new(80);
-        let lines = render_markdown("Saved to ComfyUI_00042_.png", &opts);
+        let rendered = render_markdown_with_links("Saved to ComfyUI_00042_.png", &opts);
+        assert!(rendered.links.is_empty(), "got: {:?}", rendered.links);
+        assert_eq!(
+            rendered.images,
+            vec![LineImage {
+                line_idx: 0,
+                raw_path: "ComfyUI_00042_.png".into(),
+            }]
+        );
+        // Image text must not be styled as an underlined hyperlink.
         assert!(
-            lines[0]
+            !rendered.lines[0]
                 .spans
                 .iter()
-                .any(|s| s.content.as_ref() == "ComfyUI_00042_.png"
-                    && s.style.fg == Some(theme::IMAGE_LINK))
+                .any(|s| s.style.add_modifier.contains(Modifier::UNDERLINED))
         );
     }
 
     #[test]
-    fn links_in_inline_code_are_clickable() {
+    fn links_and_images_in_inline_code_are_detected() {
         let opts = textwrap::Options::new(80);
         // URL inside inline code → hyperlink.
-        let l1 = render_markdown("run `curl http://x.com/api` now", &opts);
+        let r1 = render_markdown_with_links("run `curl http://x.com/api` now", &opts);
         assert!(
-            l1[0]
+            r1.lines[0]
                 .spans
                 .iter()
                 .any(|s| s.content.as_ref() == "http://x.com/api"
                     && s.style.fg == Some(theme::HYPERLINK))
         );
-        // Image filename inside inline code → image link.
-        let l2 = render_markdown("see `shot.png` here", &opts);
-        assert!(
-            l2[0]
-                .spans
-                .iter()
-                .any(|s| s.content.as_ref() == "shot.png" && s.style.fg == Some(theme::IMAGE_LINK))
+        assert_eq!(r1.links.len(), 1);
+        // Image filename inside inline code → inline image ref (not a link).
+        let r2 = render_markdown_with_links("see `shot.png` here", &opts);
+        assert!(r2.links.is_empty());
+        assert_eq!(
+            r2.images,
+            vec![LineImage {
+                line_idx: 0,
+                raw_path: "shot.png".into(),
+            }]
         );
     }
 
     #[test]
     fn plain_text_without_links_has_no_link_spans() {
         let opts = textwrap::Options::new(80);
-        let lines = render_markdown("Just a normal sentence with no links.", &opts);
+        let rendered = render_markdown_with_links("Just a normal sentence with no links.", &opts);
         assert!(
-            !lines[0]
+            !rendered.lines[0]
                 .spans
                 .iter()
-                .any(|s| s.style.fg == Some(theme::HYPERLINK)
-                    || s.style.fg == Some(theme::IMAGE_LINK))
+                .any(|s| s.style.fg == Some(theme::HYPERLINK))
         );
+        assert!(rendered.links.is_empty());
+        assert!(rendered.images.is_empty());
     }
 
     #[test]
-    fn punctuated_and_bracketed_image_links_trim_delimiters() {
-        let opts = textwrap::Options::new(120);
+    fn punctuated_and_bracketed_image_refs_trim_delimiters_and_handle_spaced_alt() {
+        let opts = textwrap::Options::new(160);
         let rendered = render_markdown_with_links(
-            "Saved to shot.png. See (other.jpg), **ComfyUI_00042_.png**, and ![alt](dir/pic.webp)!",
+            "Saved to shot.png. See (other.jpg), **ComfyUI_00042_.png**, ![alt](dir/pic.webp)!, and ![a cute cat](/tmp/cat.png)",
             &opts,
         );
-        let targets: Vec<&LinkTarget> = rendered.links.iter().map(|l| &l.target).collect();
+        assert!(rendered.links.is_empty());
+        let paths: Vec<&str> = rendered
+            .images
+            .iter()
+            .map(|i| i.raw_path.as_str())
+            .collect();
         assert_eq!(
-            targets,
+            paths,
             vec![
-                &LinkTarget::Image("shot.png".into()),
-                &LinkTarget::Image("other.jpg".into()),
-                &LinkTarget::Image("ComfyUI_00042_.png".into()),
-                &LinkTarget::Image("dir/pic.webp".into()),
+                "shot.png",
+                "other.jpg",
+                "ComfyUI_00042_.png",
+                "dir/pic.webp",
+                "/tmp/cat.png",
             ]
         );
     }
 
     #[test]
-    fn bare_image_extensions_and_globs_are_not_links() {
+    fn bare_image_extensions_globs_and_svg_are_not_embedded_images() {
         let opts = textwrap::Options::new(120);
         let rendered = render_markdown_with_links(
-            "Supported formats: .png, .jpg, .webp, /.png, dir/.png, and *.png globs.",
+            "Supported formats: .png, .jpg, .webp, /.png, dir/.png, *.png, and diagram.svg.",
             &opts,
         );
         assert!(rendered.links.is_empty(), "got: {:?}", rendered.links);
+        assert!(rendered.images.is_empty(), "got: {:?}", rendered.images);
     }
 
     #[test]
@@ -2414,13 +2580,19 @@ mod tests {
             LinkTarget::Url("https://web.archive.org/web/2026/http://example.com/page".into())
         );
 
-        // Bare prefixes and mid-word `www.` must not match; `www.png` is an image.
+        // Bare prefixes and mid-word `www.` must not match; `www.png` is an image ref.
         let r2 = render_markdown_with_links(
             "Use http:// or https:// or www. or mywww.rs; open www.png here.",
             &opts,
         );
-        assert_eq!(r2.links.len(), 1);
-        assert_eq!(r2.links[0].target, LinkTarget::Image("www.png".into()));
+        assert!(r2.links.is_empty());
+        assert_eq!(
+            r2.images,
+            vec![LineImage {
+                line_idx: 0,
+                raw_path: "www.png".into(),
+            }]
+        );
 
         // Uppercase schemes and balanced parentheses in Wikipedia-style URLs.
         let r3 = render_markdown_with_links(
@@ -2446,20 +2618,23 @@ mod tests {
             "See http://127.0.0.1:8188/view?filename=_draft_.png&type=output and /tmp/_out_/shot.png.",
             &opts,
         );
-        let targets: Vec<&LinkTarget> = rendered.links.iter().map(|l| &l.target).collect();
         assert_eq!(
-            targets,
-            vec![
-                &LinkTarget::Url(
-                    "http://127.0.0.1:8188/view?filename=_draft_.png&type=output".into()
-                ),
-                &LinkTarget::Image("/tmp/_out_/shot.png".into()),
-            ]
+            rendered.links.iter().map(|l| &l.target).collect::<Vec<_>>(),
+            vec![&LinkTarget::Url(
+                "http://127.0.0.1:8188/view?filename=_draft_.png&type=output".into()
+            )]
+        );
+        assert_eq!(
+            rendered.images,
+            vec![LineImage {
+                line_idx: 0,
+                raw_path: "/tmp/_out_/shot.png".into(),
+            }]
         );
     }
 
     #[test]
-    fn wrapped_long_url_and_image_path_keep_full_target_on_every_line() {
+    fn wrapped_long_url_keeps_target_per_line_and_wrapped_image_anchors_once_at_end() {
         let url = "http://127.0.0.1:8188/view?filename=ComfyUI_00042_.png&subfolder=portraits&type=output";
         let opts = textwrap::Options::new(30).break_words(true);
         let rendered = render_markdown_with_links(url, &opts);
@@ -2474,45 +2649,74 @@ mod tests {
         let path = "/home/user/projects/comfyui/output/ComfyUI_00042_.png";
         let rendered_img = render_markdown_with_links(path, &opts);
         assert!(rendered_img.lines.len() >= 2);
-        assert_eq!(rendered_img.links.len(), rendered_img.lines.len());
-        for (idx, link) in rendered_img.links.iter().enumerate() {
-            assert_eq!(link.line_idx, idx);
-            assert_eq!(link.target, LinkTarget::Image(path.to_string()));
-        }
+        assert!(rendered_img.links.is_empty());
+        // A wrapped image path emits ONE LineImage anchored to the last wrapped line.
+        assert_eq!(
+            rendered_img.images,
+            vec![LineImage {
+                line_idx: rendered_img.lines.len() - 1,
+                raw_path: path.to_string(),
+            }]
+        );
     }
 
     #[test]
-    fn fenced_code_blocks_and_diffs_do_not_emit_links() {
-        let md = "```bash\ncurl http://127.0.0.1:8188/view?filename=shot.png\nopen shot.png\n```\n@@ -1,1 +1,1 @@\n+http://example.com shot.png\nParameters:\n  url: http://example.com\n";
+    fn fenced_code_blocks_and_diffs_do_not_emit_links_or_images() {
+        let md = "```bash\ncurl http://127.0.0.1:8188/view?filename=shot.png\nopen shot.png\n```\n@@ -1,1 +1,1 @@\n+http://example.com shot.png\nParameters:\n  url: http://example.com\n  file: pic.png\n";
         let opts = textwrap::Options::new(80);
         let rendered = render_markdown_with_links(md, &opts);
         assert!(rendered.links.is_empty(), "got: {:?}", rendered.links);
+        assert!(rendered.images.is_empty(), "got: {:?}", rendered.images);
+        assert!(extract_image_refs(md).is_empty());
     }
 
     #[test]
     fn link_x_range_accounts_for_wide_unicode_prefix_and_stream_cache() {
         let opts = textwrap::Options::new(80);
-        // "画像: " has display width 2 + 2 + 1 + 1 = 6 columns.
-        let rendered = render_markdown_with_links("画像: shot.png", &opts);
+        // "链接: " has display width 2 + 2 + 1 + 1 = 6 columns.
+        let rendered = render_markdown_with_links("链接: http://a.com", &opts);
         assert_eq!(rendered.links.len(), 1);
-        assert_eq!(rendered.links[0].x_range, 6..14);
+        assert_eq!(rendered.links[0].x_range, 6..18);
         assert_eq!(
             rendered.links[0].target,
-            LinkTarget::Image("shot.png".into())
+            LinkTarget::Url("http://a.com".into())
         );
 
-        // Stream cache emits identical links incrementally.
+        // Stream cache emits identical links and images incrementally without
+        // mutating committed entries when the uncommitted tail repeats a path.
         let mut cache = MarkdownStreamCache::default();
         cache.update("Line 1 http://a.com\nLine 2 shot", &opts, false);
         assert_eq!(cache.links.len(), 1);
+        assert!(cache.images.is_empty());
+
         cache.update("Line 1 http://a.com\nLine 2 shot.png", &opts, false);
-        assert_eq!(cache.links.len(), 2);
-        assert_eq!(cache.links[0].line_idx, 0);
+        assert_eq!(cache.links.len(), 1);
         assert_eq!(
-            cache.links[0].target,
-            LinkTarget::Url("http://a.com".into())
+            cache.images,
+            vec![LineImage {
+                line_idx: 1,
+                raw_path: "shot.png".into(),
+            }]
         );
-        assert_eq!(cache.links[1].line_idx, 1);
-        assert_eq!(cache.links[1].target, LinkTarget::Image("shot.png".into()));
+
+        // Committing line 2 and streaming another occurrence on line 3 preserves line 2,
+        // and matches full `render_markdown_with_links` output identically.
+        let full_text = "Line 1 http://a.com\nLine 2 shot.png\nLine 3 shot.png";
+        cache.update(full_text, &opts, false);
+        let full = render_markdown_with_links(full_text, &opts);
+        assert_eq!(cache.images, full.images);
+        assert_eq!(
+            cache.images,
+            vec![
+                LineImage {
+                    line_idx: 1,
+                    raw_path: "shot.png".into(),
+                },
+                LineImage {
+                    line_idx: 2,
+                    raw_path: "shot.png".into(),
+                },
+            ]
+        );
     }
 }

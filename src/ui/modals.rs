@@ -172,6 +172,37 @@ fn format_tool_preview_lines(preview: &str) -> Vec<Line<'static>> {
 }
 
 impl TuiApp {
+    /// Returns screen rectangles of any active overlaying modals / context menu
+    /// drawn on top of the conversation area so inline graphics protocols can
+    /// avoid overdrawing or losing first-time Kitty transmissions under `Clear`.
+    pub(super) fn active_overlay_rects(&self, screen: Rect) -> Vec<Rect> {
+        let mut rects = Vec::new();
+        match self.modal {
+            ActiveModal::None => {}
+            ActiveModal::Prompt => rects.push(prompt_modal_rect(screen)),
+            ActiveModal::AddFile => rects.push(centered_rect(60, 20, screen)),
+            ActiveModal::Sessions => rects.push(centered_rect(72, 62, screen)),
+            ActiveModal::ToolApproval => rects.push(top_right_rect(55, 55, 72, 20, screen)),
+            ActiveModal::TruncatedTool => {
+                if let Some(ref pending) = self.pending_truncated {
+                    let (pct_y, min_h) = if pending.collapsed {
+                        (28, 14)
+                    } else {
+                        (66, 26)
+                    };
+                    rects.push(top_right_rect(64, pct_y, 84, min_h, screen));
+                }
+            }
+            ActiveModal::ModelSelect => rects.push(centered_rect(65, 45, screen)),
+            ActiveModal::Memory => rects.push(centered_rect(75, 60, screen)),
+            ActiveModal::Status => rects.push(centered_rect(72, 62, screen)),
+        }
+        if let Some(ref menu) = self.context_menu {
+            rects.push(menu.rect(screen));
+        }
+        rects
+    }
+
     pub(super) fn filtered_sessions(&self) -> Vec<&SessionSummary> {
         let want_pinned = self.session_view == SessionView::Pinned;
         self.sessions

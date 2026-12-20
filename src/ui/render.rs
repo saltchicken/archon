@@ -1,6 +1,6 @@
 use super::{
     ActiveModal, CodeCopyButton, ForkButton, Link, MsgUiState, PreserveButton, SlashCommand,
-    TuiApp,
+    TuiApp, images,
     markdown::{
         RenderedMarkdown, extract_code_block_from, is_opening_code_fence,
         render_markdown_with_links, spans_display_width,
@@ -14,11 +14,12 @@ use crate::{
 };
 use ratatui::{
     Frame,
-    layout::Rect,
+    layout::{Rect, Size},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::Paragraph,
 };
+use std::path::Path;
 use textwrap::core::display_width;
 
 /// Horizontal columns occupied by the leading `"  "` body indent before message text.
@@ -215,6 +216,8 @@ impl TuiApp {
         &mut self,
         options: &textwrap::Options<'_>,
         lines: &mut Vec<Line<'static>>,
+        image_bounds: Size,
+        workspace_root: &Path,
     ) {
         if self.is_streaming {
             let i = self.messages.len();
@@ -261,14 +264,25 @@ impl TuiApp {
                 RenderedMarkdown {
                     lines: std::mem::take(&mut self.stream_cache.lines),
                     links: std::mem::take(&mut self.stream_cache.links),
+                    images: std::mem::take(&mut self.stream_cache.images),
                 }
             };
 
-            self.render_message_block(i, header_spans, false, &styled_stream, lines, false);
+            self.render_message_block(
+                i,
+                header_spans,
+                false,
+                &styled_stream,
+                lines,
+                false,
+                image_bounds,
+                workspace_root,
+            );
 
             if !thinking {
                 self.stream_cache.lines = styled_stream.lines;
                 self.stream_cache.links = styled_stream.links;
+                self.stream_cache.images = styled_stream.images;
             }
         } else if let Some(ref tool_status) = self.active_tool_status {
             let i = self.messages.len();
@@ -545,6 +559,7 @@ impl TuiApp {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_message_block(
         &mut self,
         idx: usize,
@@ -553,11 +568,14 @@ impl TuiApp {
         rendered: &RenderedMarkdown,
         lines: &mut Vec<Line<'static>>,
         compact: bool,
+        image_bounds: Size,
+        workspace_root: &Path,
     ) {
         let start_visual = lines.len();
         let state = &self.msg_states[idx];
         let styled_content = &rendered.lines;
         let styled_links = &rendered.links;
+        let styled_images = &rendered.images;
         let total_content = styled_content.len();
         if truncated {
             header_spans.push(Span::styled(
@@ -580,23 +598,34 @@ impl TuiApp {
         if !state.collapsed {
             lines.push(Line::from(""));
 
-            let content_start_y = lines.len();
-            self.links.reserve(styled_links.len());
-            for link in styled_links {
-                self.links.push(Link {
-                    visual_y: content_start_y + link.line_idx,
-                    x_range: link.x_range.clone(),
-                    target: link.target.clone(),
-                });
-            }
-
             let flash_target = self
                 .copied_code_flash
                 .filter(|&(_, exp)| std::time::Instant::now() < exp)
                 .map(|(target, _)| target);
 
+            let mut link_cursor = 0usize;
+            let mut img_cursor = 0usize;
+
             for (content_idx, line) in styled_content.iter().enumerate() {
                 let visual_y = lines.len();
+
+                while link_cursor < styled_links.len()
+                    && styled_links[link_cursor].line_idx < content_idx
+                {
+                    link_cursor += 1;
+                }
+                while link_cursor < styled_links.len()
+                    && styled_links[link_cursor].line_idx == content_idx
+                {
+                    let link = &styled_links[link_cursor];
+                    self.links.push(Link {
+                        visual_y,
+                        x_range: link.x_range.clone(),
+                        target: link.target.clone(),
+                    });
+                    link_cursor += 1;
+                }
+
                 if is_opening_code_fence(line) {
                     let is_flashed = flash_target == Some((idx, content_idx));
                     let mut rendered_line = line.clone();
@@ -625,6 +654,38 @@ impl TuiApp {
                     lines.push(rendered_line);
                 } else {
                     lines.push(line.clone());
+                }
+
+                while img_cursor < styled_images.len()
+                    && styled_images[img_cursor].line_idx < content_idx
+                {
+                    img_cursor += 1;
+                }
+                while img_cursor < styled_images.len()
+                    && styled_images[img_cursor].line_idx == content_idx
+                {
+                    let raw_path = &styled_images[img_cursor].raw_path;
+                    img_cursor += 1;
+                    let Some(resolved) = images::resolve_local_image_path(raw_path, workspace_root)
+                    else {
+                        continue;
+                    };
+                    if let Some(size) = self.inline_images.layout_size(&resolved, image_bounds) {
+                        lines.push(Line::from(""));
+                        let img_visual_y = lines.len();
+                        for _ in 0..usize::from(size.height) {
+                            lines.push(Line::from(""));
+                        }
+                        lines.push(Line::from(""));
+                        self.embedded_images.push(images::EmbeddedImagePlacement {
+                            visual_y: img_visual_y,
+                            x_offset: MESSAGE_BODY_INDENT_WIDTH as u16,
+                            width: size.width,
+                            height: size.height,
+                            bounds: image_bounds,
+                            path: resolved,
+                        });
+                    }
                 }
             }
         } else {
@@ -974,6 +1035,10 @@ impl TuiApp {
         self.fork_buttons.clear();
         self.preserve_buttons.clear();
         self.links.clear();
+        self.embedded_images.clear();
+
+        let image_bounds = images::target_image_bounds(available_width, self.chat_view_height());
+        let workspace_root = self.workspace_root();
 
         let options = textwrap::Options::new(available_width).break_words(true);
         self.rebuild_styled_messages(available_width, &options);
@@ -995,10 +1060,19 @@ impl TuiApp {
             let compact = matches!(self.messages[i].role.as_str(), "tool" | "hook")
                 && self.next_rendered_is_tool(i);
 
-            self.render_message_block(i, header_spans, truncated, &styled, &mut lines, compact);
+            self.render_message_block(
+                i,
+                header_spans,
+                truncated,
+                &styled,
+                &mut lines,
+                compact,
+                image_bounds,
+                &workspace_root,
+            );
         }
 
-        self.render_streaming_or_tool_status(&options, &mut lines);
+        self.render_streaming_or_tool_status(&options, &mut lines, image_bounds, &workspace_root);
 
         for q_idx in 0..self.queued_messages.len() {
             let block_idx = self.messages.len() + 1 + q_idx;
@@ -1017,6 +1091,8 @@ impl TuiApp {
                 &styled_queued,
                 &mut lines,
                 false,
+                image_bounds,
+                &workspace_root,
             );
         }
 
@@ -1060,13 +1136,16 @@ impl TuiApp {
             Vec::new()
         };
 
-        if let Some(sticky) = sticky_header_line
+        let sticky_active = if let Some(sticky) = sticky_header_line
             && visible_lines
                 .first()
                 .is_some_and(|first| !is_message_header_line(first) && !first.spans.is_empty())
         {
             visible_lines[0] = sticky;
-        }
+            true
+        } else {
+            false
+        };
 
         let mut title_spans: Vec<Span<'static>> = Vec::new();
         let mut badges = String::new();
@@ -1087,6 +1166,35 @@ impl TuiApp {
             Paragraph::new(visible_lines).block(self.chat_area_block(chat_title)),
             area,
         );
+
+        if !self.embedded_images.is_empty() {
+            let inner = self.chat_inner_area();
+            let (image_viewport, viewport_top_visual_y) = if sticky_active {
+                (
+                    Rect::new(
+                        inner.x,
+                        inner.y.saturating_add(1),
+                        inner.width,
+                        inner.height.saturating_sub(1),
+                    ),
+                    self.chat_scroll + 1,
+                )
+            } else {
+                (inner, self.chat_scroll)
+            };
+            let overlays = self.active_overlay_rects(f.area());
+            let placements = std::mem::take(&mut self.embedded_images);
+            for placement in &placements {
+                self.inline_images.render_placement(
+                    placement,
+                    image_viewport,
+                    viewport_top_visual_y,
+                    &overlays,
+                    f.buffer_mut(),
+                );
+            }
+            self.embedded_images = placements;
+        }
     }
 }
 
@@ -1146,6 +1254,8 @@ mod tests {
         // Pre-populate 4 visual lines so `content_start_y` is non-zero:
         // 4 existing + 1 header + 1 blank line = content starts at visual_y 6.
         let mut lines = vec![Line::from(""); 4];
+        let bounds = Size::new(30, 12);
+        let ws = Path::new(".");
         app.render_message_block(
             0,
             vec![Span::raw("▸ ARCHON ")],
@@ -1153,6 +1263,8 @@ mod tests {
             &rendered,
             &mut lines,
             false,
+            bounds,
+            ws,
         );
 
         // Code block lines are indices 0, 1, 2; wrapped URL starts at index 3 → visual_y 9.
@@ -1173,7 +1285,126 @@ mod tests {
             &rendered,
             &mut collapsed_lines,
             false,
+            bounds,
+            ws,
         );
         assert!(app.links.is_empty());
+    }
+
+    #[test]
+    fn embedded_image_reserves_rows_shifts_subsequent_links_and_hides_when_collapsed() {
+        let dir = tempfile::tempdir().unwrap();
+        let img_path = dir.path().join("gen_00001.png");
+        image::ImageBuffer::from_fn(32, 32, |_, _| image::Rgba([200u8, 40, 40, 255]))
+            .save(&img_path)
+            .unwrap();
+
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let mut app = TuiApp::new("test-model".into(), Config::default(), cmd_tx);
+        app.msg_states.push(MsgUiState::default());
+
+        let bounds = Size::new(40, 12);
+        assert!(app.inline_images.preload_sync(&img_path, bounds));
+
+        let md = format!(
+            "  image: {}\nSee https://example.com/after",
+            img_path.display()
+        );
+        let opts = textwrap::Options::new(80).break_words(true);
+        let rendered = render_markdown_with_links(&md, &opts);
+
+        let mut lines = Vec::new();
+        app.render_message_block(
+            0,
+            vec![Span::raw("  ⚙ image_gen ")],
+            false,
+            &rendered,
+            &mut lines,
+            false,
+            bounds,
+            dir.path(),
+        );
+
+        assert_eq!(app.embedded_images.len(), 1);
+        let img = &app.embedded_images[0];
+        assert_eq!(img.path, img_path);
+        assert!(img.width > 0 && img.height > 0);
+        // Header (0), blank (1), "  image: ..." (2), blank above image (3) -> image starts at 4.
+        assert_eq!(img.visual_y, 4);
+
+        // Link on the line AFTER the image must have its visual_y shifted past the image rows
+        // (1 blank above + img.height + 1 blank below).
+        assert_eq!(app.links.len(), 1);
+        assert_eq!(
+            app.links[0].target,
+            super::super::LinkTarget::Url("https://example.com/after".into())
+        );
+        assert_eq!(app.links[0].visual_y, 4 + usize::from(img.height) + 1);
+
+        // Collapsing the message suppresses both the embedded image and links.
+        app.embedded_images.clear();
+        app.links.clear();
+        app.msg_states[0].collapsed = true;
+        let mut collapsed_lines = Vec::new();
+        app.render_message_block(
+            0,
+            vec![Span::raw("  ⚙ image_gen ")],
+            false,
+            &rendered,
+            &mut collapsed_lines,
+            false,
+            bounds,
+            dir.path(),
+        );
+        assert!(app.embedded_images.is_empty());
+        assert!(app.links.is_empty());
+    }
+
+    #[test]
+    fn draw_chat_area_renders_embedded_image_cells_into_terminal_buffer() {
+        let dir = tempfile::tempdir().unwrap();
+        let img_path = dir.path().join("Krea2_turbo_00001_.png");
+        image::ImageBuffer::from_fn(48, 48, |_, _| image::Rgba([30u8, 180, 90, 255]))
+            .save(&img_path)
+            .unwrap();
+
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let mut app = TuiApp::new("test-model".into(), Config::default(), cmd_tx);
+        app.modal = ActiveModal::None;
+        app.messages.push(ChatMessage::new(
+            "local",
+            format!(
+                "Generated 1 image(s) via Krea2 Turbo.\n\n  image: {}\n    (saved locally — rendered inline in the TUI)",
+                img_path.display()
+            ),
+        ));
+
+        let area = Rect::new(0, 0, 80, 30);
+        app.chat_area = area;
+        let avail_w = usize::from(app.chat_inner_area().width)
+            .saturating_sub(MESSAGE_BODY_INDENT_WIDTH)
+            .max(1);
+        let bounds = images::target_image_bounds(avail_w, app.chat_view_height());
+        assert!(app.inline_images.preload_sync(&img_path, bounds));
+
+        let backend = ratatui::backend::TestBackend::new(area.width, area.height);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+
+        assert_eq!(app.embedded_images.len(), 1);
+        let placement = &app.embedded_images[0];
+        let inner = app.chat_inner_area();
+        let screen_x = inner.x + placement.x_offset;
+        let screen_y = inner.y + (placement.visual_y - app.chat_scroll) as u16;
+        let cell = terminal
+            .backend()
+            .buffer()
+            .cell((screen_x, screen_y))
+            .unwrap();
+        assert_eq!(
+            cell.bg,
+            Color::Rgb(30, 180, 90),
+            "expected embedded green image pixel at ({screen_x}, {screen_y})"
+        );
     }
 }
