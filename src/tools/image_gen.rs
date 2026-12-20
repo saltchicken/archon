@@ -47,7 +47,7 @@ const EDIT_DEFAULT_DENOISE: f64 = 1.0;
 const KREA2_DEFAULT_UNET: &str = "krea2_turbo_fp8_scaled.safetensors";
 const KREA2_DEFAULT_CLIP: &str = "qwen3vl_4b_fp8_scaled.safetensors";
 const KREA2_DEFAULT_VAE: &str = "qwen_image_vae.safetensors";
-const KREA2_DEFAULT_LORA: &str = "krea/krea2_darkbrush.safetensors";
+const KREA2_DEFAULT_LORA: &str = "krea2/krea2_darkbrush.safetensors";
 const KREA2_DEFAULT_LORA_STRENGTH: f64 = 0.8;
 const KREA2_DEFAULT_LORA_TRIGGER: &str = "muted minimalist sketch style";
 const KREA2_DEFAULT_STEPS: u32 = 8;
@@ -77,7 +77,7 @@ enum ImageGenAction {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LoraSpec {
-    /// LoRA filename (e.g. `krea/characters/char_meriel.safetensors`).
+    /// LoRA filename (e.g. `krea2/characters/char_meriel.safetensors`).
     name: String,
     /// LoRA model strength (default `0.8` when omitted).
     #[serde(default)]
@@ -170,7 +170,7 @@ pub struct ImageGenArgs {
     /// unless `lora_name` is explicitly set.
     #[serde(default)]
     lora: Option<bool>,
-    /// LoRA filename for `krea2` (default `krea/krea2_darkbrush.safetensors` when `lora=true`).
+    /// LoRA filename for `krea2` (default `krea2/krea2_darkbrush.safetensors` when `lora=true`).
     #[serde(default)]
     lora_name: String,
     /// LoRA model strength for `krea2` (default `0.8`).
@@ -1881,12 +1881,12 @@ mod tests {
         let mut p = resolved_krea2("a woman with green eyes");
         p.loras = vec![
             ResolvedLora {
-                name: "krea/Krea2_jackOpose9.safetensors".to_string(),
+                name: "krea2/Krea2_jackOpose9.safetensors".to_string(),
                 strength: 0.76,
                 trigger: String::new(),
             },
             ResolvedLora {
-                name: "krea/characters/char_meriel.safetensors".to_string(),
+                name: "krea2/characters/char_meriel.safetensors".to_string(),
                 strength: 1.0,
                 trigger: "char_meriel".to_string(),
             },
@@ -1900,7 +1900,7 @@ mod tests {
         assert_eq!(obj["4"]["class_type"], "LoraLoaderModelOnly");
         assert_eq!(
             obj["4"]["inputs"]["lora_name"],
-            "krea/Krea2_jackOpose9.safetensors"
+            "krea2/Krea2_jackOpose9.safetensors"
         );
         assert_eq!(obj["4"]["inputs"]["strength_model"], 0.76);
         // First LoRA feeds off the UNET.
@@ -1909,7 +1909,7 @@ mod tests {
         assert_eq!(obj["5"]["class_type"], "LoraLoaderModelOnly");
         assert_eq!(
             obj["5"]["inputs"]["lora_name"],
-            "krea/characters/char_meriel.safetensors"
+            "krea2/characters/char_meriel.safetensors"
         );
         assert_eq!(obj["5"]["inputs"]["strength_model"], 1.0);
         // Second LoRA chains off the first.
@@ -1990,17 +1990,17 @@ mod tests {
             "prompt": "a woman with green eyes",
             "lora_name": "should_be_ignored.safetensors",
             "loras": [
-                { "name": "krea/Krea2_jackOpose9.safetensors", "strength": 0.76 },
-                { "name": "krea/characters/char_meriel.safetensors", "strength": 1.0, "trigger": "char_meriel" }
+                { "name": "krea2/Krea2_jackOpose9.safetensors", "strength": 0.76 },
+                { "name": "krea2/characters/char_meriel.safetensors", "strength": 1.0, "trigger": "char_meriel" }
             ]
         }))
         .unwrap();
         let p = resolve_krea2_params(&args).unwrap();
         assert_eq!(p.loras.len(), 2);
-        assert_eq!(p.loras[0].name, "krea/Krea2_jackOpose9.safetensors");
+        assert_eq!(p.loras[0].name, "krea2/Krea2_jackOpose9.safetensors");
         assert_eq!(p.loras[0].strength, 0.76);
         assert_eq!(p.loras[0].trigger, "");
-        assert_eq!(p.loras[1].name, "krea/characters/char_meriel.safetensors");
+        assert_eq!(p.loras[1].name, "krea2/characters/char_meriel.safetensors");
         assert_eq!(p.loras[1].strength, 1.0);
         assert_eq!(p.loras[1].trigger, "char_meriel");
 
@@ -2008,7 +2008,7 @@ mod tests {
         let args2: ImageGenArgs = serde_json::from_value(json!({
             "action": "krea2",
             "prompt": "a woman with green eyes",
-            "loras": [ { "name": "krea/characters/char_meriel.safetensors" } ]
+            "loras": [ { "name": "krea2/characters/char_meriel.safetensors" } ]
         }))
         .unwrap();
         let p2 = resolve_krea2_params(&args2).unwrap();
@@ -2069,12 +2069,12 @@ mod tests {
         let mut p = resolved_krea2("a woman with green eyes");
         p.loras = vec![
             ResolvedLora {
-                name: "krea/Krea2_jackOpose9.safetensors".to_string(),
+                name: "krea2/Krea2_jackOpose9.safetensors".to_string(),
                 strength: 0.76,
                 trigger: String::new(),
             },
             ResolvedLora {
-                name: "krea/characters/char_meriel.safetensors".to_string(),
+                name: "krea2/characters/char_meriel.safetensors".to_string(),
                 strength: 1.0,
                 trigger: "char_meriel".to_string(),
             },
@@ -2089,12 +2089,12 @@ mod tests {
         let out = format_krea2_result(&base, &p, &[img]);
         assert!(out.contains("loras (2):"), "unexpected: {out}");
         assert!(
-            out.contains("krea/Krea2_jackOpose9.safetensors (strength=0.76)"),
+            out.contains("krea2/Krea2_jackOpose9.safetensors (strength=0.76)"),
             "unexpected: {out}"
         );
         assert!(
             out.contains(
-                "krea/characters/char_meriel.safetensors (strength=1, trigger=char_meriel)"
+                "krea2/characters/char_meriel.safetensors (strength=1, trigger=char_meriel)"
             ),
             "unexpected: {out}"
         );
