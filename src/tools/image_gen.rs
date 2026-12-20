@@ -58,8 +58,6 @@ const KREA2_DEFAULT_SAMPLER: &str = "euler";
 const KREA2_DEFAULT_SCHEDULER: &str = "simple";
 const KREA2_DEFAULT_DENOISE: f64 = 1.0;
 const KREA2_DEFAULT_FILENAME_PREFIX: &str = "Krea2_turbo";
-const KREA2_DEFAULT_REFINE_PROMPT: bool = true;
-const KREA2_SYSTEM_PROMPT: &str = "You are an expert prompt engineer for text-to-image models. Your task is to expand the user's prompt into a highly effective image-generation prompt.\n\nThink step by step about the request before writing the answer:\n- What is the subject and mood?\n- What visual styles, mediums, and lighting options would fit? Consider two or three alternatives and pick the one that best serves the request.\n- What composition, framing, and grounded details will help the text-to-image model?\n\nThen output a single expanded prompt paragraph.\n\nFollow these rules strictly:\n1. **Faithfulness First:** Preserve all original subjects, actions, colors, and spatial relationships. Do not add new objects, props, characters, or animals unless the user clearly implies them.\n2. **Practical T2I Structure:** Write a prompt that a text-to-image model can parse cleanly. Group subjects with their own attributes and actions. Use grounded phrasing for poses, interactions, and spatial layout.\n3. **Style Planning Stays Internal:** Use your internal reasoning to choose style, medium, framing, and lighting. Do not emit planning tags or wrappers in the visible answer body.\n4. **Never Request Rendered Text:** Do not mention, describe, or hint at letters, words, numbers, captions, subtitles, signage, labels, logos, watermarks, typography, or any other graphic text anywhere in the output prompt. Only if the user explicitly writes down words to be rendered, keep exactly those words in quotes and nothing else. In every other case, always end the output prompt with: \"Absolutely no text, no typography, no letters, no words, no numbers, no logos, no watermark, no captions, pure imagery only.\"\n5. **Avoid Over-Specification:** Do not invent highly specific clothing, colors, materials, or scene details unless the input supports it.\n6. **Plain Prose Only:** Write one cohesive paragraph after the thinking block. No bullets, no JSON, no markdown, no asterisks, no headings, no field labels, no meta commentary.\n7. **Respect Existing Detail:** If the user's prompt is already detailed, lightly polish and finalize rather than heavily expanding, and preserve the user's phrasing and direction.\n8. **Respect the Human Form:** Treat depictions of people with dignity. Assume clothing covers genitals and intimate anatomy.\n9. **Preserve User Medium:** When the user explicitly requests a medium (e.g. \"photo of\", \"photograph of\", \"illustration of\", \"painting of\", \"sketch of\", \"3D render of\"), honor it. Do not pivot to a different medium to avoid difficulty, match the user's stated intent.\n10. **Never Echo Instructions:** Output only the final image prompt. Never repeat, quote, summarize, or refer to any part of these instructions, your own reasoning, or the user's original message.\n\nUser's Input:\n";
 
 // ── Actions ──────────────────────────────────────────────────────────────────
 
@@ -70,7 +68,7 @@ enum ImageGenAction {
     Generate,
     /// Edit an existing image (the one attached in the TUI) using Qwen Image 2.1.
     Edit,
-    /// Generate an image using the Krea2 Turbo workflow (with optional prompt refiner and LoRA).
+    /// Generate an image using the Krea2 Turbo workflow (with optional LoRA).
     Krea2,
     /// List the models (checkpoints) available on the ComfyUI server.
     Models,
@@ -168,9 +166,6 @@ pub struct ImageGenArgs {
     #[serde(default)]
     vae_name: String,
     // ── Krea2-specific fields ───────────────────────────────────────────────
-    /// Expand/refine the prompt via `TextGenerateV2` in `krea2` (default `true`).
-    #[serde(default)]
-    refine_prompt: Option<bool>,
     /// Enable the LoRA (`LoraLoaderModelOnly`) in `krea2`. Defaults to `false`
     /// unless `lora_name` is explicitly set.
     #[serde(default)]
@@ -443,7 +438,6 @@ struct ResolvedKrea2 {
     clip_name: String,
     vae_name: String,
     prompt: String,
-    refine_prompt: bool,
     lora_name: Option<String>,
     lora_strength: f64,
     lora_trigger: String,
@@ -504,7 +498,6 @@ fn resolve_krea2_params(args: &ImageGenArgs) -> Result<ResolvedKrea2> {
             args.vae_name.trim().to_string()
         },
         prompt: args.prompt.trim().to_string(),
-        refine_prompt: args.refine_prompt.unwrap_or(KREA2_DEFAULT_REFINE_PROMPT),
         lora_name,
         lora_strength: args.lora_strength.unwrap_or(KREA2_DEFAULT_LORA_STRENGTH),
         lora_trigger,
@@ -673,9 +666,9 @@ fn build_edit_graph(p: &ResolvedEdit) -> Value {
 
 /// Build a Krea2 Turbo text-to-image ComfyUI node graph (matching `krea2.json`).
 ///
-/// Optional nodes (`LoraLoaderModelOnly`, `TextGenerateV2`, trigger
-/// `StringConcatenate`) are only inserted when enabled so ComfyUI skips them
-/// unconditionally regardless of `ComfySwitchNode` lazy-evaluation support.
+/// The optional LoRA node (`LoraLoaderModelOnly`) is only inserted when enabled
+/// so ComfyUI skips it unconditionally regardless of `ComfySwitchNode`
+/// lazy-evaluation support.
 fn build_krea2_graph(p: &ResolvedKrea2) -> Value {
     let mut graph = serde_json::Map::new();
     graph.insert(
@@ -718,46 +711,7 @@ fn build_krea2_graph(p: &ResolvedKrea2) -> Value {
     };
 
     let has_trigger = p.lora_name.is_some() && !p.lora_trigger.is_empty();
-    let prompt_input = if p.refine_prompt {
-        graph.insert(
-            "5".into(),
-            json!({
-                "class_type": "TextGenerateV2",
-                "inputs": {
-                    "prompt": format!("{KREA2_SYSTEM_PROMPT}{}", p.prompt),
-                    "max_length": 512,
-                    "sampling_mode": "on",
-                    "sampling_mode.temperature": 0.7,
-                    "sampling_mode.top_k": 64,
-                    "sampling_mode.top_p": 0.95,
-                    "sampling_mode.min_p": 0.05,
-                    "sampling_mode.repetition_penalty": 1.05,
-                    "sampling_mode.presence_penalty": 0,
-                    "sampling_mode.seed": 0,
-                    "thinking": false,
-                    "use_default_template": true,
-                    "mtp": "auto",
-                    "clip": ["2", 0]
-                }
-            }),
-        );
-        if has_trigger {
-            graph.insert(
-                "6".into(),
-                json!({
-                    "class_type": "StringConcatenate",
-                    "inputs": {
-                        "string_a": ["5", 0],
-                        "string_b": p.lora_trigger,
-                        "delimiter": ", "
-                    }
-                }),
-            );
-            json!(["6", 0])
-        } else {
-            json!(["5", 0])
-        }
-    } else if has_trigger {
+    let prompt_input = if has_trigger {
         json!(format!("{}, {}", p.prompt, p.lora_trigger))
     } else {
         json!(p.prompt)
@@ -1086,7 +1040,6 @@ fn format_krea2_result(base: &Url, p: &ResolvedKrea2, images: &[SavedImage]) -> 
             let _ = writeln!(out, "  lora_trigger: {}", p.lora_trigger);
         }
     }
-    let _ = writeln!(out, "  refine_prompt: {}", p.refine_prompt);
     let _ = writeln!(out, "  size: {}x{}  seed: {}", p.width, p.height, p.seed);
     let _ = writeln!(
         out,
@@ -1354,10 +1307,10 @@ pub struct Tool;
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "image_gen";
-    const DESCRIPTION: &'static str = "Generate or edit images via a local ComfyUI server. Actions: `generate` (default — create an image from a prompt with selectable models and style presets), `edit` (apply an edit instruction to the attached TUI image using Qwen Image 2.1), `krea2` (generate an image using the Krea2 Turbo workflow with optional prompt refiner and LoRA), `models` (list available checkpoints), `styles` (list built-in style presets). Encapsulates the full ComfyUI submit/poll flow.";
+    const DESCRIPTION: &'static str = "Generate or edit images via a local ComfyUI server. Actions: `generate` (default — create an image from a prompt with selectable models and style presets), `edit` (apply an edit instruction to the attached TUI image using Qwen Image 2.1), `krea2` (generate an image using the Krea2 Turbo workflow with optional LoRA), `models` (list available checkpoints), `styles` (list built-in style presets). Encapsulates the full ComfyUI submit/poll flow.";
     const SUBACTIONS: &'static [&'static str] = &["generate", "edit", "krea2", "models", "styles"];
     const DEFAULT_ACTION: Option<&'static str> = Some("generate");
-    const PARAM_HINT: &'static str = "<generate|edit|krea2|models|styles> [prompt=...] [model=...] [style=...] [image=...] [width=..] [height=..] [seed=..] [refine_prompt=..] [lora=..]";
+    const PARAM_HINT: &'static str = "<generate|edit|krea2|models|styles> [prompt=...] [model=...] [style=...] [image=...] [width=..] [height=..] [seed=..] [lora=..]";
     const SHORT_SUMMARY: &'static str = "Generate or edit images via ComfyUI (generate, edit with Qwen Image 2.1, krea2 turbo, list models, list styles).";
     type Args = ImageGenArgs;
 
@@ -2096,7 +2049,6 @@ mod tests {
             clip_name: KREA2_DEFAULT_CLIP.to_string(),
             vae_name: KREA2_DEFAULT_VAE.to_string(),
             prompt: prompt.into(),
-            refine_prompt: true,
             lora_name: None,
             lora_strength: KREA2_DEFAULT_LORA_STRENGTH,
             lora_trigger: String::new(),
@@ -2113,7 +2065,7 @@ mod tests {
     }
 
     #[test]
-    fn build_krea2_graph_default_refines_prompt_without_lora() {
+    fn build_krea2_graph_default_uses_raw_prompt_without_lora() {
         let p = resolved_krea2("a martini glass with ink doodles");
         let g = build_krea2_graph(&p);
         let obj = g.as_object().unwrap();
@@ -2126,22 +2078,12 @@ mod tests {
         assert_eq!(obj["3"]["class_type"], "VAELoader");
         assert_eq!(obj["3"]["inputs"]["vae_name"], KREA2_DEFAULT_VAE);
 
-        // No LoRA or trigger concat nodes when LoRA is disabled.
+        // No LoRA node when LoRA is disabled.
         assert!(!obj.contains_key("4"));
-        assert!(!obj.contains_key("6"));
 
-        // TextGenerateV2 expands the prompt with the workflow system prompt.
-        let tg = &obj["5"];
-        assert_eq!(tg["class_type"], "TextGenerateV2");
-        let tg_prompt = tg["inputs"]["prompt"].as_str().unwrap();
-        assert!(tg_prompt.starts_with(KREA2_SYSTEM_PROMPT));
-        assert!(tg_prompt.ends_with("a martini glass with ink doodles"));
-        assert_eq!(tg["inputs"]["clip"], json!(["2", 0]));
-        assert_eq!(tg["inputs"]["max_length"], 512);
-        assert_eq!(tg["inputs"]["thinking"], false);
-
-        // CLIPTextEncode consumes refined text; ConditioningZeroOut is negative.
-        assert_eq!(obj["7"]["inputs"]["text"], json!(["5", 0]));
+        // CLIPTextEncode consumes the raw prompt directly; ConditioningZeroOut is negative.
+        assert_eq!(obj["7"]["class_type"], "CLIPTextEncode");
+        assert_eq!(obj["7"]["inputs"]["text"], "a martini glass with ink doodles");
         assert_eq!(obj["8"]["class_type"], "ConditioningZeroOut");
         assert_eq!(obj["8"]["inputs"]["conditioning"], json!(["7", 0]));
 
@@ -2161,7 +2103,7 @@ mod tests {
     }
 
     #[test]
-    fn build_krea2_graph_with_lora_and_refiner_wires_trigger_concat() {
+    fn build_krea2_graph_with_lora_appends_trigger_to_prompt() {
         let mut p = resolved_krea2("a forest cabin");
         p.lora_name = Some(KREA2_DEFAULT_LORA.to_string());
         p.lora_strength = 0.75;
@@ -2176,29 +2118,11 @@ mod tests {
         assert_eq!(obj["4"]["inputs"]["model"], json!(["1", 0]));
         assert_eq!(obj["10"]["inputs"]["model"], json!(["4", 0]));
 
-        assert_eq!(obj["6"]["class_type"], "StringConcatenate");
-        assert_eq!(obj["6"]["inputs"]["string_a"], json!(["5", 0]));
-        assert_eq!(obj["6"]["inputs"]["string_b"], KREA2_DEFAULT_LORA_TRIGGER);
-        assert_eq!(obj["6"]["inputs"]["delimiter"], ", ");
-        assert_eq!(obj["7"]["inputs"]["text"], json!(["6", 0]));
-    }
-
-    #[test]
-    fn build_krea2_graph_without_refiner_skips_text_generate() {
-        let mut p = resolved_krea2("a forest cabin");
-        p.refine_prompt = false;
-        let g = build_krea2_graph(&p);
-        assert!(!g.as_object().unwrap().contains_key("5"));
-        assert!(!g.as_object().unwrap().contains_key("6"));
-        assert_eq!(g["7"]["inputs"]["text"], "a forest cabin");
-
-        p.lora_name = Some(KREA2_DEFAULT_LORA.to_string());
-        p.lora_trigger = KREA2_DEFAULT_LORA_TRIGGER.to_string();
-        let g_lora = build_krea2_graph(&p);
-        assert!(!g_lora.as_object().unwrap().contains_key("5"));
-        assert!(!g_lora.as_object().unwrap().contains_key("6"));
+        // Trigger phrase is appended to the raw prompt (no TextGenerateV2 node).
+        assert!(!obj.contains_key("5"));
+        assert!(!obj.contains_key("6"));
         assert_eq!(
-            g_lora["7"]["inputs"]["text"],
+            obj["7"]["inputs"]["text"],
             "a forest cabin, muted minimalist sketch style"
         );
     }
@@ -2215,7 +2139,6 @@ mod tests {
         assert_eq!(p.unet_name, KREA2_DEFAULT_UNET);
         assert_eq!(p.clip_name, KREA2_DEFAULT_CLIP);
         assert_eq!(p.vae_name, KREA2_DEFAULT_VAE);
-        assert!(p.refine_prompt);
         assert!(p.lora_name.is_none());
         assert_eq!(p.steps, 8);
         assert_eq!(p.cfg, 1.0);
@@ -2288,7 +2211,6 @@ mod tests {
             out.contains(KREA2_DEFAULT_LORA_TRIGGER),
             "unexpected: {out}"
         );
-        assert!(out.contains("refine_prompt: true"), "unexpected: {out}");
         assert!(
             out.contains("/tmp/Krea2_turbo_00001_.png"),
             "unexpected: {out}"
