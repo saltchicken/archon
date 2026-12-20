@@ -1,14 +1,11 @@
 //! `image_gen` — generate and edit images via a local ComfyUI server.
 //!
-//! This tool encapsulates ComfyUI image workflows — standard text-to-image
-//! (`generate`), Qwen Image 2.1 image editing (`edit`), and Krea2 Turbo
-//! text-to-image (`krea2`) — (upload attached image when needed, submit a node
-//! graph to `/prompt`, poll `/history/{id}` until it finishes, download the
-//! output to the system temp dir, and report the saved image path or `/view`
-//! URL) so callers no longer need the manual `curl`-based ComfyUI skill. It
-//! supports selecting among multiple models (checkpoints) and a set of built-in
-//! style presets, each of which supplies prompt modifiers plus sampling defaults
-//! that explicit args can override.
+//! This tool encapsulates ComfyUI image workflows — Qwen Image 2.1 image
+//! editing (`edit`) and Krea2 Turbo text-to-image (`krea2`) — (upload attached
+//! image when needed, submit a node graph to `/prompt`, poll `/history/{id}`
+//! until it finishes, download the output to the system temp dir, and report
+//! the saved image path or `/view` URL) so callers no longer need the manual
+//! `curl`-based ComfyUI skill.
 
 use super::{
     AsyncTool, ToolContext, ToolMeta,
@@ -33,7 +30,6 @@ const GENERATE_POLL_TIMEOUT_SECS: u64 = 180;
 const GENERATE_POLL_INTERVAL_MS: u64 = 1000;
 const DEFAULT_WIDTH: u32 = 1024;
 const DEFAULT_HEIGHT: u32 = 1024;
-const DEFAULT_FILENAME_PREFIX: &str = "image_gen";
 
 // ── Qwen Image 2.1 edit defaults ─────────────────────────────────────────────
 const EDIT_DEFAULT_UNET: &str = "qwen_image_2.1_int8_convrot.safetensors";
@@ -64,8 +60,6 @@ const KREA2_DEFAULT_FILENAME_PREFIX: &str = "Krea2_turbo";
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 enum ImageGenAction {
-    /// Generate an image from a prompt using the selected model and style.
-    Generate,
     /// Edit an existing image (the one attached in the TUI) using Qwen Image 2.1.
     Edit,
     /// Generate an image using the Krea2 Turbo workflow (with optional LoRA).
@@ -76,39 +70,22 @@ enum ImageGenAction {
     Styles,
 }
 
-fn default_action() -> ImageGenAction {
-    ImageGenAction::Generate
-}
-
-fn default_style() -> String {
-    "standard".to_string()
-}
-
 // ── Args ─────────────────────────────────────────────────────────────────────
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ImageGenArgs {
-    /// The image_gen action to run. Defaults to `generate`.
-    #[serde(default = "default_action")]
+    /// The image_gen action to run (`edit`, `krea2`, `models`, or `styles`).
     action: ImageGenAction,
-    /// Text prompt describing the image to generate or the edit instruction
-    /// to apply (required for `generate`, `edit`, and `krea2`).
+    /// Text prompt describing the edit instruction to apply (required for
+    /// `edit` and `krea2`).
     #[serde(default)]
     prompt: String,
-    /// Negative prompt — things to avoid (combined with style negative terms in
-    /// `generate`; passed directly to `TextEncodeQwenImage21` in `edit`; unused
-    /// in `krea2`, which uses `ConditioningZeroOut`).
+    /// Negative prompt — things to avoid (passed directly to
+    /// `TextEncodeQwenImage21` in `edit`; unused in `krea2`, which uses
+    /// `ConditioningZeroOut`).
     #[serde(default)]
     negative_prompt: String,
-    /// Checkpoint/model filename to load (e.g. `sd_xl_base_1.0.safetensors`).
-    /// Required for `generate`; run `action=models` to list available ones.
-    #[serde(default)]
-    model: String,
-    /// Style preset name (e.g. `standard`, `anime`, `photo`, `illustration`, `oil_painting`).
-    /// Defaults to `standard`. Run `action=styles` to list them.
-    #[serde(default = "default_style")]
-    style: String,
     /// Output image width in pixels (default 1024).
     #[serde(
         default,
@@ -127,19 +104,19 @@ pub struct ImageGenArgs {
         deserialize_with = "super::executor::utils::serde_helpers::opt_u64"
     )]
     seed: Option<u64>,
-    /// Sampling steps (default from the style preset, else 20).
+    /// Sampling steps (default from the action's workflow, else 20).
     #[serde(
         default,
         deserialize_with = "super::executor::utils::serde_helpers::opt_u32"
     )]
     steps: Option<u32>,
-    /// CFG guidance scale (default from the style preset, else 7.0).
+    /// CFG guidance scale (default from the action's workflow, else 7.0).
     #[serde(default)]
     cfg: Option<f64>,
-    /// Sampler name (default from the style preset, else `euler`).
+    /// Sampler name (default from the action's workflow, else `euler`).
     #[serde(default)]
     sampler_name: String,
-    /// Scheduler (default from the style preset, else `normal`).
+    /// Scheduler (default from the action's workflow, else `normal`).
     #[serde(default)]
     scheduler: String,
     /// Denoise strength in [0, 1] (default 1.0).
@@ -252,36 +229,6 @@ const STYLES: &[StylePreset] = &[
     },
 ];
 
-fn find_style(name: &str) -> Option<&'static StylePreset> {
-    let norm = name.trim().to_ascii_lowercase();
-    STYLES.iter().find(|s| s.name == norm)
-}
-
-fn style_names() -> Vec<String> {
-    STYLES.iter().map(|s| s.name.to_string()).collect()
-}
-
-// ── Resolved parameters ──────────────────────────────────────────────────────
-
-/// Fully-resolved generation parameters after applying style defaults and
-/// explicit overrides. Bundled into a struct to keep signatures small and the
-/// resolution logic unit-testable without a live server.
-#[derive(Debug)]
-struct Resolved {
-    model: String,
-    positive: String,
-    negative: String,
-    width: u32,
-    height: u32,
-    seed: u64,
-    steps: u32,
-    cfg: f64,
-    sampler_name: String,
-    scheduler: String,
-    denoise: f64,
-    filename_prefix: String,
-}
-
 /// A single generated image plus where (if anywhere) it was saved locally.
 #[derive(Debug)]
 struct SavedImage {
@@ -291,66 +238,6 @@ struct SavedImage {
     /// Absolute path in the system temp dir if the bytes were downloaded and
     /// written; `None` when the download failed (fall back to the ComfyUI `/view` URL).
     local_path: Option<PathBuf>,
-}
-
-fn resolve_params(args: &ImageGenArgs) -> Result<Resolved> {
-    if args.prompt.trim().is_empty() {
-        bail!("A non-empty `prompt` is required for image_gen generate.");
-    }
-    let model = args.model.trim();
-    if model.is_empty() {
-        bail!(
-            "A `model` (checkpoint filename) is required. Run image_gen with action=models to list the checkpoints available on your ComfyUI server."
-        );
-    }
-    let style = find_style(&args.style).ok_or_else(|| {
-        anyhow::anyhow!(
-            "Unknown style '{}'. Available styles: {}.",
-            args.style,
-            style_names().join(", ")
-        )
-    })?;
-
-    let positive = if style.positive.is_empty() {
-        args.prompt.trim().to_string()
-    } else {
-        format!("{} {}", args.prompt.trim(), style.positive)
-    };
-    let mut neg_parts: Vec<&str> = Vec::new();
-    if !args.negative_prompt.trim().is_empty() {
-        neg_parts.push(args.negative_prompt.trim());
-    }
-    if !style.negative.is_empty() {
-        neg_parts.push(style.negative);
-    }
-    let negative = neg_parts.join(", ");
-
-    Ok(Resolved {
-        model: model.to_string(),
-        positive,
-        negative,
-        width: args.width.unwrap_or(DEFAULT_WIDTH),
-        height: args.height.unwrap_or(DEFAULT_HEIGHT),
-        seed: args.seed.unwrap_or_else(random_seed),
-        steps: args.steps.unwrap_or(style.steps),
-        cfg: args.cfg.unwrap_or(style.cfg),
-        sampler_name: if args.sampler_name.trim().is_empty() {
-            style.sampler_name.to_string()
-        } else {
-            args.sampler_name.trim().to_string()
-        },
-        scheduler: if args.scheduler.trim().is_empty() {
-            style.scheduler.to_string()
-        } else {
-            args.scheduler.trim().to_string()
-        },
-        denoise: args.denoise.unwrap_or(1.0),
-        filename_prefix: if args.filename_prefix.trim().is_empty() {
-            DEFAULT_FILENAME_PREFIX.to_string()
-        } else {
-            args.filename_prefix.trim().to_string()
-        },
-    })
 }
 
 // ── Edit action ─────────────────────────────────────────────────────────────
@@ -526,57 +413,6 @@ fn resolve_krea2_params(args: &ImageGenArgs) -> Result<ResolvedKrea2> {
 }
 
 // ── ComfyUI node graph ───────────────────────────────────────────────────────
-
-/// Build a standard txt2img ComfyUI node graph.
-///
-/// Node wiring (per ComfyUI conventions):
-/// - `CheckpointLoaderSimple` outputs `[0]=model`, `[1]=clip`, `[2]=vae`
-/// - `KSampler` consumes model / positive / negative / latent_image
-/// - `VAEDecode` decodes samples using the checkpoint's vae
-/// - `SaveImage` writes the result with the given filename prefix
-fn build_prompt_graph(p: &Resolved) -> Value {
-    json!({
-        "1": {
-            "class_type": "CheckpointLoaderSimple",
-            "inputs": { "ckpt_name": p.model }
-        },
-        "2": {
-            "class_type": "CLIPTextEncode",
-            "inputs": { "text": p.positive, "clip": ["1", 1] }
-        },
-        "3": {
-            "class_type": "CLIPTextEncode",
-            "inputs": { "text": p.negative, "clip": ["1", 1] }
-        },
-        "4": {
-            "class_type": "EmptyLatentImage",
-            "inputs": { "width": p.width, "height": p.height, "batch_size": 1 }
-        },
-        "5": {
-            "class_type": "KSampler",
-            "inputs": {
-                "seed": p.seed,
-                "steps": p.steps,
-                "cfg": p.cfg,
-                "sampler_name": p.sampler_name,
-                "scheduler": p.scheduler,
-                "denoise": p.denoise,
-                "model": ["1", 0],
-                "positive": ["2", 0],
-                "negative": ["3", 0],
-                "latent_image": ["4", 0]
-            }
-        },
-        "6": {
-            "class_type": "VAEDecode",
-            "inputs": { "samples": ["5", 0], "vae": ["1", 2] }
-        },
-        "7": {
-            "class_type": "SaveImage",
-            "inputs": { "images": ["6", 0], "filename_prefix": p.filename_prefix }
-        }
-    })
-}
 
 /// Build a Qwen Image 2.1 image-editing ComfyUI node graph.
 ///
@@ -851,7 +687,7 @@ async fn upload_image(client: &Client, base: &Url, local_path: &Path) -> Result<
 }
 
 /// Submit a workflow graph to ComfyUI, poll until completion, and download all
-/// output images. Shared by both `generate` and `edit` actions.
+/// output images. Shared by all generation actions.
 async fn submit_and_collect(client: &Client, base: &Url, graph: Value) -> Result<Vec<SavedImage>> {
     // 1. Submit the workflow.
     let prompt_url = base
@@ -950,16 +786,7 @@ async fn submit_and_collect(client: &Client, base: &Url, graph: Value) -> Result
     }
 }
 
-// ── Actions: generate / models / styles ──────────────────────────────────────
-
-async fn run_generate(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
-    let params = resolve_params(args)?;
-    let graph = build_prompt_graph(&params);
-
-    let (client, base) = build_client(&args.server_url, ctx).await?;
-    let saved = submit_and_collect(&client, &base, graph).await?;
-    Ok(format_generate_result(&base, &params, &saved))
-}
+// ── Actions: edit / krea2 / models / styles ─────────────────────────────────
 
 /// Run the Qwen Image 2.1 image-editing action.
 ///
@@ -1111,26 +938,6 @@ fn extract_images(outputs: &Value) -> Vec<(String, String, String)> {
         }
     }
     out
-}
-
-fn format_generate_result(base: &Url, p: &Resolved, images: &[SavedImage]) -> String {
-    let mut out = String::new();
-    let _ = writeln!(out, "Generated {} image(s) via ComfyUI.", images.len());
-    let _ = writeln!(out, "  model: {}", p.model);
-    let _ = writeln!(out, "  size: {}x{}  seed: {}", p.width, p.height, p.seed);
-    let _ = writeln!(
-        out,
-        "  sampling: steps={} cfg={} sampler={} scheduler={} denoise={}",
-        p.steps, p.cfg, p.sampler_name, p.scheduler, p.denoise
-    );
-    let _ = writeln!(out, "  positive: {}", p.positive);
-    if !p.negative.is_empty() {
-        let _ = writeln!(out, "  negative: {}", p.negative);
-    }
-    let _ = writeln!(out, "  filename_prefix: {}", p.filename_prefix);
-    out.push('\n');
-    format_saved_images(&mut out, base, images);
-    out.trim_end().to_string()
 }
 
 /// Build a ComfyUI `/view` URL for a saved image.
@@ -1304,11 +1111,11 @@ pub struct Tool;
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "image_gen";
-    const DESCRIPTION: &'static str = "Generate or edit images via a local ComfyUI server. Actions: `generate` (default — create an image from a prompt with selectable models and style presets), `edit` (apply an edit instruction to the attached TUI image using Qwen Image 2.1), `krea2` (generate an image using the Krea2 Turbo workflow with optional LoRA), `models` (list available checkpoints), `styles` (list built-in style presets). Encapsulates the full ComfyUI submit/poll flow.";
-    const SUBACTIONS: &'static [&'static str] = &["generate", "edit", "krea2", "models", "styles"];
-    const DEFAULT_ACTION: Option<&'static str> = Some("generate");
-    const PARAM_HINT: &'static str = "<generate|edit|krea2|models|styles> [prompt=...] [model=...] [style=...] [image=...] [width=..] [height=..] [seed=..] [lora=..]";
-    const SHORT_SUMMARY: &'static str = "Generate or edit images via ComfyUI (generate, edit with Qwen Image 2.1, krea2 turbo, list models, list styles).";
+    const DESCRIPTION: &'static str = "Generate or edit images via a local ComfyUI server. Actions: `edit` (apply an edit instruction to the attached TUI image using Qwen Image 2.1), `krea2` (generate an image using the Krea2 Turbo workflow with optional LoRA), `models` (list available checkpoints), `styles` (list built-in style presets). Encapsulates the full ComfyUI submit/poll flow.";
+    const SUBACTIONS: &'static [&'static str] = &["edit", "krea2", "models", "styles"];
+    const DEFAULT_ACTION: Option<&'static str> = None;
+    const PARAM_HINT: &'static str = "<edit|krea2|models|styles> [prompt=...] [image=...] [width=..] [height=..] [seed=..] [lora=..]";
+    const SHORT_SUMMARY: &'static str = "Generate or edit images via ComfyUI (edit with Qwen Image 2.1, krea2 turbo, list models, list styles).";
     type Args = ImageGenArgs;
 
     fn positional_keys(
@@ -1321,12 +1128,12 @@ impl ToolMeta for Tool {
         match map
             .get("action")
             .and_then(Value::as_str)
-            .unwrap_or("generate")
+            .unwrap_or("")
         {
             "edit" => &["prompt", "image"],
             "krea2" => &["prompt"],
             "models" | "styles" => &[],
-            _ => &["prompt", "model", "style"],
+            _ => &["prompt"],
         }
     }
 
@@ -1334,31 +1141,13 @@ impl ToolMeta for Tool {
         let action = args
             .get("action")
             .and_then(Value::as_str)
-            .unwrap_or("generate");
+            .unwrap_or("");
         match action {
             "models" => Some("models".to_string()),
             "styles" => Some("styles".to_string()),
             "edit" => Some(format_prompt_label("edit", args)),
             "krea2" => Some(format_prompt_label("krea2", args)),
-            _ => {
-                let model = args
-                    .get("model")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim();
-                let style = args
-                    .get("style")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim();
-                if model.is_empty() && style.is_empty() {
-                    Some("generate".to_string())
-                } else {
-                    let m = if model.is_empty() { "-" } else { model };
-                    let s = if style.is_empty() { "-" } else { style };
-                    Some(format!("generate [model={m} style={s}]"))
-                }
-            }
+            _ => Some(action.to_string()),
         }
     }
 
@@ -1370,7 +1159,6 @@ impl ToolMeta for Tool {
 impl AsyncTool for Tool {
     async fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {
         match args.action {
-            ImageGenAction::Generate => run_generate(&args, ctx).await,
             ImageGenAction::Edit => run_edit(&args, ctx).await,
             ImageGenAction::Krea2 => run_krea2(&args, ctx).await,
             ImageGenAction::Models => run_models(&args, ctx).await,
@@ -1384,68 +1172,6 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
 
-    fn resolved(model: &str, positive: &str, negative: &str) -> Resolved {
-        Resolved {
-            model: model.into(),
-            positive: positive.into(),
-            negative: negative.into(),
-            width: 512,
-            height: 768,
-            seed: 42,
-            steps: 20,
-            cfg: 7.0,
-            sampler_name: "euler".into(),
-            scheduler: "normal".into(),
-            denoise: 1.0,
-            filename_prefix: "image_gen".into(),
-        }
-    }
-
-    #[test]
-    fn build_prompt_graph_has_expected_nodes_and_wiring() {
-        let p = resolved("model.safetensors", "a cat", "blurry");
-        let g = build_prompt_graph(&p);
-        let obj = g.as_object().unwrap();
-        assert_eq!(obj.len(), 7);
-
-        // Checkpoint loader.
-        assert_eq!(obj["1"]["class_type"], "CheckpointLoaderSimple");
-        assert_eq!(obj["1"]["inputs"]["ckpt_name"], "model.safetensors");
-
-        // Positive/negative CLIP encodes wired to clip output [1].
-        assert_eq!(obj["2"]["class_type"], "CLIPTextEncode");
-        assert_eq!(obj["2"]["inputs"]["text"], "a cat");
-        assert_eq!(obj["2"]["inputs"]["clip"], json!(["1", 1]));
-
-        // KSampler wiring.
-        let ks = &obj["5"]["inputs"];
-        assert_eq!(ks["seed"], 42);
-        assert_eq!(ks["steps"], 20);
-        assert_eq!(ks["cfg"], 7.0);
-        assert_eq!(ks["sampler_name"], "euler");
-        assert_eq!(ks["scheduler"], "normal");
-        assert_eq!(ks["denoise"], 1.0);
-        assert_eq!(ks["model"], json!(["1", 0]));
-        assert_eq!(ks["positive"], json!(["2", 0]));
-        assert_eq!(ks["negative"], json!(["3", 0]));
-        assert_eq!(ks["latent_image"], json!(["4", 0]));
-
-        // VAE decode uses the checkpoint's vae output [2].
-        assert_eq!(obj["6"]["inputs"]["vae"], json!(["1", 2]));
-
-        // Save image prefix.
-        assert_eq!(obj["7"]["class_type"], "SaveImage");
-        assert_eq!(obj["7"]["inputs"]["filename_prefix"], "image_gen");
-    }
-
-    #[test]
-    fn find_style_resolves_known_and_rejects_unknown() {
-        assert!(find_style("standard").is_some());
-        assert!(find_style("Anime").is_some()); // case-insensitive
-        assert!(find_style("  photo ").is_some()); // trims whitespace
-        assert!(find_style("does_not_exist").is_none());
-    }
-
     #[test]
     fn style_presets_have_sane_defaults() {
         for s in STYLES {
@@ -1455,55 +1181,6 @@ mod tests {
             assert!(!s.sampler_name.is_empty());
             assert!(!s.scheduler.is_empty());
         }
-    }
-
-    #[test]
-    fn resolve_params_applies_style_defaults_and_overrides() {
-        let args: ImageGenArgs = serde_json::from_value(json!({
-            "prompt": "a cat",
-            "model": "m.safetensors",
-            "style": "photo"
-        }))
-        .unwrap();
-        let p = resolve_params(&args).unwrap();
-        assert_eq!(p.model, "m.safetensors");
-        assert!(p.positive.starts_with("a cat"));
-        assert!(p.positive.contains("photorealistic")); // style modifier appended
-        assert_eq!(p.cfg, 4.5); // photo preset cfg
-        assert_eq!(p.steps, 30); // photo preset steps
-        assert_eq!(p.sampler_name, "dpmpp_2m_sde_gpu");
-        assert_eq!(p.scheduler, "karras");
-        assert_eq!(p.width, DEFAULT_WIDTH);
-        assert_eq!(p.height, DEFAULT_HEIGHT);
-        assert_eq!(p.denoise, 1.0);
-
-        // Explicit overrides win over style defaults.
-        let args2: ImageGenArgs = serde_json::from_value(json!({
-            "prompt": "a cat",
-            "model": "m.safetensors",
-            "style": "photo",
-            "cfg": 9.0,
-            "steps": 50
-        }))
-        .unwrap();
-        let p2 = resolve_params(&args2).unwrap();
-        assert_eq!(p2.cfg, 9.0);
-        assert_eq!(p2.steps, 50);
-    }
-
-    #[test]
-    fn resolve_params_requires_prompt_and_model() {
-        let no_prompt: ImageGenArgs = serde_json::from_value(json!({ "model": "m" })).unwrap();
-        assert!(resolve_params(&no_prompt).is_err());
-
-        let no_model: ImageGenArgs = serde_json::from_value(json!({ "prompt": "a cat" })).unwrap();
-        assert!(resolve_params(&no_model).is_err());
-
-        let bad_style: ImageGenArgs =
-            serde_json::from_value(json!({ "prompt": "a cat", "model": "m", "style": "nope" }))
-                .unwrap();
-        let err = resolve_params(&bad_style).unwrap_err().to_string();
-        assert!(err.contains("Unknown style"), "unexpected: {err}");
     }
 
     #[test]
@@ -1546,54 +1223,6 @@ mod tests {
     }
 
     #[test]
-    fn format_generate_result_shows_local_path_when_saved() {
-        let base = Url::parse("http://localhost:8188").unwrap();
-        let p = resolved("m.safetensors", "a cat", "blurry");
-        let img = SavedImage {
-            filename: "image_gen_00004_.png".to_string(),
-            subfolder: String::new(),
-            typ: "output".to_string(),
-            local_path: Some(PathBuf::from("/tmp/image_gen_00004_.png")),
-        };
-        let out = format_generate_result(&base, &p, &[img]);
-        // Local path is surfaced so the TUI can embed it inline.
-        assert!(
-            out.contains("/tmp/image_gen_00004_.png"),
-            "unexpected: {out}"
-        );
-        assert!(
-            out.contains("rendered inline in the TUI"),
-            "unexpected: {out}"
-        );
-        assert!(!out.contains("mpv"), "unexpected: {out}");
-        // No remote /view URL is emitted when the file was saved locally.
-        assert!(!out.contains("/view?"), "unexpected: {out}");
-    }
-
-    #[test]
-    fn format_generate_result_falls_back_to_url_when_not_saved() {
-        let base = Url::parse("http://localhost:8188").unwrap();
-        let p = resolved("m.safetensors", "a cat", "blurry");
-        let img = SavedImage {
-            filename: "image_gen_00004_.png".to_string(),
-            subfolder: String::new(),
-            typ: "output".to_string(),
-            local_path: None,
-        };
-        let out = format_generate_result(&base, &p, &[img]);
-        // Filename + remote /view URL are emitted as the fallback.
-        assert!(out.contains("image_gen_00004_.png"), "unexpected: {out}");
-        assert!(
-            out.contains("/view?filename=image_gen_00004_.png"),
-            "unexpected: {out}"
-        );
-        assert!(
-            out.contains("could not download locally"),
-            "unexpected: {out}"
-        );
-    }
-
-    #[test]
     fn dest_path_accepts_relative_and_rejects_absolute_or_traversal() {
         let root = Path::new("/tmp");
         // Normal relative filename is accepted and joined under the target dir.
@@ -1615,7 +1244,7 @@ mod tests {
     fn args_reject_unknown_fields() {
         let err = crate::tools::deserialize_tool_args(
             "image_gen",
-            &json!({ "prompt": "a cat", "bogus_field": 1 }),
+            &json!({ "action": "edit", "prompt": "a cat", "bogus_field": 1 }),
         )
         .unwrap_err();
         let msg = format!("{err:#}");
@@ -1623,21 +1252,6 @@ mod tests {
             msg.contains("unknown field `bogus_field`"),
             "unexpected error: {msg}"
         );
-    }
-
-    #[test]
-    fn args_default_action_is_generate_and_accept_numeric_strings() {
-        let args: ImageGenArgs = serde_json::from_value(json!({
-            "prompt": "a cat",
-            "model": "m.safetensors",
-            "width": "512",
-            "seed": "42"
-        }))
-        .unwrap();
-        assert_eq!(args.action, ImageGenAction::Generate);
-        assert_eq!(args.width, Some(512));
-        assert_eq!(args.seed, Some(42));
-        assert_eq!(args.style, "standard");
     }
 
     #[test]
@@ -1923,11 +1537,10 @@ mod tests {
     fn positional_keys_dispatch_by_action() {
         let mut empty = serde_json::Map::new();
         assert_eq!(Tool::positional_keys("edit", &empty), &["action"]);
-        assert_eq!(Tool::positional_keys("generate", &empty), &["action"]);
-        // A non-action token defaults to generate's positional order.
+        // A non-action token defaults to the fallback positional order.
         assert_eq!(
             Tool::positional_keys("a cat", &empty),
-            &["prompt", "model", "style"]
+            &["prompt"]
         );
 
         empty.insert("action".into(), json!("edit"));
