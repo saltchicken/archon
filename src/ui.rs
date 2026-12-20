@@ -3,6 +3,7 @@ mod events;
 mod input;
 pub mod markdown;
 mod modals;
+mod open;
 mod render;
 pub mod theme;
 
@@ -154,6 +155,29 @@ pub(super) struct PreserveButton {
     pub x_range: std::ops::Range<usize>,
 }
 
+/// A clickable reference detected in rendered message content. URLs open in
+/// the browser; image file/URL references open in the system image viewer.
+#[derive(Debug, Clone)]
+pub(super) enum LinkTarget {
+    Url(String),
+    Image(String),
+}
+
+impl LinkTarget {
+    pub(super) fn as_str(&self) -> &str {
+        match self {
+            Self::Url(u) => u,
+            Self::Image(i) => i,
+        }
+    }
+}
+
+pub(super) struct Link {
+    pub visual_y: usize,
+    pub x_range: std::ops::Range<usize>,
+    pub target: LinkTarget,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ContextMenuAction {
     CopyToClipboard,
@@ -266,6 +290,7 @@ pub struct TuiApp {
     pub(super) fork_flash: Option<(usize, std::time::Instant)>,
     pub(super) preserve_buttons: Vec<PreserveButton>,
     pub(super) preserve_flash: Option<(usize, std::time::Instant)>,
+    pub(super) links: Vec<Link>,
     pub(super) last_mouse_pos: Option<Position>,
     pub(super) hovered_header_msg: Option<usize>,
 
@@ -409,6 +434,7 @@ impl TuiApp {
             fork_flash: None,
             preserve_buttons: Vec::new(),
             preserve_flash: None,
+            links: Vec::new(),
             last_mouse_pos: None,
             hovered_header_msg: None,
             status_view: StatusView::default(),

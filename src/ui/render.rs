@@ -1,7 +1,9 @@
 use super::{
-    ActiveModal, CodeCopyButton, ForkButton, MsgUiState, PreserveButton, SlashCommand, TuiApp,
+    ActiveModal, CodeCopyButton, ForkButton, Link, LinkTarget, MsgUiState, PreserveButton,
+    SlashCommand, TuiApp,
     markdown::{
-        extract_code_block_from, is_opening_code_fence, render_markdown, spans_display_width,
+        LinkKind, extract_code_block_from, find_link_ranges, is_opening_code_fence,
+        render_markdown, spans_display_width,
     },
     theme,
 };
@@ -82,6 +84,19 @@ fn image_badge(m: &ChatMessage) -> String {
     m.images
         .as_ref()
         .map_or_else(String::new, |v| format!(" [+{} img]", v.len()))
+}
+
+/// Display-width column of the character at byte offset `byte_off` in `text`
+/// (i.e. the sum of the display widths of all preceding characters). Used to
+/// map link byte ranges onto terminal columns for accurate mouse hit-testing.
+fn display_col_at(text: &str, byte_off: usize) -> usize {
+    text[..byte_off]
+        .chars()
+        .map(|c| {
+            let mut buf = [0u8; 4];
+            display_width(c.encode_utf8(&mut buf))
+        })
+        .sum()
 }
 
 impl TuiApp {
@@ -534,6 +549,30 @@ impl TuiApp {
         }
     }
 
+    /// Register clickable links (URLs / image references) found in a rendered
+    /// content line so the input handler can hit-test them on click. Uses the
+    /// same detection as the markdown renderer (`find_link_ranges`) and maps the
+    /// detected byte ranges to display-width columns for accurate hit-testing.
+    fn register_links_for_line(&mut self, visual_y: usize, line: &Line<'static>) {
+        let full: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        for (s, e, kind) in find_link_ranges(&full, true) {
+            let col_start = display_col_at(&full, s);
+            let col_end = display_col_at(&full, e);
+            if col_end <= col_start {
+                continue;
+            }
+            let target = match kind {
+                LinkKind::Url => LinkTarget::Url(full[s..e].to_string()),
+                LinkKind::Image => LinkTarget::Image(full[s..e].to_string()),
+            };
+            self.links.push(Link {
+                visual_y,
+                x_range: col_start..col_end,
+                target,
+            });
+        }
+    }
+
     fn render_message_block(
         &mut self,
         idx: usize,
@@ -601,6 +640,7 @@ impl TuiApp {
                     });
                     lines.push(rendered_line);
                 } else {
+                    self.register_links_for_line(visual_y, line);
                     lines.push(line.clone());
                 }
             }
@@ -950,6 +990,7 @@ impl TuiApp {
         self.code_copy_buttons.clear();
         self.fork_buttons.clear();
         self.preserve_buttons.clear();
+        self.links.clear();
 
         let options = textwrap::Options::new(available_width).break_words(true);
         self.rebuild_styled_messages(available_width, &options);

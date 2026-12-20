@@ -290,6 +290,147 @@ fn push_merged_span(target: &mut Vec<Span<'static>>, text: &str, style: Style) {
     }
 }
 
+/// The kind of a clickable reference detected in inline text.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LinkKind {
+    Url,
+    Image,
+}
+
+/// True if `t` looks like a local image file reference (a path or bare
+/// filename ending in a known image extension).
+fn is_image_ref(t: &str) -> bool {
+    let lower = t.to_ascii_lowercase();
+    const EXTS: [&str; 7] = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg"];
+    EXTS.iter().any(|ext| lower.ends_with(ext)) && t.chars().any(|c| c.is_alphanumeric())
+}
+
+/// Locate an embedded URL (`http://`, `https://`, or `www.`) inside a single
+/// whitespace-delimited token, returning its byte range relative to the token.
+/// Trailing quotes and sentence punctuation are excluded from the range so the
+/// clickable region (and the opened URL) stay clean even when the URL appears
+/// inside inline code like `` `"http://x.com"` ``.
+fn find_url_in_token(token: &str) -> Option<(usize, usize)> {
+    let lower = token.to_ascii_lowercase();
+    let scheme_pos = lower
+        .find("http://")
+        .or_else(|| lower.find("https://"))
+        .or_else(|| lower.find("www."))?;
+    let mut end = token.len();
+    while end > scheme_pos
+        && matches!(
+            token.as_bytes()[end - 1],
+            b'"' | b'\'' | b'`' | b';' | b',' | b':' | b'!' | b'?' | b')' | b']' | b'}' | b'.'
+        )
+    {
+        end -= 1;
+    }
+    (end > scheme_pos).then_some((scheme_pos, end))
+}
+
+/// Find clickable references in `text`, returning byte ranges and their kind.
+///
+/// URLs are detected in every token (including inline code) since a scheme is
+/// unambiguous. Image file references are only detected when `allow_images`
+/// is set (prose), to avoid turning filenames inside code samples into links.
+pub(super) fn find_link_ranges(text: &str, allow_images: bool) -> Vec<(usize, usize, LinkKind)> {
+    // Split into whitespace-delimited tokens with their byte offsets.
+    let mut tokens: Vec<(usize, usize)> = Vec::new();
+    let mut start = 0usize;
+    for (i, ch) in text.char_indices() {
+        if ch.is_whitespace() {
+            if i > start {
+                tokens.push((start, i));
+            }
+            start = i + ch.len_utf8();
+        }
+    }
+    if start < text.len() {
+        tokens.push((start, text.len()));
+    }
+
+    let mut ranges = Vec::new();
+    for (s, e) in tokens {
+        let token = &text[s..e];
+        if let Some((rel_s, rel_e)) = find_url_in_token(token) {
+            ranges.push((s + rel_s, s + rel_e, LinkKind::Url));
+            continue;
+        }
+        if allow_images {
+            let t = token
+                .trim_matches(|c| c == '"' || c == '\'' || c == '`')
+                .trim_end_matches(|c| {
+                    matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}')
+                });
+            if is_image_ref(t) {
+                ranges.push((s, e, LinkKind::Image));
+            }
+        }
+    }
+    ranges.sort_by_key(|&(s, _, _)| s);
+    ranges
+}
+
+/// Re-style any link substrings (URLs / image references) in an already-built
+/// span sequence. This runs *after* emphasis tokenization so that links whose
+/// characters were fragmented across spans (e.g. `ComfyUI_00042_.png`, split on
+/// its underscores) are still detected and rendered as a single clickable unit.
+/// Spans are split at link boundaries; plain portions keep their original style.
+fn restyle_links(spans: &mut Vec<Span<'static>>) {
+    let full: String = spans.iter().map(|s| s.content.as_ref()).collect();
+    let ranges = find_link_ranges(&full, true);
+    if ranges.is_empty() {
+        return;
+    }
+
+    let mut new_spans: Vec<Span<'static>> = Vec::new();
+    let mut offset = 0usize;
+    for span in spans.iter() {
+        let len = span.content.len();
+        let span_start = offset;
+        let span_end = offset + len;
+        offset = span_end;
+
+        let overlapping: Vec<(usize, usize, LinkKind)> = ranges
+            .iter()
+            .filter(|(s, e, _)| *s < span_end && *e > span_start)
+            .map(|(s, e, k)| {
+                let s = *s;
+                let e = *e;
+                (s.max(span_start), e.min(span_end), *k)
+            })
+            .collect();
+
+        if overlapping.is_empty() {
+            new_spans.push(span.clone());
+            continue;
+        }
+
+        let mut cursor = span_start;
+        for (s, e, kind) in overlapping {
+            if s > cursor {
+                push_merged_span(&mut new_spans, &full[cursor..s], span.style);
+            }
+            let link_style = match kind {
+                LinkKind::Url => span
+                    .style
+                    .fg(theme::HYPERLINK)
+                    .add_modifier(Modifier::UNDERLINED),
+                LinkKind::Image => span
+                    .style
+                    .fg(theme::IMAGE_LINK)
+                    .add_modifier(Modifier::UNDERLINED),
+            };
+            push_merged_span(&mut new_spans, &full[s..e], link_style);
+            cursor = e;
+        }
+        if cursor < span_end {
+            push_merged_span(&mut new_spans, &full[cursor..span_end], span.style);
+        }
+    }
+    *spans = new_spans;
+}
+
 fn parse_inline_spans(text: &str, base_style: Style) -> Vec<Span<'static>> {
     let mut tokens = tokenize_inline_markdown(text);
 
@@ -388,6 +529,10 @@ fn parse_inline_spans(text: &str, base_style: Style) -> Vec<Span<'static>> {
             InlineTokenKind::Delim { .. } => {}
         }
     }
+
+    // Re-style detected links (URLs / image references) as a post-pass so they
+    // survive emphasis tokenization that may have fragmented them across spans.
+    restyle_links(&mut spans);
     spans
 }
 
@@ -1877,5 +2022,67 @@ mod tests {
         streamed.push_str(&r2.feed("Line 1\n\nLine 3"));
         streamed.push_str(&r2.finish());
         assert_eq!(streamed, "Line 1\n\nLine 3");
+    }
+
+    #[test]
+    fn prose_url_becomes_clickable_hyperlink_span() {
+        let opts = textwrap::Options::new(80);
+        let lines = render_markdown("See http://example.com/a for details.", &opts);
+        assert!(
+            lines[0]
+                .spans
+                .iter()
+                .any(|s| s.content.as_ref() == "http://example.com/a"
+                    && s.style.fg == Some(theme::HYPERLINK)
+                    && s.style.add_modifier.contains(Modifier::UNDERLINED))
+        );
+    }
+
+    #[test]
+    fn prose_image_filename_becomes_image_link_span() {
+        let opts = textwrap::Options::new(80);
+        let lines = render_markdown("Saved to ComfyUI_00042_.png", &opts);
+        assert!(
+            lines[0]
+                .spans
+                .iter()
+                .any(|s| s.content.as_ref() == "ComfyUI_00042_.png"
+                    && s.style.fg == Some(theme::IMAGE_LINK))
+        );
+    }
+
+    #[test]
+    fn links_in_inline_code_are_clickable() {
+        let opts = textwrap::Options::new(80);
+        // URL inside inline code → hyperlink.
+        let l1 = render_markdown("run `curl http://x.com/api` now", &opts);
+        assert!(
+            l1[0]
+                .spans
+                .iter()
+                .any(|s| s.content.as_ref() == "http://x.com/api"
+                    && s.style.fg == Some(theme::HYPERLINK))
+        );
+        // Image filename inside inline code → image link.
+        let l2 = render_markdown("see `shot.png` here", &opts);
+        assert!(
+            l2[0]
+                .spans
+                .iter()
+                .any(|s| s.content.as_ref() == "shot.png" && s.style.fg == Some(theme::IMAGE_LINK))
+        );
+    }
+
+    #[test]
+    fn plain_text_without_links_has_no_link_spans() {
+        let opts = textwrap::Options::new(80);
+        let lines = render_markdown("Just a normal sentence with no links.", &opts);
+        assert!(
+            !lines[0]
+                .spans
+                .iter()
+                .any(|s| s.style.fg == Some(theme::HYPERLINK)
+                    || s.style.fg == Some(theme::IMAGE_LINK))
+        );
     }
 }

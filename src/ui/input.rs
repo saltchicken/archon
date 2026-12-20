@@ -386,6 +386,15 @@ impl TuiApp {
                     } else if let Some(state) = self.msg_states.get_mut(sticky_idx) {
                         state.collapsed = !state.collapsed;
                     }
+                } else if let Some(link) = self
+                    .links
+                    .iter()
+                    .find(|l| l.visual_y == visual_y && l.x_range.contains(&inner_x))
+                {
+                    let target = link.target.as_str().to_string();
+                    if let Err(e) = super::open::open_target(&target) {
+                        self.push_error_message(format!("Failed to open: {e}"));
+                    }
                 } else if let Some(btn) = self
                     .fork_buttons
                     .iter()
