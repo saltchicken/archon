@@ -168,17 +168,19 @@ pub(super) struct Link {
     pub target: LinkTarget,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ContextMenuAction {
     CopyToClipboard,
     ForkConversation(usize),
+    CopyImageToClipboard(std::path::PathBuf),
 }
 
 impl ContextMenuAction {
-    pub fn label(self) -> &'static str {
+    pub fn label(&self) -> &'static str {
         match self {
             Self::CopyToClipboard => "Copy to clipboard",
             Self::ForkConversation(_) => "Fork conversation from here",
+            Self::CopyImageToClipboard(_) => "Copy image to clipboard",
         }
     }
 }

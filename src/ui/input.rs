@@ -2,7 +2,7 @@ use super::{
     ActiveModal, ContextMenu, ContextMenuAction, StatusView, TuiApp,
     render::format_assistant_display,
 };
-use crate::attachments::copy_text_to_clipboard;
+use crate::attachments::{copy_image_to_clipboard, copy_text_to_clipboard};
 use crate::engine::{EngineCommand, TruncatedToolAction};
 use crate::session::ChatMessage;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -169,6 +169,30 @@ impl TuiApp {
         self.text_area.lines().join("\n")
     }
 
+    /// Returns the filesystem path of an embedded image under the cursor, if
+    /// any. Uses the placements recorded during the last render pass.
+    fn context_target_image(&self, x: u16, y: u16) -> Option<std::path::PathBuf> {
+        if self.modal != ActiveModal::None || self.context_menu.is_some() {
+            return None;
+        }
+        let inner = self.chat_inner_area();
+        if !inner.contains(Position::new(x, y)) {
+            return None;
+        }
+        let inner_x = usize::from(x.saturating_sub(inner.x));
+        let inner_y = usize::from(y.saturating_sub(inner.y));
+        let visual_y = inner_y + self.chat_scroll;
+        self.embedded_images
+            .iter()
+            .find(|p| {
+                visual_y >= p.visual_y
+                    && visual_y < p.visual_y + p.height as usize
+                    && inner_x >= p.x_offset as usize
+                    && inner_x < (p.x_offset + p.width) as usize
+            })
+            .map(|p| p.path.clone())
+    }
+
     fn context_target_fork_idx(&self, x: u16, y: u16) -> Option<usize> {
         let pos = Position::new(x, y);
         if self.modal != ActiveModal::None || !self.chat_area.contains(pos) {
@@ -225,6 +249,11 @@ impl TuiApp {
             ContextMenuAction::ForkConversation(msg_idx) => {
                 self.fork_from_message(msg_idx);
             }
+            ContextMenuAction::CopyImageToClipboard(path) => {
+                if let Err(e) = copy_image_to_clipboard(&path) {
+                    self.push_error_message(format!("Failed to copy image to clipboard: {e}"));
+                }
+            }
         }
     }
 
@@ -233,6 +262,18 @@ impl TuiApp {
         self.last_mouse_pos = Some(Position::new(x, y));
 
         if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Right)) {
+            // Right-clicking directly on an embedded image offers a dedicated
+            // "copy image" action instead of copying the surrounding message text.
+            if let Some(img_path) = self.context_target_image(x, y) {
+                self.context_menu = Some(ContextMenu {
+                    x,
+                    y,
+                    selected: 0,
+                    actions: vec![ContextMenuAction::CopyImageToClipboard(img_path)],
+                    target_text: String::new(),
+                });
+                return;
+            }
             let target_text = self.context_target_text(x, y);
             let mut actions = vec![ContextMenuAction::CopyToClipboard];
             if let Some(fork_idx) = self.context_target_fork_idx(x, y) {
@@ -261,7 +302,7 @@ impl TuiApp {
                 MouseEventKind::Down(MouseButton::Left) => {
                     if let Some(menu) = self.context_menu.take()
                         && let Some(idx) = menu.item_at(screen, x, y)
-                        && let Some(&action) = menu.actions.get(idx)
+                        && let Some(action) = menu.actions.get(idx).cloned()
                     {
                         self.execute_context_menu_action(action, &menu.target_text);
                     }
@@ -481,7 +522,7 @@ impl TuiApp {
             }
             KeyCode::Enter | KeyCode::Char(' ' | 'c') => {
                 if let Some(menu) = self.context_menu.take()
-                    && let Some(&action) = menu.actions.get(menu.selected)
+                    && let Some(action) = menu.actions.get(menu.selected).cloned()
                 {
                     self.execute_context_menu_action(action, &menu.target_text);
                 }
