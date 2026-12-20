@@ -225,8 +225,8 @@ struct SavedImage {
     filename: String,
     subfolder: String,
     typ: String,
-    /// Absolute path in the workspace if the bytes were downloaded and written;
-    /// `None` when the download failed (fall back to the ComfyUI `/view` URL).
+    /// Absolute path in the system temp dir if the bytes were downloaded and
+    /// written; `None` when the download failed (fall back to the ComfyUI `/view` URL).
     local_path: Option<PathBuf>,
 }
 
@@ -464,7 +464,7 @@ async fn run_generate(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> 
                     let mut saved: Vec<SavedImage> = Vec::with_capacity(images.len());
                     for (filename, subfolder, typ) in images {
                         let local_path = download_and_save(
-                            &client, &base, &filename, &subfolder, &typ, &ctx.root,
+                            &client, &base, &filename, &subfolder, &typ, std::env::temp_dir().as_path(),
                         )
                         .await;
                         saved.push(SavedImage {
@@ -537,7 +537,7 @@ fn format_generate_result(base: &Url, p: &Resolved, images: &[SavedImage]) -> St
     out.push('\n');
     for img in images {
         if let Some(local) = &img.local_path {
-            // Saved into the workspace — the TUI detects the image path and
+            // Saved to the system temp dir — the TUI detects the image path and
             // opens it with mpv on Enter (see ui/open.rs).
             let _ = writeln!(out, "  image: {}", local.display());
             let _ = writeln!(
@@ -576,23 +576,23 @@ fn view_url(base: &Url, filename: &str, subfolder: &str, typ: &str) -> String {
 
 /// Resolve a destination path inside `root` for a downloaded image, rejecting
 /// absolute paths and any `..` traversal so an LLM- or server-supplied filename
-/// cannot write outside the workspace. Pure and unit-testable.
+/// cannot write outside the target directory. Pure and unit-testable.
 fn dest_path(root: &Path, filename: &str) -> Result<PathBuf> {
     let name = filename.trim();
     if name.is_empty() || Path::new(name).is_absolute() {
-        bail!("Refusing to write image outside the workspace: '{name}'");
+        bail!("Refusing to write image outside the target directory: '{name}'");
     }
     if Path::new(name)
         .components()
         .any(|c| matches!(c, std::path::Component::ParentDir))
     {
-        bail!("Refusing to write image outside the workspace (traversal): '{name}'");
+        bail!("Refusing to write image outside the target directory (traversal): '{name}'");
     }
     Ok(root.join(name))
 }
 
 /// Download a generated image from ComfyUI's `/view` endpoint and write it into
-/// the workspace root so the TUI can open it locally (with `mpv`) instead of
+/// the system temp dir so the TUI can open it locally (with `mpv`) instead of
 /// relying on a browser. Best-effort: returns `None` on any failure so callers
 /// can fall back to the remote `/view` URL.
 async fn download_and_save(
@@ -618,6 +618,9 @@ async fn download_and_save(
         return None;
     }
     let dest = dest_path(root, filename).ok()?;
+    if let Some(parent) = dest.parent() {
+        tokio::fs::create_dir_all(parent).await.ok()?;
+    }
     tokio::fs::write(&dest, &bytes).await.ok()?;
     Some(dest)
 }
@@ -935,12 +938,12 @@ mod tests {
             filename: "image_gen_00004_.png".to_string(),
             subfolder: String::new(),
             typ: "output".to_string(),
-            local_path: Some(PathBuf::from("/home/user/workspace/image_gen_00004_.png")),
+            local_path: Some(PathBuf::from("/tmp/image_gen_00004_.png")),
         };
         let out = format_generate_result(&base, &p, &[img]);
         // Local path is surfaced so the TUI can open it with mpv.
         assert!(
-            out.contains("/home/user/workspace/image_gen_00004_.png"),
+            out.contains("/tmp/image_gen_00004_.png"),
             "unexpected: {out}"
         );
         assert!(out.contains("saved locally"), "unexpected: {out}");
@@ -973,11 +976,11 @@ mod tests {
 
     #[test]
     fn dest_path_accepts_relative_and_rejects_absolute_or_traversal() {
-        let root = Path::new("/home/user/workspace");
-        // Normal relative filename is accepted and joined under the workspace.
+        let root = Path::new("/tmp");
+        // Normal relative filename is accepted and joined under the target dir.
         assert_eq!(
             dest_path(root, "image_gen_00004_.png").unwrap(),
-            PathBuf::from("/home/user/workspace/image_gen_00004_.png")
+            PathBuf::from("/tmp/image_gen_00004_.png")
         );
         // Absolute paths are rejected.
         assert!(dest_path(root, "/etc/cron.d/evil").is_err());
