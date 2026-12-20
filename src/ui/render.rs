@@ -670,15 +670,6 @@ impl TuiApp {
                     else {
                         continue;
                     };
-                    // The same generated image is frequently referenced more than once in a
-                    // single conversation: the `image_gen` tool result emits its saved path,
-                    // and the model then echoes that very path in its follow-up message. Both
-                    // occurrences are inline-embedded, so the user sees two identical copies of
-                    // one file. Render each unique image file exactly once — keep the first
-                    // occurrence (the tool result) and suppress later echoes of the same path.
-                    if self.embedded_images.iter().any(|p| p.path == resolved) {
-                        continue;
-                    }
                     if let Some(size) = self.inline_images.layout_size(&resolved, image_bounds) {
                         lines.push(Line::from(""));
                         let img_visual_y = lines.len();
@@ -1367,60 +1358,6 @@ mod tests {
         );
         assert!(app.embedded_images.is_empty());
         assert!(app.links.is_empty());
-    }
-
-    #[test]
-    fn duplicate_image_path_across_messages_embeds_only_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let img_path = dir.path().join("gen_00001.png");
-        image::ImageBuffer::from_fn(32, 32, |_, _| image::Rgba([200u8, 40, 40, 255]))
-            .save(&img_path)
-            .unwrap();
-
-        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
-        let mut app = TuiApp::new("test-model".into(), Config::default(), cmd_tx);
-        // Two rendered messages: the `image_gen` tool result and the assistant's echo.
-        app.msg_states.push(MsgUiState::default());
-        app.msg_states.push(MsgUiState::default());
-
-        let bounds = Size::new(40, 12);
-        assert!(app.inline_images.preload_sync(&img_path, bounds));
-
-        let opts = textwrap::Options::new(80).break_words(true);
-
-        // Message 0: the `image_gen` tool result that emits the saved path.
-        let tool_md = format!("Generated 1 image(s).\n  image: {}", img_path.display());
-        let rendered_tool = render_markdown_with_links(&tool_md, &opts);
-        let mut lines = Vec::new();
-        app.render_message_block(
-            0,
-            vec![Span::raw("  ⚙ image_gen ")],
-            false,
-            &rendered_tool,
-            &mut lines,
-            false,
-            bounds,
-            dir.path(),
-        );
-        assert_eq!(app.embedded_images.len(), 1);
-
-        // Message 1: the assistant echoing the very same path.
-        let echo_md = format!("Here is your image: {}", img_path.display());
-        let rendered_echo = render_markdown_with_links(&echo_md, &opts);
-        app.render_message_block(
-            1,
-            vec![Span::raw("▸ ARCHON ")],
-            false,
-            &rendered_echo,
-            &mut lines,
-            false,
-            bounds,
-            dir.path(),
-        );
-
-        // The same file must be embedded exactly once (first occurrence wins).
-        assert_eq!(app.embedded_images.len(), 1);
-        assert_eq!(app.embedded_images[0].path, img_path);
     }
 
     #[test]
