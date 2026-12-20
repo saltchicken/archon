@@ -514,7 +514,10 @@ fn format_generate_result(base: &Url, p: &Resolved, images: &[(String, String, S
         let url = view_url(base, filename, subfolder, typ);
         let _ = writeln!(out, "  image: {filename}");
         let _ = writeln!(out, "    view: {url}");
-    let _ = writeln!(out, "    (present as bare URL line — terminal auto-linkifies; do not wrap in markdown link or code block)");
+        let _ = writeln!(
+            out,
+            "    (present as bare URL line — terminal auto-linkifies; do not wrap in markdown link or code block)"
+        );
     }
     out.trim_end().to_string()
 }

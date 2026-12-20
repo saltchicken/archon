@@ -141,7 +141,7 @@ body {
   justify-content: space-between;
   gap: 8px;
 }
-.msg-fork-btn {
+.msg-fork-btn, .msg-copy-btn, .preserve-btn {
   background: transparent;
   border: 1px solid var(--surface1);
   border-radius: 4px;
@@ -154,13 +154,42 @@ body {
   transition: opacity 0.15s, color 0.15s, border-color 0.15s;
 }
 .msg:hover .msg-fork-btn,
-.msg-fork-btn:focus {
+.msg:hover .msg-copy-btn,
+.msg:hover .preserve-btn,
+.msg-fork-btn:focus, .msg-copy-btn:focus, .preserve-btn:focus {
   opacity: 1;
 }
-.msg-fork-btn:hover {
+.msg-fork-btn:hover, .msg-copy-btn:hover, .preserve-btn:hover {
   color: var(--text);
   border-color: var(--blue);
 }
+.preserve-btn.active {
+  opacity: 1;
+  color: var(--yellow);
+  border-color: var(--yellow);
+}
+
+/* Code block copy button */
+.code-block { position: relative; margin: 8px 0; }
+.code-block pre { margin: 0; }
+.code-copy-btn {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  background: var(--surface1);
+  border: none;
+  border-radius: 4px;
+  color: var(--subtext0);
+  cursor: pointer;
+  font-family: inherit;
+  font-size: 11px;
+  padding: 2px 8px;
+  opacity: 0;
+  transition: opacity 0.15s, background 0.15s;
+}
+.code-block:hover .code-copy-btn { opacity: 1; }
+.code-copy-btn:hover { background: var(--surface2); color: var(--text); }
+.code-copy-btn.copied { background: var(--green); color: var(--crust); opacity: 1; }
 .msg-user .msg-role { color: var(--blue); }
 .msg-assistant .msg-role { color: var(--green); }
 .msg-tool .msg-role { color: var(--peach); }
@@ -346,6 +375,37 @@ body {
 }
 .memory-editor:focus { border-color: var(--blue); outline: none; }
 
+.memory-enabled-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+  font-size: 13px;
+  color: var(--subtext0);
+}
+.memory-enabled-row input[type="checkbox"] { accent-color: var(--blue); }
+
+/* ── Queued Interjections Strip ─────────────────────────────────────── */
+.queued-strip {
+  display: none;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 12px;
+  background: var(--surface0);
+  border-top: 1px solid var(--surface1);
+  max-height: 80px;
+  overflow-y: auto;
+}
+.queued-strip.active { display: flex; }
+.queued-item {
+  font-size: 12px;
+  color: var(--subtext1);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.queued-item::before { content: '⏳ '; }
+
 .scope-toggle {
   display: flex;
   gap: 4px;
@@ -433,11 +493,15 @@ body {
       <div class="sidebar-tab active" data-tab="sessions">Sessions</div>
       <div class="sidebar-tab" data-tab="status">Status</div>
       <div class="sidebar-tab" data-tab="plan">Plan</div>
+      <div class="sidebar-tab" data-tab="pinned">Pinned</div>
+      <div class="sidebar-tab" data-tab="images">Images</div>
     </div>
     <div id="sidebar-content">
       <div id="tab-sessions"></div>
       <div id="tab-status" style="display:none"></div>
       <div id="tab-plan" style="display:none"></div>
+      <div id="tab-pinned" style="display:none"></div>
+      <div id="tab-images" style="display:none"></div>
     </div>
   </aside>
 
@@ -455,6 +519,8 @@ body {
     </header>
 
     <div id="messages"></div>
+
+    <div class="queued-strip" id="queued-strip"></div>
 
     <div id="input-area" style="position:relative">
       <div id="slash-suggestions"></div>
@@ -505,6 +571,9 @@ body {
       <button class="scope-btn active" data-scope="global">Global</button>
       <button class="scope-btn" data-scope="workspace">Workspace</button>
     </div>
+    <label class="memory-enabled-row">
+      <input type="checkbox" id="memory-enabled" checked> Memory enabled
+    </label>
     <textarea class="memory-editor" id="memory-text" placeholder="One fact per line…"></textarea>
     <div class="actions">
       <button class="btn btn-secondary" id="memory-close">Cancel</button>
@@ -542,6 +611,7 @@ let currentThoughtText = '';
 
 // State
 let sessions = [];
+let sessionView = 'recent'; // 'recent' | 'pinned'
 let skills = [];
 let globalMemory = { enabled: true, items: [] };
 let workspaceMemory = { enabled: true, items: [] };
@@ -552,6 +622,11 @@ let planTasks = [];
 let pinnedPages = [];
 let attachments = [];
 let queuedMessages = [];
+let currentMessages = [];
+let autoApproveAll = false;
+let promptHistory = [];
+let promptHistoryIdx = null;
+let promptDraft = '';
 
 // ── WebSocket Connection ─────────────────────────────────────────────
 function connect() {
@@ -618,11 +693,11 @@ function handleEvent(ev) {
     case 'model_config_updated': onModelConfig(ev); break;
     case 'workspace_switched': onWorkspaceSwitched(ev); break;
     case 'session_tools_updated': sessionTools = ev.state; renderStatusTab(); break;
-    case 'pinned_pages_updated': pinnedPages = ev.pages; break;
-    case 'message_preserve_updated': break;
+    case 'pinned_pages_updated': pinnedPages = ev.pages; renderPinnedTab(); break;
+    case 'message_preserve_updated': onMessagePreserveUpdated(ev); break;
     case 'plan_updated': onPlanUpdated(ev); break;
-    case 'attachments_updated': attachments = ev.attachments; break;
-    case 'queued_interjections_updated': queuedMessages = ev.messages; break;
+    case 'attachments_updated': attachments = ev.attachments; renderImagesTab(); break;
+    case 'queued_interjections_updated': queuedMessages = ev.messages; renderQueuedStrip(); break;
     case 'workflow_step': onWorkflowStep(ev); break;
     case 'workflow_completed': onWorkflowCompleted(ev); break;
     case 'workflow_failed': onWorkflowFailed(ev); break;
@@ -664,7 +739,9 @@ function onChatUpdated(ev) {
     renderStatusTab();
   }
   renderMessages(ev.messages);
+  currentMessages = ev.messages;
   queuedMessages = ev.queued_messages;
+  renderQueuedStrip();
 }
 
 function renderMessages(messages) {
@@ -680,6 +757,7 @@ function appendMessage(msg, animate = true, msgIdx = null) {
   const container = document.getElementById('messages');
   const div = document.createElement('div');
   div.className = `msg msg-${msg.role}`;
+  if (msgIdx !== null) div.dataset.msgIdx = String(msgIdx);
   if (!animate) div.style.animation = 'none';
 
   const roleDiv = document.createElement('div');
@@ -687,6 +765,29 @@ function appendMessage(msg, animate = true, msgIdx = null) {
   const roleLabel = document.createElement('span');
   roleLabel.textContent = msg.tool_name || msg.role;
   roleDiv.appendChild(roleLabel);
+
+  // Copy-to-clipboard button (any message with content).
+  if (msg.content && msg.content.trim()) {
+    const copyBtn = document.createElement('button');
+    copyBtn.className = 'msg-copy-btn';
+    copyBtn.type = 'button';
+    copyBtn.title = 'Copy message to clipboard';
+    copyBtn.textContent = '📋 Copy';
+    roleDiv.appendChild(copyBtn);
+  }
+
+  // Preserve-on-compact toggle (user/assistant messages).
+  if (msgIdx !== null && (msg.role === 'user' || msg.role === 'assistant')) {
+    const preserveBtn = document.createElement('button');
+    preserveBtn.className = 'preserve-btn' + (msg.preserve_on_compact ? ' active' : '');
+    preserveBtn.type = 'button';
+    preserveBtn.dataset.msgIdx = String(msgIdx);
+    preserveBtn.title = msg.preserve_on_compact
+      ? 'Preserved during compaction — click to unpin'
+      : 'Preserve this message during compaction';
+    preserveBtn.textContent = msg.preserve_on_compact ? '🔒 Preserved' : '🔓 Preserve';
+    roleDiv.appendChild(preserveBtn);
+  }
 
   if (msgIdx !== null && isForkableMessage(msg)) {
     const forkBtn = document.createElement('button');
@@ -709,6 +810,55 @@ function appendMessage(msg, animate = true, msgIdx = null) {
   div.appendChild(contentDiv);
   container.appendChild(div);
   return div;
+}
+
+// Delegated click handler for copy / preserve buttons inside the message list.
+document.getElementById('messages').addEventListener('click', (e) => {
+  const codeCopy = e.target.closest('.code-copy-btn');
+  if (codeCopy) {
+    const codeEl = codeCopy.parentElement.querySelector('pre code, pre');
+    if (codeEl) copyToClipboard(codeEl.textContent, codeCopy);
+    return;
+  }
+  const msgCopy = e.target.closest('.msg-copy-btn');
+  if (msgCopy) {
+    const contentEl = msgCopy.closest('.msg').querySelector('.msg-content');
+    if (contentEl) copyToClipboard(contentEl.textContent, msgCopy);
+    return;
+  }
+  const preserveBtn = e.target.closest('.preserve-btn');
+  if (preserveBtn) {
+    send({ type: 'toggle_preserve_on_compact', index: Number(preserveBtn.dataset.msgIdx) });
+  }
+});
+
+function copyToClipboard(text, btn) {
+  const flash = () => {
+    const original = btn.textContent;
+    btn.textContent = 'Copied!';
+    if (btn.classList.contains('code-copy-btn')) btn.classList.add('copied');
+    setTimeout(() => {
+      btn.textContent = original;
+      btn.classList.remove('copied');
+    }, 1200);
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(flash).catch(() => fallbackCopy(text, flash));
+  } else {
+    fallbackCopy(text, flash);
+  }
+}
+
+function fallbackCopy(text, flash) {
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  try { document.execCommand('copy'); } catch (_) { /* ignore */ }
+  document.body.removeChild(ta);
+  if (flash) flash();
 }
 
 function onStreamStarted() {
@@ -880,6 +1030,15 @@ function onPlanUpdated(ev) {
   renderPlanTab();
 }
 
+function onMessagePreserveUpdated(ev) {
+  // Reflect the preserve-on-compact badge for the affected message (see Task #5 UI).
+  const el = document.querySelector(`.msg[data-msg-idx="${ev.msg_idx}"] .preserve-btn`);
+  if (el) {
+    el.classList.toggle('active', ev.preserve_on_compact);
+    el.textContent = ev.preserve_on_compact ? '🔒 Preserved' : '🔓 Preserve';
+  }
+}
+
 // ── Workflow Events ──────────────────────────────────────────────────
 function onWorkflowStep(ev) {
   const div = document.createElement('div');
@@ -900,19 +1059,46 @@ function onWorkflowFailed(ev) {
 // ── Sidebar Rendering ────────────────────────────────────────────────
 function renderSessionsTab() {
   const container = document.getElementById('tab-sessions');
-  if (sessions.length === 0) {
-    container.innerHTML = '<p style="color:var(--overlay0);padding:12px;font-size:13px">No sessions yet</p>';
+  const recentIdx = [];
+  const pinnedIdx = [];
+  sessions.forEach((s, i) => (s.pinned ? pinnedIdx : recentIdx).push(i));
+  const shownIdx = sessionView === 'pinned' ? pinnedIdx : recentIdx;
+
+  let html = `
+    <div style="display:flex;gap:4px;margin-bottom:8px">
+      <button class="scope-btn ${sessionView === 'recent' ? 'active' : ''}" onclick="setSessionView('recent')">Recent (${recentIdx.length})</button>
+      <button class="scope-btn ${sessionView === 'pinned' ? 'active' : ''}" onclick="setSessionView('pinned')">📌 Pinned (${pinnedIdx.length})</button>
+    </div>`;
+
+  if (shownIdx.length === 0) {
+    html += `<p style="color:var(--overlay0);padding:12px;font-size:13px">${
+      sessionView === 'pinned' ? 'No pinned sessions yet — pin one from the Recent view.' : 'No recent sessions yet'
+    }</p>`;
+    container.innerHTML = html;
     return;
   }
-  container.innerHTML = sessions.map((s, i) => `
-    <div class="session-item" data-idx="${i}">
-      <span class="title">${escapeHtml(s.title)}</span>
-      ${s.pinned ? '<span class="pin">📌</span>' : ''}
-      <span class="actions">
-        <button class="btn btn-sm btn-secondary" onclick="loadSession(${i})" title="Load">▶</button>
-      </span>
-    </div>
-  `).join('');
+
+  html += shownIdx.map(i => {
+    const s = sessions[i];
+    return `
+      <div class="session-item" data-idx="${i}">
+        <span class="title">${escapeHtml(s.title)}</span>
+        ${s.pinned ? '<span class="pin">📌</span>' : ''}
+        <span class="actions">
+          <button class="btn btn-sm btn-secondary" onclick="loadSession(${i})" title="Load">▶</button>
+          <button class="btn btn-sm btn-secondary" onclick="renameSession(${i})" title="Rename">✎</button>
+          <button class="btn btn-sm btn-secondary" onclick="togglePinSession(${i})" title="${s.pinned ? 'Unpin' : 'Pin'}">${s.pinned ? '📌' : '📍'}</button>
+          <button class="btn btn-sm btn-danger" onclick="deleteSession(${i})" title="Delete">🗑</button>
+        </span>
+      </div>`;
+  }).join('');
+
+  container.innerHTML = html;
+}
+
+function setSessionView(view) {
+  sessionView = view;
+  renderSessionsTab();
 }
 
 function renderStatusTab() {
@@ -952,21 +1138,83 @@ function renderPlanTab() {
   `).join('');
 }
 
+function renderPinnedTab() {
+  const container = document.getElementById('tab-pinned');
+  if (!container) return;
+  if (pinnedPages.length === 0) {
+    container.innerHTML = '<p style="color:var(--overlay0);padding:12px;font-size:13px">No pinned pages yet — run /pin &lt;url&gt;.</p>';
+    return;
+  }
+  container.innerHTML = pinnedPages.map((p, i) => `
+    <div class="session-item" style="align-items:flex-start">
+      <span class="title" style="display:flex;flex-direction:column;gap:2px;min-width:0">
+        <span>${escapeHtml(p.title || p.url)}</span>
+        <span style="font-size:11px;color:var(--overlay1);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(p.url)}</span>
+      </span>
+      <span class="actions" style="display:flex">
+        <button class="btn btn-sm btn-secondary" onclick="unpinPage(${i})" title="Unpin">✕</button>
+      </span>
+    </div>
+  `).join('');
+}
+
+function unpinPage(idx) {
+  send({ type: 'unpin_page', id: pinnedPages[idx].id });
+}
+
+function renderImagesTab() {
+  const container = document.getElementById('tab-images');
+  if (!container) return;
+  let html = '';
+  if (attachments.length === 0) {
+    html += '<p style="color:var(--overlay0);padding:12px;font-size:13px">No images attached</p>';
+  } else {
+    html += '<div style="display:flex;justify-content:flex-end;margin-bottom:8px"><button class="btn btn-sm btn-danger" onclick="clearImages()">Clear all</button></div>';
+    html += attachments.map(a => `
+      <div class="status-row">
+        <span class="label">${escapeHtml(a.name)}</span>
+        <span class="value">${a.width}×${a.height}, ${a.size_kb}KB</span>
+      </div>
+    `).join('');
+  }
+  container.innerHTML = html;
+}
+
+function clearImages() {
+  send({ type: 'clear_images' });
+}
+
 // ── Sidebar Tabs ─────────────────────────────────────────────────────
 document.querySelectorAll('.sidebar-tab').forEach(tab => {
   tab.onclick = () => {
     document.querySelectorAll('.sidebar-tab').forEach(t => t.classList.remove('active'));
     tab.classList.add('active');
     const name = tab.dataset.tab;
-    document.getElementById('tab-sessions').style.display = name === 'sessions' ? '' : 'none';
-    document.getElementById('tab-status').style.display = name === 'status' ? '' : 'none';
-    document.getElementById('tab-plan').style.display = name === 'plan' ? '' : 'none';
+    document.querySelectorAll('#sidebar-content > div').forEach(d => d.style.display = 'none');
+    const target = document.getElementById('tab-' + name);
+    if (target) target.style.display = '';
   };
 });
 
 // ── Session Actions ──────────────────────────────────────────────────
 function loadSession(idx) {
   send({ type: 'load_session', id: sessions[idx].id });
+}
+function renameSession(idx) {
+  const s = sessions[idx];
+  const title = prompt('Rename session:', s.title);
+  if (title !== null && title.trim()) {
+    send({ type: 'rename_session', title: title.trim() });
+  }
+}
+function togglePinSession(idx) {
+  send({ type: 'toggle_pin_session', id: sessions[idx].id });
+}
+function deleteSession(idx) {
+  const s = sessions[idx];
+  if (confirm(`Delete session "${s.title}"? This cannot be undone.`)) {
+    send({ type: 'delete_session', id: s.id });
+  }
 }
 function forkFromMessage(msgIdx) {
   send({ type: 'fork_session', index: msgIdx });
@@ -981,6 +1229,10 @@ input.addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && !e.shiftKey) {
     e.preventDefault();
     handleSend();
+  } else if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') &&
+             !document.getElementById('slash-suggestions').classList.contains('active')) {
+    e.preventDefault();
+    historyNavigate(e.key === 'ArrowUp' ? -1 : 1);
   }
 });
 
@@ -996,14 +1248,89 @@ function handleSend() {
   // Slash commands
   if (text.startsWith('/')) {
     handleSlashCommand(text);
+    recordPrompt(text);
+    input.value = '';
+    autoResize();
+    return;
+  }
+
+  // Manual tool invocation: `#tool` or `##tool` (## includes output in context).
+  if (text.startsWith('#') && !text.startsWith('###')) {
+    const includeInContext = text.startsWith('##');
+    const rest = includeInContext ? text.slice(2) : text.slice(1);
+    if (rest.length > 0 && !/^\s/.test(rest)) {
+      send({ type: 'run_manual_tool', raw_input: rest.trim(), include_in_context: includeInContext });
+      recordPrompt(text);
+      input.value = '';
+      autoResize();
+      return;
+    }
+  }
+
+  // Shell command: `!cmd` or `!!cmd` (!! includes output in context).
+  if (text.startsWith('!')) {
+    const includeInContext = text.startsWith('!!');
+    const rest = includeInContext ? text.slice(2) : text.slice(1);
+    if (rest.length > 0 && !/^\s/.test(rest)) {
+      send({ type: 'run_shell_command', command: rest.trim(), include_in_context: includeInContext });
+      recordPrompt(text);
+      input.value = '';
+      autoResize();
+      return;
+    }
+  }
+
+  // `@skill` invocation — route the prompt through a skill.
+  const atMatch = text.match(/^@(\S+)\s*([\s\S]*)$/);
+  if (atMatch) {
+    const skillName = atMatch[1];
+    const skillArgs = atMatch[2].trim();
+    send({
+      type: 'send_prompt',
+      prompt: text,
+      turn: { ...defaultTurn(), skill: { name: skillName, args: skillArgs || undefined } },
+    });
+    recordPrompt(text);
     input.value = '';
     autoResize();
     return;
   }
 
   send({ type: 'send_prompt', prompt: text, turn: defaultTurn() });
+  recordPrompt(text);
   input.value = '';
   autoResize();
+}
+
+// ── Prompt history ───────────────────────────────────────────────────
+function recordPrompt(text) {
+  const last = promptHistory[promptHistory.length - 1];
+  if (text && last !== text) {
+    promptHistory.push(text);
+    if (promptHistory.length > 100) promptHistory.shift();
+  }
+  promptHistoryIdx = null;
+}
+
+function historyNavigate(dir) {
+  if (promptHistory.length === 0) return;
+  if (promptHistoryIdx === null) {
+    promptDraft = input.value;
+    promptHistoryIdx = promptHistory.length - 1;
+  } else if (dir < 0) {
+    promptHistoryIdx = Math.max(0, promptHistoryIdx - 1);
+  } else {
+    promptHistoryIdx += 1;
+    if (promptHistoryIdx >= promptHistory.length) {
+      input.value = promptDraft;
+      promptHistoryIdx = null;
+      autoResize();
+      return;
+    }
+  }
+  input.value = promptHistory[promptHistoryIdx];
+  autoResize();
+  input.selectionStart = input.selectionEnd = input.value.length;
 }
 
 function defaultTurn() {
@@ -1013,15 +1340,20 @@ function defaultTurn() {
 // ── Slash Commands ───────────────────────────────────────────────────
 const SLASH_COMMANDS = [
   { cmd: '/reset', desc: 'Clear the chat' },
-  { cmd: '/compact', desc: 'Compact chat history' },
-  { cmd: '/sessions', desc: 'List sessions' },
-  { cmd: '/memory', desc: 'Edit memory' },
+  { cmd: '/compact', desc: 'Compact chat history (optional @skill + focus)' },
+  { cmd: '/fork', desc: 'Fork from last assistant response' },
+  { cmd: '/rename', desc: 'Rename current session' },
+  { cmd: '/memory', desc: 'Edit memory (global|workspace)' },
   { cmd: '/model', desc: 'Switch model' },
-  { cmd: '/plan', desc: 'Show plan' },
-  { cmd: '/tools', desc: 'Manage tools' },
-  { cmd: '/clear-images', desc: 'Clear attached images' },
-  { cmd: '/paste', desc: 'Paste image from clipboard' },
+  { cmd: '/tools', desc: 'Manage tools (+name / -name / reset)' },
   { cmd: '/auto-approve', desc: 'Toggle auto-approve all tools' },
+  { cmd: '/run', desc: 'Run a shell command (-c to include in context)' },
+  { cmd: '/pin', desc: 'Pin a page (/pin <url> [selector] [mode]) or /pin session' },
+  { cmd: '/pins', desc: 'List pinned pages' },
+  { cmd: '/unpin', desc: 'Unpin a page (/unpin [id])' },
+  { cmd: '/plan', desc: 'Import plan (/plan <file.md|clipboard> [--replace])' },
+  { cmd: '/workspace', desc: 'Switch workspace (/workspace <name|path>) or list' },
+  { cmd: '/clear-images', desc: 'Clear attached images' },
 ];
 
 function showSlashSuggestions(prefix) {
@@ -1054,17 +1386,33 @@ function handleSlashCommand(text) {
 
   switch (cmd) {
     case '/reset': send({ type: 'reset_chat' }); break;
-    case '/compact':
-      send({ type: 'compact_chat', skill: null, instructions: arg || null });
+    case '/compact': {
+      // `/compact @skill [focus]` or `/compact [focus]`
+      let skill = null;
+      let instructions = arg || null;
+      const atMatch = arg.match(/^@(\S+)\s*(.*)$/);
+      if (atMatch) {
+        skill = atMatch[1];
+        instructions = atMatch[2].trim() || null;
+      }
+      send({ type: 'compact_chat', skill, instructions });
       break;
-    case '/sessions':
-      send({ type: 'refresh_sessions' });
-      // Switch to sessions tab
-      document.querySelector('[data-tab="sessions"]').click();
+    }
+    case '/fork': {
+      const idx = lastForkableIndex();
+      if (idx === null) {
+        appendMessage({ role: 'error', content: 'No assistant response available to fork from.' }, true);
+      } else {
+        send({ type: 'fork_session', index: idx });
+      }
       break;
-    case '/memory':
-      openMemoryModal();
+    }
+    case '/rename': {
+      if (!arg) { appendMessage({ role: 'error', content: 'Usage: /rename <new_title>' }, true); break; }
+      send({ type: 'rename_session', title: arg });
       break;
+    }
+    case '/memory': openMemoryModal(); break;
     case '/model':
       if (arg) {
         send({ type: 'switch_model', model: arg, num_ctx: 0, max_tool_output_size: 0 });
@@ -1072,31 +1420,119 @@ function handleSlashCommand(text) {
         openModelModal();
       }
       break;
-    case '/plan':
-      document.querySelector('[data-tab="plan"]').click();
-      break;
-    case '/tools':
-      if (arg.startsWith('+')) {
-        const tools = arg.slice(1).split(',').map(s => s.trim()).filter(Boolean);
-        send({ type: 'manage_session_tools', action: { action: 'update', add: tools, remove: [] } });
-      } else if (arg.startsWith('-')) {
-        const tools = arg.slice(1).split(',').map(s => s.trim()).filter(Boolean);
-        send({ type: 'manage_session_tools', action: { action: 'update', add: [], remove: tools } });
-      } else if (arg === 'reset') {
+    case '/tools': {
+      const trimmed = arg.trim();
+      if (!trimmed || trimmed.toLowerCase() === 'list') {
+        send({ type: 'manage_session_tools', action: { action: 'list' } });
+      } else if (trimmed.toLowerCase() === 'reset') {
         send({ type: 'manage_session_tools', action: { action: 'reset' } });
       } else {
-        send({ type: 'manage_session_tools', action: { action: 'list' } });
+        const add = [];
+        const remove = [];
+        for (const tok of trimmed.split(/\s+/)) {
+          if (tok.startsWith('+')) add.push(...tok.slice(1).split(',').map(s => s.trim()).filter(Boolean));
+          else if (tok.startsWith('-')) remove.push(...tok.slice(1).split(',').map(s => s.trim()).filter(Boolean));
+        }
+        send({ type: 'manage_session_tools', action: { action: 'update', add, remove } });
       }
       break;
-    case '/clear-images': send({ type: 'clear_images' }); break;
-    case '/paste': send({ type: 'paste_clipboard' }); break;
+    }
     case '/auto-approve':
-      send({ type: 'set_auto_approve_all', value: arg !== 'off' });
+    case '/auto_approve_all': {
+      const t = arg.trim().toLowerCase();
+      let value;
+      if (t === '') value = !autoApproveAll;
+      else if (['on', 'enable', 'enabled', 'true', 'yes'].includes(t)) value = true;
+      else if (['off', 'disable', 'disabled', 'false', 'no'].includes(t)) value = false;
+      else { appendMessage({ role: 'error', content: 'Usage: /auto-approve [on|off]' }, true); break; }
+      autoApproveAll = value;
+      send({ type: 'set_auto_approve_all', value });
+      appendMessage({ role: 'local', content: `Auto-approve-all: ${value ? 'ON' : 'OFF'}` }, true);
       break;
+    }
+    case '/run': {
+      if (!arg) { appendMessage({ role: 'error', content: 'Usage: /run <command> [-c]' }, true); break; }
+      let includeInContext = false;
+      let command = arg;
+      const m = command.match(/^(-c|--context)\s+(.*)$/);
+      if (m) { includeInContext = true; command = m[2]; }
+      send({ type: 'run_shell_command', command, include_in_context: includeInContext });
+      break;
+    }
+    case '/pin': {
+      const trimmed = arg.trim();
+      if (trimmed.toLowerCase() === 'session') {
+        send({ type: 'toggle_pin_session', id: null });
+      } else {
+        send({ type: 'pin_page', ...parsePinArgs(trimmed) });
+      }
+      break;
+    }
+    case '/pins':
+      send({ type: 'list_pinned_pages' });
+      document.querySelector('[data-tab="pinned"]').click();
+      break;
+    case '/unpin': {
+      const trimmed = arg.trim();
+      send({ type: 'unpin_page', id: trimmed || null });
+      break;
+    }
+    case '/plan': {
+      const tokens = arg.split(/\s+/).filter(Boolean);
+      let replace = false;
+      let source = null;
+      for (const tok of tokens) {
+        if (tok === '--replace') replace = true;
+        else if (tok.toLowerCase() === 'clipboard') source = { kind: 'clipboard' };
+        else if (!source) source = { kind: 'file', path: tok };
+      }
+      if (!source) { appendMessage({ role: 'error', content: 'Usage: /plan <file.md|clipboard> [--replace]' }, true); break; }
+      send({ type: 'import_plan', source, replace });
+      break;
+    }
+    case '/workspace':
+    case '/cd': {
+      const trimmed = arg.trim();
+      if (trimmed) {
+        send({ type: 'switch_workspace', path: trimmed });
+      } else {
+        appendMessage({ role: 'local', content: 'Usage: /workspace <name|path>  (alias: /cd)' }, true);
+      }
+      break;
+    }
+    case '/clear-images': send({ type: 'clear_images' }); break;
     default:
       // Not a recognized slash command — send as regular prompt
       send({ type: 'send_prompt', prompt: text, turn: defaultTurn() });
   }
+}
+
+// Index of the last forkable assistant message (mirrors ChatMessage::is_forkable).
+function lastForkableIndex() {
+  for (let i = currentMessages.length - 1; i >= 0; i--) {
+    if (isForkableMessage(currentMessages[i])) return i;
+  }
+  return null;
+}
+
+// Parse `/pin <url> [selector] [mode]` into a pin_page command payload.
+function parsePinArgs(arg) {
+  const result = { url: null, tab_id: null, mode: null, selector: null };
+  if (!arg) return result;
+  for (const tok of arg.split(/\s+/).filter(Boolean)) {
+    if (/^https?:\/\//.test(tok)) {
+      if (!result.url && !result.tab_id) result.url = tok;
+    } else if (tok.startsWith('#') || tok.startsWith('.') || tok.startsWith('[')) {
+      if (!result.selector) result.selector = tok;
+    } else if (['auto', 'selection', 'article', 'full'].includes(tok.toLowerCase())) {
+      result.mode = tok.toLowerCase();
+    } else if (!result.tab_id && !result.url) {
+      result.tab_id = tok;
+    } else if (!result.selector) {
+      result.selector = tok;
+    }
+  }
+  return result;
 }
 
 // ── Memory Modal ─────────────────────────────────────────────────────
@@ -1111,6 +1547,7 @@ function openMemoryModal() {
 function updateMemoryEditor() {
   const mem = memoryScope === 'global' ? globalMemory : workspaceMemory;
   document.getElementById('memory-text').value = mem.items.join('\n');
+  document.getElementById('memory-enabled').checked = mem.enabled !== false;
   document.querySelectorAll('.scope-btn').forEach(b => {
     b.classList.toggle('active', b.dataset.scope === memoryScope);
   });
@@ -1123,11 +1560,11 @@ document.querySelectorAll('.scope-btn').forEach(btn => {
 document.getElementById('memory-save').onclick = () => {
   const text = document.getElementById('memory-text').value;
   const items = text.split('\n').map(s => s.trim()).filter(Boolean);
-  const existing = memoryScope === 'global' ? globalMemory : workspaceMemory;
+  const enabled = document.getElementById('memory-enabled').checked;
   send({
     type: 'set_memory',
     scope: memoryScope === 'global' ? 'global' : 'workspace',
-    memory: { enabled: existing.enabled !== false, items }
+    memory: { enabled, items }
   });
   document.getElementById('modal-memory').classList.remove('active');
 };
@@ -1153,6 +1590,21 @@ document.getElementById('model-switch').onclick = () => {
 document.getElementById('model-close').onclick = () => {
   document.getElementById('modal-model').classList.remove('active');
 };
+
+// ── Queued Interjections Strip ───────────────────────────────────────
+function renderQueuedStrip() {
+  const strip = document.getElementById('queued-strip');
+  if (!queuedMessages || queuedMessages.length === 0) {
+    strip.classList.remove('active');
+    strip.innerHTML = '';
+    return;
+  }
+  strip.classList.add('active');
+  strip.innerHTML = queuedMessages.map(m => {
+    const text = (m.content || '').replace(/\n/g, ' ').slice(0, 120);
+    return `<div class="queued-item">${escapeHtml(text)}</div>`;
+  }).join('');
+}
 
 // ── Utilities ────────────────────────────────────────────────────────
 function scrollBottom() {
@@ -1204,7 +1656,7 @@ function renderMarkdown(text) {
 
   // Extract fenced code blocks before escaping/formatting so inner syntax is preserved
   let work = raw.replace(/```(\w*)\n([\s\S]*?)```/g, (_, lang, code) => {
-    return stash(`<pre><code class="lang-${escapeHtml(lang)}">${escapeHtml(code)}</code></pre>`);
+    return stash(`<div class="code-block"><button type="button" class="code-copy-btn">Copy</button><pre><code class="lang-${escapeHtml(lang)}">${escapeHtml(code)}</code></pre></div>`);
   });
 
   // Extract inline code before escaping/formatting
