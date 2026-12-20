@@ -2,3 +2,5 @@ target/
 
 __pycache__
 .env
+image_gen/
+ctx.md
