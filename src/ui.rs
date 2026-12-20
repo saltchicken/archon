@@ -156,20 +156,11 @@ pub(super) struct PreserveButton {
 }
 
 /// A clickable reference detected in rendered message content. URLs open in
-/// the browser; image file/URL references open in the system image viewer.
-#[derive(Debug, Clone)]
+/// the browser; local raster images open in `mpv` (and `.svg` in the browser).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum LinkTarget {
     Url(String),
     Image(String),
-}
-
-impl LinkTarget {
-    pub(super) fn as_str(&self) -> &str {
-        match self {
-            Self::Url(u) => u,
-            Self::Image(i) => i,
-        }
-    }
 }
 
 pub(super) struct Link {
@@ -244,7 +235,7 @@ pub struct TuiApp {
     pub(super) pinned_pages: Vec<PinnedPage>,
     pub(super) messages: Vec<ChatMessage>,
     pub(super) queued_messages: Vec<ChatMessage>,
-    pub(super) styled_messages: Vec<Vec<Line<'static>>>,
+    pub(super) styled_messages: Vec<markdown::RenderedMarkdown>,
     pub(super) stream_cache: markdown::MarkdownStreamCache,
     pub(super) stream_dirty: bool,
     /// Wall-clock start of the current streaming turn, used to derive the

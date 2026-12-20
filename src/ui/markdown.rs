@@ -1,9 +1,44 @@
-use super::theme;
+use super::{LinkTarget, theme};
 use ratatui::{
     style::{Color, Modifier, Style},
     text::{Line, Span},
 };
 use textwrap::core::display_width;
+
+/// A clickable link region on a single rendered line within a markdown block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct LineLink {
+    /// 0-based line index within the rendered block.
+    pub line_idx: usize,
+    /// Display-width column range `[start, end)` on that line.
+    pub x_range: std::ops::Range<usize>,
+    pub target: LinkTarget,
+}
+
+/// Rendered markdown lines paired with their cached clickable link regions.
+#[derive(Default, Clone)]
+pub(crate) struct RenderedMarkdown {
+    pub(super) lines: Vec<Line<'static>>,
+    pub(super) links: Vec<LineLink>,
+}
+
+impl RenderedMarkdown {
+    pub(super) fn is_empty(&self) -> bool {
+        self.lines.is_empty()
+    }
+}
+
+#[derive(Clone, Debug)]
+struct StyledSegment {
+    span: Span<'static>,
+    link: Option<LinkTarget>,
+}
+
+impl StyledSegment {
+    fn plain(span: Span<'static>) -> Self {
+        Self { span, link: None }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum ColAlign {
@@ -33,26 +68,26 @@ enum WrappedLine {
     CodeFence(String),
     CodeLine(String),
     TableBorder(String),
-    TableRow(Vec<Span<'static>>),
+    TableRow(Vec<StyledSegment>),
     Header {
         level: usize,
-        spans: Vec<Span<'static>>,
+        spans: Vec<StyledSegment>,
     },
     ListItem {
         indent: usize,
         marker: ListMarker,
-        spans: Vec<Span<'static>>,
+        spans: Vec<StyledSegment>,
     },
     ListContinuation {
         indent: usize,
-        spans: Vec<Span<'static>>,
+        spans: Vec<StyledSegment>,
     },
     Blockquote {
         indent: usize,
         depth: usize,
         content: Box<WrappedLine>,
     },
-    Plain(Vec<Span<'static>>),
+    Plain(Vec<StyledSegment>),
 }
 
 enum ParsedListKind {
@@ -159,6 +194,10 @@ fn is_markdown_punct(c: char) -> bool {
 
 fn tokenize_inline_markdown(text: &str) -> Vec<InlineToken> {
     let bytes = text.as_bytes();
+    let protected_links: Vec<(usize, usize)> = find_link_ranges(text)
+        .into_iter()
+        .map(|(s, e, _)| (s, e))
+        .collect();
     let mut pos = 0usize;
     let mut text_start = 0usize;
     let mut tokens = Vec::new();
@@ -220,6 +259,10 @@ fn tokenize_inline_markdown(text: &str) -> Vec<InlineToken> {
         }
 
         if matches!(b, b'*' | b'_' | b'~') {
+            if protected_links.iter().any(|&(s, e)| pos > s && pos < e) {
+                pos += 1;
+                continue;
+            }
             flush_text(&mut tokens, text_start, pos);
             let ch = b as char;
             let mut count = 0usize;
@@ -290,51 +333,192 @@ fn push_merged_span(target: &mut Vec<Span<'static>>, text: &str, style: Style) {
     }
 }
 
+fn push_merged_segment(
+    target: &mut Vec<StyledSegment>,
+    text: &str,
+    style: Style,
+    link: Option<&LinkTarget>,
+) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(last) = target.last_mut()
+        && last.span.style == style
+        && last.link.as_ref() == link
+    {
+        last.span.content.to_mut().push_str(text);
+    } else {
+        target.push(StyledSegment {
+            span: Span::styled(text.to_string(), style),
+            link: link.cloned(),
+        });
+    }
+}
+
 /// The kind of a clickable reference detected in inline text.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum LinkKind {
+enum LinkKind {
     Url,
     Image,
 }
 
 /// True if `t` looks like a local image file reference (a path or bare
-/// filename ending in a known image extension).
+/// filename ending in a known image extension with a real filename stem).
 fn is_image_ref(t: &str) -> bool {
-    let lower = t.to_ascii_lowercase();
     const EXTS: [&str; 7] = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg"];
-    EXTS.iter().any(|ext| lower.ends_with(ext)) && t.chars().any(|c| c.is_alphanumeric())
+    let Some(ext) = EXTS.iter().find(|&&ext| {
+        t.len() > ext.len()
+            && t.as_bytes()[t.len() - ext.len()..].eq_ignore_ascii_case(ext.as_bytes())
+    }) else {
+        return false;
+    };
+    let stem = &t[..t.len() - ext.len()];
+    let filename_stem = stem.rsplit('/').next().unwrap_or(stem);
+    !stem.contains('*') && filename_stem.chars().any(char::is_alphanumeric)
+}
+
+/// Find the earliest occurrence of `needle` inside `haystack` where the byte
+/// immediately preceding the match (if any) satisfies `boundary_ok`.
+fn find_with_boundary<F>(haystack: &str, needle: &str, boundary_ok: F) -> Option<usize>
+where
+    F: Fn(char) -> bool,
+{
+    let mut search_from = 0usize;
+    while let Some(rel) = haystack[search_from..].find(needle) {
+        let pos = search_from + rel;
+        let ok = pos == 0
+            || haystack[..pos]
+                .chars()
+                .next_back()
+                .is_some_and(&boundary_ok);
+        if ok {
+            return Some(pos);
+        }
+        search_from = pos + needle.len();
+    }
+    None
 }
 
 /// Locate an embedded URL (`http://`, `https://`, or `www.`) inside a single
 /// whitespace-delimited token, returning its byte range relative to the token.
-/// Trailing quotes and sentence punctuation are excluded from the range so the
-/// clickable region (and the opened URL) stay clean even when the URL appears
-/// inside inline code like `` `"http://x.com"` ``.
+/// Picks the earliest matching scheme, trims unmatched trailing punctuation,
+/// and requires a plausible host after the scheme/prefix.
 fn find_url_in_token(token: &str) -> Option<(usize, usize)> {
     let lower = token.to_ascii_lowercase();
-    let scheme_pos = lower
-        .find("http://")
-        .or_else(|| lower.find("https://"))
-        .or_else(|| lower.find("www."))?;
+    let http_cand =
+        find_with_boundary(&lower, "http://", |c| !c.is_alphanumeric()).map(|p| (p, 7usize, false));
+    let https_cand = find_with_boundary(&lower, "https://", |c| !c.is_alphanumeric())
+        .map(|p| (p, 8usize, false));
+    let www_cand = find_with_boundary(&lower, "www.", |c| {
+        !c.is_alphanumeric() && c != '.' && c != '_'
+    })
+    .map(|p| (p, 4usize, true));
+
+    let (scheme_pos, prefix_len, is_www) = [http_cand, https_cand, www_cand]
+        .into_iter()
+        .flatten()
+        .min_by_key(|&(pos, _, _)| pos)?;
+
     let mut end = token.len();
-    while end > scheme_pos
+    while end > scheme_pos {
+        let last = token.as_bytes()[end - 1];
+        let strip = match last {
+            b'"' | b'\'' | b'`' | b';' | b',' | b':' | b'!' | b'?' | b'}' | b'.' | b'*' | b'~' => {
+                true
+            }
+            b')' => {
+                let slice = &token[scheme_pos..end];
+                slice.bytes().filter(|&b| b == b')').count()
+                    > slice.bytes().filter(|&b| b == b'(').count()
+            }
+            b']' => {
+                let slice = &token[scheme_pos..end];
+                slice.bytes().filter(|&b| b == b']').count()
+                    > slice.bytes().filter(|&b| b == b'[').count()
+            }
+            _ => false,
+        };
+        if !strip {
+            break;
+        }
+        end -= 1;
+    }
+
+    if end <= scheme_pos + prefix_len {
+        return None;
+    }
+    let host_and_rest = &token[scheme_pos + prefix_len..end];
+    if !host_and_rest
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_alphanumeric() || c == '[')
+    {
+        return None;
+    }
+    if is_www {
+        let host = host_and_rest
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or(host_and_rest);
+        if !host.contains('.') || host.ends_with('.') {
+            return None;
+        }
+    }
+    Some((scheme_pos, end))
+}
+
+/// Locate a local image file reference inside a single whitespace-delimited
+/// token, trimming surrounding quotes, brackets, emphasis delimiters, and
+/// trailing sentence punctuation so the returned range is the clean path.
+fn find_image_in_token(token: &str) -> Option<(usize, usize)> {
+    // Handle inline markdown image/link syntax such as `![alt](shot.png)` or `[img](a/b.png)`.
+    let mut start = if (token.starts_with('[') || token.starts_with("!["))
+        && let Some(idx) = token.find("](")
+    {
+        idx + 2
+    } else {
+        0
+    };
+
+    while start < token.len()
+        && matches!(
+            token.as_bytes()[start],
+            b'"' | b'\'' | b'`' | b'(' | b'[' | b'{' | b'*' | b'~'
+        )
+    {
+        start += 1;
+    }
+
+    let mut end = token.len();
+    while end > start
         && matches!(
             token.as_bytes()[end - 1],
-            b'"' | b'\'' | b'`' | b';' | b',' | b':' | b'!' | b'?' | b')' | b']' | b'}' | b'.'
+            b'"' | b'\''
+                | b'`'
+                | b'.'
+                | b','
+                | b';'
+                | b':'
+                | b'!'
+                | b'?'
+                | b')'
+                | b']'
+                | b'}'
+                | b'*'
+                | b'~'
         )
     {
         end -= 1;
     }
-    (end > scheme_pos).then_some((scheme_pos, end))
+
+    (end > start && is_image_ref(&token[start..end])).then_some((start, end))
 }
 
-/// Find clickable references in `text`, returning byte ranges and their kind.
-///
-/// URLs are detected in every token (including inline code) since a scheme is
-/// unambiguous. Image file references are only detected when `allow_images`
-/// is set (prose), to avoid turning filenames inside code samples into links.
-pub(super) fn find_link_ranges(text: &str, allow_images: bool) -> Vec<(usize, usize, LinkKind)> {
-    // Split into whitespace-delimited tokens with their byte offsets.
+/// Find clickable references (URLs and local image file references) in inline
+/// text, returning sorted non-overlapping `(start, end, kind)` byte ranges.
+/// Runs on prose and inline code spans (never on fenced code blocks, diffs, or
+/// raw tool parameter lines).
+fn find_link_ranges(text: &str) -> Vec<(usize, usize, LinkKind)> {
     let mut tokens: Vec<(usize, usize)> = Vec::new();
     let mut start = 0usize;
     for (i, ch) in text.char_indices() {
@@ -356,60 +540,57 @@ pub(super) fn find_link_ranges(text: &str, allow_images: bool) -> Vec<(usize, us
             ranges.push((s + rel_s, s + rel_e, LinkKind::Url));
             continue;
         }
-        if allow_images {
-            let t = token
-                .trim_matches(|c| c == '"' || c == '\'' || c == '`')
-                .trim_end_matches(|c| {
-                    matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}')
-                });
-            if is_image_ref(t) {
-                ranges.push((s, e, LinkKind::Image));
-            }
+        if let Some((rel_s, rel_e)) = find_image_in_token(token) {
+            ranges.push((s + rel_s, s + rel_e, LinkKind::Image));
         }
     }
-    ranges.sort_by_key(|&(s, _, _)| s);
     ranges
 }
 
 /// Re-style any link substrings (URLs / image references) in an already-built
-/// span sequence. This runs *after* emphasis tokenization so that links whose
-/// characters were fragmented across spans (e.g. `ComfyUI_00042_.png`, split on
-/// its underscores) are still detected and rendered as a single clickable unit.
-/// Spans are split at link boundaries; plain portions keep their original style.
-fn restyle_links(spans: &mut Vec<Span<'static>>) {
+/// span sequence and attach their full [`LinkTarget`] to each link segment so
+/// targets survive line wrapping intact.
+fn restyle_links(spans: Vec<Span<'static>>) -> Vec<StyledSegment> {
     let full: String = spans.iter().map(|s| s.content.as_ref()).collect();
-    let ranges = find_link_ranges(&full, true);
+    let ranges = find_link_ranges(&full);
     if ranges.is_empty() {
-        return;
+        return spans.into_iter().map(StyledSegment::plain).collect();
     }
 
-    let mut new_spans: Vec<Span<'static>> = Vec::new();
+    let targets: Vec<(usize, usize, LinkKind, LinkTarget)> = ranges
+        .into_iter()
+        .map(|(s, e, kind)| {
+            let target = match kind {
+                LinkKind::Url => LinkTarget::Url(full[s..e].to_string()),
+                LinkKind::Image => LinkTarget::Image(full[s..e].to_string()),
+            };
+            (s, e, kind, target)
+        })
+        .collect();
+
+    let mut out: Vec<StyledSegment> = Vec::new();
     let mut offset = 0usize;
-    for span in spans.iter() {
+    for span in spans {
         let len = span.content.len();
         let span_start = offset;
         let span_end = offset + len;
         offset = span_end;
 
-        let overlapping: Vec<(usize, usize, LinkKind)> = ranges
+        let overlapping: Vec<(usize, usize, LinkKind, &LinkTarget)> = targets
             .iter()
-            .filter(|(s, e, _)| *s < span_end && *e > span_start)
-            .map(|(s, e, k)| {
-                let s = *s;
-                let e = *e;
-                (s.max(span_start), e.min(span_end), *k)
-            })
+            .filter(|(s, e, _, _)| *s < span_end && *e > span_start)
+            .map(|(s, e, k, t)| ((*s).max(span_start), (*e).min(span_end), *k, t))
             .collect();
 
         if overlapping.is_empty() {
-            new_spans.push(span.clone());
+            push_merged_segment(&mut out, span.content.as_ref(), span.style, None);
             continue;
         }
 
         let mut cursor = span_start;
-        for (s, e, kind) in overlapping {
+        for (s, e, kind, target) in overlapping {
             if s > cursor {
-                push_merged_span(&mut new_spans, &full[cursor..s], span.style);
+                push_merged_segment(&mut out, &full[cursor..s], span.style, None);
             }
             let link_style = match kind {
                 LinkKind::Url => span
@@ -421,17 +602,17 @@ fn restyle_links(spans: &mut Vec<Span<'static>>) {
                     .fg(theme::IMAGE_LINK)
                     .add_modifier(Modifier::UNDERLINED),
             };
-            push_merged_span(&mut new_spans, &full[s..e], link_style);
+            push_merged_segment(&mut out, &full[s..e], link_style, Some(target));
             cursor = e;
         }
         if cursor < span_end {
-            push_merged_span(&mut new_spans, &full[cursor..span_end], span.style);
+            push_merged_segment(&mut out, &full[cursor..span_end], span.style, None);
         }
     }
-    *spans = new_spans;
+    out
 }
 
-fn parse_inline_spans(text: &str, base_style: Style) -> Vec<Span<'static>> {
+fn parse_inline_spans(text: &str, base_style: Style) -> Vec<StyledSegment> {
     let mut tokens = tokenize_inline_markdown(text);
 
     let mut closer_idx = 0usize;
@@ -530,10 +711,9 @@ fn parse_inline_spans(text: &str, base_style: Style) -> Vec<Span<'static>> {
         }
     }
 
-    // Re-style detected links (URLs / image references) as a post-pass so they
-    // survive emphasis tokenization that may have fragmented them across spans.
-    restyle_links(&mut spans);
-    spans
+    // Re-style detected links (URLs / image references) and attach full link
+    // targets so wrapped lines preserve complete URLs and paths.
+    restyle_links(spans)
 }
 
 pub(super) fn spans_display_width(spans: &[Span<'_>]) -> usize {
@@ -543,32 +723,43 @@ pub(super) fn spans_display_width(spans: &[Span<'_>]) -> usize {
         .sum()
 }
 
-fn wrap_styled_spans(
-    spans: Vec<Span<'static>>,
+fn segments_display_width(segments: &[StyledSegment]) -> usize {
+    segments
+        .iter()
+        .map(|s| display_width(s.span.content.as_ref()))
+        .sum()
+}
+
+fn wrap_styled_segments(
+    segments: Vec<StyledSegment>,
     width: usize,
     break_words: bool,
-) -> Vec<Vec<Span<'static>>> {
-    if spans.is_empty() || spans.iter().all(|s| s.content.is_empty()) {
+) -> Vec<Vec<StyledSegment>> {
+    if segments.is_empty() || segments.iter().all(|s| s.span.content.is_empty()) {
         return vec![Vec::new()];
     }
 
-    let mut pieces: Vec<(bool, Vec<Span<'static>>)> = Vec::new();
-    let push_piece =
-        |pieces: &mut Vec<(bool, Vec<Span<'static>>)>, is_space: bool, seg: &str, style: Style| {
-            if let Some((last_space, last_vec)) = pieces.last_mut()
-                && *last_space == is_space
-            {
-                push_merged_span(last_vec, seg, style);
-            } else {
-                let mut v = Vec::new();
-                push_merged_span(&mut v, seg, style);
-                pieces.push((is_space, v));
-            }
-        };
+    let mut pieces: Vec<(bool, Vec<StyledSegment>)> = Vec::new();
+    let push_piece = |pieces: &mut Vec<(bool, Vec<StyledSegment>)>,
+                      is_space: bool,
+                      seg: &str,
+                      style: Style,
+                      link: Option<&LinkTarget>| {
+        if let Some((last_space, last_vec)) = pieces.last_mut()
+            && *last_space == is_space
+        {
+            push_merged_segment(last_vec, seg, style, link);
+        } else {
+            let mut v = Vec::new();
+            push_merged_segment(&mut v, seg, style, link);
+            pieces.push((is_space, v));
+        }
+    };
 
-    for span in spans {
-        let s = span.content.as_ref();
-        let style = span.style;
+    for segment in segments {
+        let s = segment.span.content.as_ref();
+        let style = segment.span.style;
+        let link = segment.link.as_ref();
         let mut start = 0usize;
         let mut cur_is_space: Option<bool> = None;
 
@@ -576,7 +767,7 @@ fn wrap_styled_spans(
             let is_space = ch == ' ';
             if let Some(prev_space) = cur_is_space {
                 if prev_space != is_space {
-                    push_piece(&mut pieces, prev_space, &s[start..idx], style);
+                    push_piece(&mut pieces, prev_space, &s[start..idx], style, link);
                     start = idx;
                     cur_is_space = Some(is_space);
                 }
@@ -586,22 +777,22 @@ fn wrap_styled_spans(
         }
 
         if let Some(prev_space) = cur_is_space {
-            push_piece(&mut pieces, prev_space, &s[start..], style);
+            push_piece(&mut pieces, prev_space, &s[start..], style, link);
         }
     }
 
     let max_width = width.max(1);
-    let mut lines: Vec<Vec<Span<'static>>> = Vec::new();
-    let mut cur_line: Vec<Span<'static>> = Vec::new();
+    let mut lines: Vec<Vec<StyledSegment>> = Vec::new();
+    let mut cur_line: Vec<StyledSegment> = Vec::new();
     let mut cur_width = 0usize;
-    let mut pending_space: Vec<Span<'static>> = Vec::new();
+    let mut pending_space: Vec<StyledSegment> = Vec::new();
 
-    for (is_space, piece_spans) in pieces {
+    for (is_space, piece_segs) in pieces {
         if is_space {
             if lines.is_empty() && cur_line.is_empty() {
-                for sp in piece_spans {
+                for sp in piece_segs {
                     let mut taken = String::new();
-                    for ch in sp.content.chars() {
+                    for ch in sp.span.content.chars() {
                         let mut buf = [0u8; 4];
                         let cw = display_width(ch.encode_utf8(&mut buf));
                         if cur_width + cw > max_width {
@@ -610,25 +801,40 @@ fn wrap_styled_spans(
                         taken.push(ch);
                         cur_width += cw;
                     }
-                    push_merged_span(&mut cur_line, &taken, sp.style);
+                    push_merged_segment(&mut cur_line, &taken, sp.span.style, sp.link.as_ref());
                 }
             } else if !cur_line.is_empty() {
-                for sp in piece_spans {
-                    push_merged_span(&mut pending_space, &sp.content, sp.style);
+                for sp in piece_segs {
+                    push_merged_segment(
+                        &mut pending_space,
+                        &sp.span.content,
+                        sp.span.style,
+                        sp.link.as_ref(),
+                    );
                 }
             }
             continue;
         }
 
-        let word_width = spans_display_width(&piece_spans);
-        let space_width = spans_display_width(&pending_space);
+        let word_width = segments_display_width(&piece_segs);
+        let space_width = segments_display_width(&pending_space);
 
         if cur_width > 0 && cur_width + space_width + word_width <= max_width {
             for sp in pending_space.drain(..) {
-                push_merged_span(&mut cur_line, &sp.content, sp.style);
+                push_merged_segment(
+                    &mut cur_line,
+                    &sp.span.content,
+                    sp.span.style,
+                    sp.link.as_ref(),
+                );
             }
-            for sp in piece_spans {
-                push_merged_span(&mut cur_line, &sp.content, sp.style);
+            for sp in piece_segs {
+                push_merged_segment(
+                    &mut cur_line,
+                    &sp.span.content,
+                    sp.span.style,
+                    sp.link.as_ref(),
+                );
             }
             cur_width += space_width + word_width;
             continue;
@@ -641,18 +847,23 @@ fn wrap_styled_spans(
         }
 
         if word_width <= max_width || !break_words {
-            for sp in piece_spans {
-                push_merged_span(&mut cur_line, &sp.content, sp.style);
+            for sp in piece_segs {
+                push_merged_segment(
+                    &mut cur_line,
+                    &sp.span.content,
+                    sp.span.style,
+                    sp.link.as_ref(),
+                );
             }
             cur_width = word_width;
         } else {
-            for sp in piece_spans {
+            for sp in piece_segs {
                 let mut chunk = String::new();
-                for ch in sp.content.chars() {
+                for ch in sp.span.content.chars() {
                     let mut buf = [0u8; 4];
                     let cw = display_width(ch.encode_utf8(&mut buf));
                     if cur_width + cw > max_width && cur_width > 0 {
-                        push_merged_span(&mut cur_line, &chunk, sp.style);
+                        push_merged_segment(&mut cur_line, &chunk, sp.span.style, sp.link.as_ref());
                         chunk.clear();
                         lines.push(std::mem::take(&mut cur_line));
                         cur_width = 0;
@@ -660,7 +871,7 @@ fn wrap_styled_spans(
                     chunk.push(ch);
                     cur_width += cw;
                 }
-                push_merged_span(&mut cur_line, &chunk, sp.style);
+                push_merged_segment(&mut cur_line, &chunk, sp.span.style, sp.link.as_ref());
             }
         }
     }
@@ -675,11 +886,11 @@ fn wrap_markdown_line(
     line: &str,
     base_style: Style,
     options: &textwrap::Options<'_>,
-) -> Vec<Vec<Span<'static>>> {
+) -> Vec<Vec<StyledSegment>> {
     if line.is_empty() {
         vec![Vec::new()]
     } else {
-        wrap_styled_spans(
+        wrap_styled_segments(
             parse_inline_spans(line, base_style),
             options.width,
             options.break_words,
@@ -691,12 +902,12 @@ fn wrap_raw_line(
     line: &str,
     style: Style,
     options: &textwrap::Options<'_>,
-) -> Vec<Vec<Span<'static>>> {
+) -> Vec<Vec<StyledSegment>> {
     if line.is_empty() {
         vec![Vec::new()]
     } else {
-        wrap_styled_spans(
-            vec![Span::styled(line.to_string(), style)],
+        wrap_styled_segments(
+            vec![StyledSegment::plain(Span::styled(line.to_string(), style))],
             options.width,
             options.break_words,
         )
@@ -728,7 +939,7 @@ fn format_markdown_table(raw_lines: &[String], available_width: usize) -> Option
         }
     };
 
-    let styled_rows: Vec<Vec<Vec<Span<'static>>>> = parsed_rows
+    let styled_rows: Vec<Vec<Vec<StyledSegment>>> = parsed_rows
         .iter()
         .enumerate()
         .map(|(r_idx, row)| {
@@ -748,7 +959,7 @@ fn format_markdown_table(raw_lines: &[String], available_width: usize) -> Option
     let mut col_widths = vec![1usize; num_cols];
     for row in &styled_rows {
         for (c_idx, cell_spans) in row.iter().enumerate() {
-            col_widths[c_idx] = col_widths[c_idx].max(spans_display_width(cell_spans));
+            col_widths[c_idx] = col_widths[c_idx].max(segments_display_width(cell_spans));
         }
     }
 
@@ -789,34 +1000,40 @@ fn format_markdown_table(raw_lines: &[String], available_width: usize) -> Option
 
         let cell_style = row_style(r_idx);
 
-        let wrapped_cells: Vec<Vec<Vec<Span<'static>>>> = row
+        let wrapped_cells: Vec<Vec<Vec<StyledSegment>>> = row
             .into_iter()
             .enumerate()
             .map(|(c_idx, cell_spans)| {
-                wrap_styled_spans(cell_spans, col_widths[c_idx].max(1), true)
+                wrap_styled_segments(cell_spans, col_widths[c_idx].max(1), true)
             })
             .collect();
         let max_sublines = wrapped_cells.iter().map(Vec::len).max().unwrap_or(1);
 
         for sub in 0..max_sublines {
-            let mut spans = vec![Span::raw("  ")];
+            let mut spans = vec![StyledSegment::plain(Span::raw("  "))];
             for c_idx in 0..num_cols {
-                spans.push(Span::styled("│", border_style));
+                spans.push(StyledSegment::plain(Span::styled("│", border_style)));
                 let part = wrapped_cells[c_idx].get(sub);
-                let part_width = part.map_or(0, |s| spans_display_width(s));
+                let part_width = part.map_or(0, |s| segments_display_width(s));
                 let pad = col_widths[c_idx].saturating_sub(part_width);
                 let (left_pad, right_pad) = match aligns[c_idx] {
                     ColAlign::Left => (1, 1 + pad),
                     ColAlign::Right => (1 + pad, 1),
                     ColAlign::Center => (1 + pad / 2, 1 + pad - pad / 2),
                 };
-                spans.push(Span::styled(" ".repeat(left_pad), cell_style));
+                spans.push(StyledSegment::plain(Span::styled(
+                    " ".repeat(left_pad),
+                    cell_style,
+                )));
                 if let Some(part_spans) = part {
                     spans.extend(part_spans.iter().cloned());
                 }
-                spans.push(Span::styled(" ".repeat(right_pad), cell_style));
+                spans.push(StyledSegment::plain(Span::styled(
+                    " ".repeat(right_pad),
+                    cell_style,
+                )));
             }
-            spans.push(Span::styled("│", border_style));
+            spans.push(StyledSegment::plain(Span::styled("│", border_style)));
             out.push(WrappedLine::TableRow(spans));
         }
     }
@@ -979,7 +1196,7 @@ fn wrap_list_item_lines(
     list_levels: &mut Vec<(usize, usize)>,
     avail_width: usize,
     break_words: bool,
-) -> Vec<(usize, Option<ListMarker>, Vec<Span<'static>>)> {
+) -> Vec<(usize, Option<ListMarker>, Vec<StyledSegment>)> {
     while list_levels
         .last()
         .is_some_and(|&(top_indent, _)| top_indent > raw_indent)
@@ -1223,7 +1440,7 @@ fn parse_content_block_lines(
         .collect()
 }
 
-fn style_content_line(item: &WrappedLine) -> Vec<Span<'static>> {
+fn style_content_line(item: &WrappedLine) -> Vec<StyledSegment> {
     match item {
         WrappedLine::Header { level, spans } => style_markdown_header_inner(*level, spans),
         WrappedLine::ListItem {
@@ -1233,9 +1450,13 @@ fn style_content_line(item: &WrappedLine) -> Vec<Span<'static>> {
         } => {
             let mut spans = Vec::new();
             if *indent > 0 {
-                spans.push(Span::raw(" ".repeat(*indent)));
+                spans.push(StyledSegment::plain(Span::raw(" ".repeat(*indent))));
             }
-            spans.extend(style_list_marker(marker));
+            spans.extend(
+                style_list_marker(marker)
+                    .into_iter()
+                    .map(StyledSegment::plain),
+            );
             spans.extend(item_spans.iter().cloned());
             spans
         }
@@ -1245,7 +1466,7 @@ fn style_content_line(item: &WrappedLine) -> Vec<Span<'static>> {
         } => {
             let mut spans = Vec::new();
             if *indent > 0 {
-                spans.push(Span::raw(" ".repeat(*indent)));
+                spans.push(StyledSegment::plain(Span::raw(" ".repeat(*indent))));
             }
             spans.extend(cont_spans.iter().cloned());
             spans
@@ -1377,6 +1598,7 @@ impl MarkdownParserState {
         content_lines: &[WrappedLine],
         is_thought: bool,
         out: &mut Vec<Line<'static>>,
+        mut out_links: Option<&mut Vec<LineLink>>,
     ) {
         let border_style = Style::default().fg(theme::MD_CODE_BORDER);
         let thought_style = Style::default()
@@ -1384,7 +1606,7 @@ impl MarkdownParserState {
             .add_modifier(Modifier::ITALIC);
 
         for item in content_lines {
-            let mut formatted = match item {
+            let mut formatted: Vec<StyledSegment> = match item {
                 WrappedLine::CodeFence(lang) => {
                     let spans = if !self.in_code_block {
                         let lang = lang.trim();
@@ -1432,26 +1654,37 @@ impl MarkdownParserState {
                         ]
                     };
                     self.in_code_block = !self.in_code_block;
-                    spans
+                    spans.into_iter().map(StyledSegment::plain).collect()
                 }
                 WrappedLine::CodeLine(line) => vec![
-                    Span::styled("  │ ", border_style),
-                    Span::styled(line.clone(), Style::default().fg(theme::MD_CODE_TEXT)),
+                    StyledSegment::plain(Span::styled("  │ ", border_style)),
+                    StyledSegment::plain(Span::styled(
+                        line.clone(),
+                        Style::default().fg(theme::MD_CODE_TEXT),
+                    )),
                 ],
-                WrappedLine::TableBorder(line) => {
-                    vec![
-                        Span::raw("  "),
-                        Span::styled(line.clone(), Style::default().fg(theme::MD_TABLE_BORDER)),
-                    ]
-                }
+                WrappedLine::TableBorder(line) => vec![
+                    StyledSegment::plain(Span::raw("  ")),
+                    StyledSegment::plain(Span::styled(
+                        line.clone(),
+                        Style::default().fg(theme::MD_TABLE_BORDER),
+                    )),
+                ],
                 WrappedLine::TableRow(spans) => spans.clone(),
                 WrappedLine::Blockquote {
                     indent,
                     depth,
                     content,
                 } => {
-                    let mut spans = vec![Span::raw(format!("  {}", " ".repeat(*indent)))];
-                    spans.extend(style_blockquote_bars(*depth));
+                    let mut spans = vec![StyledSegment::plain(Span::raw(format!(
+                        "  {}",
+                        " ".repeat(*indent)
+                    )))];
+                    spans.extend(
+                        style_blockquote_bars(*depth)
+                            .into_iter()
+                            .map(StyledSegment::plain),
+                    );
                     spans.extend(style_content_line(content));
                     spans
                 }
@@ -1459,11 +1692,40 @@ impl MarkdownParserState {
             };
 
             if is_thought {
-                for span in &mut formatted {
-                    span.style = span.style.patch(thought_style);
+                for seg in &mut formatted {
+                    seg.span.style = seg.span.style.patch(thought_style);
                 }
             }
-            out.push(Line::from(formatted));
+
+            let line_idx = out.len();
+            if let Some(ref mut links) = out_links {
+                let mut col = 0usize;
+                for seg in &formatted {
+                    let w = display_width(seg.span.content.as_ref());
+                    if let Some(ref target) = seg.link
+                        && w > 0
+                    {
+                        if let Some(last) = links.last_mut()
+                            && last.line_idx == line_idx
+                            && last.x_range.end == col
+                            && &last.target == target
+                        {
+                            last.x_range.end = col + w;
+                        } else {
+                            links.push(LineLink {
+                                line_idx,
+                                x_range: col..(col + w),
+                                target: target.clone(),
+                            });
+                        }
+                    }
+                    col += w;
+                }
+            }
+
+            out.push(Line::from(
+                formatted.into_iter().map(|s| s.span).collect::<Vec<_>>(),
+            ));
         }
     }
 }
@@ -1472,7 +1734,9 @@ impl MarkdownParserState {
 pub(crate) struct MarkdownStreamCache {
     committed_bytes: usize,
     committed_line_count: usize,
+    committed_link_count: usize,
     pub(super) lines: Vec<Line<'static>>,
+    pub(super) links: Vec<LineLink>,
     state: MarkdownParserState,
     wrapped_scratch: Vec<WrappedLine>,
 }
@@ -1481,7 +1745,9 @@ impl MarkdownStreamCache {
     pub(super) fn clear(&mut self) {
         self.committed_bytes = 0;
         self.committed_line_count = 0;
+        self.committed_link_count = 0;
         self.lines.clear();
+        self.links.clear();
         self.state = MarkdownParserState::default();
         self.wrapped_scratch.clear();
     }
@@ -1494,6 +1760,7 @@ impl MarkdownStreamCache {
     ) {
         if raw_text.trim().is_empty() {
             self.lines.clear();
+            self.links.clear();
             return;
         }
         if raw_text.len() < self.committed_bytes {
@@ -1501,6 +1768,7 @@ impl MarkdownStreamCache {
         }
 
         self.lines.truncate(self.committed_line_count);
+        self.links.truncate(self.committed_link_count);
 
         let remaining = &raw_text[self.committed_bytes..];
         let mut offset = 0usize;
@@ -1512,13 +1780,18 @@ impl MarkdownStreamCache {
             self.state
                 .feed_line(&sanitized, options, &mut self.wrapped_scratch);
             if !self.wrapped_scratch.is_empty() {
-                self.state
-                    .style_wrapped(&self.wrapped_scratch, is_thought, &mut self.lines);
+                self.state.style_wrapped(
+                    &self.wrapped_scratch,
+                    is_thought,
+                    &mut self.lines,
+                    Some(&mut self.links),
+                );
             }
             offset = line_end + 1;
         }
         self.committed_bytes += offset;
         self.committed_line_count = self.lines.len();
+        self.committed_link_count = self.links.len();
 
         let tail = &raw_text[self.committed_bytes..];
         let sanitized_tail = super::render::sanitize_line(tail);
@@ -1530,7 +1803,12 @@ impl MarkdownStreamCache {
             }
             temp_state.flush(options, &mut self.wrapped_scratch);
             if !self.wrapped_scratch.is_empty() {
-                temp_state.style_wrapped(&self.wrapped_scratch, is_thought, &mut self.lines);
+                temp_state.style_wrapped(
+                    &self.wrapped_scratch,
+                    is_thought,
+                    &mut self.lines,
+                    Some(&mut self.links),
+                );
             }
         }
     }
@@ -1558,8 +1836,8 @@ fn parse_markdown_header(line: &str) -> Option<(usize, &str)> {
 
 fn style_markdown_header_inner(
     level: usize,
-    content_spans: &[Span<'static>],
-) -> Vec<Span<'static>> {
+    content_spans: &[StyledSegment],
+) -> Vec<StyledSegment> {
     let accent_bold = Style::default()
         .fg(theme::MD_HEADER_ACCENT)
         .add_modifier(Modifier::BOLD);
@@ -1570,13 +1848,13 @@ fn style_markdown_header_inner(
         _ => ("• ", Style::default().fg(theme::MD_HEADER_SUB_ACCENT)),
     };
     let mut spans = Vec::with_capacity(content_spans.len() + 2);
-    spans.push(Span::styled(prefix, accent));
+    spans.push(StyledSegment::plain(Span::styled(prefix, accent)));
     spans.extend(content_spans.iter().cloned());
     if level == 2 {
-        spans.push(Span::styled(
+        spans.push(StyledSegment::plain(Span::styled(
             " ───",
             Style::default().fg(theme::MD_HEADER_ACCENT),
-        ));
+        )));
     }
     spans
 }
@@ -1675,28 +1953,34 @@ fn render_markdown_with_mode(
     content: &str,
     options: &textwrap::Options<'_>,
     is_thought: bool,
-) -> Vec<Line<'static>> {
+) -> RenderedMarkdown {
     let mut state = MarkdownParserState::default();
     let mut wrapped = Vec::new();
     for line in content.lines() {
         state.feed_line(line, options, &mut wrapped);
     }
     state.flush(options, &mut wrapped);
-    let mut out = Vec::with_capacity(wrapped.len());
-    state.style_wrapped(&wrapped, is_thought, &mut out);
-    out
+    let mut lines = Vec::with_capacity(wrapped.len());
+    let mut links = Vec::new();
+    state.style_wrapped(&wrapped, is_thought, &mut lines, Some(&mut links));
+    RenderedMarkdown { lines, links }
 }
 
-pub(super) fn render_markdown(
+pub(super) fn render_markdown_with_links(
     content: &str,
     options: &textwrap::Options<'_>,
-) -> Vec<Line<'static>> {
+) -> RenderedMarkdown {
     render_markdown_with_mode(content, options, false)
 }
 
 #[cfg(test)]
+fn render_markdown(content: &str, options: &textwrap::Options<'_>) -> Vec<Line<'static>> {
+    render_markdown_with_links(content, options).lines
+}
+
+#[cfg(test)]
 fn render_thought_markdown(content: &str, options: &textwrap::Options<'_>) -> Vec<Line<'static>> {
-    render_markdown_with_mode(content, options, true)
+    render_markdown_with_mode(content, options, true).lines
 }
 
 pub(super) fn is_opening_code_fence(line: &Line<'_>) -> bool {
@@ -2084,5 +2368,151 @@ mod tests {
                 .any(|s| s.style.fg == Some(theme::HYPERLINK)
                     || s.style.fg == Some(theme::IMAGE_LINK))
         );
+    }
+
+    #[test]
+    fn punctuated_and_bracketed_image_links_trim_delimiters() {
+        let opts = textwrap::Options::new(120);
+        let rendered = render_markdown_with_links(
+            "Saved to shot.png. See (other.jpg), **ComfyUI_00042_.png**, and ![alt](dir/pic.webp)!",
+            &opts,
+        );
+        let targets: Vec<&LinkTarget> = rendered.links.iter().map(|l| &l.target).collect();
+        assert_eq!(
+            targets,
+            vec![
+                &LinkTarget::Image("shot.png".into()),
+                &LinkTarget::Image("other.jpg".into()),
+                &LinkTarget::Image("ComfyUI_00042_.png".into()),
+                &LinkTarget::Image("dir/pic.webp".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn bare_image_extensions_and_globs_are_not_links() {
+        let opts = textwrap::Options::new(120);
+        let rendered = render_markdown_with_links(
+            "Supported formats: .png, .jpg, .webp, /.png, dir/.png, and *.png globs.",
+            &opts,
+        );
+        assert!(rendered.links.is_empty(), "got: {:?}", rendered.links);
+    }
+
+    #[test]
+    fn url_detection_handles_scheme_precedence_case_boundaries_and_parens() {
+        let opts = textwrap::Options::new(160);
+
+        // Nested http:// inside https:// must match the outer https:// URL.
+        let r1 = render_markdown_with_links(
+            "Archive: https://web.archive.org/web/2026/http://example.com/page.",
+            &opts,
+        );
+        assert_eq!(r1.links.len(), 1);
+        assert_eq!(
+            r1.links[0].target,
+            LinkTarget::Url("https://web.archive.org/web/2026/http://example.com/page".into())
+        );
+
+        // Bare prefixes and mid-word `www.` must not match; `www.png` is an image.
+        let r2 = render_markdown_with_links(
+            "Use http:// or https:// or www. or mywww.rs; open www.png here.",
+            &opts,
+        );
+        assert_eq!(r2.links.len(), 1);
+        assert_eq!(r2.links[0].target, LinkTarget::Image("www.png".into()));
+
+        // Uppercase schemes and balanced parentheses in Wikipedia-style URLs.
+        let r3 = render_markdown_with_links(
+            "(HTTPS://en.wikipedia.org/wiki/Rust_(programming_language)) and WWW.example.com",
+            &opts,
+        );
+        let targets: Vec<&LinkTarget> = r3.links.iter().map(|l| &l.target).collect();
+        assert_eq!(
+            targets,
+            vec![
+                &LinkTarget::Url(
+                    "HTTPS://en.wikipedia.org/wiki/Rust_(programming_language)".into()
+                ),
+                &LinkTarget::Url("WWW.example.com".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn emphasis_does_not_strip_underscores_inside_urls_or_image_paths() {
+        let opts = textwrap::Options::new(120);
+        let rendered = render_markdown_with_links(
+            "See http://127.0.0.1:8188/view?filename=_draft_.png&type=output and /tmp/_out_/shot.png.",
+            &opts,
+        );
+        let targets: Vec<&LinkTarget> = rendered.links.iter().map(|l| &l.target).collect();
+        assert_eq!(
+            targets,
+            vec![
+                &LinkTarget::Url(
+                    "http://127.0.0.1:8188/view?filename=_draft_.png&type=output".into()
+                ),
+                &LinkTarget::Image("/tmp/_out_/shot.png".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn wrapped_long_url_and_image_path_keep_full_target_on_every_line() {
+        let url = "http://127.0.0.1:8188/view?filename=ComfyUI_00042_.png&subfolder=portraits&type=output";
+        let opts = textwrap::Options::new(30).break_words(true);
+        let rendered = render_markdown_with_links(url, &opts);
+        assert!(rendered.lines.len() >= 3);
+        assert_eq!(rendered.links.len(), rendered.lines.len());
+        for (idx, link) in rendered.links.iter().enumerate() {
+            assert_eq!(link.line_idx, idx);
+            assert_eq!(link.target, LinkTarget::Url(url.to_string()));
+            assert!(link.x_range.end > link.x_range.start);
+        }
+
+        let path = "/home/user/projects/comfyui/output/ComfyUI_00042_.png";
+        let rendered_img = render_markdown_with_links(path, &opts);
+        assert!(rendered_img.lines.len() >= 2);
+        assert_eq!(rendered_img.links.len(), rendered_img.lines.len());
+        for (idx, link) in rendered_img.links.iter().enumerate() {
+            assert_eq!(link.line_idx, idx);
+            assert_eq!(link.target, LinkTarget::Image(path.to_string()));
+        }
+    }
+
+    #[test]
+    fn fenced_code_blocks_and_diffs_do_not_emit_links() {
+        let md = "```bash\ncurl http://127.0.0.1:8188/view?filename=shot.png\nopen shot.png\n```\n@@ -1,1 +1,1 @@\n+http://example.com shot.png\nParameters:\n  url: http://example.com\n";
+        let opts = textwrap::Options::new(80);
+        let rendered = render_markdown_with_links(md, &opts);
+        assert!(rendered.links.is_empty(), "got: {:?}", rendered.links);
+    }
+
+    #[test]
+    fn link_x_range_accounts_for_wide_unicode_prefix_and_stream_cache() {
+        let opts = textwrap::Options::new(80);
+        // "画像: " has display width 2 + 2 + 1 + 1 = 6 columns.
+        let rendered = render_markdown_with_links("画像: shot.png", &opts);
+        assert_eq!(rendered.links.len(), 1);
+        assert_eq!(rendered.links[0].x_range, 6..14);
+        assert_eq!(
+            rendered.links[0].target,
+            LinkTarget::Image("shot.png".into())
+        );
+
+        // Stream cache emits identical links incrementally.
+        let mut cache = MarkdownStreamCache::default();
+        cache.update("Line 1 http://a.com\nLine 2 shot", &opts, false);
+        assert_eq!(cache.links.len(), 1);
+        cache.update("Line 1 http://a.com\nLine 2 shot.png", &opts, false);
+        assert_eq!(cache.links.len(), 2);
+        assert_eq!(cache.links[0].line_idx, 0);
+        assert_eq!(
+            cache.links[0].target,
+            LinkTarget::Url("http://a.com".into())
+        );
+        assert_eq!(cache.links[1].line_idx, 1);
+        assert_eq!(cache.links[1].target, LinkTarget::Image("shot.png".into()));
     }
 }

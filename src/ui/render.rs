@@ -1,9 +1,9 @@
 use super::{
-    ActiveModal, CodeCopyButton, ForkButton, Link, LinkTarget, MsgUiState, PreserveButton,
-    SlashCommand, TuiApp,
+    ActiveModal, CodeCopyButton, ForkButton, Link, MsgUiState, PreserveButton, SlashCommand,
+    TuiApp,
     markdown::{
-        LinkKind, extract_code_block_from, find_link_ranges, is_opening_code_fence,
-        render_markdown, spans_display_width,
+        RenderedMarkdown, extract_code_block_from, is_opening_code_fence,
+        render_markdown_with_links, spans_display_width,
     },
     theme,
 };
@@ -86,19 +86,6 @@ fn image_badge(m: &ChatMessage) -> String {
         .map_or_else(String::new, |v| format!(" [+{} img]", v.len()))
 }
 
-/// Display-width column of the character at byte offset `byte_off` in `text`
-/// (i.e. the sum of the display widths of all preceding characters). Used to
-/// map link byte ranges onto terminal columns for accurate mouse hit-testing.
-fn display_col_at(text: &str, byte_off: usize) -> usize {
-    text[..byte_off]
-        .chars()
-        .map(|c| {
-            let mut buf = [0u8; 4];
-            display_width(c.encode_utf8(&mut buf))
-        })
-        .sum()
-}
-
 impl TuiApp {
     /// Whether the next *rendered* block after message `i` is a tool call.
     ///
@@ -107,7 +94,12 @@ impl TuiApp {
     fn next_rendered_is_tool(&self, i: usize) -> bool {
         for j in (i + 1)..self.messages.len() {
             let m = &self.messages[j];
-            if m.role == "assistant" && self.styled_messages.get(j).is_some_and(Vec::is_empty) {
+            if m.role == "assistant"
+                && self
+                    .styled_messages
+                    .get(j)
+                    .is_some_and(RenderedMarkdown::is_empty)
+            {
                 continue;
             }
             return matches!(m.role.as_str(), "tool" | "hook");
@@ -210,10 +202,10 @@ impl TuiApp {
                 };
 
                 if formatted.trim().is_empty() {
-                    self.styled_messages.push(Vec::new());
+                    self.styled_messages.push(RenderedMarkdown::default());
                 } else {
                     self.styled_messages
-                        .push(render_markdown(&formatted, options));
+                        .push(render_markdown_with_links(&formatted, options));
                 }
             }
         }
@@ -245,7 +237,7 @@ impl TuiApp {
                     .add_modifier(Modifier::BOLD),
             )];
 
-            let styled_stream: Vec<Line<'static>> = if thinking {
+            let styled_stream = if thinking {
                 // Append the spinner + label directly to the header line so it
                 // sits on the same visual level as "ARCHON".
                 header_spans.push(Span::styled(
@@ -257,7 +249,7 @@ impl TuiApp {
                         .fg(theme::STREAMING_THINKING)
                         .add_modifier(Modifier::ITALIC),
                 ));
-                Vec::new()
+                RenderedMarkdown::default()
             } else {
                 // Keep the spinner visible while text is still streaming.
                 header_spans.push(Span::styled(
@@ -266,13 +258,17 @@ impl TuiApp {
                         .fg(theme::STREAMING_THINKING)
                         .add_modifier(Modifier::ITALIC),
                 ));
-                std::mem::take(&mut self.stream_cache.lines)
+                RenderedMarkdown {
+                    lines: std::mem::take(&mut self.stream_cache.lines),
+                    links: std::mem::take(&mut self.stream_cache.links),
+                }
             };
 
             self.render_message_block(i, header_spans, false, &styled_stream, lines, false);
 
             if !thinking {
-                self.stream_cache.lines = styled_stream;
+                self.stream_cache.lines = styled_stream.lines;
+                self.stream_cache.links = styled_stream.links;
             }
         } else if let Some(ref tool_status) = self.active_tool_status {
             let i = self.messages.len();
@@ -549,41 +545,19 @@ impl TuiApp {
         }
     }
 
-    /// Register clickable links (URLs / image references) found in a rendered
-    /// content line so the input handler can hit-test them on click. Uses the
-    /// same detection as the markdown renderer (`find_link_ranges`) and maps the
-    /// detected byte ranges to display-width columns for accurate hit-testing.
-    fn register_links_for_line(&mut self, visual_y: usize, line: &Line<'static>) {
-        let full: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
-        for (s, e, kind) in find_link_ranges(&full, true) {
-            let col_start = display_col_at(&full, s);
-            let col_end = display_col_at(&full, e);
-            if col_end <= col_start {
-                continue;
-            }
-            let target = match kind {
-                LinkKind::Url => LinkTarget::Url(full[s..e].to_string()),
-                LinkKind::Image => LinkTarget::Image(full[s..e].to_string()),
-            };
-            self.links.push(Link {
-                visual_y,
-                x_range: col_start..col_end,
-                target,
-            });
-        }
-    }
-
     fn render_message_block(
         &mut self,
         idx: usize,
         mut header_spans: Vec<Span<'static>>,
         truncated: bool,
-        styled_content: &[Line<'static>],
+        rendered: &RenderedMarkdown,
         lines: &mut Vec<Line<'static>>,
         compact: bool,
     ) {
         let start_visual = lines.len();
         let state = &self.msg_states[idx];
+        let styled_content = &rendered.lines;
+        let styled_links = &rendered.links;
         let total_content = styled_content.len();
         if truncated {
             header_spans.push(Span::styled(
@@ -605,6 +579,16 @@ impl TuiApp {
 
         if !state.collapsed {
             lines.push(Line::from(""));
+
+            let content_start_y = lines.len();
+            self.links.reserve(styled_links.len());
+            for link in styled_links {
+                self.links.push(Link {
+                    visual_y: content_start_y + link.line_idx,
+                    x_range: link.x_range.clone(),
+                    target: link.target.clone(),
+                });
+            }
 
             let flash_target = self
                 .copied_code_flash
@@ -640,7 +624,6 @@ impl TuiApp {
                     });
                     lines.push(rendered_line);
                 } else {
-                    self.register_links_for_line(visual_y, line);
                     lines.push(line.clone());
                 }
             }
@@ -1003,7 +986,7 @@ impl TuiApp {
 
             let header_spans = self.message_header(i);
             let truncated = self.messages[i].truncated;
-            let styled_content = self.styled_messages[i].clone();
+            let styled = self.styled_messages[i].clone();
 
             // Collapse the gap after this block when it is a tool call and
             // the next rendered block is also a tool call, so consecutive tool
@@ -1012,14 +995,7 @@ impl TuiApp {
             let compact = matches!(self.messages[i].role.as_str(), "tool" | "hook")
                 && self.next_rendered_is_tool(i);
 
-            self.render_message_block(
-                i,
-                header_spans,
-                truncated,
-                &styled_content,
-                &mut lines,
-                compact,
-            );
+            self.render_message_block(i, header_spans, truncated, &styled, &mut lines, compact);
         }
 
         self.render_streaming_or_tool_status(&options, &mut lines);
@@ -1028,7 +1004,7 @@ impl TuiApp {
             let block_idx = self.messages.len() + 1 + q_idx;
             let qm = &self.queued_messages[q_idx];
             let header = format!("USER{} (QUEUED — Esc to send now)", image_badge(qm));
-            let styled_queued = render_markdown(&sanitize_line(&qm.content), &options);
+            let styled_queued = render_markdown_with_links(&sanitize_line(&qm.content), &options);
             self.render_message_block(
                 block_idx,
                 vec![Span::styled(
@@ -1154,5 +1130,50 @@ mod tests {
 
         let text = header_text(&app, 0);
         assert!(text.contains("TOOL [workflow]"), "got: {text}");
+    }
+
+    #[test]
+    fn render_message_block_offsets_cached_links_and_skips_when_collapsed() {
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let mut app = TuiApp::new("test-model".into(), Config::default(), cmd_tx);
+        app.msg_states.push(MsgUiState::default());
+
+        let url = "http://127.0.0.1:8188/view?filename=ComfyUI_00042_.png&type=output";
+        let md = format!("```sh\necho http://ignored.example/in-code\n```\n{url}");
+        let opts = textwrap::Options::new(30).break_words(true);
+        let rendered = render_markdown_with_links(&md, &opts);
+
+        // Pre-populate 4 visual lines so `content_start_y` is non-zero:
+        // 4 existing + 1 header + 1 blank line = content starts at visual_y 6.
+        let mut lines = vec![Line::from(""); 4];
+        app.render_message_block(
+            0,
+            vec![Span::raw("▸ ARCHON ")],
+            false,
+            &rendered,
+            &mut lines,
+            false,
+        );
+
+        // Code block lines are indices 0, 1, 2; wrapped URL starts at index 3 → visual_y 9.
+        assert!(app.links.len() >= 2);
+        for (i, link) in app.links.iter().enumerate() {
+            assert_eq!(link.visual_y, 6 + 3 + i);
+            assert_eq!(link.target, super::super::LinkTarget::Url(url.to_string()));
+        }
+
+        // Collapsing the message suppresses link registration completely.
+        app.links.clear();
+        app.msg_states[0].collapsed = true;
+        let mut collapsed_lines = Vec::new();
+        app.render_message_block(
+            0,
+            vec![Span::raw("▸ ARCHON ")],
+            false,
+            &rendered,
+            &mut collapsed_lines,
+            false,
+        );
+        assert!(app.links.is_empty());
     }
 }
