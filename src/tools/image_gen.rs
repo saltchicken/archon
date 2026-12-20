@@ -64,8 +64,6 @@ enum ImageGenAction {
     Edit,
     /// Generate an image using the Krea2 Turbo workflow (with optional LoRA).
     Krea2,
-    /// List the models (checkpoints) available on the ComfyUI server.
-    Models,
 }
 
 // ── Args ─────────────────────────────────────────────────────────────────────
@@ -73,7 +71,7 @@ enum ImageGenAction {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ImageGenArgs {
-    /// The image_gen action to run (`edit`, `krea2`, or `models`).
+    /// The image_gen action to run (`edit` or `krea2`).
     action: ImageGenAction,
     /// Text prompt describing the edit instruction to apply (required for
     /// `edit` and `krea2`).
@@ -714,7 +712,7 @@ async fn submit_and_collect(client: &Client, base: &Url, graph: Value) -> Result
     }
 }
 
-// ── Actions: edit / krea2 / models ──────────────────────────────────────────
+// ── Actions: edit / krea2 ───────────────────────────────────────────────────
 
 /// Run the Qwen Image 2.1 image-editing action.
 ///
@@ -936,60 +934,6 @@ async fn download_and_save(
     Some(dest)
 }
 
-async fn run_models(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
-    let (client, base) = build_client(&args.server_url, ctx).await?;
-    let url = base
-        .join("object_info/CheckpointLoaderSimple")
-        .with_context(|| "Failed to build object_info URL")?;
-    let resp = client
-        .get(url)
-        .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
-        .send()
-        .await
-        .with_context(|| "Failed to GET ComfyUI /object_info/CheckpointLoaderSimple")?;
-    let status = resp.status();
-    let text = resp
-        .text()
-        .await
-        .context("Failed to read object_info response body")?;
-    if !status.is_success() {
-        bail!("ComfyUI object_info returned HTTP {status}: {text}");
-    }
-    let parsed: Value = serde_json::from_str(&text)
-        .with_context(|| format!("Invalid JSON from ComfyUI object_info: {text}"))?;
-    // ComfyUI's object_info returns `ckpt_name` as a two-element array:
-    //   [ ["model_a.safetensors", "model_b.safetensors", ...], {"tooltip": "..."} ]
-    // We need the first element (the actual list of filenames).
-    let names = parsed
-        .get("CheckpointLoaderSimple")
-        .and_then(|v| v.get("input"))
-        .and_then(|v| v.get("required"))
-        .and_then(|v| v.get("ckpt_name"))
-        .and_then(Value::as_array)
-        .and_then(|outer| outer.first())
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    if names.is_empty() {
-        return Ok("No checkpoints found on the ComfyUI server.".to_string());
-    }
-    let mut out = String::new();
-    let _ = writeln!(
-        out,
-        "Available models (checkpoints) — {} total:",
-        names.len()
-    );
-    for name in &names {
-        let _ = writeln!(out, "  - {name}");
-    }
-    Ok(out.trim_end().to_string())
-}
-
 // ── Tool wiring ──────────────────────────────────────────────────────────────
 
 fn format_prompt_label(action: &str, args: &Value) -> String {
@@ -1019,13 +963,13 @@ pub struct Tool;
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "image_gen";
-    const DESCRIPTION: &'static str = "Generate or edit images via a local ComfyUI server. Actions: `edit` (apply an edit instruction to the attached TUI image using Qwen Image 2.1), `krea2` (generate an image using the Krea2 Turbo workflow with optional LoRA), `models` (list available checkpoints). Encapsulates the full ComfyUI submit/poll flow.";
-    const SUBACTIONS: &'static [&'static str] = &["edit", "krea2", "models"];
+    const DESCRIPTION: &'static str = "Generate or edit images via a local ComfyUI server. Actions: `edit` (apply an edit instruction to the attached TUI image using Qwen Image 2.1), `krea2` (generate an image using the Krea2 Turbo workflow with optional LoRA). Encapsulates the full ComfyUI submit/poll flow.";
+    const SUBACTIONS: &'static [&'static str] = &["edit", "krea2"];
     const DEFAULT_ACTION: Option<&'static str> = None;
     const PARAM_HINT: &'static str =
-        "<edit|krea2|models> [prompt=...] [image=...] [width=..] [height=..] [seed=..] [lora=..]";
+        "<edit|krea2> [prompt=...] [image=...] [width=..] [height=..] [seed=..] [lora=..]";
     const SHORT_SUMMARY: &'static str =
-        "Generate or edit images via ComfyUI (edit with Qwen Image 2.1, krea2 turbo, list models).";
+        "Generate or edit images via ComfyUI (edit with Qwen Image 2.1, krea2 turbo).";
     type Args = ImageGenArgs;
 
     fn positional_keys(
@@ -1038,7 +982,6 @@ impl ToolMeta for Tool {
         match map.get("action").and_then(Value::as_str).unwrap_or("") {
             "edit" => &["prompt", "image"],
             "krea2" => &["prompt"],
-            "models" => &[],
             _ => &["prompt"],
         }
     }
@@ -1046,7 +989,6 @@ impl ToolMeta for Tool {
     fn header_label(args: &Value) -> Option<String> {
         let action = args.get("action").and_then(Value::as_str).unwrap_or("");
         match action {
-            "models" => Some("models".to_string()),
             "edit" => Some(format_prompt_label("edit", args)),
             "krea2" => Some(format_prompt_label("krea2", args)),
             _ => Some(action.to_string()),
@@ -1063,7 +1005,6 @@ impl AsyncTool for Tool {
         match args.action {
             ImageGenAction::Edit => run_edit(&args, ctx).await,
             ImageGenAction::Krea2 => run_krea2(&args, ctx).await,
-            ImageGenAction::Models => run_models(&args, ctx).await,
         }
     }
 }
@@ -1435,9 +1376,6 @@ mod tests {
             Tool::positional_keys("make it blue", &empty),
             &["prompt", "image"]
         );
-
-        empty.insert("action".into(), json!("models"));
-        assert!(Tool::positional_keys("extra", &empty).is_empty());
     }
 
     #[tokio::test]
