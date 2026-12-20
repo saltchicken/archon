@@ -295,15 +295,7 @@ mod tests {
             workspace: Some(dir.path().to_string_lossy().into_owned()),
             ..Config::default()
         };
-        let ctx = ToolContext::new(
-            &cfg,
-            None,
-            None,
-            &SessionToolState::default(),
-            1024,
-            Vec::new(),
-        )
-        .unwrap();
+        let ctx = ToolContext::new(&cfg, None, None, &SessionToolState::default(), 1024).unwrap();
         (dir, ctx)
     }
 

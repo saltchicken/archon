@@ -969,14 +969,8 @@ impl ToolMeta for Tool {
         approval::append_filtered_kvs(out, obj, &["edits", "content", "prompt"]);
 
         if let Ok(parsed) = parse_args::<SkillArgs>(args, Self::NAME)
-            && let Ok(ctx) = ToolContext::new(
-                config,
-                active_skill,
-                None,
-                &SessionToolState::default(),
-                0,
-                Vec::new(),
-            )
+            && let Ok(ctx) =
+                ToolContext::new(config, active_skill, None, &SessionToolState::default(), 0)
         {
             match parsed.action {
                 SkillAction::Modify => approval::append_diff_result(
@@ -1057,7 +1051,7 @@ mod tests {
             session_id: None,
             session_tools: SessionToolState::default(),
             config,
-            attachments: Vec::new(),
+            attachments: None,
         }
     }
 

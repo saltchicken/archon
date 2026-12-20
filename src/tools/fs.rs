@@ -295,14 +295,7 @@ impl ToolMeta for Tool {
         let preview = parse_args::<FsArgs>(args, Self::NAME).and_then(|parsed| {
             preview_action(
                 &parsed,
-                &ToolContext::new(
-                    config,
-                    active_skill,
-                    None,
-                    &SessionToolState::default(),
-                    0,
-                    Vec::new(),
-                )?,
+                &ToolContext::new(config, active_skill, None, &SessionToolState::default(), 0)?,
             )
         });
         match preview {

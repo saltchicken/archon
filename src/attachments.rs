@@ -111,8 +111,8 @@ impl ImageStaging {
 
     /// Returns the staged attachment file paths sorted by modification time
     /// (oldest first, most recent last). Unlike [`Self::list_attachments`], this
-    /// does no per-file dimension/metadata reads, so it is cheap enough to call
-    /// on every tool execution to expose the current attachments to tools.
+    /// skips decoding image dimensions so callers that only need file paths
+    /// avoid opening image headers.
     pub fn attachment_paths(&self) -> Vec<PathBuf> {
         let mut paths: Vec<PathBuf> = fs::read_dir(&self.img_dir)
             .into_iter()
@@ -130,21 +130,7 @@ impl ImageStaging {
     }
 
     pub fn list_attachments(&self) -> Vec<ImageAttachment> {
-        let mut paths: Vec<PathBuf> = fs::read_dir(&self.img_dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|ext| ext == "png"))
-            .collect();
-
-        paths.sort_by_key(|p| {
-            p.metadata()
-                .and_then(|m| m.modified())
-                .unwrap_or(SystemTime::UNIX_EPOCH)
-        });
-
-        paths
+        self.attachment_paths()
             .into_iter()
             .filter_map(|path| {
                 let dimensions = image::image_dimensions(&path).ok()?;
@@ -286,5 +272,25 @@ mod tests {
         staging.stage_screenshot(&src).unwrap();
 
         assert!(pasted.exists(), "non-screenshot attachments must survive");
+    }
+
+    #[test]
+    fn attachment_paths_filters_png_and_sorts_oldest_first() {
+        let staging = ImageStaging::new().unwrap();
+        let src_dir = tempfile::Builder::new()
+            .prefix("archon-test-paths")
+            .tempdir()
+            .unwrap();
+        let src = make_png(src_dir.path());
+
+        let first = staging.import_file(&src).unwrap();
+        // Sleep past coarse filesystem mtime granularity (10ms is safe on tmpfs/ext4/btrfs).
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        let second = staging.import_file(&src).unwrap();
+        // Non-PNG files in the staging directory must be ignored.
+        fs::write(staging.img_dir.join("notes.txt"), b"ignore me").unwrap();
+
+        let paths = staging.attachment_paths();
+        assert_eq!(paths, vec![first, second]);
     }
 }

@@ -196,14 +196,8 @@ impl ToolMeta for Tool {
         approval::append_filtered_kvs(out, obj, &[]);
 
         if let Ok(parsed) = parse_args::<MemoryArgs>(args, Self::NAME)
-            && let Ok(ctx) = ToolContext::new(
-                config,
-                active_skill,
-                None,
-                &SessionToolState::default(),
-                0,
-                Vec::new(),
-            )
+            && let Ok(ctx) =
+                ToolContext::new(config, active_skill, None, &SessionToolState::default(), 0)
             && !matches!(parsed.action, MemoryAction::List | MemoryAction::Read)
         {
             approval::append_diff_result(
@@ -277,7 +271,7 @@ mod tests {
             session_id: None,
             session_tools: SessionToolState::default(),
             config: cfg,
-            attachments: Vec::new(),
+            attachments: None,
         }
     }
 

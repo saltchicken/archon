@@ -154,7 +154,7 @@ mod tests {
             session_id: None,
             session_tools: crate::tools::SessionToolState::default(),
             config: cfg,
-            attachments: Vec::new(),
+            attachments: None,
         }
     }
 

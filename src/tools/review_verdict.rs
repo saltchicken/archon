@@ -191,7 +191,7 @@ mod tests {
             session_id: Some(session_id.to_string()),
             session_tools: SessionToolState::default(),
             config: cfg,
-            attachments: Vec::new(),
+            attachments: None,
         }
     }
 

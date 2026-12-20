@@ -634,17 +634,9 @@ pub async fn run_subagent(config: &Config, spec: SubAgentSpec) -> Result<SubAgen
                 turns_used as usize,
                 spec.max_turns as usize,
             );
-            let out = tools::execute_erased(
-                call,
-                &sub_cfg,
-                None,
-                None,
-                &tools::SessionToolState::default(),
-                max_size,
-                max_size,
-                Vec::new(),
-            )
-            .await;
+            let out =
+                tools::execute_erased(call, tools::ToolExecEnv::new(&sub_cfg, max_size, max_size))
+                    .await;
             history.push(ChatMessage::new_tool(
                 call.function.name.clone(),
                 out.truncated_output,

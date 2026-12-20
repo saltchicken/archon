@@ -6,6 +6,7 @@ use crate::config;
 use crate::session::ChatMessage;
 use crate::tools::{self, ToolCall, ToolExecutionOutput};
 use std::fmt::Write as _;
+use std::sync::Arc;
 use tracing::{debug, error, info, warn};
 
 pub(super) struct PendingTruncatedTool {
@@ -498,13 +499,7 @@ impl CoreEngine {
         let session_tools = self.session.tools.clone();
         let max_out = self.active_max_tool_output_size;
         let full_cap = self.context_padded_capture_limit();
-        // Only materialize attachment paths when the tool actually needs them
-        // (avoids a directory scan + metadata syscalls on every tool call).
-        let attachments = if call.function.name == "image_gen" {
-            self.attachments.attachment_paths()
-        } else {
-            Vec::new()
-        };
+        let attachments = Arc::clone(&self.attachments);
         let source = ToolExecSource::Model {
             tool_name: call.function.name.clone(),
             summary: sig,
@@ -514,13 +509,11 @@ impl CoreEngine {
         self.spawn_with_tx(move |tx| async move {
             let mut res = tools::execute(
                 &call,
-                &cfg,
-                active_skill.as_deref(),
-                Some(session_id.as_str()),
-                &session_tools,
-                max_out,
-                full_cap,
-                attachments,
+                tools::ToolExecEnv::new(&cfg, max_out, full_cap)
+                    .with_active_skill(active_skill.as_deref())
+                    .with_session_id(Some(session_id.as_str()))
+                    .with_session_tools(&session_tools)
+                    .with_attachments(Some(&attachments)),
             )
             .await;
             if let Some(fb) = feedback.filter(|s| !s.is_empty()) {
@@ -966,13 +959,7 @@ impl CoreEngine {
         let session_tools = self.session.tools.clone();
         let max_out = self.active_max_tool_output_size;
         let full_cap = self.context_padded_capture_limit();
-        // Only materialize attachment paths when the tool actually needs them
-        // (avoids a directory scan + metadata syscalls on every tool call).
-        let attachments = if call.function.name == "image_gen" {
-            self.attachments.attachment_paths()
-        } else {
-            Vec::new()
-        };
+        let attachments = Arc::clone(&self.attachments);
         let source = ToolExecSource::ManualTool {
             tool_name: call.function.name.clone(),
             summary,
@@ -983,13 +970,11 @@ impl CoreEngine {
         self.spawn_with_tx(move |tx| async move {
             let res = tools::execute_manual(
                 &call,
-                &cfg,
-                active_skill.as_deref(),
-                Some(session_id.as_str()),
-                &session_tools,
-                max_out,
-                full_cap,
-                attachments,
+                tools::ToolExecEnv::new(&cfg, max_out, full_cap)
+                    .with_active_skill(active_skill.as_deref())
+                    .with_session_id(Some(session_id.as_str()))
+                    .with_session_tools(&session_tools)
+                    .with_attachments(Some(&attachments)),
             )
             .await;
             let _ = tx.send(EngineEvent::ToolExecFinished(source, res));

@@ -55,15 +55,8 @@ impl ToolMeta for Tool {
             return;
         };
 
-        let ctx_res = ToolContext::new(
-            config,
-            active_skill,
-            None,
-            &SessionToolState::default(),
-            0,
-            Vec::new(),
-        )
-        .and_then(|ctx| ctx.resolve_writable_path(&parsed.file_path, parsed.overwrite));
+        let ctx_res = ToolContext::new(config, active_skill, None, &SessionToolState::default(), 0)
+            .and_then(|ctx| ctx.resolve_writable_path(&parsed.file_path, parsed.overwrite));
 
         match ctx_res {
             Ok((target_path, true)) => {
@@ -149,15 +142,7 @@ mod tests {
             workspace: Some(dir.path().to_string_lossy().into_owned()),
             ..Config::default()
         };
-        let ctx = ToolContext::new(
-            &cfg,
-            None,
-            None,
-            &SessionToolState::default(),
-            4096,
-            Vec::new(),
-        )
-        .unwrap();
+        let ctx = ToolContext::new(&cfg, None, None, &SessionToolState::default(), 4096).unwrap();
         (cfg, ctx)
     }
 

@@ -688,15 +688,7 @@ mod tests {
             process_runner: settings,
             ..Config::default()
         };
-        let ctx = ToolContext::new(
-            &cfg,
-            None,
-            None,
-            &SessionToolState::default(),
-            4096,
-            Vec::new(),
-        )
-        .unwrap();
+        let ctx = ToolContext::new(&cfg, None, None, &SessionToolState::default(), 4096).unwrap();
         (dir, ctx)
     }
 
