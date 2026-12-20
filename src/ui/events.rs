@@ -283,7 +283,7 @@ impl TuiApp {
         for (i, m) in self.messages.iter().enumerate().skip(prev_msg_count) {
             let auto_expand_image_tool = m.role == "tool"
                 && !m.is_error
-                && matches!(m.tool_name.as_deref(), Some("image_gen" | "browser"))
+                && matches!(m.tool_name.as_deref(), Some("browser"))
                 && super::images::text_has_existing_local_image(&m.content, &workspace_root);
             if matches!(m.role.as_str(), "tool" | "hook") && !auto_expand_image_tool {
                 self.msg_states[i].collapsed = true;
@@ -545,7 +545,7 @@ mod tests {
     }
 
     #[test]
-    fn tool_message_with_existing_local_image_starts_expanded_while_other_tools_collapse() {
+    fn tool_messages_with_existing_local_image_stay_collapsed() {
         let dir = tempfile::tempdir().unwrap();
         let img_path = dir.path().join("image_gen_00001_.png");
         image::ImageBuffer::from_fn(8, 8, |_, _| image::Rgba([255u8, 0, 0, 255]))
@@ -598,8 +598,8 @@ mod tests {
             "hook output mentioning an existing workspace image must stay collapsed"
         );
         assert!(
-            !app.msg_states[2].collapsed,
-            "image-producing tool outputs should start expanded so the embedded image is visible"
+            app.msg_states[2].collapsed,
+            "image_gen tool output should collapse like all other tools; the assistant response renders the image"
         );
     }
 }
