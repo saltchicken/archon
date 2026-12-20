@@ -283,6 +283,7 @@ impl CoreEngine {
             session_id: Some(self.session.id.clone()),
             session_tools: self.session.tools.clone(),
             config: self.config.clone(),
+            attachments: self.attachments.attachment_paths(),
         };
 
         // Serialize the import as a `plan` add tool call so it enters model
@@ -428,6 +429,7 @@ mod tests {
             session_id: Some(engine.session.id.clone()),
             session_tools: tools::SessionToolState::default(),
             config: engine.config.clone(),
+            attachments: Vec::new(),
         }
     }
 

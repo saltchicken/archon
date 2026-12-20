@@ -642,6 +642,7 @@ pub async fn run_subagent(config: &Config, spec: SubAgentSpec) -> Result<SubAgen
                 &tools::SessionToolState::default(),
                 max_size,
                 max_size,
+                Vec::new(),
             )
             .await;
             history.push(ChatMessage::new_tool(

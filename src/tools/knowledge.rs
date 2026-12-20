@@ -1294,6 +1294,7 @@ mod tests {
             session_id: None,
             session_tools: SessionToolState::default(),
             config: cfg,
+            attachments: Vec::new(),
         }
     }
 

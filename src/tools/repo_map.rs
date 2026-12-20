@@ -2154,6 +2154,7 @@ bootstrap()
             session_id: None,
             session_tools: crate::tools::SessionToolState::default(),
             config: crate::config::Config::default(),
+            attachments: Vec::new(),
         };
         // Neutralize the default `!.gitignore` negation so the `.gitignore`
         // file itself stays hidden and out of the walk results.
@@ -2195,6 +2196,7 @@ bootstrap()
             session_id: None,
             session_tools: crate::tools::SessionToolState::default(),
             config: crate::config::Config::default(),
+            attachments: Vec::new(),
         }
     }
 

@@ -127,6 +127,16 @@ impl CoreEngine {
         let session_id = self.session.id.clone();
         let max_out = self.active_max_tool_output_size;
         let full_cap = self.context_padded_capture_limit();
+        // Only materialize attachment paths when a hook actually needs them
+        // (hooks are typically plan/memory — never image_gen).
+        let needs_attachments = hooks
+            .iter()
+            .any(|(_, call)| call.function.name == "image_gen");
+        let attachments = if needs_attachments {
+            self.attachments.attachment_paths()
+        } else {
+            Vec::new()
+        };
 
         self.spawn_with_tx(move |tx| async move {
             for (idx, (summary, call)) in hooks.into_iter().enumerate() {
@@ -143,6 +153,7 @@ impl CoreEngine {
                     Some(session_id.as_str()),
                     max_out,
                     full_cap,
+                    attachments.clone(),
                 )
                 .await;
                 let _ = tx.send(EngineEvent::HookCompleted {
@@ -939,6 +950,7 @@ mod tests {
             session_id: Some(engine.session.id.clone()),
             session_tools: tools::SessionToolState::default(),
             config: cfg,
+            attachments: Vec::new(),
         };
         <tools::plan::Tool as tools::BlockingTool>::execute(
             tools::plan::PlanArgs {

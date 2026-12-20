@@ -134,7 +134,14 @@ impl ToolMeta for Tool {
         let preview = parse_args::<EditFileArgs>(args, Self::NAME).and_then(|parsed| {
             preview_edits(
                 &parsed,
-                &ToolContext::new(config, active_skill, None, &SessionToolState::default(), 0)?,
+                &ToolContext::new(
+                    config,
+                    active_skill,
+                    None,
+                    &SessionToolState::default(),
+                    0,
+                    Vec::new(),
+                )?,
             )
         });
 

@@ -498,6 +498,13 @@ impl CoreEngine {
         let session_tools = self.session.tools.clone();
         let max_out = self.active_max_tool_output_size;
         let full_cap = self.context_padded_capture_limit();
+        // Only materialize attachment paths when the tool actually needs them
+        // (avoids a directory scan + metadata syscalls on every tool call).
+        let attachments = if call.function.name == "image_gen" {
+            self.attachments.attachment_paths()
+        } else {
+            Vec::new()
+        };
         let source = ToolExecSource::Model {
             tool_name: call.function.name.clone(),
             summary: sig,
@@ -513,6 +520,7 @@ impl CoreEngine {
                 &session_tools,
                 max_out,
                 full_cap,
+                attachments,
             )
             .await;
             if let Some(fb) = feedback.filter(|s| !s.is_empty()) {
@@ -958,6 +966,13 @@ impl CoreEngine {
         let session_tools = self.session.tools.clone();
         let max_out = self.active_max_tool_output_size;
         let full_cap = self.context_padded_capture_limit();
+        // Only materialize attachment paths when the tool actually needs them
+        // (avoids a directory scan + metadata syscalls on every tool call).
+        let attachments = if call.function.name == "image_gen" {
+            self.attachments.attachment_paths()
+        } else {
+            Vec::new()
+        };
         let source = ToolExecSource::ManualTool {
             tool_name: call.function.name.clone(),
             summary,
@@ -974,6 +989,7 @@ impl CoreEngine {
                 &session_tools,
                 max_out,
                 full_cap,
+                attachments,
             )
             .await;
             let _ = tx.send(EngineEvent::ToolExecFinished(source, res));

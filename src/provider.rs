@@ -981,6 +981,7 @@ mod tests {
             session_id: Some(session_id.into()),
             session_tools: tools::SessionToolState::default(),
             config: cfg.clone(),
+            attachments: Vec::new(),
         };
         <tools::plan::Tool as tools::BlockingTool>::execute(
             tools::plan::PlanArgs {
@@ -1273,6 +1274,7 @@ mod tests {
             session_id: Some(session_id.into()),
             session_tools: tools::SessionToolState::default(),
             config: cfg.clone(),
+            attachments: Vec::new(),
         };
         <tools::plan::Tool as tools::BlockingTool>::execute(
             tools::plan::PlanArgs {
@@ -1325,6 +1327,7 @@ mod tests {
             session_id: Some(fx.session_id.clone()),
             session_tools: st.clone(),
             config: fx.cfg.clone(),
+            attachments: Vec::new(),
         };
         <tools::plan::Tool as tools::BlockingTool>::execute(
             tools::plan::PlanArgs {
@@ -1442,6 +1445,7 @@ mod tests {
             session_id: Some(fx.session_id.clone()),
             session_tools: st.clone(),
             config: fx.cfg.clone(),
+            attachments: Vec::new(),
         };
         <tools::plan::Tool as tools::BlockingTool>::execute(
             tools::plan::PlanArgs {

@@ -32,6 +32,16 @@ const DEFAULT_WIDTH: u32 = 1024;
 const DEFAULT_HEIGHT: u32 = 1024;
 const DEFAULT_FILENAME_PREFIX: &str = "image_gen";
 
+// ── Qwen Image 2.1 edit defaults (from image_edit.json workflow) ───────────
+const EDIT_DEFAULT_UNET: &str = "qwen_image_2.1_int8_convrot.safetensors";
+const EDIT_DEFAULT_CLIP: &str = "qwen3vl_8b_int8_convrot.safetensors";
+const EDIT_DEFAULT_VAE: &str = "qwen_image_2.1_vae_bf16.safetensors";
+const EDIT_DEFAULT_STEPS: u32 = 25;
+const EDIT_DEFAULT_CFG: f64 = 1.0;
+const EDIT_DEFAULT_SAMPLER: &str = "euler";
+const EDIT_DEFAULT_SCHEDULER: &str = "simple";
+const EDIT_DEFAULT_DENOISE: f64 = 1.0;
+
 // ── Actions ──────────────────────────────────────────────────────────────────
 
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, JsonSchema)]
@@ -39,6 +49,8 @@ const DEFAULT_FILENAME_PREFIX: &str = "image_gen";
 enum ImageGenAction {
     /// Generate an image from a prompt using the selected model and style.
     Generate,
+    /// Edit an existing image (the one attached in the TUI) using Qwen Image 2.1.
+    Edit,
     /// List the models (checkpoints) available on the ComfyUI server.
     Models,
     /// List the built-in style presets and their sampling defaults.
@@ -117,6 +129,20 @@ pub struct ImageGenArgs {
     /// ComfyUI server base URL (default http://localhost:8188).
     #[serde(default)]
     server_url: String,
+    // ── Edit-specific fields ────────────────────────────────────────────────
+    /// Input image filename on the ComfyUI server. When omitted, the most
+    /// recent TUI attachment is uploaded automatically.
+    #[serde(default)]
+    image: String,
+    /// UNET model filename for Qwen Image 2.1 editing (default from workflow).
+    #[serde(default)]
+    unet_name: String,
+    /// CLIP model filename for Qwen Image 2.1 editing (default from workflow).
+    #[serde(default)]
+    clip_name: String,
+    /// VAE model filename for Qwen Image 2.1 editing (default from workflow).
+    #[serde(default)]
+    vae_name: String,
 }
 
 // ── Style presets ────────────────────────────────────────────────────────────
@@ -290,6 +316,75 @@ fn resolve_params(args: &ImageGenArgs) -> Result<Resolved> {
     })
 }
 
+// ── Edit action ─────────────────────────────────────────────────────────────
+
+/// Fully-resolved parameters for the Qwen Image 2.1 edit action.
+#[derive(Debug)]
+struct ResolvedEdit {
+    unet_name: String,
+    clip_name: String,
+    vae_name: String,
+    /// The ComfyUI server-side filename of the input image (after upload).
+    input_image: String,
+    prompt: String,
+    width: u32,
+    height: u32,
+    seed: u64,
+    steps: u32,
+    cfg: f64,
+    sampler_name: String,
+    scheduler: String,
+    denoise: f64,
+    filename_prefix: String,
+}
+
+/// Resolve edit parameters from args, applying Qwen Image 2.1 defaults.
+fn resolve_edit_params(args: &ImageGenArgs) -> Result<ResolvedEdit> {
+    if args.prompt.trim().is_empty() {
+        bail!("A non-empty `prompt` (edit instruction) is required for image_gen edit.");
+    }
+    Ok(ResolvedEdit {
+        unet_name: if args.unet_name.trim().is_empty() {
+            EDIT_DEFAULT_UNET.to_string()
+        } else {
+            args.unet_name.trim().to_string()
+        },
+        clip_name: if args.clip_name.trim().is_empty() {
+            EDIT_DEFAULT_CLIP.to_string()
+        } else {
+            args.clip_name.trim().to_string()
+        },
+        vae_name: if args.vae_name.trim().is_empty() {
+            EDIT_DEFAULT_VAE.to_string()
+        } else {
+            args.vae_name.trim().to_string()
+        },
+        input_image: String::new(), // filled in at runtime after upload
+        prompt: args.prompt.trim().to_string(),
+        width: args.width.unwrap_or(DEFAULT_WIDTH),
+        height: args.height.unwrap_or(DEFAULT_HEIGHT),
+        seed: args.seed.unwrap_or_else(random_seed),
+        steps: args.steps.unwrap_or(EDIT_DEFAULT_STEPS),
+        cfg: args.cfg.unwrap_or(EDIT_DEFAULT_CFG),
+        sampler_name: if args.sampler_name.trim().is_empty() {
+            EDIT_DEFAULT_SAMPLER.to_string()
+        } else {
+            args.sampler_name.trim().to_string()
+        },
+        scheduler: if args.scheduler.trim().is_empty() {
+            EDIT_DEFAULT_SCHEDULER.to_string()
+        } else {
+            args.scheduler.trim().to_string()
+        },
+        denoise: args.denoise.unwrap_or(EDIT_DEFAULT_DENOISE),
+        filename_prefix: if args.filename_prefix.trim().is_empty() {
+            "image_edit".to_string()
+        } else {
+            args.filename_prefix.trim().to_string()
+        },
+    })
+}
+
 // ── ComfyUI node graph ───────────────────────────────────────────────────────
 
 /// Build a standard txt2img ComfyUI node graph.
@@ -343,6 +438,92 @@ fn build_prompt_graph(p: &Resolved) -> Value {
     })
 }
 
+/// Build a Qwen Image 2.1 image-editing ComfyUI node graph.
+///
+/// Node wiring (per the `image_edit.json` workflow):
+/// - `UNETLoader` / `CLIPLoader` / `VAELoader` load the Qwen Image 2.1 models
+/// - `LoadImage` loads the reference image (must be pre-uploaded to ComfyUI)
+/// - `TextEncodeQwenImage21` encodes prompt + reference image → [0]=positive, [1]=negative, [2]=latent
+/// - `QwenImage21Cache` wraps the UNET model for efficient sampling
+/// - `KSampler` samples using the encoded conditioning and latent
+/// - `ComfySwitchNode` (switch=false) selects the encoded-image latent over an empty one
+/// - `VAEDecode` decodes samples
+/// - `SaveImageAdvanced` writes the result
+fn build_edit_graph(p: &ResolvedEdit) -> Value {
+    json!({
+        "1": {
+            "class_type": "UNETLoader",
+            "inputs": { "unet_name": p.unet_name, "weight_dtype": "default" }
+        },
+        "2": {
+            "class_type": "CLIPLoader",
+            "inputs": { "clip_name": p.clip_name, "type": "qwen_image", "device": "default" }
+        },
+        "3": {
+            "class_type": "VAELoader",
+            "inputs": { "vae_name": p.vae_name }
+        },
+        "4": {
+            "class_type": "LoadImage",
+            "inputs": { "image": p.input_image }
+        },
+        "5": {
+            "class_type": "TextEncodeQwenImage21",
+            "inputs": {
+                "prompt": p.prompt,
+                "negative_prompt": "",
+                "resolution": 0,
+                "clip": ["2", 0],
+                "images.image_1": ["4", 0],
+                "vae": ["3", 0]
+            }
+        },
+        "6": {
+            "class_type": "QwenImage21Cache",
+            "inputs": { "device": "auto", "dtype": "default", "model": ["1", 0] }
+        },
+        "7": {
+            "class_type": "KSampler",
+            "inputs": {
+                "seed": p.seed,
+                "steps": p.steps,
+                "cfg": p.cfg,
+                "sampler_name": p.sampler_name,
+                "scheduler": p.scheduler,
+                "denoise": p.denoise,
+                "model": ["6", 0],
+                "positive": ["5", 0],
+                "negative": ["5", 1],
+                "latent_image": ["8", 0]
+            }
+        },
+        "8": {
+            "class_type": "ComfySwitchNode",
+            "inputs": {
+                "switch": false,
+                "on_false": ["5", 2],
+                "on_true": ["9", 0]
+            }
+        },
+        "9": {
+            "class_type": "EmptyLatentImage",
+            "inputs": { "width": p.width, "height": p.height, "batch_size": 1 }
+        },
+        "10": {
+            "class_type": "VAEDecode",
+            "inputs": { "samples": ["7", 0], "vae": ["3", 0] }
+        },
+        "11": {
+            "class_type": "SaveImageAdvanced",
+            "inputs": {
+                "filename_prefix": p.filename_prefix,
+                "format": "png",
+                "images": ["10", 0]
+            }
+        }
+    })
+}
+
 // ── HTTP helpers ─────────────────────────────────────────────────────────────
 
 /// Resolve the ComfyUI base URL and build an SSRF-checked, IP-pinned client.
@@ -385,16 +566,50 @@ fn random_seed() -> u64 {
     nanos ^ (std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
-// ── Actions: generate / models / styles ──────────────────────────────────────
+/// Upload a local image file to ComfyUI's `/upload/image` endpoint and return
+/// the server-side filename that can be referenced in a `LoadImage` node.
+async fn upload_image(client: &Client, base: &Url, local_path: &Path) -> Result<String> {
+    let url = base
+        .join("upload/image")
+        .with_context(|| "Failed to build /upload/image URL")?;
+    let bytes = tokio::fs::read(local_path)
+        .await
+        .with_context(|| format!("Failed to read local image file: {}", local_path.display()))?;
+    let filename = local_path
+        .file_name()
+        .and_then(|f| f.to_str())
+        .unwrap_or("image.png")
+        .to_string();
+    let part = reqwest::multipart::Part::bytes(bytes).file_name(filename.clone());
+    let form = reqwest::multipart::Form::new().part("image", part);
+    let resp = client
+        .post(url)
+        .multipart(form)
+        .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
+        .send()
+        .await
+        .with_context(|| "Failed to POST image to ComfyUI /upload/image")?;
+    let status = resp.status();
+    let text = resp
+        .text()
+        .await
+        .context("Failed to read /upload/image response body")?;
+    if !status.is_success() {
+        bail!("ComfyUI /upload/image returned HTTP {status}: {text}");
+    }
+    let parsed: Value = serde_json::from_str(&text)
+        .with_context(|| format!("Invalid JSON from ComfyUI /upload/image: {text}"))?;
+    parsed
+        .get("name")
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+        .ok_or_else(|| anyhow::anyhow!("ComfyUI /upload/image response missing 'name': {text}"))
+}
 
-async fn run_generate(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
-    let params = resolve_params(args)?;
-    let graph = build_prompt_graph(&params);
-
-    let (client, base) = build_client(&args.server_url, ctx).await?;
-
-    // 1. Submit the workflow. ComfyUI expects a raw JSON body wrapped in
-    //    `{"prompt": <node_graph>, "client_id": ...}` with no special headers.
+/// Submit a workflow graph to ComfyUI, poll until completion, and download all
+/// output images. Shared by both `generate` and `edit` actions.
+async fn submit_and_collect(client: &Client, base: &Url, graph: Value) -> Result<Vec<SavedImage>> {
+    // 1. Submit the workflow.
     let prompt_url = base
         .join("prompt")
         .with_context(|| "Failed to build /prompt URL")?;
@@ -422,8 +637,7 @@ async fn run_generate(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> 
         .ok_or_else(|| anyhow::anyhow!("ComfyUI /prompt response missing 'prompt_id': {text}"))?
         .to_string();
 
-    // 2. Poll until the workflow completes (or times out). While running,
-    //    `/history/{id}` returns an empty object; once done it carries `outputs`.
+    // 2. Poll until the workflow completes (or times out).
     let history_url = base
         .join(&format!("history/{prompt_id}"))
         .with_context(|| "Failed to build /history URL")?;
@@ -464,7 +678,12 @@ async fn run_generate(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> 
                     let mut saved: Vec<SavedImage> = Vec::with_capacity(images.len());
                     for (filename, subfolder, typ) in images {
                         let local_path = download_and_save(
-                            &client, &base, &filename, &subfolder, &typ, std::env::temp_dir().as_path(),
+                            client,
+                            base,
+                            &filename,
+                            &subfolder,
+                            &typ,
+                            std::env::temp_dir().as_path(),
                         )
                         .await;
                         saved.push(SavedImage {
@@ -474,7 +693,7 @@ async fn run_generate(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> 
                             local_path,
                         });
                     }
-                    return Ok(format_generate_result(&base, &params, &saved));
+                    return Ok(saved);
                 }
             }
         }
@@ -485,6 +704,86 @@ async fn run_generate(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> 
         }
         tokio::time::sleep(Duration::from_millis(GENERATE_POLL_INTERVAL_MS)).await;
     }
+}
+
+// ── Actions: generate / models / styles ──────────────────────────────────────
+
+async fn run_generate(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
+    let params = resolve_params(args)?;
+    let graph = build_prompt_graph(&params);
+
+    let (client, base) = build_client(&args.server_url, ctx).await?;
+    let saved = submit_and_collect(&client, &base, graph).await?;
+    Ok(format_generate_result(&base, &params, &saved))
+}
+
+/// Run the Qwen Image 2.1 image-editing action.
+///
+/// Resolves the input image (from TUI attachments or an explicit filename),
+/// uploads it to ComfyUI if needed, builds the edit graph, and runs the
+/// shared submit/poll/download pipeline.
+async fn run_edit(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
+    let mut params = resolve_edit_params(args)?;
+
+    let (client, base) = build_client(&args.server_url, ctx).await?;
+
+    // Resolve the input image: use an explicit filename if provided, otherwise
+    // upload the most recent TUI attachment.
+    if args.image.trim().is_empty() {
+        let attachment = ctx.attachments.last().ok_or_else(|| {
+            anyhow::anyhow!(
+                "No attached image found. Attach an image in the TUI first, or pass `image=<filename>` with a file already on the ComfyUI server."
+            )
+        })?;
+        let uploaded_name = upload_image(&client, &base, attachment).await?;
+        params.input_image = uploaded_name;
+    } else {
+        params.input_image = args.image.trim().to_string();
+    }
+
+    let graph = build_edit_graph(&params);
+    let saved = submit_and_collect(&client, &base, graph).await?;
+    Ok(format_edit_result(&base, &params, &saved))
+}
+
+/// Format the result of an edit operation for display.
+fn format_edit_result(base: &Url, p: &ResolvedEdit, images: &[SavedImage]) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Edited image via Qwen Image 2.1 ({} output(s)).",
+        images.len()
+    );
+    let _ = writeln!(out, "  input_image: {}", p.input_image);
+    let _ = writeln!(out, "  unet: {}", p.unet_name);
+    let _ = writeln!(out, "  clip: {}", p.clip_name);
+    let _ = writeln!(out, "  vae: {}", p.vae_name);
+    let _ = writeln!(out, "  size: {}x{}  seed: {}", p.width, p.height, p.seed);
+    let _ = writeln!(
+        out,
+        "  sampling: steps={} cfg={} sampler={} scheduler={} denoise={}",
+        p.steps, p.cfg, p.sampler_name, p.scheduler, p.denoise
+    );
+    let _ = writeln!(out, "  prompt: {}", p.prompt);
+    out.push('\n');
+    for img in images {
+        if let Some(local) = &img.local_path {
+            let _ = writeln!(out, "  image: {}", local.display());
+            let _ = writeln!(
+                out,
+                "    (saved locally — press Enter in the TUI to open with mpv)"
+            );
+        } else {
+            let url = view_url(base, &img.filename, &img.subfolder, &img.typ);
+            let _ = writeln!(out, "  image: {}", img.filename);
+            let _ = writeln!(out, "    view: {url}");
+            let _ = writeln!(
+                out,
+                "    (could not download locally — open the URL in a browser)"
+            );
+        }
+    }
+    out.trim_end().to_string()
 }
 
 /// Pull `(filename, subfolder, type)` tuples out of a ComfyUI `/history` outputs object.
@@ -705,18 +1004,18 @@ pub struct Tool;
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "image_gen";
-    const DESCRIPTION: &'static str = "Generate images via a local ComfyUI server, with selectable models (checkpoints) and style presets. Actions: `generate` (default — create an image from a prompt), `models` (list available checkpoints), `styles` (list built-in style presets). Encapsulates the full ComfyUI submit/poll flow so the manual curl-based workflow is not needed.";
-    const SUBACTIONS: &'static [&'static str] = &["generate", "models", "styles"];
+    const DESCRIPTION: &'static str = "Generate or edit images via a local ComfyUI server. Actions: `generate` (default — create an image from a prompt with selectable models and style presets), `edit` (apply an edit instruction to the attached TUI image using Qwen Image 2.1), `models` (list available checkpoints), `styles` (list built-in style presets). Encapsulates the full ComfyUI submit/poll flow.";
+    const SUBACTIONS: &'static [&'static str] = &["generate", "edit", "models", "styles"];
     const DEFAULT_ACTION: Option<&'static str> = Some("generate");
-    const PARAM_HINT: &'static str = "<generate|models|styles> [prompt=...] [model=...] [style=...] [width=..] [height=..] [seed=..]";
-    const SHORT_SUMMARY: &'static str = "Generate images via ComfyUI with selectable models and style presets (generate, list models, list styles).";
+    const PARAM_HINT: &'static str = "<generate|edit|models|styles> [prompt=...] [model=...] [style=...] [image=...] [width=..] [height=..] [seed=..]";
+    const SHORT_SUMMARY: &'static str = "Generate or edit images via ComfyUI (generate, edit with Qwen Image 2.1, list models, list styles).";
     type Args = ImageGenArgs;
 
     fn positional_keys(
         _token: &str,
         _map: &serde_json::Map<String, Value>,
     ) -> &'static [&'static str] {
-        &["action", "prompt", "model", "style"]
+        &["action", "prompt", "model", "style", "image"]
     }
 
     fn header_label(args: &Value) -> Option<String> {
@@ -727,6 +1026,27 @@ impl ToolMeta for Tool {
         match action {
             "models" => Some("models".to_string()),
             "styles" => Some("styles".to_string()),
+            "edit" => {
+                let prompt = args
+                    .get("prompt")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if prompt.is_empty() {
+                    Some("edit".to_string())
+                } else {
+                    // Truncate long prompts for the header.
+                    let short: String = prompt.chars().take(40).collect();
+                    Some(format!(
+                        "edit [{}]",
+                        if prompt.len() > 40 {
+                            format!("{short}…")
+                        } else {
+                            short
+                        }
+                    ))
+                }
+            }
             _ => {
                 let model = args
                     .get("model")
@@ -758,6 +1078,7 @@ impl AsyncTool for Tool {
     async fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {
         match args.action {
             ImageGenAction::Generate => run_generate(&args, ctx).await,
+            ImageGenAction::Edit => run_edit(&args, ctx).await,
             ImageGenAction::Models => run_models(&args, ctx).await,
             ImageGenAction::Styles => Ok(run_styles()),
         }
@@ -1041,6 +1362,221 @@ mod tests {
         assert_eq!(
             no_slash.join("prompt").unwrap().as_str(),
             "http://host:8188/prompt", // wrong! last segment replaced
+        );
+    }
+
+    // ── Edit action tests ────────────────────────────────────────────────────
+
+    fn resolved_edit(input_image: &str, prompt: &str) -> ResolvedEdit {
+        ResolvedEdit {
+            unet_name: EDIT_DEFAULT_UNET.to_string(),
+            clip_name: EDIT_DEFAULT_CLIP.to_string(),
+            vae_name: EDIT_DEFAULT_VAE.to_string(),
+            input_image: input_image.into(),
+            prompt: prompt.into(),
+            width: 1024,
+            height: 1024,
+            seed: 12345,
+            steps: 25,
+            cfg: 1.0,
+            sampler_name: "euler".into(),
+            scheduler: "simple".into(),
+            denoise: 1.0,
+            filename_prefix: "image_edit".into(),
+        }
+    }
+
+    #[test]
+    fn build_edit_graph_has_expected_nodes_and_wiring() {
+        let p = resolved_edit("input.png", "change shirt to blue");
+        let g = build_edit_graph(&p);
+        let obj = g.as_object().unwrap();
+        assert_eq!(obj.len(), 11);
+
+        // UNET loader.
+        assert_eq!(obj["1"]["class_type"], "UNETLoader");
+        assert_eq!(obj["1"]["inputs"]["unet_name"], EDIT_DEFAULT_UNET);
+
+        // CLIP loader.
+        assert_eq!(obj["2"]["class_type"], "CLIPLoader");
+        assert_eq!(obj["2"]["inputs"]["clip_name"], EDIT_DEFAULT_CLIP);
+        assert_eq!(obj["2"]["inputs"]["type"], "qwen_image");
+
+        // VAE loader.
+        assert_eq!(obj["3"]["class_type"], "VAELoader");
+        assert_eq!(obj["3"]["inputs"]["vae_name"], EDIT_DEFAULT_VAE);
+
+        // LoadImage references the uploaded filename.
+        assert_eq!(obj["4"]["class_type"], "LoadImage");
+        assert_eq!(obj["4"]["inputs"]["image"], "input.png");
+
+        // TextEncodeQwenImage21 wiring.
+        let te = &obj["5"]["inputs"];
+        assert_eq!(te["prompt"], "change shirt to blue");
+        assert_eq!(te["clip"], json!(["2", 0]));
+        assert_eq!(te["images.image_1"], json!(["4", 0]));
+        assert_eq!(te["vae"], json!(["3", 0]));
+
+        // QwenImage21Cache wraps the UNET.
+        assert_eq!(obj["6"]["class_type"], "QwenImage21Cache");
+        assert_eq!(obj["6"]["inputs"]["model"], json!(["1", 0]));
+
+        // KSampler wiring.
+        let ks = &obj["7"]["inputs"];
+        assert_eq!(ks["seed"], 12345);
+        assert_eq!(ks["steps"], 25);
+        assert_eq!(ks["cfg"], 1.0);
+        assert_eq!(ks["sampler_name"], "euler");
+        assert_eq!(ks["scheduler"], "simple");
+        assert_eq!(ks["denoise"], 1.0);
+        assert_eq!(ks["model"], json!(["6", 0]));
+        assert_eq!(ks["positive"], json!(["5", 0]));
+        assert_eq!(ks["negative"], json!(["5", 1]));
+        assert_eq!(ks["latent_image"], json!(["8", 0]));
+
+        // ComfySwitchNode selects the encoded-image latent (switch=false).
+        let sw = &obj["8"]["inputs"];
+        assert_eq!(sw["switch"], false);
+        assert_eq!(sw["on_false"], json!(["5", 2]));
+
+        // VAEDecode uses the VAE loader output.
+        assert_eq!(obj["10"]["inputs"]["samples"], json!(["7", 0]));
+        assert_eq!(obj["10"]["inputs"]["vae"], json!(["3", 0]));
+
+        // SaveImageAdvanced.
+        assert_eq!(obj["11"]["class_type"], "SaveImageAdvanced");
+        assert_eq!(obj["11"]["inputs"]["filename_prefix"], "image_edit");
+    }
+
+    #[test]
+    fn resolve_edit_params_applies_defaults() {
+        let args: ImageGenArgs = serde_json::from_value(json!({
+            "action": "edit",
+            "prompt": "change shirt to blue"
+        }))
+        .unwrap();
+        let p = resolve_edit_params(&args).unwrap();
+        assert_eq!(p.unet_name, EDIT_DEFAULT_UNET);
+        assert_eq!(p.clip_name, EDIT_DEFAULT_CLIP);
+        assert_eq!(p.vae_name, EDIT_DEFAULT_VAE);
+        assert_eq!(p.prompt, "change shirt to blue");
+        assert_eq!(p.steps, 25);
+        assert_eq!(p.cfg, 1.0);
+        assert_eq!(p.sampler_name, "euler");
+        assert_eq!(p.scheduler, "simple");
+        assert_eq!(p.denoise, 1.0);
+        assert_eq!(p.width, DEFAULT_WIDTH);
+        assert_eq!(p.height, DEFAULT_HEIGHT);
+        assert_eq!(p.filename_prefix, "image_edit");
+    }
+
+    #[test]
+    fn resolve_edit_params_respects_overrides() {
+        let args: ImageGenArgs = serde_json::from_value(json!({
+            "action": "edit",
+            "prompt": "make it sunset",
+            "unet_name": "custom_unet.safetensors",
+            "clip_name": "custom_clip.safetensors",
+            "vae_name": "custom_vae.safetensors",
+            "steps": 40,
+            "cfg": 2.5,
+            "sampler_name": "dpmpp_2m",
+            "scheduler": "karras",
+            "denoise": 0.7,
+            "width": 512,
+            "height": 768,
+            "seed": 999,
+            "filename_prefix": "my_edit"
+        }))
+        .unwrap();
+        let p = resolve_edit_params(&args).unwrap();
+        assert_eq!(p.unet_name, "custom_unet.safetensors");
+        assert_eq!(p.clip_name, "custom_clip.safetensors");
+        assert_eq!(p.vae_name, "custom_vae.safetensors");
+        assert_eq!(p.steps, 40);
+        assert_eq!(p.cfg, 2.5);
+        assert_eq!(p.sampler_name, "dpmpp_2m");
+        assert_eq!(p.scheduler, "karras");
+        assert_eq!(p.denoise, 0.7);
+        assert_eq!(p.width, 512);
+        assert_eq!(p.height, 768);
+        assert_eq!(p.seed, 999);
+        assert_eq!(p.filename_prefix, "my_edit");
+    }
+
+    #[test]
+    fn resolve_edit_params_requires_prompt() {
+        let args: ImageGenArgs = serde_json::from_value(json!({
+            "action": "edit"
+        }))
+        .unwrap();
+        let err = resolve_edit_params(&args).unwrap_err().to_string();
+        assert!(err.contains("prompt"), "unexpected: {err}");
+    }
+
+    #[test]
+    fn format_edit_result_shows_local_path() {
+        let base = Url::parse("http://localhost:8188").unwrap();
+        let p = resolved_edit("input.png", "change shirt to blue");
+        let img = SavedImage {
+            filename: "image_edit_00001_.png".to_string(),
+            subfolder: String::new(),
+            typ: "output".to_string(),
+            local_path: Some(PathBuf::from("/tmp/image_edit_00001_.png")),
+        };
+        let out = format_edit_result(&base, &p, &[img]);
+        assert!(
+            out.contains("/tmp/image_edit_00001_.png"),
+            "unexpected: {out}"
+        );
+        assert!(out.contains("Qwen Image 2.1"), "unexpected: {out}");
+        assert!(out.contains("change shirt to blue"), "unexpected: {out}");
+    }
+
+    #[test]
+    fn edit_action_deserializes_correctly() {
+        let args: ImageGenArgs = serde_json::from_value(json!({
+            "action": "edit",
+            "prompt": "make it blue",
+            "image": "my_photo.png"
+        }))
+        .unwrap();
+        assert_eq!(args.action, ImageGenAction::Edit);
+        assert_eq!(args.image, "my_photo.png");
+    }
+
+    #[tokio::test]
+    async fn run_edit_errors_when_no_attachment_and_no_explicit_image() {
+        use crate::config::Config;
+        let mut cfg = Config::default();
+        cfg.app.http_allow_private = true;
+
+        let ctx = ToolContext {
+            root: std::env::temp_dir(),
+            active_skill: None,
+            session_id: None,
+            session_tools: crate::tools::SessionToolState::default(),
+            config: cfg,
+            attachments: Vec::new(),
+            max_output_size: 0,
+        };
+
+        let args: ImageGenArgs = serde_json::from_value(json!({
+            "action": "edit",
+            "prompt": "change shirt to blue",
+            "server_url": "http://127.0.0.1:8188"
+        }))
+        .unwrap();
+
+        let result = run_edit(&args, &ctx).await;
+        assert!(
+            result.is_err(),
+            "expected an error when no attachment is available"
+        );
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.contains("No attached image found"),
+            "unexpected error message: {err}"
         );
     }
 }

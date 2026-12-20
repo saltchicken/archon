@@ -317,6 +317,11 @@ pub struct ToolContext {
     pub session_id: Option<String>,
     pub session_tools: SessionToolState,
     pub config: Config,
+    /// Paths of images currently attached in the TUI, sorted oldest-first (most
+    /// recent last). Empty when there are no attachments or the execution path
+    /// has none. Tools that consume an "attached image" (e.g. `image_gen` edit)
+    /// read the most recent entry here.
+    pub attachments: Vec<PathBuf>,
 }
 
 impl ToolContext {
@@ -326,6 +331,7 @@ impl ToolContext {
         session_id: Option<&str>,
         session_tools: &SessionToolState,
         max_output_size: usize,
+        attachments: Vec<PathBuf>,
     ) -> Result<Self> {
         Ok(Self {
             root: workspace_root_from_config(config)?,
@@ -334,6 +340,7 @@ impl ToolContext {
             session_id: session_id.map(String::from),
             session_tools: session_tools.clone(),
             config: config.clone(),
+            attachments,
         })
     }
 
@@ -1287,6 +1294,7 @@ macro_rules! register_tools {
             session_id: Option<&str>,
             session_tools: &SessionToolState,
             max_output_size: usize,
+            attachments: Vec<PathBuf>,
             filter: ToolFilter,
         ) -> Result<String> {
             let allowed = match filter {
@@ -1305,6 +1313,7 @@ macro_rules! register_tools {
                 session_id,
                 session_tools,
                 max_output_size,
+                attachments,
             )?;
             match name {
                 LOAD_TOOLS_NAME => register_tools!(@run blocking, load_tools::Tool, args, ctx),
@@ -1442,7 +1451,7 @@ pub async fn run_manual_command(
 ) -> ToolExecutionOutput {
     let capture_limit = full_cap.max(max_size);
     let empty_tools = SessionToolState::default();
-    let ctx = match ToolContext::new(config, None, None, &empty_tools, capture_limit) {
+    let ctx = match ToolContext::new(config, None, None, &empty_tools, capture_limit, Vec::new()) {
         Ok(c) => c,
         Err(e) => {
             return ToolExecutionOutput::error(format!("Error resolving workspace root: {e:#}"));
@@ -1474,6 +1483,7 @@ async fn execute_with_filter(
     session_tools: &SessionToolState,
     max_size: usize,
     full_cap: usize,
+    attachments: Vec<PathBuf>,
     filter: ToolFilter,
 ) -> ToolExecutionOutput {
     let name = &call.function.name;
@@ -1498,6 +1508,7 @@ async fn execute_with_filter(
         session_id,
         session_tools,
         tool_output_budget,
+        attachments,
         filter,
     )
     .await
@@ -1526,6 +1537,7 @@ async fn execute_with_filter(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn execute(
     call: &ToolCall,
     config: &Config,
@@ -1534,6 +1546,7 @@ pub async fn execute(
     session_tools: &SessionToolState,
     max_size: usize,
     full_cap: usize,
+    attachments: Vec<PathBuf>,
 ) -> ToolExecutionOutput {
     execute_with_filter(
         call,
@@ -1543,6 +1556,7 @@ pub async fn execute(
         session_tools,
         max_size,
         full_cap,
+        attachments,
         ToolFilter::Turn,
     )
     .await
@@ -1552,6 +1566,7 @@ pub async fn execute(
 /// (e.g. `subagent` dispatching other tools, including itself, through the
 /// same dispatcher). Boxing the future breaks the otherwise infinite
 /// recursive async type (`E0391` cycle) created by that self-reference.
+#[allow(clippy::too_many_arguments)]
 pub fn execute_erased<'a>(
     call: &'a ToolCall,
     config: &'a Config,
@@ -1560,6 +1575,7 @@ pub fn execute_erased<'a>(
     session_tools: &'a SessionToolState,
     max_size: usize,
     full_cap: usize,
+    attachments: Vec<PathBuf>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolExecutionOutput> + Send + 'a>> {
     Box::pin(execute_with_filter(
         call,
@@ -1569,6 +1585,7 @@ pub fn execute_erased<'a>(
         session_tools,
         max_size,
         full_cap,
+        attachments,
         ToolFilter::Turn,
     ))
 }
@@ -1580,6 +1597,7 @@ pub async fn execute_hook(
     session_id: Option<&str>,
     max_size: usize,
     full_cap: usize,
+    attachments: Vec<PathBuf>,
 ) -> ToolExecutionOutput {
     let empty_tools = SessionToolState::default();
     execute_with_filter(
@@ -1590,11 +1608,13 @@ pub async fn execute_hook(
         &empty_tools,
         max_size,
         full_cap,
+        attachments,
         ToolFilter::Enabled,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn execute_manual(
     call: &ToolCall,
     config: &Config,
@@ -1603,6 +1623,7 @@ pub async fn execute_manual(
     session_tools: &SessionToolState,
     max_size: usize,
     full_cap: usize,
+    attachments: Vec<PathBuf>,
 ) -> ToolExecutionOutput {
     execute_with_filter(
         call,
@@ -1612,6 +1633,7 @@ pub async fn execute_manual(
         session_tools,
         max_size,
         full_cap,
+        attachments,
         ToolFilter::Manual,
     )
     .await
@@ -1625,7 +1647,15 @@ mod tests {
     use std::path::Path;
 
     fn test_tool_ctx(config: &Config) -> ToolContext {
-        ToolContext::new(config, None, None, &SessionToolState::default(), 1024).unwrap()
+        ToolContext::new(
+            config,
+            None,
+            None,
+            &SessionToolState::default(),
+            1024,
+            Vec::new(),
+        )
+        .unwrap()
     }
 
     #[cfg(unix)]
@@ -1715,6 +1745,7 @@ mod tests {
             &SessionToolState::default(),
             4096,
             16384,
+            Vec::new(),
         )
         .await;
         assert!(out.is_error);
@@ -2085,7 +2116,17 @@ mod tests {
             },
             thought_signature: None,
         };
-        let out_disabled = super::execute(&call_disabled, &cfg, None, None, &st, 4096, 8192).await;
+        let out_disabled = super::execute(
+            &call_disabled,
+            &cfg,
+            None,
+            None,
+            &st,
+            4096,
+            8192,
+            Vec::new(),
+        )
+        .await;
         assert!(out_disabled.is_error);
         assert!(out_disabled.truncated_output.contains("Disabled tool(s)"));
         assert!(out_disabled.truncated_output.contains("curl"));
@@ -2098,7 +2139,8 @@ mod tests {
             },
             thought_signature: None,
         };
-        let out_unknown = super::execute(&call_unknown, &cfg, None, None, &st, 4096, 8192).await;
+        let out_unknown =
+            super::execute(&call_unknown, &cfg, None, None, &st, 4096, 8192, Vec::new()).await;
         assert!(out_unknown.is_error);
         assert!(out_unknown.truncated_output.contains("Unknown tool/group"));
         assert!(out_unknown.truncated_output.contains("git"));
@@ -2122,7 +2164,8 @@ mod tests {
             },
             thought_signature: None,
         };
-        let out_web = super::execute(&call_web, &cfg, None, None, &st, 4096, 8192).await;
+        let out_web =
+            super::execute(&call_web, &cfg, None, None, &st, 4096, 8192, Vec::new()).await;
         assert!(!out_web.is_error, "{}", out_web.truncated_output);
         assert!(out_web.truncated_output.contains("fetch_url"));
         assert!(out_web.truncated_output.contains("browser"));
@@ -2145,7 +2188,8 @@ mod tests {
             },
             thought_signature: None,
         };
-        let out_git = super::execute(&call_git, &cfg, None, None, &st, 4096, 8192).await;
+        let out_git =
+            super::execute(&call_git, &cfg, None, None, &st, 4096, 8192, Vec::new()).await;
         assert!(!out_git.is_error, "{}", out_git.truncated_output);
         assert!(out_git.truncated_output.contains("Evicted oldest"));
         assert!(out_git.truncated_output.contains("fetch_url"));
@@ -2187,7 +2231,8 @@ mod tests {
             },
             thought_signature: None,
         };
-        let out_single = super::execute(&call_single, &cfg, None, None, &st, 4096, 8192).await;
+        let out_single =
+            super::execute(&call_single, &cfg, None, None, &st, 4096, 8192, Vec::new()).await;
         assert!(!out_single.is_error, "{}", out_single.truncated_output);
         assert!(out_single.truncated_output.contains("git"));
 
@@ -2211,7 +2256,8 @@ mod tests {
             },
             thought_signature: None,
         };
-        let out_nested = super::execute(&call_nested, &cfg, None, None, &st, 4096, 8192).await;
+        let out_nested =
+            super::execute(&call_nested, &cfg, None, None, &st, 4096, 8192, Vec::new()).await;
         assert!(out_nested.is_error);
         assert!(out_nested.truncated_output.contains("@typo_group"));
 
@@ -2224,8 +2270,17 @@ mod tests {
             },
             thought_signature: None,
         };
-        let out_oversized =
-            super::execute(&call_oversized, &cfg, None, None, &st, 4096, 8192).await;
+        let out_oversized = super::execute(
+            &call_oversized,
+            &cfg,
+            None,
+            None,
+            &st,
+            4096,
+            8192,
+            Vec::new(),
+        )
+        .await;
         assert!(out_oversized.is_error);
         assert!(
             out_oversized
@@ -2237,15 +2292,34 @@ mod tests {
         //    `/tools +` previously pushed `loaded` past `dynamic_cap`.
         let mut over_cap = SessionToolState::default();
         over_cap.enable_tools(&["git".into(), "cargo".into(), "browser".into()], &cfg);
-        let out_noop = super::execute(&call_single, &cfg, None, None, &over_cap, 4096, 8192).await;
+        let out_noop = super::execute(
+            &call_single,
+            &cfg,
+            None,
+            None,
+            &over_cap,
+            4096,
+            8192,
+            Vec::new(),
+        )
+        .await;
         assert!(!out_noop.is_error, "{}", out_noop.truncated_output);
         assert!(out_noop.truncated_output.contains("Already active: git"));
         assert!(!out_noop.truncated_output.contains("Evicted"));
 
         // 6. `max_loaded_tools = 0` disables eviction and allows arbitrary batch sizes.
         cfg.app.max_loaded_tools = 0;
-        let out_unbounded =
-            super::execute(&call_oversized, &cfg, None, None, &st, 4096, 8192).await;
+        let out_unbounded = super::execute(
+            &call_oversized,
+            &cfg,
+            None,
+            None,
+            &st,
+            4096,
+            8192,
+            Vec::new(),
+        )
+        .await;
         assert!(
             !out_unbounded.is_error,
             "{}",

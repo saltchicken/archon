@@ -109,6 +109,26 @@ impl ImageStaging {
         })
     }
 
+    /// Returns the staged attachment file paths sorted by modification time
+    /// (oldest first, most recent last). Unlike [`Self::list_attachments`], this
+    /// does no per-file dimension/metadata reads, so it is cheap enough to call
+    /// on every tool execution to expose the current attachments to tools.
+    pub fn attachment_paths(&self) -> Vec<PathBuf> {
+        let mut paths: Vec<PathBuf> = fs::read_dir(&self.img_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|ext| ext == "png"))
+            .collect();
+        paths.sort_by_key(|p| {
+            p.metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH)
+        });
+        paths
+    }
+
     pub fn list_attachments(&self) -> Vec<ImageAttachment> {
         let mut paths: Vec<PathBuf> = fs::read_dir(&self.img_dir)
             .into_iter()
