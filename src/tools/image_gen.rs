@@ -128,6 +128,15 @@ pub struct ImageGenArgs {
         deserialize_with = "super::executor::utils::serde_helpers::opt_u32"
     )]
     height: Option<u32>,
+    /// Aspect ratio to generate at, e.g. `"16:9"`, `"9:16"`, `"4:3"`, `"1:1"`,
+    /// `"21:9"` (or a bare number like `"1.78"`). When set and no explicit
+    /// `width`/`height` are given, both dimensions are derived from a ~1 MP base
+    /// area (so detail is preserved across ratios — e.g. 16:9 → 1368×768) and
+    /// snapped to a multiple of 8 for VAE-friendliness. Explicit `width`/`height`
+    /// always take precedence. Applies to `krea2` (text-to-image) and `edit`;
+    /// ignored by `krea2_img2img`, which matches the input image's size.
+    #[serde(default)]
+    aspect_ratio: String,
     /// Random seed. Omit to use a fresh random seed on every run.
     #[serde(
         default,
@@ -230,6 +239,89 @@ struct SavedImage {
     download_error: Option<String>,
 }
 
+// ── Dimension resolution ─────────────────────────────────────────────────────
+
+/// Bounds on accepted aspect ratios so extreme inputs like `"1e-308"` or
+/// `"1000:1"` cannot overflow or produce degenerate pixel dimensions.
+const MIN_ASPECT_RATIO: f64 = 1.0 / 64.0;
+const MAX_ASPECT_RATIO: f64 = 64.0;
+
+/// Parse an aspect-ratio spec into a `width / height` ratio.
+///
+/// Accepts `"16:9"`, `"4:3"`, `"1:1"`, `"21:9"` (also `"16x9"` / `"16-9"`), or a
+/// bare number like `"1.78"`. Returns `None` when the value is blank, non-finite,
+/// non-positive, out of bounds (`1:64..=64:1`), or otherwise invalid.
+fn parse_aspect_ratio(value: &str) -> Option<f64> {
+    let s = value.trim();
+    if s.is_empty() {
+        return None;
+    }
+    // Parse bare numeric strings before scanning separators so values like
+    // `"1e-308"` or `"-1.78"` are not split on `'-'`.
+    if let Ok(r) = s.parse::<f64>() {
+        return (r.is_finite() && (MIN_ASPECT_RATIO..=MAX_ASPECT_RATIO).contains(&r)).then_some(r);
+    }
+    for sep in [':', 'x', 'X', '-'] {
+        if let Some(idx) = s.find(sep) {
+            let (a, b) = (&s[..idx], &s[idx + sep.len_utf8()..]);
+            let a: f64 = a.trim().parse().ok()?;
+            let b: f64 = b.trim().parse().ok()?;
+            if !a.is_finite() || !b.is_finite() || a <= 0.0 || b <= 0.0 {
+                return None;
+            }
+            let ratio = a / b;
+            return (ratio.is_finite() && (MIN_ASPECT_RATIO..=MAX_ASPECT_RATIO).contains(&ratio))
+                .then_some(ratio);
+        }
+    }
+    None
+}
+
+/// Snap a pixel dimension to the nearest multiple of `multiple` (VAE-friendly),
+/// clamped to at least `multiple`.
+fn snap_dim(value: f64, multiple: u32) -> u32 {
+    let m = multiple as f64;
+    let snapped = (value / m).round() * m;
+    (snapped as u32).max(multiple)
+}
+
+/// Resolve output dimensions from explicit `width`/`height`, an `aspect_ratio`,
+/// or the 1024×1024 default.
+///
+/// Precedence:
+/// 1. Any explicit `width`/`height` → passed through unchanged (each side
+///    independently defaults to 1024), preserving existing behavior.
+/// 2. Otherwise, if `aspect_ratio` is set → derive from a ~1 MP base area so
+///    detail is preserved across ratios (e.g. 16:9 → 1368×768), snapped to 8.
+///    Returns an error if `aspect_ratio` is non-empty but invalid.
+/// 3. Otherwise → 1024×1024.
+fn resolve_dimensions(
+    width: Option<u32>,
+    height: Option<u32>,
+    aspect_ratio: &str,
+) -> Result<(u32, u32)> {
+    if width.is_some() || height.is_some() {
+        return Ok((
+            width.unwrap_or(DEFAULT_WIDTH),
+            height.unwrap_or(DEFAULT_HEIGHT),
+        ));
+    }
+    let raw = aspect_ratio.trim();
+    if !raw.is_empty() {
+        let ratio = parse_aspect_ratio(raw).ok_or_else(|| {
+            anyhow::anyhow!(
+                "Invalid `aspect_ratio`: '{raw}'. Expected formats like '16:9', '4:3', '1:1', or '1.78' (within 1:64..=64:1)."
+            )
+        })?;
+        const BASE_AREA: f64 = 1024.0 * 1024.0;
+        const MULTIPLE: u32 = 8;
+        let h = (BASE_AREA / ratio).sqrt();
+        let w = ratio * h;
+        return Ok((snap_dim(w, MULTIPLE), snap_dim(h, MULTIPLE)));
+    }
+    Ok((DEFAULT_WIDTH, DEFAULT_HEIGHT))
+}
+
 // ── Edit action ─────────────────────────────────────────────────────────────
 
 /// Fully-resolved parameters for the Qwen Image 2.1 edit action.
@@ -261,7 +353,12 @@ fn resolve_edit_params(args: &ImageGenArgs) -> Result<ResolvedEdit> {
     if args.prompt.trim().is_empty() {
         bail!("A non-empty `prompt` (edit instruction) is required for image_gen edit.");
     }
-    let use_custom_size = args.width.is_some() || args.height.is_some();
+    let (width, height) = resolve_dimensions(args.width, args.height, &args.aspect_ratio)?;
+    // A custom size is requested when explicit dimensions are given OR a valid
+    // aspect ratio is set — both override the input image's native dimensions.
+    let use_custom_size = args.width.is_some()
+        || args.height.is_some()
+        || parse_aspect_ratio(&args.aspect_ratio).is_some();
     Ok(ResolvedEdit {
         unet_name: if args.unet_name.trim().is_empty() {
             EDIT_DEFAULT_UNET.to_string()
@@ -282,8 +379,8 @@ fn resolve_edit_params(args: &ImageGenArgs) -> Result<ResolvedEdit> {
         prompt: args.prompt.trim().to_string(),
         negative_prompt: args.negative_prompt.trim().to_string(),
         use_custom_size,
-        width: args.width.unwrap_or(DEFAULT_WIDTH),
-        height: args.height.unwrap_or(DEFAULT_HEIGHT),
+        width,
+        height,
         seed: args.seed.unwrap_or_else(random_seed),
         steps: args.steps.unwrap_or(EDIT_DEFAULT_STEPS),
         cfg: args.cfg.unwrap_or(EDIT_DEFAULT_CFG),
@@ -394,6 +491,7 @@ fn resolve_krea2_params(args: &ImageGenArgs) -> Result<ResolvedKrea2> {
         bail!("A non-empty `prompt` is required for image_gen krea2.");
     }
 
+    let (width, height) = resolve_dimensions(args.width, args.height, &args.aspect_ratio)?;
     Ok(ResolvedKrea2 {
         unet_name: if args.unet_name.trim().is_empty() {
             KREA2_DEFAULT_UNET.to_string()
@@ -413,8 +511,8 @@ fn resolve_krea2_params(args: &ImageGenArgs) -> Result<ResolvedKrea2> {
         prompt: args.prompt.trim().to_string(),
         loras: resolve_loras(args),
         input_image: None,
-        width: args.width.unwrap_or(DEFAULT_WIDTH),
-        height: args.height.unwrap_or(DEFAULT_HEIGHT),
+        width,
+        height,
         seed: args.seed.unwrap_or_else(random_seed),
         steps: args.steps.unwrap_or(KREA2_DEFAULT_STEPS),
         cfg: args.cfg.unwrap_or(KREA2_DEFAULT_CFG),
@@ -1745,7 +1843,7 @@ impl ToolMeta for Tool {
     const SUBACTIONS: &'static [&'static str] =
         &["edit", "krea2", "krea2_img2img", "status", "cancel"];
     const DEFAULT_ACTION: Option<&'static str> = None;
-    const PARAM_HINT: &'static str = "<edit|krea2|krea2_img2img|status|cancel> [prompt=...|job_id=...] [image=...] [width=..] [height=..] [seed=..] [denoise=..] [lora=.. | loras=[{name,strength,trigger},...]]";
+    const PARAM_HINT: &'static str = "<edit|krea2|krea2_img2img|status|cancel> [prompt=...|job_id=...] [image=...] [width=..] [height=..] [aspect_ratio=16:9] [seed=..] [denoise=..] [lora=.. | loras=[{name,strength,trigger},...]]";
     const SHORT_SUMMARY: &'static str =
         "Generate or edit images via ComfyUI (edit, krea2, krea2_img2img, status, cancel).";
     type Args = ImageGenArgs;
@@ -2194,6 +2292,178 @@ mod tests {
         .unwrap();
         let err = resolve_edit_params(&args).unwrap_err().to_string();
         assert!(err.contains("prompt"), "unexpected: {err}");
+    }
+
+    // ── Aspect ratio / dimension resolution tests ────────────────────────────
+
+    #[test]
+    fn parse_aspect_ratio_accepts_common_formats() {
+        assert!((parse_aspect_ratio("16:9").unwrap() - 16.0 / 9.0).abs() < 1e-9);
+        assert!((parse_aspect_ratio("4:3").unwrap() - 4.0 / 3.0).abs() < 1e-9);
+        assert!((parse_aspect_ratio("1:1").unwrap() - 1.0).abs() < 1e-9);
+        assert!((parse_aspect_ratio("21:9").unwrap() - 21.0 / 9.0).abs() < 1e-9);
+        assert!((parse_aspect_ratio("16x9").unwrap() - 16.0 / 9.0).abs() < 1e-9);
+        assert!((parse_aspect_ratio("16X9").unwrap() - 16.0 / 9.0).abs() < 1e-9);
+        assert!((parse_aspect_ratio("16-9").unwrap() - 16.0 / 9.0).abs() < 1e-9);
+        assert!((parse_aspect_ratio("1.78").unwrap() - 1.78).abs() < 1e-9);
+        assert!((parse_aspect_ratio("1.78e0").unwrap() - 1.78).abs() < 1e-9);
+        // Blank / invalid / non-positive / non-finite / extreme → None.
+        assert!(parse_aspect_ratio("").is_none());
+        assert!(parse_aspect_ratio("   ").is_none());
+        assert!(parse_aspect_ratio("abc").is_none());
+        assert!(
+            parse_aspect_ratio("16:0").is_none(),
+            "zero height is invalid"
+        );
+        assert!(parse_aspect_ratio("0:9").is_none(), "zero width is invalid");
+        assert!(
+            parse_aspect_ratio("16:-9").is_none(),
+            "negative height is invalid"
+        );
+        assert!(
+            parse_aspect_ratio("-1.78").is_none(),
+            "negative ratio is invalid"
+        );
+        assert!(parse_aspect_ratio("inf").is_none());
+        assert!(parse_aspect_ratio("NaN").is_none());
+        assert!(parse_aspect_ratio("1e308:1e-308").is_none());
+        assert!(parse_aspect_ratio("1e-308").is_none());
+        assert!(parse_aspect_ratio("1000:1").is_none());
+        assert!(parse_aspect_ratio("1:1000").is_none());
+    }
+
+    #[test]
+    fn resolve_dimensions_explicit_size_and_default() {
+        // Both explicit → passed through unchanged.
+        assert_eq!(
+            resolve_dimensions(Some(512), Some(768), "").unwrap(),
+            (512, 768)
+        );
+        // One side only → the other defaults to 1024 (existing behavior).
+        assert_eq!(
+            resolve_dimensions(Some(832), None, "").unwrap(),
+            (832, 1024)
+        );
+        assert_eq!(
+            resolve_dimensions(None, Some(640), "").unwrap(),
+            (1024, 640)
+        );
+        // Nothing set → 1024×1024.
+        assert_eq!(resolve_dimensions(None, None, "").unwrap(), (1024, 1024));
+    }
+
+    #[test]
+    fn resolve_dimensions_derives_from_aspect_ratio() {
+        // 1:1 → square at ~1 MP.
+        assert_eq!(resolve_dimensions(None, None, "1:1").unwrap(), (1024, 1024));
+
+        // 16:9 → landscape, area ≈ 1 MP, both multiples of 8.
+        let (w, h) = resolve_dimensions(None, None, "16:9").unwrap();
+        assert_eq!((w, h), (1368, 768));
+        assert_eq!(w % 8, 0);
+        assert_eq!(h % 8, 0);
+        let area = (w as f64) * (h as f64);
+        let base = 1024.0 * 1024.0;
+        assert!(
+            (area - base).abs() / base < 0.05,
+            "area {area} should be within 5% of 1 MP"
+        );
+
+        // 9:16 → portrait (mirror of 16:9).
+        let (w, h) = resolve_dimensions(None, None, "9:16").unwrap();
+        assert_eq!((w, h), (768, 1368));
+
+        // Explicit size still wins over aspect ratio.
+        assert_eq!(
+            resolve_dimensions(Some(512), Some(512), "16:9").unwrap(),
+            (512, 512)
+        );
+
+        // Invalid non-empty aspect ratios return an error instead of silently defaulting.
+        for bad in ["abc", "16:0", "16:-9", "inf", "NaN", "1e-308"] {
+            let err = resolve_dimensions(None, None, bad).unwrap_err().to_string();
+            assert!(
+                err.contains("aspect_ratio"),
+                "expected aspect_ratio error for '{bad}': {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_krea2_params_applies_aspect_ratio() {
+        let args: ImageGenArgs = serde_json::from_value(json!({
+            "action": "krea2",
+            "prompt": "a quiet alley",
+            "aspect_ratio": "16:9"
+        }))
+        .unwrap();
+        let p = resolve_krea2_params(&args).unwrap();
+        assert!(
+            p.width > p.height,
+            "expected landscape: {}x{}",
+            p.width,
+            p.height
+        );
+        assert_eq!(p.width % 8, 0);
+        assert_eq!(p.height % 8, 0);
+
+        // Explicit width/height take precedence over aspect_ratio.
+        let args2: ImageGenArgs = serde_json::from_value(json!({
+            "action": "krea2",
+            "prompt": "a quiet alley",
+            "width": 512,
+            "height": 512,
+            "aspect_ratio": "16:9"
+        }))
+        .unwrap();
+        let p2 = resolve_krea2_params(&args2).unwrap();
+        assert_eq!((p2.width, p2.height), (512, 512));
+
+        // Invalid aspect_ratio fails loudly.
+        let args3: ImageGenArgs = serde_json::from_value(json!({
+            "action": "krea2",
+            "prompt": "a quiet alley",
+            "aspect_ratio": "wide"
+        }))
+        .unwrap();
+        let err = resolve_krea2_params(&args3).unwrap_err().to_string();
+        assert!(err.contains("aspect_ratio"), "unexpected: {err}");
+    }
+
+    #[test]
+    fn resolve_edit_params_aspect_ratio_enables_custom_size() {
+        let args: ImageGenArgs = serde_json::from_value(json!({
+            "action": "edit",
+            "prompt": "make it sunset",
+            "aspect_ratio": "9:16"
+        }))
+        .unwrap();
+        let p = resolve_edit_params(&args).unwrap();
+        assert!(p.use_custom_size, "aspect ratio should force a custom size");
+        assert!(
+            p.height > p.width,
+            "expected portrait: {}x{}",
+            p.width,
+            p.height
+        );
+
+        // No aspect ratio and no explicit size → auto (matches input).
+        let args2: ImageGenArgs = serde_json::from_value(json!({
+            "action": "edit",
+            "prompt": "make it sunset"
+        }))
+        .unwrap();
+        assert!(!resolve_edit_params(&args2).unwrap().use_custom_size);
+
+        // Invalid aspect_ratio fails instead of silently forcing 1024×1024 custom sizing.
+        let args3: ImageGenArgs = serde_json::from_value(json!({
+            "action": "edit",
+            "prompt": "make it sunset",
+            "aspect_ratio": "wide"
+        }))
+        .unwrap();
+        let err = resolve_edit_params(&args3).unwrap_err().to_string();
+        assert!(err.contains("aspect_ratio"), "unexpected: {err}");
     }
 
     #[test]
