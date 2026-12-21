@@ -573,7 +573,7 @@ mod tests {
             ChatMessage::new_tool(
                 "image_gen",
                 format!(
-                    "Generated 1 image(s) via ComfyUI.\n\n  image: {}\n    (saved locally — rendered inline in the TUI)",
+                    "Generated 1 image(s) via ComfyUI.\n\n  image: {}",
                     img_path.display()
                 ),
                 false,

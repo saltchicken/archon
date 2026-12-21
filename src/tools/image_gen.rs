@@ -1353,7 +1353,6 @@ fn format_saved_images(out: &mut String, base: &Url, images: &[SavedImage]) {
             // Saved to the system temp dir — the TUI detects the image path and
             // embeds the image inline in the conversation window (see ui/images.rs).
             let _ = writeln!(out, "  image: {}", local.display());
-            let _ = writeln!(out, "    (saved locally — rendered inline in the TUI)");
         } else {
             let url = view_url(base, &img.filename, &img.subfolder, &img.typ);
             let _ = writeln!(out, "  image: {}", img.filename);

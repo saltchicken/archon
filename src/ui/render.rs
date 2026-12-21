@@ -1431,7 +1431,7 @@ mod tests {
         app.messages.push(ChatMessage::new(
             "local",
             format!(
-                "Generated 1 image(s) via Krea2 Turbo.\n\n  image: {}\n    (saved locally — rendered inline in the TUI)",
+                "Generated 1 image(s) via Krea2 Turbo.\n\n  image: {}",
                 img_path.display()
             ),
         ));
