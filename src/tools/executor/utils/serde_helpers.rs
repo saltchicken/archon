@@ -247,12 +247,11 @@ where
         Some(serde_json::Value::Number(n)) => n.as_f64().map(Some).ok_or_else(|| {
             serde::de::Error::invalid_value(serde::de::Unexpected::Other("number"), &"f64")
         }),
-        Some(serde_json::Value::String(s)) => s
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .map(Some)
-            .ok_or_else(|| serde::de::Error::invalid_value(serde::de::Unexpected::Str(&s), &"f64")),
+        Some(serde_json::Value::String(s)) => {
+            s.trim().parse::<f64>().ok().map(Some).ok_or_else(|| {
+                serde::de::Error::invalid_value(serde::de::Unexpected::Str(&s), &"f64")
+            })
+        }
         Some(_) => Err(serde::de::Error::invalid_type(
             serde::de::Unexpected::Other("value"),
             &"f64",

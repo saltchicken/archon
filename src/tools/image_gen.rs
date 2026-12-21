@@ -1,4 +1,4 @@
-//! `image_gen` — generate and edit images via a local ComfyUI server.
+//! `image_gen` — generate and edit images via a local or remote ComfyUI server.
 //!
 //! This tool encapsulates ComfyUI image workflows — Qwen Image 2.1 image
 //! editing (`edit`) and Krea2 Turbo text-to-image (`krea2`) — (upload attached
@@ -10,12 +10,14 @@
 use super::{
     AsyncTool, ToolContext, ToolMeta,
     executor::progress::TOOL_PROGRESS_TX,
-    executor::utils::http::{SsrfPolicy, build_pinned_client, validate_public_url},
+    executor::utils::http::{SsrfPolicy, build_pinned_client_with_headers, validate_public_url},
 };
+use crate::config::{ComfyUiSettings, same_origin_url};
 use crate::engine::{
     BackgroundTaskSpec, EngineEvent, background::format_background_task_list, cancel_hook,
 };
 use anyhow::{Context, Result, bail};
+use reqwest::header::{self, HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Client, Url};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -26,14 +28,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const DEFAULT_SERVER_URL: &str = "http://localhost:8188";
 const CLIENT_ID: &str = "archon";
-/// Per-request timeout for the ComfyUI HTTP calls (submit + each poll). The
-/// actual generation runs server-side; we only submit and poll, so this stays short.
-const REQUEST_TIMEOUT_SECS: u64 = 30;
-/// How long to keep polling `/history/{id}` before giving up on a generation.
-const GENERATE_POLL_TIMEOUT_SECS: u64 = 180;
-const GENERATE_POLL_INTERVAL_MS: u64 = 1000;
 const DEFAULT_WIDTH: u32 = 1024;
 const DEFAULT_HEIGHT: u32 = 1024;
 
@@ -173,12 +168,13 @@ pub struct ImageGenArgs {
     /// Filename prefix for the saved image (default `image_gen`).
     #[serde(default)]
     filename_prefix: String,
-    /// ComfyUI server base URL (default http://localhost:8188).
+    /// ComfyUI server base URL (overrides `[comfyui] server_url` in config,
+    /// which defaults to `http://localhost:8188`).
     #[serde(default)]
     server_url: String,
     /// How long (seconds) to keep polling for the generation to finish before
-    /// giving up (default 180). Raise this for high-resolution or many-step runs
-    /// that take longer than the default.
+    /// giving up (overrides `[comfyui] poll_timeout_secs`, default 180). Raise
+    /// this for high-resolution or many-step runs that take longer than the default.
     #[serde(
         default,
         deserialize_with = "super::executor::utils::serde_helpers::opt_u64"
@@ -810,13 +806,95 @@ fn build_krea2_graph(p: &ResolvedKrea2) -> Value {
 
 // ── HTTP helpers ─────────────────────────────────────────────────────────────
 
+/// Resolved per-call ComfyUI timeout and polling cadence.
+#[derive(Clone, Copy, Debug)]
+struct ComfyTimeouts {
+    request_secs: u64,
+    poll_secs: u64,
+    poll_interval_ms: u64,
+}
+
+impl ComfyTimeouts {
+    fn from_config(args: &ImageGenArgs, settings: &ComfyUiSettings) -> Self {
+        Self {
+            request_secs: settings.resolved_request_timeout_secs(),
+            poll_secs: resolve_timeout_secs(args, settings),
+            poll_interval_ms: settings.resolved_poll_interval_ms(),
+        }
+    }
+}
+
+/// Resolve the ComfyUI server base URL from an optional per-call override or
+/// `[comfyui] server_url` in config.
+fn resolve_server_url<'a>(arg_url: &'a str, settings: &'a ComfyUiSettings) -> &'a str {
+    let trimmed = arg_url.trim();
+    if trimmed.is_empty() {
+        settings.resolved_server_url()
+    } else {
+        trimmed
+    }
+}
+
+/// Returns `true` when `a` and `b` share the same scheme, host, and effective port.
+fn same_origin(a: &Url, b: &Url) -> bool {
+    same_origin_url(a, b)
+}
+
+/// Build default HTTP headers (custom headers + optional Bearer token) from
+/// `[comfyui]` settings. Blank header values are ignored so a placeholder
+/// like `Authorization = ""` does not suppress `api_key`. Error messages
+/// intentionally omit header/key values.
+fn build_comfy_headers(settings: &ComfyUiSettings) -> Result<HeaderMap> {
+    let mut headers = HeaderMap::new();
+    let mut has_auth = false;
+
+    for (raw_name, raw_value) in &settings.headers {
+        let name = raw_name.trim();
+        let header_name = HeaderName::from_bytes(name.as_bytes())
+            .with_context(|| format!("Invalid header name in comfyui.headers: '{name}'"))?;
+        let val = raw_value.trim();
+        if val.is_empty() {
+            continue;
+        }
+        let mut header_value = HeaderValue::from_str(val)
+            .with_context(|| format!("Invalid header value in comfyui.headers for '{name}'"))?;
+        header_value.set_sensitive(true);
+        if header_name == header::AUTHORIZATION {
+            has_auth = true;
+        }
+        headers.insert(header_name, header_value);
+    }
+
+    if !has_auth && let Some(api_key) = settings.resolve_api_key() {
+        let mut auth_val = HeaderValue::from_str(&format!("Bearer {api_key}"))
+            .context("Invalid comfyui.api_key value for Authorization header")?;
+        auth_val.set_sensitive(true);
+        headers.insert(header::AUTHORIZATION, auth_val);
+    }
+
+    Ok(headers)
+}
+
+/// Compute the effective SSRF policy for ComfyUI requests.
+///
+/// `comfyui.allow_private = true` permits private/loopback/Tailscale addresses
+/// only for the configured ComfyUI origin (not arbitrary per-call `server_url`
+/// overrides), avoiding widening SSRF exposure beyond the configured server.
+fn comfy_ssrf_policy(ctx: &ToolContext, is_configured_origin: bool) -> SsrfPolicy {
+    if ctx.config.comfyui.allow_private && is_configured_origin {
+        SsrfPolicy::from_config(true, &[])
+    } else {
+        SsrfPolicy::from_config(
+            ctx.config.app.http_allow_private,
+            &ctx.config.app.http_allowed_cidrs,
+        )
+    }
+}
+
 /// Resolve the ComfyUI base URL and build an SSRF-checked, IP-pinned client.
 async fn build_client(server_url: &str, ctx: &ToolContext) -> Result<(Client, Url)> {
-    let base_raw = if server_url.trim().is_empty() {
-        DEFAULT_SERVER_URL
-    } else {
-        server_url.trim()
-    };
+    let settings = &ctx.config.comfyui;
+    let base_raw = resolve_server_url(server_url, settings);
     let mut base = Url::parse(base_raw)
         .with_context(|| format!("Invalid ComfyUI server URL: '{base_raw}'"))?;
     // Ensure the base path ends with '/' so that `Url::join("prompt")` appends
@@ -825,18 +903,27 @@ async fn build_client(server_url: &str, ctx: &ToolContext) -> Result<(Client, Ur
     if !base.path().ends_with('/') {
         base.set_path(&format!("{}/", base.path().trim_end_matches('/')));
     }
-    let policy = SsrfPolicy::from_config(
-        ctx.config.app.http_allow_private,
-        &ctx.config.app.http_allowed_cidrs,
-    );
+    // Scope both `comfyui.allow_private` and configured credentials/headers to
+    // the configured ComfyUI origin so a per-call `server_url` override cannot
+    // reach unintended private hosts or leak secrets to another server.
+    let is_configured_origin = server_url.trim().is_empty()
+        || Url::parse(settings.resolved_server_url())
+            .ok()
+            .is_some_and(|configured| same_origin(&base, &configured));
+    let policy = comfy_ssrf_policy(ctx, is_configured_origin);
     let addrs = validate_public_url(&base, &policy)
         .await
         .map_err(|e| {
             anyhow::anyhow!(
-                "ComfyUI server '{base}' is not reachable: {e}. For a local server, set app.http_allow_private=true or add its CIDR (e.g. \"127.0.0.1/32\") to app.http_allowed_cidrs in your config."
+                "ComfyUI server '{base}' is not reachable: {e}. For a local or private-network server, configure `server_url` and `allow_private = true` under `[comfyui]` (or add its CIDR to `app.http_allowed_cidrs`) in your config."
             )
         })?;
-    let client = build_pinned_client(&base, &addrs)?;
+    let default_headers = if is_configured_origin {
+        build_comfy_headers(settings)?
+    } else {
+        HeaderMap::new()
+    };
+    let client = build_pinned_client_with_headers(&base, &addrs, default_headers)?;
     Ok((client, base))
 }
 
@@ -850,9 +937,11 @@ fn random_seed() -> u64 {
     nanos ^ (std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
-/// Resolve the generation poll timeout from args, falling back to the default.
-fn resolve_timeout_secs(args: &ImageGenArgs) -> u64 {
-    args.timeout_secs.unwrap_or(GENERATE_POLL_TIMEOUT_SECS)
+/// Resolve the generation poll timeout from args, falling back to `[comfyui] poll_timeout_secs`.
+fn resolve_timeout_secs(args: &ImageGenArgs, settings: &ComfyUiSettings) -> u64 {
+    args.timeout_secs
+        .filter(|&t| t > 0)
+        .unwrap_or_else(|| settings.resolved_poll_timeout_secs())
 }
 
 /// Emit a live progress event to the UI so long generations don't look frozen.
@@ -872,7 +961,12 @@ fn emit_progress(summary: String) {
 
 /// Upload a local image file to ComfyUI's `/upload/image` endpoint and return
 /// the server-side filename that can be referenced in a `LoadImage` node.
-async fn upload_image(client: &Client, base: &Url, local_path: &Path) -> Result<String> {
+async fn upload_image(
+    client: &Client,
+    base: &Url,
+    local_path: &Path,
+    request_timeout_secs: u64,
+) -> Result<String> {
     let url = base
         .join("upload/image")
         .with_context(|| "Failed to build /upload/image URL")?;
@@ -883,7 +977,7 @@ async fn upload_image(client: &Client, base: &Url, local_path: &Path) -> Result<
     let resp = client
         .post(url)
         .multipart(form)
-        .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
+        .timeout(Duration::from_secs(request_timeout_secs))
         .send()
         .await
         .with_context(|| "Failed to POST image to ComfyUI /upload/image")?;
@@ -932,7 +1026,12 @@ fn comfy_status_error_detail(status: &Value) -> String {
 /// Running submission synchronously before handing off polling ensures that
 /// connectivity, SSRF, and ComfyUI validation errors fail fast as direct tool
 /// errors even for backgrounded generations.
-async fn submit_prompt(client: &Client, base: &Url, graph: Value) -> Result<String> {
+async fn submit_prompt(
+    client: &Client,
+    base: &Url,
+    graph: Value,
+    request_timeout_secs: u64,
+) -> Result<String> {
     let prompt_url = base
         .join("prompt")
         .with_context(|| "Failed to build /prompt URL")?;
@@ -940,7 +1039,7 @@ async fn submit_prompt(client: &Client, base: &Url, graph: Value) -> Result<Stri
     let resp = client
         .post(prompt_url)
         .body(body)
-        .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
+        .timeout(Duration::from_secs(request_timeout_secs))
         .send()
         .await
         .with_context(|| "Failed to POST workflow to ComfyUI /prompt")?;
@@ -971,7 +1070,7 @@ async fn poll_and_download<F>(
     client: &Client,
     base: &Url,
     prompt_id: &str,
-    timeout_secs: u64,
+    timeouts: ComfyTimeouts,
     mut on_progress: F,
 ) -> Result<Vec<SavedImage>>
 where
@@ -980,13 +1079,13 @@ where
     let history_url = base
         .join(&format!("history/{prompt_id}"))
         .with_context(|| "Failed to build /history URL")?;
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let deadline = Instant::now() + Duration::from_secs(timeouts.poll_secs);
     let started = Instant::now();
     let mut last_emitted_secs: u64 = 0;
     loop {
         let resp = client
             .get(history_url.clone())
-            .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
+            .timeout(Duration::from_secs(timeouts.request_secs))
             .send()
             .await
             .with_context(|| "Failed to GET ComfyUI /history")?;
@@ -1025,6 +1124,7 @@ where
                             &subfolder,
                             &typ,
                             std::env::temp_dir().as_path(),
+                            timeouts.request_secs,
                         )
                         .await
                         {
@@ -1050,7 +1150,8 @@ where
         }
         if Instant::now() >= deadline {
             bail!(
-                "Timed out after {timeout_secs}s waiting for ComfyUI to finish (prompt_id={prompt_id}). The image may still be rendering — check the ComfyUI UI or retry. You can raise `timeout_secs` for high-resolution or many-step runs."
+                "Timed out after {}s waiting for ComfyUI to finish (prompt_id={prompt_id}). The image may still be rendering — check the ComfyUI UI or retry. You can raise `timeout_secs` for high-resolution or many-step runs.",
+                timeouts.poll_secs
             );
         }
         // Emit periodic progress so long generations don't look frozen.
@@ -1059,24 +1160,24 @@ where
             on_progress(format!("sampling... {elapsed}s elapsed"));
             last_emitted_secs = elapsed;
         }
-        tokio::time::sleep(Duration::from_millis(GENERATE_POLL_INTERVAL_MS)).await;
+        tokio::time::sleep(Duration::from_millis(timeouts.poll_interval_ms)).await;
     }
 }
 
 /// Submit a workflow graph to ComfyUI, poll until completion, and download all
 /// output images synchronously.
 ///
-/// `timeout_secs` bounds how long we keep polling; live progress events are
+/// `timeouts.poll_secs` bounds how long we keep polling; live progress events are
 /// emitted while waiting so the TUI doesn't look frozen during long runs.
 async fn submit_and_collect(
     client: &Client,
     base: &Url,
     graph: Value,
-    timeout_secs: u64,
+    timeouts: ComfyTimeouts,
 ) -> Result<Vec<SavedImage>> {
-    let prompt_id = submit_prompt(client, base, graph).await?;
+    let prompt_id = submit_prompt(client, base, graph, timeouts.request_secs).await?;
     emit_progress(format!("submitted (prompt_id={prompt_id})"));
-    poll_and_download(client, base, &prompt_id, timeout_secs, emit_progress).await
+    poll_and_download(client, base, &prompt_id, timeouts, emit_progress).await
 }
 
 /// Best-effort ComfyUI cancellation for a backgrounded prompt.
@@ -1147,7 +1248,7 @@ async fn submit_with_bg_support<F>(
     client: Client,
     base: Url,
     graph: Value,
-    timeout_secs: u64,
+    timeouts: ComfyTimeouts,
     wait: Option<bool>,
     ctx: &ToolContext,
     tool_name: &str,
@@ -1164,7 +1265,7 @@ where
         && let Some(spawner) = ctx.bg_tasks.as_ref()
         && let Some(session_id) = ctx.session_id.clone()
     {
-        let prompt_id = submit_prompt(&client, &base, graph).await?;
+        let prompt_id = submit_prompt(&client, &base, graph, timeouts.request_secs).await?;
         let prompt_id_bg = prompt_id.clone();
         let cancel_client = client.clone();
         let cancel_base = base.clone();
@@ -1183,11 +1284,10 @@ where
             })),
             move |progress| async move {
                 progress.report(format!("submitted (prompt_id={prompt_id_bg})"));
-                let saved =
-                    poll_and_download(&client, &base, &prompt_id_bg, timeout_secs, |status| {
-                        progress.report(status)
-                    })
-                    .await?;
+                let saved = poll_and_download(&client, &base, &prompt_id_bg, timeouts, |status| {
+                    progress.report(status)
+                })
+                .await?;
                 record_generated_images(Some(&session_id_bg), &saved);
                 Ok(format_result(&base, &saved))
             },
@@ -1198,7 +1298,7 @@ where
         ));
     }
 
-    let saved = submit_and_collect(&client, &base, graph, timeout_secs).await?;
+    let saved = submit_and_collect(&client, &base, graph, timeouts).await?;
     record_generated_images(ctx.session_id.as_deref(), &saved);
     Ok(format_result(&base, &saved))
 }
@@ -1383,10 +1483,13 @@ async fn run_edit(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
     // instead of an SSRF/DNS failure.
     let source = resolve_input_image(&args.image, ctx).await?;
 
+    let timeouts = ComfyTimeouts::from_config(args, &ctx.config.comfyui);
     let (client, base) = build_client(&args.server_url, ctx).await?;
 
     params.input_image = match source {
-        InputImageSource::LocalUpload(path) => upload_image(&client, &base, &path).await?,
+        InputImageSource::LocalUpload(path) => {
+            upload_image(&client, &base, &path, timeouts.request_secs).await?
+        }
         InputImageSource::ServerFilename(name) => name,
     };
 
@@ -1397,7 +1500,7 @@ async fn run_edit(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
         client,
         base,
         graph,
-        resolve_timeout_secs(args),
+        timeouts,
         args.wait,
         ctx,
         "image_gen:edit",
@@ -1420,6 +1523,7 @@ async fn run_krea2(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
     let params = resolve_krea2_params(args)?;
     let graph = build_krea2_graph(&params);
 
+    let timeouts = ComfyTimeouts::from_config(args, &ctx.config.comfyui);
     let (client, base) = build_client(&args.server_url, ctx).await?;
     let label = format_prompt_label_str("krea2", &params.prompt);
     let queued_summary = format_krea2_queued(&params);
@@ -1427,7 +1531,7 @@ async fn run_krea2(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
         client,
         base,
         graph,
-        resolve_timeout_secs(args),
+        timeouts,
         args.wait,
         ctx,
         "image_gen:krea2",
@@ -1454,9 +1558,12 @@ async fn run_krea2_img2img(args: &ImageGenArgs, ctx: &ToolContext) -> Result<Str
     // instead of an SSRF/DNS failure.
     let source = resolve_input_image(&args.image, ctx).await?;
 
+    let timeouts = ComfyTimeouts::from_config(args, &ctx.config.comfyui);
     let (client, base) = build_client(&args.server_url, ctx).await?;
     params.input_image = Some(match source {
-        InputImageSource::LocalUpload(path) => upload_image(&client, &base, &path).await?,
+        InputImageSource::LocalUpload(path) => {
+            upload_image(&client, &base, &path, timeouts.request_secs).await?
+        }
         InputImageSource::ServerFilename(name) => name,
     });
 
@@ -1467,7 +1574,7 @@ async fn run_krea2_img2img(args: &ImageGenArgs, ctx: &ToolContext) -> Result<Str
         client,
         base,
         graph,
-        resolve_timeout_secs(args),
+        timeouts,
         args.wait,
         ctx,
         "image_gen:krea2_img2img",
@@ -1791,11 +1898,12 @@ async fn download_and_save(
     subfolder: &str,
     typ: &str,
     root: &Path,
+    request_timeout_secs: u64,
 ) -> Result<PathBuf> {
     let url = view_url(base, filename, subfolder, typ);
     let resp = client
         .get(url)
-        .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
+        .timeout(Duration::from_secs(request_timeout_secs))
         .send()
         .await
         .with_context(|| format!("network request to ComfyUI /view failed for '{filename}'"))?;
@@ -1851,7 +1959,7 @@ pub struct Tool;
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "image_gen";
-    const DESCRIPTION: &'static str = "Generate or edit images via a local ComfyUI server. Actions: `edit` (apply an edit instruction to the attached TUI image using Qwen Image 2.1), `krea2` (generate an image using the Krea2 Turbo workflow with optional LoRA — one or more, stacked via the `loras` array), `krea2_img2img` (re-render an input image with the Krea2 Turbo workflow — image-to-image; pass `image=` or attach in the TUI, and set `denoise` < 1.0 to preserve the input's structure), `status` (list active background image_gen jobs), `cancel` (cancel a running background job by `job_id` or `\"all\"`, also signalling ComfyUI to stop). In interactive sessions, generation/editing actions submit immediately and poll/download asynchronously in the background so the image appears in chat automatically when finished (pass `wait=true` to block until completion).";
+    const DESCRIPTION: &'static str = "Generate or edit images via a local or remote ComfyUI server (configured under `[comfyui]` in config). Actions: `edit` (apply an edit instruction to the attached TUI image using Qwen Image 2.1), `krea2` (generate an image using the Krea2 Turbo workflow with optional LoRA — one or more, stacked via the `loras` array), `krea2_img2img` (re-render an input image with the Krea2 Turbo workflow — image-to-image; pass `image=` or attach in the TUI, and set `denoise` < 1.0 to preserve the input's structure), `status` (list active background image_gen jobs), `cancel` (cancel a running background job by `job_id` or `\"all\"`, also signalling ComfyUI to stop). In interactive sessions, generation/editing actions submit immediately and poll/download asynchronously in the background so the image appears in chat automatically when finished (pass `wait=true` to block until completion).";
     const SUBACTIONS: &'static [&'static str] =
         &["edit", "krea2", "krea2_img2img", "status", "cancel"];
     const DEFAULT_ACTION: Option<&'static str> = None;
@@ -2104,22 +2212,39 @@ mod tests {
 
     #[test]
     fn resolve_timeout_secs_defaults_and_overrides() {
-        // Omitted → default 180s.
+        let mut settings = ComfyUiSettings::default();
+        // Omitted → default 180s from settings.
         let args: ImageGenArgs = serde_json::from_value(json!({
             "action": "krea2",
             "prompt": "x"
         }))
         .unwrap();
-        assert_eq!(resolve_timeout_secs(&args), GENERATE_POLL_TIMEOUT_SECS);
+        assert_eq!(
+            resolve_timeout_secs(&args, &settings),
+            crate::config::DEFAULT_COMFYUI_POLL_TIMEOUT_SECS
+        );
 
-        // Explicit override is honored.
+        // Configured poll_timeout_secs is used when arg is omitted.
+        settings.poll_timeout_secs = 420;
+        assert_eq!(resolve_timeout_secs(&args, &settings), 420);
+
+        // Explicit per-call override wins over config.
         let args2: ImageGenArgs = serde_json::from_value(json!({
             "action": "krea2",
             "prompt": "x",
             "timeout_secs": 300
         }))
         .unwrap();
-        assert_eq!(resolve_timeout_secs(&args2), 300);
+        assert_eq!(resolve_timeout_secs(&args2, &settings), 300);
+
+        // Zero per-call override falls back to config instead of timing out immediately.
+        let args3: ImageGenArgs = serde_json::from_value(json!({
+            "action": "krea2",
+            "prompt": "x",
+            "timeout_secs": 0
+        }))
+        .unwrap();
+        assert_eq!(resolve_timeout_secs(&args3, &settings), 420);
     }
 
     #[tokio::test]
@@ -2693,7 +2818,7 @@ mod tests {
 
         let client = Client::new();
         let base = Url::parse(&format!("http://{addr}/")).unwrap();
-        let uploaded = upload_image(&client, &base, &img_path).await.unwrap();
+        let uploaded = upload_image(&client, &base, &img_path, 30).await.unwrap();
         assert_eq!(uploaded, "uploaded_photo (1).png");
 
         let (ct, body) = captured.lock().unwrap().clone();
@@ -4012,5 +4137,269 @@ mod tests {
 
         let _ = std::fs::remove_file(&tmp_img);
         let _ = std::fs::remove_file(std::env::temp_dir().join("edited_out.png"));
+    }
+
+    #[test]
+    fn resolve_server_url_prefers_arg_then_config_then_default() {
+        let mut settings = ComfyUiSettings::default();
+        assert_eq!(
+            resolve_server_url("", &settings),
+            crate::config::DEFAULT_COMFYUI_URL
+        );
+
+        settings.server_url = "  https://comfy.example.com/app  ".into();
+        assert_eq!(
+            resolve_server_url("   ", &settings),
+            "https://comfy.example.com/app"
+        );
+        assert_eq!(
+            resolve_server_url("http://other:8188", &settings),
+            "http://other:8188"
+        );
+
+        settings.server_url = "   ".into();
+        assert_eq!(
+            resolve_server_url("", &settings),
+            crate::config::DEFAULT_COMFYUI_URL
+        );
+    }
+
+    #[test]
+    fn same_origin_compares_scheme_host_and_effective_port() {
+        let a = Url::parse("https://Comfy.Example.com/api/").unwrap();
+        let b = Url::parse("https://comfy.example.com:443/other").unwrap();
+        let c = Url::parse("http://comfy.example.com/api/").unwrap();
+        let d = Url::parse("https://comfy.example.com:8188/api/").unwrap();
+        let e = Url::parse("https://attacker.example.com/api/").unwrap();
+        assert!(same_origin(&a, &b));
+        assert!(!same_origin(&a, &c));
+        assert!(!same_origin(&a, &d));
+        assert!(!same_origin(&a, &e));
+    }
+
+    #[test]
+    fn build_comfy_headers_sets_bearer_and_respects_custom_auth_without_leaking_values() {
+        // Bearer token from api_key + custom proxy header.
+        let mut settings = ComfyUiSettings {
+            api_key: "  secret-token-123  ".into(),
+            ..ComfyUiSettings::default()
+        };
+        settings
+            .headers
+            .insert("X-Proxy-Key".into(), "proxy-val".into());
+        let headers = build_comfy_headers(&settings).unwrap();
+        assert_eq!(
+            headers.get(header::AUTHORIZATION).unwrap(),
+            "Bearer secret-token-123"
+        );
+        assert!(headers.get(header::AUTHORIZATION).unwrap().is_sensitive());
+        assert_eq!(headers.get("x-proxy-key").unwrap(), "proxy-val");
+        assert!(headers.get("x-proxy-key").unwrap().is_sensitive());
+
+        // Blank Authorization placeholder does not suppress api_key or send an empty header.
+        settings
+            .headers
+            .insert("Authorization".into(), "   ".into());
+        let headers = build_comfy_headers(&settings).unwrap();
+        assert_eq!(
+            headers.get(header::AUTHORIZATION).unwrap(),
+            "Bearer secret-token-123"
+        );
+        settings.headers.remove("Authorization");
+
+        // Explicit non-blank Authorization header (any case) takes precedence over api_key.
+        settings
+            .headers
+            .insert("authorization".into(), "Basic dXNlcjpwYXNz".into());
+        let headers = build_comfy_headers(&settings).unwrap();
+        assert_eq!(
+            headers.get(header::AUTHORIZATION).unwrap(),
+            "Basic dXNlcjpwYXNz"
+        );
+
+        // Invalid header value error must name the header without leaking the secret value.
+        let mut bad = ComfyUiSettings::default();
+        bad.headers
+            .insert("X-Secret".into(), "super-secret\r\ninjected".into());
+        let err = build_comfy_headers(&bad).unwrap_err().to_string();
+        assert!(err.contains("X-Secret"), "error should mention name: {err}");
+        assert!(
+            !err.contains("super-secret"),
+            "error must not leak header value: {err}"
+        );
+
+        // Invalid api_key error must not leak the key.
+        let bad_key = ComfyUiSettings {
+            api_key: "tok-secret\nnewline".into(),
+            ..ComfyUiSettings::default()
+        };
+        let err = build_comfy_headers(&bad_key).unwrap_err().to_string();
+        assert!(
+            !err.contains("tok-secret"),
+            "error must not leak api_key: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn build_client_uses_comfyui_allow_private_and_sends_headers_only_to_configured_origin() {
+        use crate::config::Config;
+        use crate::tools::SessionToolState;
+        use axum::{Router, http::HeaderMap, routing::get};
+        use std::sync::{Arc, Mutex};
+
+        let captured = Arc::new(Mutex::new((String::new(), String::new())));
+        let captured_srv = Arc::clone(&captured);
+
+        let app = Router::new().route(
+            "/history/test",
+            get(move |headers: HeaderMap| {
+                let captured = Arc::clone(&captured_srv);
+                async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    let proxy = headers
+                        .get("x-custom-proxy")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    *captured.lock().unwrap() = (auth, proxy);
+                    axum::Json(json!({}))
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut cfg = Config::default();
+        // Global SSRF stays strict; only [comfyui].allow_private is enabled.
+        cfg.app.http_allow_private = false;
+        cfg.comfyui.server_url = format!("http://{addr}");
+        cfg.comfyui.allow_private = true;
+        cfg.comfyui.api_key = "remote-secret".into();
+        cfg.comfyui
+            .headers
+            .insert("X-Custom-Proxy".into(), "cf-val".into());
+
+        let ctx = ToolContext {
+            root: std::env::temp_dir(),
+            max_output_size: 4096,
+            active_skill: None,
+            session_id: None,
+            session_tools: SessionToolState::default(),
+            config: cfg.clone(),
+            attachments: None,
+            bg_tasks: None,
+        };
+
+        // 1. Using configured server_url succeeds despite app.http_allow_private = false
+        //    and sends Authorization + custom header.
+        let (client, base) = build_client("", &ctx).await.unwrap();
+        client
+            .get(base.join("history/test").unwrap())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            *captured.lock().unwrap(),
+            ("Bearer remote-secret".to_string(), "cf-val".to_string())
+        );
+
+        // 2. Per-call override to a *different* private origin is blocked when
+        //    only `comfyui.allow_private` is enabled (not `app.http_allow_private`),
+        //    and when global `app.http_allow_private` allows it, configured
+        //    credentials are NOT leaked to the different origin.
+        let other_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let other_addr = other_listener.local_addr().unwrap();
+        let other_captured = Arc::new(Mutex::new((String::new(), String::new())));
+        let other_captured_srv = Arc::clone(&other_captured);
+        let other_app = Router::new().route(
+            "/history/test",
+            get(move |headers: HeaderMap| {
+                let captured = Arc::clone(&other_captured_srv);
+                async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    let proxy = headers
+                        .get("x-custom-proxy")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    *captured.lock().unwrap() = (auth, proxy);
+                    axum::Json(json!({}))
+                }
+            }),
+        );
+        let other_server = tokio::spawn(async move {
+            let _ = axum::serve(other_listener, other_app).await;
+        });
+
+        let blocked_override = build_client(&format!("http://{other_addr}"), &ctx)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            blocked_override.contains("[comfyui]"),
+            "different private origin must be blocked when only comfyui.allow_private=true: {blocked_override}"
+        );
+
+        let mut global_private_cfg = cfg.clone();
+        global_private_cfg.app.http_allow_private = true;
+        let global_private_ctx = ToolContext {
+            root: std::env::temp_dir(),
+            max_output_size: 4096,
+            active_skill: None,
+            session_id: None,
+            session_tools: SessionToolState::default(),
+            config: global_private_cfg,
+            attachments: None,
+            bg_tasks: None,
+        };
+        let (other_client, other_base) =
+            build_client(&format!("http://{other_addr}"), &global_private_ctx)
+                .await
+                .unwrap();
+        other_client
+            .get(other_base.join("history/test").unwrap())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            *other_captured.lock().unwrap(),
+            (String::new(), String::new()),
+            "credentials must not be sent to a different origin override"
+        );
+
+        // 3. When both allow_private flags are false, loopback is blocked with a hint
+        //    pointing to `[comfyui]` allow_private.
+        let mut strict_cfg = cfg;
+        strict_cfg.comfyui.allow_private = false;
+        let strict_ctx = ToolContext {
+            root: std::env::temp_dir(),
+            max_output_size: 4096,
+            active_skill: None,
+            session_id: None,
+            session_tools: SessionToolState::default(),
+            config: strict_cfg,
+            attachments: None,
+            bg_tasks: None,
+        };
+        let err = build_client("", &strict_ctx).await.unwrap_err().to_string();
+        assert!(
+            err.contains("[comfyui]"),
+            "error should point to [comfyui] allow_private: {err}"
+        );
+
+        server.abort();
+        other_server.abort();
     }
 }

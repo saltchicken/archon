@@ -421,6 +421,170 @@ fn ipc_settings_defaults_and_toml_overrides() {
 }
 
 #[test]
+fn comfyui_settings_defaults_and_workspace_overrides() {
+    use archon::config::{
+        ComfyUiSettings, DEFAULT_COMFYUI_POLL_INTERVAL_MS, DEFAULT_COMFYUI_POLL_TIMEOUT_SECS,
+        DEFAULT_COMFYUI_REQUEST_TIMEOUT_SECS, DEFAULT_COMFYUI_URL,
+    };
+
+    let def = ComfyUiSettings::default();
+    assert_eq!(def.server_url, DEFAULT_COMFYUI_URL);
+    assert!(def.api_key.is_empty());
+    assert!(def.headers.is_empty());
+    assert!(!def.allow_private);
+    assert_eq!(
+        def.request_timeout_secs,
+        DEFAULT_COMFYUI_REQUEST_TIMEOUT_SECS
+    );
+    assert_eq!(def.poll_timeout_secs, DEFAULT_COMFYUI_POLL_TIMEOUT_SECS);
+    assert_eq!(def.poll_interval_ms, DEFAULT_COMFYUI_POLL_INTERVAL_MS);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let base_cfg_path = tmp.path().join("config.toml");
+    let workspaces_path = tmp.path().join("workspaces.toml");
+    let proj_dir = tmp.path().join("proj");
+    let other_dir = tmp.path().join("other");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    std::fs::create_dir_all(&other_dir).unwrap();
+    let canon_proj = dunce::canonicalize(&proj_dir).unwrap();
+
+    std::fs::write(
+        &base_cfg_path,
+        r#"
+[comfyui]
+server_url = "https://remote-comfy.example.com"
+api_key = "global-key"
+allow_private = true
+request_timeout_secs = 45
+poll_timeout_secs = 300
+poll_interval_ms = 2000
+
+[comfyui.headers]
+X-Global = "yes"
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &workspaces_path,
+        format!(
+            r#"
+[proj]
+workspace = "{}"
+
+[proj.comfyui]
+server_url = "http://192.168.1.50:8188"
+poll_timeout_secs = 600
+
+[proj.comfyui.headers]
+X-Workspace = "true"
+"#,
+            canon_proj.display()
+        ),
+    )
+    .unwrap();
+
+    let (other_cfg, other_err) = Config::load(&base_cfg_path, &workspaces_path, &other_dir);
+    assert!(other_err.is_none(), "{other_err:?}");
+    assert_eq!(
+        other_cfg.comfyui.server_url,
+        "https://remote-comfy.example.com"
+    );
+    assert_eq!(other_cfg.comfyui.api_key, "global-key");
+    assert!(other_cfg.comfyui.allow_private);
+    assert_eq!(other_cfg.comfyui.request_timeout_secs, 45);
+    assert_eq!(other_cfg.comfyui.poll_timeout_secs, 300);
+    assert_eq!(other_cfg.comfyui.poll_interval_ms, 2000);
+    assert_eq!(
+        other_cfg.comfyui.headers.get("X-Global"),
+        Some(&"yes".to_string())
+    );
+
+    let (proj_cfg, proj_err) = Config::load(&base_cfg_path, &workspaces_path, &proj_dir);
+    assert!(proj_err.is_none(), "{proj_err:?}");
+    assert_eq!(proj_cfg.comfyui.server_url, "http://192.168.1.50:8188");
+    // Workspace changed `server_url` to a different origin without specifying
+    // credentials, so global `api_key` and `headers` must NOT be inherited.
+    assert!(proj_cfg.comfyui.api_key.is_empty());
+    assert!(proj_cfg.comfyui.allow_private);
+    assert_eq!(proj_cfg.comfyui.request_timeout_secs, 45);
+    assert_eq!(proj_cfg.comfyui.poll_timeout_secs, 600);
+    assert_eq!(proj_cfg.comfyui.poll_interval_ms, 2000);
+    assert!(!proj_cfg.comfyui.headers.contains_key("X-Global"));
+    assert_eq!(
+        proj_cfg.comfyui.headers.get("X-Workspace"),
+        Some(&"true".to_string())
+    );
+
+    // Same-origin workspace override (different path only) preserves global credentials.
+    let same_origin_dir = tmp.path().join("same-origin");
+    std::fs::create_dir_all(&same_origin_dir).unwrap();
+    let canon_same = dunce::canonicalize(&same_origin_dir).unwrap();
+    std::fs::write(
+        &workspaces_path,
+        format!(
+            r#"
+[proj]
+workspace = "{}"
+
+[proj.comfyui]
+server_url = "https://remote-comfy.example.com/subpath/"
+
+[proj.comfyui.headers]
+X-Workspace = "true"
+"#,
+            canon_same.display()
+        ),
+    )
+    .unwrap();
+    let (same_cfg, same_err) = Config::load(&base_cfg_path, &workspaces_path, &same_origin_dir);
+    assert!(same_err.is_none(), "{same_err:?}");
+    assert_eq!(same_cfg.comfyui.api_key, "global-key");
+    assert_eq!(
+        same_cfg.comfyui.headers.get("X-Global"),
+        Some(&"yes".to_string())
+    );
+    assert_eq!(
+        same_cfg.comfyui.headers.get("X-Workspace"),
+        Some(&"true".to_string())
+    );
+
+    // Profile changing `server_url` to a different origin also drops global credentials,
+    // even when a workspace adds its own non-origin header override.
+    let profile_path = tmp.path().join("profiles").join("local.toml");
+    std::fs::create_dir_all(profile_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &profile_path,
+        "[comfyui]\nserver_url = \"http://10.0.0.5:8188\"\n",
+    )
+    .unwrap();
+    let ws_extra_hdr = tmp.path().join("ws-extra");
+    std::fs::create_dir_all(&ws_extra_hdr).unwrap();
+    let canon_ws_extra = dunce::canonicalize(&ws_extra_hdr).unwrap();
+    std::fs::write(
+        &workspaces_path,
+        format!(
+            "[extra]\nworkspace = \"{}\"\n\n[extra.comfyui.headers]\nX-Ws-Only = \"1\"\n",
+            canon_ws_extra.display()
+        ),
+    )
+    .unwrap();
+    let (prof_cfg, prof_err) = Config::load_with_profile(
+        &base_cfg_path,
+        &workspaces_path,
+        &ws_extra_hdr,
+        Some(&profile_path),
+    );
+    assert!(prof_err.is_none(), "{prof_err:?}");
+    assert_eq!(prof_cfg.comfyui.server_url, "http://10.0.0.5:8188");
+    assert!(prof_cfg.comfyui.api_key.is_empty());
+    assert!(!prof_cfg.comfyui.headers.contains_key("X-Global"));
+    assert_eq!(
+        prof_cfg.comfyui.headers.get("X-Ws-Only"),
+        Some(&"1".to_string())
+    );
+}
+
+#[test]
 fn profile_name_validation_and_path_resolution() {
     // Valid names are accepted and map to `<profiles>/<name>.toml`.
     assert!(validate_profile_name("work").is_ok());

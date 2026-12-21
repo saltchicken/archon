@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail};
 use ipnet::IpNet;
-use reqwest::{Client, Url, redirect::Policy};
+use reqwest::{Client, Url, header::HeaderMap, redirect::Policy};
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     time::Duration,
@@ -123,10 +123,22 @@ pub async fn validate_public_url(url: &Url, policy: &SsrfPolicy) -> Result<Vec<S
 }
 
 pub fn build_pinned_client(url: &Url, addrs: &[SocketAddr]) -> Result<Client> {
+    build_pinned_client_with_headers(url, addrs, HeaderMap::new())
+}
+
+pub fn build_pinned_client_with_headers(
+    url: &Url,
+    addrs: &[SocketAddr],
+    default_headers: HeaderMap,
+) -> Result<Client> {
     let mut builder = Client::builder()
         .timeout(Duration::from_secs(FETCH_TIMEOUT_SECS))
         .redirect(Policy::none())
         .user_agent("archon/0.3 (+https://github.com/archon)");
+
+    if !default_headers.is_empty() {
+        builder = builder.default_headers(default_headers);
+    }
 
     if let Some(host) = url
         .host_str()

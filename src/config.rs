@@ -111,6 +111,7 @@ pub struct Config {
     #[serde(skip)]
     pub workspace_memory: Memory,
     pub browser: BrowserSettings,
+    pub comfyui: ComfyUiSettings,
     pub knowledge: KnowledgeSettings,
     #[serde(skip)]
     pub knowledge_collections: Vec<crate::tools::knowledge::KnowledgeCollectionEntry>,
@@ -177,6 +178,179 @@ impl Default for BrowserSettings {
         Self {
             cdp_port: 9222,
             cdp_user_data_dir: "~/.config/chrome-cdp".into(),
+        }
+    }
+}
+
+pub const DEFAULT_COMFYUI_URL: &str = "http://localhost:8188";
+pub const DEFAULT_COMFYUI_REQUEST_TIMEOUT_SECS: u64 = 30;
+pub const DEFAULT_COMFYUI_POLL_TIMEOUT_SECS: u64 = 180;
+pub const DEFAULT_COMFYUI_POLL_INTERVAL_MS: u64 = 1000;
+const MIN_COMFYUI_POLL_INTERVAL_MS: u64 = 50;
+
+/// Settings for connecting `image_gen` to a local or remote ComfyUI instance.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ComfyUiSettings {
+    /// Base URL of the ComfyUI server (e.g. `"http://192.168.1.50:8188"` or
+    /// `"https://comfy.example.com/comfyui/"`). Blank falls back to
+    /// [`DEFAULT_COMFYUI_URL`]. A per-call `server_url` argument takes
+    /// precedence over this value.
+    pub server_url: String,
+    /// Optional Bearer token sent as `Authorization: Bearer <api_key>` on every
+    /// ComfyUI HTTP request. Ignored when blank or when `headers` already
+    /// specifies a non-blank `Authorization` header (case-insensitive).
+    pub api_key: String,
+    /// When `true`, allows `image_gen` to connect to private, loopback, and
+    /// reserved IP addresses (e.g. `127.0.0.1`, `192.168.x.x`, Tailscale
+    /// `100.64.0.0/10`) for the configured ComfyUI origin without enabling
+    /// `app.http_allow_private` globally for `curl` and `fetch_url`. Default is
+    /// `false`.
+    pub allow_private: bool,
+    /// Per-request HTTP timeout in seconds for `/upload/image`, `/prompt`,
+    /// `/history/{id}`, and `/view`. `0` falls back to
+    /// [`DEFAULT_COMFYUI_REQUEST_TIMEOUT_SECS`]. Default is `30`.
+    pub request_timeout_secs: u64,
+    /// Default generation polling timeout in seconds when `timeout_secs` is
+    /// omitted from an `image_gen` call. `0` falls back to
+    /// [`DEFAULT_COMFYUI_POLL_TIMEOUT_SECS`]. Default is `180`.
+    pub poll_timeout_secs: u64,
+    /// Interval in milliseconds between `/history/{id}` poll requests. `0`
+    /// falls back to [`DEFAULT_COMFYUI_POLL_INTERVAL_MS`]; non-zero values are
+    /// clamped to at least 50 ms. Default is `1000`.
+    pub poll_interval_ms: u64,
+    /// Optional extra HTTP headers sent on every ComfyUI request (e.g. reverse
+    /// proxy headers such as `CF-Access-Client-Id`, `X-API-Key`, or a custom
+    /// `Authorization` scheme). Blank header values are ignored. Kept last so
+    /// TOML serialization emits all scalar keys before the `[comfyui.headers]`
+    /// subtable.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for ComfyUiSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted_api_key = if self.resolve_api_key().is_some() {
+            "[REDACTED]"
+        } else {
+            ""
+        };
+        let redacted_headers: BTreeMap<&str, &str> = self
+            .headers
+            .keys()
+            .map(|k| (k.as_str(), "[REDACTED]"))
+            .collect();
+        f.debug_struct("ComfyUiSettings")
+            .field("server_url", &self.server_url)
+            .field("api_key", &redacted_api_key)
+            .field("allow_private", &self.allow_private)
+            .field("request_timeout_secs", &self.request_timeout_secs)
+            .field("poll_timeout_secs", &self.poll_timeout_secs)
+            .field("poll_interval_ms", &self.poll_interval_ms)
+            .field("headers", &redacted_headers)
+            .finish()
+    }
+}
+
+/// Returns `true` when `a` and `b` share the same scheme, host
+/// (case-insensitive), and effective port.
+pub(crate) fn same_origin_url(a: &reqwest::Url, b: &reqwest::Url) -> bool {
+    a.scheme().eq_ignore_ascii_case(b.scheme())
+        && a.host_str()
+            .zip(b.host_str())
+            .is_some_and(|(ha, hb)| ha.eq_ignore_ascii_case(hb))
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+/// Returns `true` when two URL strings parse cleanly and share the same origin.
+fn comfyui_urls_same_origin(a: &str, b: &str) -> bool {
+    let (Ok(ua), Ok(ub)) = (reqwest::Url::parse(a.trim()), reqwest::Url::parse(b.trim())) else {
+        return false;
+    };
+    same_origin_url(&ua, &ub)
+}
+
+/// Extracts `comfyui.server_url` / `api_key` / `headers` presence from a raw
+/// config layer table so cross-origin overrides can drop inherited credentials.
+struct ComfyUiLayerMeta {
+    has_server_url: bool,
+    has_api_key: bool,
+    header_keys: BTreeSet<String>,
+}
+
+impl ComfyUiLayerMeta {
+    fn from_root_table(root: &toml::Table) -> Option<Self> {
+        let comfy = root.get("comfyui").and_then(toml::Value::as_table)?;
+        let header_keys = comfy
+            .get("headers")
+            .and_then(toml::Value::as_table)
+            .map(|t| t.keys().cloned().collect())
+            .unwrap_or_default();
+        Some(Self {
+            has_server_url: comfy.contains_key("server_url"),
+            has_api_key: comfy.contains_key("api_key"),
+            header_keys,
+        })
+    }
+}
+
+impl Default for ComfyUiSettings {
+    fn default() -> Self {
+        Self {
+            server_url: DEFAULT_COMFYUI_URL.into(),
+            api_key: String::new(),
+            headers: BTreeMap::new(),
+            allow_private: false,
+            request_timeout_secs: DEFAULT_COMFYUI_REQUEST_TIMEOUT_SECS,
+            poll_timeout_secs: DEFAULT_COMFYUI_POLL_TIMEOUT_SECS,
+            poll_interval_ms: DEFAULT_COMFYUI_POLL_INTERVAL_MS,
+        }
+    }
+}
+
+impl ComfyUiSettings {
+    /// Returns the trimmed server URL, falling back to [`DEFAULT_COMFYUI_URL`]
+    /// when blank.
+    pub fn resolved_server_url(&self) -> &str {
+        let trimmed = self.server_url.trim();
+        if trimmed.is_empty() {
+            DEFAULT_COMFYUI_URL
+        } else {
+            trimmed
+        }
+    }
+
+    /// Returns the trimmed `api_key` if non-empty.
+    pub fn resolve_api_key(&self) -> Option<&str> {
+        let trimmed = self.api_key.trim();
+        (!trimmed.is_empty()).then_some(trimmed)
+    }
+
+    /// Effective per-request HTTP timeout in seconds (`0` falls back to default).
+    pub fn resolved_request_timeout_secs(&self) -> u64 {
+        if self.request_timeout_secs == 0 {
+            DEFAULT_COMFYUI_REQUEST_TIMEOUT_SECS
+        } else {
+            self.request_timeout_secs
+        }
+    }
+
+    /// Effective generation poll timeout in seconds (`0` falls back to default).
+    pub fn resolved_poll_timeout_secs(&self) -> u64 {
+        if self.poll_timeout_secs == 0 {
+            DEFAULT_COMFYUI_POLL_TIMEOUT_SECS
+        } else {
+            self.poll_timeout_secs
+        }
+    }
+
+    /// Effective poll interval in milliseconds (`0` falls back to default;
+    /// non-zero values are clamped to at least `50` ms).
+    pub fn resolved_poll_interval_ms(&self) -> u64 {
+        if self.poll_interval_ms == 0 {
+            DEFAULT_COMFYUI_POLL_INTERVAL_MS
+        } else {
+            self.poll_interval_ms.max(MIN_COMFYUI_POLL_INTERVAL_MS)
         }
     }
 }
@@ -686,6 +860,7 @@ impl Default for Config {
             global_memory: Memory::default(),
             workspace_memory: Memory::empty(),
             browser: BrowserSettings::default(),
+            comfyui: ComfyUiSettings::default(),
             knowledge: KnowledgeSettings::default(),
             knowledge_collections: Vec::new(),
             process_runner: ProcessRunnerSettings::default(),
@@ -1587,11 +1762,23 @@ impl Config {
         let mut active_profile_name: Option<String> = None;
         let mut base_figment =
             Figment::from(Serialized::defaults(Self::default())).merge(Toml::file(base_path));
+        let base_comfyui_url = base_figment
+            .extract::<Self>()
+            .ok()
+            .map(|c| c.comfyui.resolved_server_url().to_string());
+        let mut profile_comfyui_meta: Option<ComfyUiLayerMeta> = None;
+        let mut after_profile_comfyui_url = base_comfyui_url.clone();
         if let Some(profile) = profile_path {
             if profile.is_file() {
                 let candidate = base_figment.clone().merge(Toml::file(profile));
                 match candidate.extract::<Self>() {
-                    Ok(_) => {
+                    Ok(prof_cfg) => {
+                        after_profile_comfyui_url =
+                            Some(prof_cfg.comfyui.resolved_server_url().to_string());
+                        profile_comfyui_meta = fs::read_to_string(profile)
+                            .ok()
+                            .and_then(|raw| toml::from_str::<toml::Table>(&raw).ok())
+                            .and_then(|tbl| ComfyUiLayerMeta::from_root_table(&tbl));
                         base_figment = candidate;
                         active_profile_name = profile
                             .file_stem()
@@ -1624,6 +1811,9 @@ impl Config {
             }
         }
 
+        let ws_comfyui_meta = ws_table
+            .as_ref()
+            .and_then(ComfyUiLayerMeta::from_root_table);
         let mut merged_figment = base_figment;
         if let Some(ref s) = ws_toml_str {
             merged_figment = merged_figment.merge(Toml::string(s));
@@ -1634,6 +1824,41 @@ impl Config {
             .extract::<Self>()
         {
             Ok(mut cfg) => {
+                // Prevent cross-origin credential inheritance when a profile or
+                // workspace overrides `comfyui.server_url` without explicitly
+                // specifying replacement credentials for the new origin.
+                let profile_changed_origin = matches!(
+                    (&base_comfyui_url, &after_profile_comfyui_url, &profile_comfyui_meta),
+                    (Some(base_url), Some(prof_url), Some(meta))
+                        if meta.has_server_url && !comfyui_urls_same_origin(base_url, prof_url)
+                );
+                if profile_changed_origin && let Some(ref prof_meta) = profile_comfyui_meta {
+                    let ws_has_api_key = ws_comfyui_meta.as_ref().is_some_and(|m| m.has_api_key);
+                    if !prof_meta.has_api_key && !ws_has_api_key {
+                        cfg.comfyui.api_key.clear();
+                    }
+                    cfg.comfyui.headers.retain(|k, _| {
+                        prof_meta.header_keys.contains(k)
+                            || ws_comfyui_meta
+                                .as_ref()
+                                .is_some_and(|m| m.header_keys.contains(k))
+                    });
+                }
+                let ws_changed_origin = matches!(
+                    (&after_profile_comfyui_url, &ws_comfyui_meta),
+                    (Some(prev_url), Some(meta))
+                        if meta.has_server_url
+                            && !comfyui_urls_same_origin(prev_url, cfg.comfyui.resolved_server_url())
+                );
+                if ws_changed_origin && let Some(ref ws_meta) = ws_comfyui_meta {
+                    if !ws_meta.has_api_key {
+                        cfg.comfyui.api_key.clear();
+                    }
+                    cfg.comfyui
+                        .headers
+                        .retain(|k, _| ws_meta.header_keys.contains(k));
+                }
+
                 cfg.workspace_name = ws_name;
                 cfg.profile_name = active_profile_name;
                 if cfg.workspace.as_deref().is_none_or(|s| s.trim().is_empty()) {
@@ -1721,6 +1946,94 @@ mod tests {
         let toml_str = "cdp_user_data_dir = \"/tmp/my-chrome-profile\"\n";
         let settings: BrowserSettings = toml::from_str(toml_str).unwrap();
         assert_eq!(settings.cdp_user_data_dir, "/tmp/my-chrome-profile");
+    }
+
+    #[test]
+    fn comfyui_settings_defaults_partial_toml_and_helpers() {
+        let def = ComfyUiSettings::default();
+        assert_eq!(def.server_url, DEFAULT_COMFYUI_URL);
+        assert!(def.api_key.is_empty());
+        assert!(def.headers.is_empty());
+        assert!(!def.allow_private);
+        assert_eq!(
+            def.request_timeout_secs,
+            DEFAULT_COMFYUI_REQUEST_TIMEOUT_SECS
+        );
+        assert_eq!(def.poll_timeout_secs, DEFAULT_COMFYUI_POLL_TIMEOUT_SECS);
+        assert_eq!(def.poll_interval_ms, DEFAULT_COMFYUI_POLL_INTERVAL_MS);
+        assert_eq!(def.resolve_api_key(), None);
+
+        // Partial [comfyui] table fills remaining fields from defaults.
+        let partial: Config = toml::from_str(
+            r#"
+[comfyui]
+server_url = "https://comfy.example.com/app/"
+allow_private = true
+poll_interval_ms = 10
+
+[comfyui.headers]
+CF-Access-Client-Id = "abc"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            partial.comfyui.resolved_server_url(),
+            "https://comfy.example.com/app/"
+        );
+        assert!(partial.comfyui.allow_private);
+        assert_eq!(partial.comfyui.request_timeout_secs, 30);
+        assert_eq!(partial.comfyui.poll_timeout_secs, 180);
+        // Non-zero poll_interval_ms is clamped to at least 50 ms.
+        assert_eq!(partial.comfyui.resolved_poll_interval_ms(), 50);
+        assert_eq!(
+            partial.comfyui.headers.get("CF-Access-Client-Id"),
+            Some(&"abc".to_string())
+        );
+
+        // Blank/zero values fall back to compiled-in defaults.
+        let blank = ComfyUiSettings {
+            server_url: "   ".into(),
+            api_key: "  \t ".into(),
+            headers: BTreeMap::new(),
+            allow_private: false,
+            request_timeout_secs: 0,
+            poll_timeout_secs: 0,
+            poll_interval_ms: 0,
+        };
+        assert_eq!(blank.resolved_server_url(), DEFAULT_COMFYUI_URL);
+        assert_eq!(blank.resolve_api_key(), None);
+        assert_eq!(
+            blank.resolved_request_timeout_secs(),
+            DEFAULT_COMFYUI_REQUEST_TIMEOUT_SECS
+        );
+        assert_eq!(
+            blank.resolved_poll_timeout_secs(),
+            DEFAULT_COMFYUI_POLL_TIMEOUT_SECS
+        );
+        assert_eq!(
+            blank.resolved_poll_interval_ms(),
+            DEFAULT_COMFYUI_POLL_INTERVAL_MS
+        );
+
+        // Non-empty `headers` must serialize cleanly to TOML (ValueAfterTable guard).
+        let round_trip_str = toml::to_string_pretty(&partial).unwrap();
+        let round_tripped: Config = toml::from_str(&round_trip_str).unwrap();
+        assert_eq!(
+            round_tripped.comfyui.headers.get("CF-Access-Client-Id"),
+            Some(&"abc".to_string())
+        );
+        assert!(round_tripped.comfyui.allow_private);
+
+        // Debug impl redacts api_key and header values.
+        let mut secret_cfg = partial.comfyui;
+        secret_cfg.api_key = "top-secret-api-key".into();
+        let dbg = format!("{secret_cfg:?}");
+        assert!(!dbg.contains("top-secret-api-key"), "api_key leaked: {dbg}");
+        assert!(!dbg.contains("\"abc\""), "header value leaked: {dbg}");
+        assert!(
+            dbg.contains("[REDACTED]"),
+            "expected redaction marker: {dbg}"
+        );
     }
 
     #[test]
