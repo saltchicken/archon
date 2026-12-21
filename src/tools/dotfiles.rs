@@ -98,6 +98,8 @@ pub enum DotfilesAction {
     Restore,
     /// Initialize/clone the bare git repo (`~/.local/share/archon/dotfiles.git`), stage files in `dotfiles.allowed_dirs`, commit (using `content` as the optional commit message), and push to `dotfiles.repo_url`.
     Sync,
+    /// Import all tracked files from a specific commit (or `HEAD`) in the bare repo into `~/.config`. Optionally scoped to `path` (e.g. `"fish"`). Use `commit` to target a specific revision; defaults to `HEAD`. This is the "new machine" workflow: clone the bare repo, then restore all files locally.
+    Import,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -165,8 +167,11 @@ pub struct DotfilesArgs {
     )]
     pub max_depth: Option<usize>,
     /// If true during `create`, overwrites the file if it already exists. Defaults to false (prefer `edit` for targeted changes; use `overwrite: true` only for full-file rewrites).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::executor::utils::serde_helpers::lenient_bool")]
     pub overwrite: bool,
+    /// Optional commit hash or ref to import from when `action` is `import`. Defaults to `HEAD` (latest commit in the bare repo). Can be a short hash (e.g. `"3fb08bd"`), full SHA, branch name, or tag.
+    #[serde(default)]
+    pub commit: String,
     /// Flat search string for a single-hunk edit (alternative to `edits` array when `action` is `edit`).
     #[serde(default)]
     pub search_string: Option<String>,
@@ -1019,6 +1024,219 @@ fn run_git_sync(commit_msg: &str, config: &Config) -> Result<String> {
     Ok(report.join("\n"))
 }
 
+fn run_import(commit: &str, scope_path: &str, config: &Config) -> Result<String> {
+    let root = config_root()?;
+    let git_dir = bare_repo_dir();
+
+    // Ensure the bare repo exists (clone or init)
+    let mut notes = ensure_bare_repo(&git_dir, &root, config)?;
+
+    if !has_bare_head(&git_dir, &root) {
+        bail!(
+            "Bare git repository at {BARE_REPO_PATH} has no commits. \
+             Run `dotfiles` with `action: \"sync\"` first or check the remote URL."
+        );
+    }
+
+    // Resolve the commit ref; fetch if not found locally
+    let ref_str = if commit.trim().is_empty() { "HEAD" } else { commit.trim() };
+    let rev_check = bare_git_cmd(&git_dir, &root)
+        .args(["rev-parse", "--verify", "--quiet", ref_str])
+        .output()
+        .context("Failed to check commit in bare repo")?;
+
+    if !rev_check.status.success() {
+        // Try fetching the specific ref from origin
+        let fetch_out = bare_git_cmd(&git_dir, &root)
+            .args(["fetch", "origin", ref_str])
+            .output()
+            .context("Failed to run `git fetch` for commit")?;
+        if !fetch_out.status.success() {
+            bail!(
+                "Commit '{ref_str}' not found locally and fetch failed: {}",
+                String::from_utf8_lossy(&fetch_out.stderr).trim()
+            );
+        }
+        notes.push(format!("Fetched commit '{ref_str}' from origin."));
+
+        // After fetch, the ref may be FETCH_HEAD or origin/<ref>
+        let rev_check2 = bare_git_cmd(&git_dir, &root)
+            .args(["rev-parse", "--verify", "--quiet", ref_str])
+            .output()
+            .context("Failed to re-check commit after fetch")?;
+        if !rev_check2.status.success() {
+            // Try FETCH_HEAD
+            let rev_check3 = bare_git_cmd(&git_dir, &root)
+                .args(["rev-parse", "--verify", "--quiet", "FETCH_HEAD"])
+                .output()
+                .context("Failed to check FETCH_HEAD")?;
+            if !rev_check3.status.success() {
+                bail!(
+                    "Commit '{ref_str}' not found after fetch. \
+                     Verify the SHA or ref exists on the remote."
+                );
+            }
+        }
+    }
+
+    // List all files in the commit
+    let ls_out = bare_git_cmd(&git_dir, &root)
+        .args(["ls-tree", "-r", ref_str, "--name-only"])
+        .output()
+        .context("Failed to list files in commit")?;
+    if !ls_out.status.success() {
+        bail!(
+            "git ls-tree failed: {}",
+            String::from_utf8_lossy(&ls_out.stderr).trim()
+        );
+    }
+
+    let all_files: Vec<String> = String::from_utf8_lossy(&ls_out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(String::from)
+        .collect();
+
+    if all_files.is_empty() {
+        bail!("Commit '{ref_str}' contains no files.");
+    }
+
+    // Filter by allowed_dirs + blocked patterns, and optional scope path
+    let blocked = blocked_globset(&[])?;
+    let scope_rel = if scope_path.trim().is_empty() || scope_path.trim() == "." {
+        None
+    } else {
+        Some(normalize_config_subpath(scope_path, &root)?)
+    };
+
+    let mut importable: Vec<String> = Vec::new();
+    let mut skipped: Vec<String> = Vec::new();
+    for rel_str in &all_files {
+        let rel = Path::new(rel_str);
+        if check_allowed_file(rel, &blocked, config).is_err() {
+            skipped.push(rel_str.clone());
+            continue;
+        }
+        if let Some(ref scope) = scope_rel
+            && !rel.starts_with(scope.as_path()) {
+            skipped.push(rel_str.clone());
+            continue;
+        }
+        importable.push(rel_str.clone());
+    }
+
+    if importable.is_empty() {
+        bail!(
+            "No files to import from commit '{ref_str}' match the allowed directories{}.",
+            scope_rel.as_ref().map(|s| format!(" and scope '{}'", s.display())).unwrap_or_default()
+        );
+    }
+
+    // Extract and write each file
+    let mut imported: Vec<String> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+
+    for rel_str in &importable {
+        let show_out = bare_git_cmd(&git_dir, &root)
+            .args(["show", &format!("{ref_str}:{rel_str}")])
+            .output()
+            .context(format!("Failed to run `git show` for {rel_str}"))?;
+
+        if !show_out.status.success() {
+            let err = String::from_utf8_lossy(&show_out.stderr).trim().to_string();
+            errors.push(format!("{rel_str}: {err}"));
+            continue;
+        }
+
+        let target = root.join(rel_str);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("Failed to create parent dir for {rel_str}"))?;
+        }
+
+        match atomic_write_file(&target, &show_out.stdout) {
+            Ok(()) => imported.push(rel_str.clone()),
+            Err(e) => errors.push(format!("{rel_str}: {e}")),
+        }
+    }
+
+    // Build report
+    let mut report = notes;
+    report.push(format!(
+        "Imported {} file(s) from commit '{ref_str}' into ~/.config:",
+        imported.len()
+    ));
+    for f in &imported {
+        report.push(format!("  ~/.config/{f}"));
+    }
+    if !skipped.is_empty() {
+        report.push(format!("\nSkipped {} file(s) (blocked or outside allowed_dirs):", skipped.len()));
+        for f in &skipped {
+            report.push(format!("  {f}"));
+        }
+    }
+    if !errors.is_empty() {
+        report.push(format!("\nErrors on {} file(s):", errors.len()));
+        for e in &errors {
+            report.push(format!("  {e}"));
+        }
+    }
+
+    Ok(report.join("\n"))
+}
+
+fn preview_import(commit: &str, scope_path: &str, config: &Config) -> Result<(usize, Vec<String>)> {
+    let root = config_root()?;
+    let git_dir = bare_repo_dir();
+
+    if !git_dir.join("HEAD").is_file() || !has_bare_head(&git_dir, &root) {
+        bail!("Bare git repository has no commits yet. Run `action: \"sync\"` first.");
+    }
+
+    let ref_str = if commit.trim().is_empty() { "HEAD" } else { commit.trim() };
+    let rev_check = bare_git_cmd(&git_dir, &root)
+        .args(["rev-parse", "--verify", "--quiet", ref_str])
+        .output()
+        .context("Failed to check commit")?;
+    if !rev_check.status.success() {
+        bail!("Commit '{ref_str}' not found in bare repo (and no fetch attempted for preview). Run import to trigger fetch.");
+    }
+
+    let ls_out = bare_git_cmd(&git_dir, &root)
+        .args(["ls-tree", "-r", ref_str, "--name-only"])
+        .output()
+        .context("Failed to list files")?;
+    if !ls_out.status.success() {
+        bail!("git ls-tree failed: {}", String::from_utf8_lossy(&ls_out.stderr).trim());
+    }
+
+    let all_files: Vec<String> = String::from_utf8_lossy(&ls_out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(String::from)
+        .collect();
+
+    let blocked = blocked_globset(&[])?;
+    let scope_rel = if scope_path.trim().is_empty() || scope_path.trim() == "." {
+        None
+    } else {
+        Some(normalize_config_subpath(scope_path, &root)?)
+    };
+
+    let importable: Vec<String> = all_files
+        .into_iter()
+        .filter(|rel_str| {
+            let rel = Path::new(rel_str);
+            check_allowed_file(rel, &blocked, config).is_ok()
+                && scope_rel.as_ref().is_none_or(|s| rel.starts_with(s.as_path()))
+        })
+        .collect();
+
+    Ok((importable.len(), importable))
+}
+
 fn preview_edit(
     args: &DotfilesArgs,
     config: &Config,
@@ -1085,13 +1303,13 @@ fn preview_restore(args: &DotfilesArgs, config: &Config) -> Result<(usize, Strin
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "dotfiles";
-    const DESCRIPTION: &'static str = "Manage personal user configuration files in `~/.config` (list, read, search, edit, create, validate, status, diff, restore, sync). Tracks `dotfiles.allowed_dirs` in a bare git repo (`~/.local/share/archon/dotfiles.git`).";
+    const DESCRIPTION: &'static str = "Manage personal user configuration files in `~/.config` (list, read, search, edit, create, validate, status, diff, restore, sync, import). Tracks `dotfiles.allowed_dirs` in a bare git repo (`~/.local/share/archon/dotfiles.git`).";
     const SUBACTIONS: &'static [&'static str] = &[
-        "list", "read", "search", "edit", "create", "validate", "status", "diff", "restore", "sync",
+        "list", "read", "search", "edit", "create", "validate", "status", "diff", "restore", "sync", "import",
     ];
     const DEFAULT_ACTION: Option<&'static str> = Some("list");
     const PARAM_HINT: &'static str =
-        "<list|read|search|edit|create|validate|status|diff|restore|sync> [path] [pattern]";
+        "<list|read|search|edit|create|validate|status|diff|restore|sync|import> [path] [pattern]";
     const SHORT_SUMMARY: &'static str =
         "Read, search, edit, validate, diff, restore, and git-sync personal configs in ~/.config.";
     type Args = DotfilesArgs;
@@ -1172,6 +1390,16 @@ impl ToolMeta for Tool {
                         });
                         if !out.ends_with('\n') {
                             out.push('\n');
+                        }
+                    }
+                    Err(e) => approval::append_warning(out, &e),
+                },
+                DotfilesAction::Import => match preview_import(&parsed.commit, &parsed.path, config) {
+                    Ok((file_count, files)) => {
+                        let _ = writeln!(out, "  commit: {}", if parsed.commit.trim().is_empty() { "HEAD" } else { parsed.commit.trim() });
+                        let _ = writeln!(out, "  files: {file_count}");
+                        for f in &files {
+                            let _ = writeln!(out, "    ~/.config/{f}");
                         }
                     }
                     Err(e) => approval::append_warning(out, &e),
@@ -1373,6 +1601,7 @@ impl BlockingTool for Tool {
             DotfilesAction::Diff => run_git_diff(&args.path, &ctx.config),
             DotfilesAction::Restore => run_git_restore(&args.path, &ctx.config),
             DotfilesAction::Sync => run_git_sync(&args.content, &ctx.config),
+            DotfilesAction::Import => run_import(&args.commit, &args.path, &ctx.config),
         }
     }
 }
@@ -1514,5 +1743,77 @@ mod tests {
         });
         let msg = "Successfully created ~/.config/fish/config.fish";
         assert_eq!(Tool::format_result(&args, msg, false), msg);
+    }
+
+    // ── Import action deserialization tests ────────────────────────────────
+
+    #[test]
+    fn import_action_deserializes_without_commit() {
+        let args: DotfilesArgs = serde_json::from_value(json!({
+            "action": "import"
+        }))
+        .unwrap();
+        assert_eq!(args.action, DotfilesAction::Import);
+        assert!(args.commit.is_empty());
+    }
+
+    #[test]
+    fn import_action_deserializes_with_commit() {
+        let args: DotfilesArgs = serde_json::from_value(json!({
+            "action": "import",
+            "commit": "3fb08bd"
+        }))
+        .unwrap();
+        assert_eq!(args.action, DotfilesAction::Import);
+        assert_eq!(args.commit, "3fb08bd");
+    }
+
+    #[test]
+    fn import_action_deserializes_with_scope_path() {
+        let args: DotfilesArgs = serde_json::from_value(json!({
+            "action": "import",
+            "commit": "abc1234",
+            "path": "fish"
+        }))
+        .unwrap();
+        assert_eq!(args.action, DotfilesAction::Import);
+        assert_eq!(args.commit, "abc1234");
+        assert_eq!(args.path, "fish");
+    }
+
+    #[test]
+    fn overwrite_accepts_string_true() {
+        let args: DotfilesArgs = serde_json::from_value(json!({
+            "action": "create",
+            "path": "fish/config.fish",
+            "content": "hello",
+            "overwrite": "true"
+        }))
+        .unwrap();
+        assert!(args.overwrite);
+    }
+
+    #[test]
+    fn overwrite_accepts_string_false() {
+        let args: DotfilesArgs = serde_json::from_value(json!({
+            "action": "create",
+            "path": "fish/config.fish",
+            "content": "hello",
+            "overwrite": "false"
+        }))
+        .unwrap();
+        assert!(!args.overwrite);
+    }
+
+    #[test]
+    fn overwrite_accepts_json_boolean() {
+        let args: DotfilesArgs = serde_json::from_value(json!({
+            "action": "create",
+            "path": "fish/config.fish",
+            "content": "hello",
+            "overwrite": true
+        }))
+        .unwrap();
+        assert!(args.overwrite);
     }
 }

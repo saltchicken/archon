@@ -266,6 +266,32 @@ where
     }
 }
 
+/// Deserializes a JSON value into `bool`, accepting `null` (as `false`),
+/// a JSON boolean (`true` / `false`), or a string (`"true"`, `"false"`,
+/// `"1"`, `"0"`). LLMs sometimes emit booleans as strings.
+pub fn lenient_bool<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = Option::<serde_json::Value>::deserialize(deserializer)?;
+    match v {
+        None => Ok(false),
+        Some(serde_json::Value::Bool(b)) => Ok(b),
+        Some(serde_json::Value::String(s)) => match s.trim().to_lowercase().as_str() {
+            "true" | "1" | "yes" => Ok(true),
+            "false" | "0" | "no" => Ok(false),
+            other => Err(serde::de::Error::invalid_value(
+                serde::de::Unexpected::Str(other),
+                &"bool (true/false)",
+            )),
+        },
+        Some(_) => Err(serde::de::Error::invalid_type(
+            serde::de::Unexpected::Other("value"),
+            &"bool",
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -423,6 +449,46 @@ mod tests {
         assert!(r1.is_err());
         let r2: Result<FloatArgs, _> = serde_json::from_value(serde_json::json!({ "cfg": true }));
         assert!(r2.is_err());
+    }
+
+    // ── Lenient bool deserializer tests ─────────────────────────────────────
+
+    #[derive(serde::Deserialize)]
+    struct BoolArgs {
+        #[serde(default, deserialize_with = "lenient_bool")]
+        flag: bool,
+    }
+
+    #[test]
+    fn lenient_bool_accepts_json_boolean() {
+        let a: BoolArgs = serde_json::from_value(serde_json::json!({ "flag": true })).unwrap();
+        assert!(a.flag);
+        let b: BoolArgs = serde_json::from_value(serde_json::json!({ "flag": false })).unwrap();
+        assert!(!b.flag);
+    }
+
+    #[test]
+    fn lenient_bool_accepts_string() {
+        let a: BoolArgs = serde_json::from_value(serde_json::json!({ "flag": "true" })).unwrap();
+        assert!(a.flag);
+        let b: BoolArgs = serde_json::from_value(serde_json::json!({ "flag": "false" })).unwrap();
+        assert!(!b.flag);
+        let c: BoolArgs = serde_json::from_value(serde_json::json!({ "flag": "1" })).unwrap();
+        assert!(c.flag);
+    }
+
+    #[test]
+    fn lenient_bool_defaults_false_on_null_or_missing() {
+        let a: BoolArgs = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(!a.flag);
+        let b: BoolArgs = serde_json::from_value(serde_json::json!({ "flag": null })).unwrap();
+        assert!(!b.flag);
+    }
+
+    #[test]
+    fn lenient_bool_rejects_invalid_string() {
+        let r: Result<BoolArgs, _> = serde_json::from_value(serde_json::json!({ "flag": "maybe" }));
+        assert!(r.is_err());
     }
 
     // Integration: verify the deserializers work on real struct fields via
