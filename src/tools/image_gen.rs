@@ -95,7 +95,10 @@ pub struct LoraSpec {
     /// LoRA filename (e.g. `krea2/characters/char_meriel.safetensors`).
     name: String,
     /// LoRA model strength (default `0.8` when omitted).
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::executor::utils::serde_helpers::opt_f64"
+    )]
     strength: Option<f64>,
     /// Trigger phrase appended to the prompt for this LoRA (optional).
     #[serde(default)]
@@ -150,7 +153,10 @@ pub struct ImageGenArgs {
     )]
     steps: Option<u32>,
     /// CFG guidance scale (default from the action's workflow, else 7.0).
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::executor::utils::serde_helpers::opt_f64"
+    )]
     cfg: Option<f64>,
     /// Sampler name (default from the action's workflow, else `euler`).
     #[serde(default)]
@@ -159,7 +165,10 @@ pub struct ImageGenArgs {
     #[serde(default)]
     scheduler: String,
     /// Denoise strength in [0, 1] (default 1.0).
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::executor::utils::serde_helpers::opt_f64"
+    )]
     denoise: Option<f64>,
     /// Filename prefix for the saved image (default `image_gen`).
     #[serde(default)]
@@ -201,7 +210,10 @@ pub struct ImageGenArgs {
     #[serde(default)]
     lora_name: String,
     /// LoRA model strength for `krea2` (default `0.8`).
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::executor::utils::serde_helpers::opt_f64"
+    )]
     lora_strength: Option<f64>,
     /// Trigger phrase appended to the prompt when LoRA is enabled in `krea2`
     /// (defaults to `"muted minimalist sketch style"` for the default LoRA).
@@ -2052,6 +2064,42 @@ mod tests {
             msg.contains("unknown field `bogus_field`"),
             "unexpected error: {msg}"
         );
+    }
+
+    #[test]
+    fn args_accept_string_valued_floats() {
+        // Regression: LLMs sometimes emit float params (cfg/denoise/strength) as
+        // JSON strings ("1") instead of numbers, which used to fail with
+        // `invalid type: string "1", expected f64`. Every float field must now
+        // accept both the string and numeric forms.
+        let args: ImageGenArgs = serde_json::from_value(json!({
+            "action": "krea2",
+            "prompt": "x",
+            "cfg": "1",
+            "denoise": "0.75",
+            "lora_strength": "0.8",
+            "loras": [
+                { "name": "a.safetensors", "strength": "1" },
+                { "name": "b.safetensors" }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(args.cfg, Some(1.0));
+        assert_eq!(args.denoise, Some(0.75));
+        assert_eq!(args.lora_strength, Some(0.8));
+        assert_eq!(args.loras[0].strength, Some(1.0));
+        assert_eq!(args.loras[1].strength, None);
+
+        // Numeric (non-string) floats must keep working too.
+        let args2: ImageGenArgs = serde_json::from_value(json!({
+            "action": "krea2",
+            "prompt": "x",
+            "cfg": 7.5,
+            "denoise": 1
+        }))
+        .unwrap();
+        assert_eq!(args2.cfg, Some(7.5));
+        assert_eq!(args2.denoise, Some(1.0));
     }
 
     #[test]

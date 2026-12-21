@@ -229,6 +229,37 @@ impl_opt_numeric!(opt_u32, u32, "u32");
 impl_opt_numeric!(opt_u16, u16, "u16");
 impl_opt_numeric!(opt_i64, i64, "i64");
 
+/// Deserializes a JSON value into `Option<f64>`, accepting `null`, a JSON
+/// number (integer or float), or a numeric string (e.g. `"0.8"`, `"1"`,
+/// `"9.8765e15"`).
+///
+/// Unlike the integer helpers above, fractional values are valid here — this is
+/// used for float params like `cfg`, `denoise`, and LoRA `strength`, which LLMs
+/// sometimes emit as strings (e.g. `"1"` instead of `1`). Non-numeric strings
+/// and other JSON types are rejected.
+pub fn opt_f64<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = Option::<serde_json::Value>::deserialize(deserializer)?;
+    match v {
+        None => Ok(None),
+        Some(serde_json::Value::Number(n)) => n.as_f64().map(Some).ok_or_else(|| {
+            serde::de::Error::invalid_value(serde::de::Unexpected::Other("number"), &"f64")
+        }),
+        Some(serde_json::Value::String(s)) => s
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .map(Some)
+            .ok_or_else(|| serde::de::Error::invalid_value(serde::de::Unexpected::Str(&s), &"f64")),
+        Some(_) => Err(serde::de::Error::invalid_type(
+            serde::de::Unexpected::Other("value"),
+            &"f64",
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -324,6 +355,68 @@ mod tests {
         // Fractional values are not valid integer seeds — must be rejected.
         let result: Result<NumArgs, _> = serde_json::from_value(serde_json::json!({ "a": "42.5" }));
         assert!(result.is_err());
+    }
+
+    // ── f64 deserializer tests ────────────────────────────────────────────────
+
+    #[derive(serde::Deserialize)]
+    struct FloatArgs {
+        #[serde(default, deserialize_with = "opt_f64")]
+        cfg: Option<f64>,
+        #[serde(default, deserialize_with = "opt_f64")]
+        denoise: Option<f64>,
+    }
+
+    #[test]
+    fn opt_f64_accepts_json_number() {
+        let args: FloatArgs = serde_json::from_value(serde_json::json!({
+            "cfg": 1, "denoise": 0.75
+        }))
+        .unwrap();
+        assert_eq!(args.cfg, Some(1.0));
+        assert_eq!(args.denoise, Some(0.75));
+    }
+
+    #[test]
+    fn opt_f64_accepts_numeric_string() {
+        let args: FloatArgs = serde_json::from_value(serde_json::json!({
+            "cfg": "1", "denoise": "0.8"
+        }))
+        .unwrap();
+        assert_eq!(args.cfg, Some(1.0));
+        assert_eq!(args.denoise, Some(0.8));
+    }
+
+    #[test]
+    fn opt_f64_accepts_scientific_notation_string() {
+        let args: FloatArgs = serde_json::from_value(serde_json::json!({
+            "cfg": "9.8765e15"
+        }))
+        .unwrap();
+        assert_eq!(args.cfg, Some(9.8765e15));
+    }
+
+    #[test]
+    fn opt_f64_accepts_null_and_missing() {
+        let args: FloatArgs = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(args.cfg, None);
+        assert_eq!(args.denoise, None);
+
+        let args: FloatArgs = serde_json::from_value(serde_json::json!({
+            "cfg": null, "denoise": null
+        }))
+        .unwrap();
+        assert_eq!(args.cfg, None);
+        assert_eq!(args.denoise, None);
+    }
+
+    #[test]
+    fn opt_f64_rejects_non_numeric_string_and_bool() {
+        let r1: Result<FloatArgs, _> =
+            serde_json::from_value(serde_json::json!({ "cfg": "hello" }));
+        assert!(r1.is_err());
+        let r2: Result<FloatArgs, _> = serde_json::from_value(serde_json::json!({ "cfg": true }));
+        assert!(r2.is_err());
     }
 
     // Integration: verify the deserializers work on real struct fields via
