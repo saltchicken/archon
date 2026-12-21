@@ -20,8 +20,10 @@ use reqwest::{Client, Url};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const DEFAULT_SERVER_URL: &str = "http://localhost:8188";
@@ -165,8 +167,11 @@ pub struct ImageGenArgs {
     )]
     timeout_secs: Option<u64>,
     // ── Edit-specific fields ────────────────────────────────────────────────
-    /// Input image filename on the ComfyUI server. When omitted, the most
-    /// recent TUI attachment is uploaded automatically.
+    /// Input image for `edit` or `krea2_img2img`: a local image path (e.g. a
+    /// `/tmp/...` file from a prior `image_gen` run or a workspace image —
+    /// uploaded automatically to ComfyUI) or a filename already in ComfyUI's
+    /// input folder. When omitted, uses the most recent TUI attachment (or the
+    /// most recently generated image in this session).
     #[serde(default)]
     image: String,
     /// UNET model filename for `edit` or `krea2` (defaults from the action's workflow).
@@ -1055,6 +1060,7 @@ where
         let cancel_base = base.clone();
         let cancel_prompt_id = prompt_id.clone();
 
+        let session_id_bg = session_id.clone();
         let job_id = spawner.spawn_with_cancel(
             BackgroundTaskSpec {
                 session_id,
@@ -1072,6 +1078,7 @@ where
                         progress.report(status)
                     })
                     .await?;
+                record_generated_images(Some(&session_id_bg), &saved);
                 Ok(format_result(&base, &saved))
             },
         );
@@ -1082,40 +1089,196 @@ where
     }
 
     let saved = submit_and_collect(&client, &base, graph, timeout_secs).await?;
+    record_generated_images(ctx.session_id.as_deref(), &saved);
     Ok(format_result(&base, &saved))
+}
+
+// ── Input image resolution & session generated-image tracking ────────────────
+
+/// Process-local map of `session_id -> most recently downloaded image path`,
+/// so `edit` / `krea2_img2img` can operate directly on an image generated
+/// earlier in the same session even when no TUI attachment is staged.
+static LAST_GENERATED_IMAGES: OnceLock<Mutex<HashMap<String, PathBuf>>> = OnceLock::new();
+const MAX_TRACKED_SESSIONS: usize = 64;
+
+fn record_generated_images(session_id: Option<&str>, saved: &[SavedImage]) {
+    let Some(sid) = session_id else {
+        return;
+    };
+    let Some(path) = saved.iter().rev().find_map(|img| img.local_path.as_ref()) else {
+        return;
+    };
+    let map = LAST_GENERATED_IMAGES.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut guard) = map.lock() {
+        if guard.len() >= MAX_TRACKED_SESSIONS && !guard.contains_key(sid) {
+            guard.clear();
+        }
+        guard.insert(sid.to_string(), path.clone());
+    }
+}
+
+fn last_generated_image(session_id: &str) -> Option<PathBuf> {
+    let map = LAST_GENERATED_IMAGES.get()?;
+    let guard = map.lock().ok()?;
+    let path = guard.get(session_id)?.clone();
+    path.is_file().then_some(path)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum InputImageSource {
+    /// Local image file that must be uploaded to ComfyUI's `/upload/image`.
+    LocalUpload(PathBuf),
+    /// Server-side filename already in ComfyUI's `input/` directory.
+    ServerFilename(String),
+}
+
+fn has_image_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" | "tif" | "tiff"
+            )
+        })
+}
+
+fn is_single_normal_filename(s: &str) -> bool {
+    if s.contains('/') || s.contains('\\') {
+        return false;
+    }
+    let mut comps = Path::new(s).components();
+    matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none()
+}
+
+fn is_explicit_local_path(s: &str) -> bool {
+    s.starts_with('/')
+        || s.starts_with("./")
+        || s.starts_with("../")
+        || s.starts_with("~/")
+        || s == "~"
+        || Path::new(s).is_absolute()
+}
+
+fn canonical_if_under_temp_dir(path: &Path) -> Option<PathBuf> {
+    if !path.is_file() {
+        return None;
+    }
+    let canon_tmp = dunce::canonicalize(std::env::temp_dir()).ok()?;
+    let canon_path = dunce::canonicalize(path).ok()?;
+    canon_path.starts_with(&canon_tmp).then_some(canon_path)
+}
+
+/// Resolve the input image for `edit` or `krea2_img2img`.
+///
+/// - When `raw_image` is empty: uses the most recent TUI attachment, falling
+///   back to the most recently generated image in the current session.
+/// - When `raw_image` is a bare filename: checks the system temp dir (where
+///   `image_gen` saves downloaded outputs) and the workspace first so bare
+///   names like `Krea2_turbo_00151_.png` auto-upload seamlessly; otherwise
+///   passes the filename through as a ComfyUI server-side input filename.
+/// - When `raw_image` is a local path under the temp dir, workspace, or
+///   configured `read_roots`: validates it is an image file and auto-uploads.
+async fn resolve_input_image(raw_image: &str, ctx: &ToolContext) -> Result<InputImageSource> {
+    let trimmed = raw_image.trim();
+    if trimmed.is_empty() {
+        if let Some(attachment) = ctx.attachment_paths().await.into_iter().last() {
+            return Ok(InputImageSource::LocalUpload(attachment));
+        }
+        if let Some(sid) = ctx.session_id.as_deref()
+            && let Some(last) = last_generated_image(sid)
+        {
+            return Ok(InputImageSource::LocalUpload(last));
+        }
+        bail!(
+            "No attached image found. Attach an image in the TUI first, or pass `image=<path-or-filename>` with a local image path or a file already on the ComfyUI server."
+        );
+    }
+
+    if is_single_normal_filename(trimmed) {
+        if let Some(canon) = canonical_if_under_temp_dir(&std::env::temp_dir().join(trimmed))
+            && has_image_extension(&canon)
+        {
+            return Ok(InputImageSource::LocalUpload(canon));
+        }
+        if let Ok(local) = ctx.resolve_readable_path(trimmed)
+            && local.is_file()
+            && has_image_extension(&local)
+        {
+            return Ok(InputImageSource::LocalUpload(local));
+        }
+        return Ok(InputImageSource::ServerFilename(trimmed.to_string()));
+    }
+
+    let expanded = shellexpand::tilde(trimmed);
+    let candidate = Path::new(expanded.as_ref());
+    let is_explicit = is_explicit_local_path(trimmed) || candidate.is_absolute();
+
+    if candidate.is_absolute()
+        && let Some(canon) = canonical_if_under_temp_dir(candidate)
+    {
+        if !has_image_extension(&canon) {
+            bail!("Refusing to upload non-image file: {}", canon.display());
+        }
+        return Ok(InputImageSource::LocalUpload(canon));
+    }
+
+    match ctx.resolve_readable_path(expanded.as_ref()) {
+        Ok(local) if local.is_file() => {
+            if !has_image_extension(&local) {
+                bail!("Refusing to upload non-image file: {}", local.display());
+            }
+            return Ok(InputImageSource::LocalUpload(local));
+        }
+        Ok(_) if is_explicit => {
+            bail!("Local image path is not a file: {trimmed}");
+        }
+        Err(err) if is_explicit => {
+            let check_path = if candidate.is_absolute() {
+                candidate.to_path_buf()
+            } else {
+                ctx.root.join(candidate)
+            };
+            if !check_path.exists() {
+                bail!("Local image file not found: {trimmed}");
+            }
+            if check_path.is_dir() {
+                bail!("Local image path is not a file: {trimmed}");
+            }
+            return Err(err).with_context(|| {
+                format!(
+                    "Local image path '{trimmed}' is not readable (must be inside the workspace, temp directory, or configured read_roots)"
+                )
+            });
+        }
+        Ok(_) | Err(_) => {}
+    }
+
+    Ok(InputImageSource::ServerFilename(trimmed.to_string()))
 }
 
 // ── Actions: edit / krea2 / krea2_img2img / status / cancel ─────────────────
 
 /// Run the Qwen Image 2.1 image-editing action.
 ///
-/// Resolves the input image (from TUI attachments or an explicit filename),
-/// uploads it to ComfyUI if needed, builds the edit graph, and runs the
-/// shared submit/poll/download pipeline (asynchronously in interactive sessions
-/// unless `wait=true`).
+/// Resolves the input image (from TUI attachments, a local path, or an
+/// explicit server filename), uploads it to ComfyUI if needed, builds the edit
+/// graph, and runs the shared submit/poll/download pipeline (asynchronously in
+/// interactive sessions unless `wait=true`).
 async fn run_edit(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
     let mut params = resolve_edit_params(args)?;
 
     // Resolve the input image before connecting to ComfyUI so a missing
-    // attachment fails fast with an actionable error instead of an SSRF/DNS
-    // failure.
-    let local_attachment = if args.image.trim().is_empty() {
-        let attachment = ctx.attachment_paths().await.into_iter().last().ok_or_else(|| {
-            anyhow::anyhow!(
-                "No attached image found. Attach an image in the TUI first, or pass `image=<filename>` with a file already on the ComfyUI server."
-            )
-        })?;
-        Some(attachment)
-    } else {
-        params.input_image = args.image.trim().to_string();
-        None
-    };
+    // attachment or invalid local path fails fast with an actionable error
+    // instead of an SSRF/DNS failure.
+    let source = resolve_input_image(&args.image, ctx).await?;
 
     let (client, base) = build_client(&args.server_url, ctx).await?;
 
-    if let Some(attachment) = local_attachment {
-        params.input_image = upload_image(&client, &base, &attachment).await?;
-    }
+    params.input_image = match source {
+        InputImageSource::LocalUpload(path) => upload_image(&client, &base, &path).await?,
+        InputImageSource::ServerFilename(name) => name,
+    };
 
     let graph = build_edit_graph(&params);
     let label = format_prompt_label_str("edit", &params.prompt);
@@ -1168,32 +1331,24 @@ async fn run_krea2(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
 
 /// Run the Krea2 Turbo image-to-image action.
 ///
-/// Resolves the input image (explicit `image=` filename or the most recent TUI
-/// attachment), uploads it to ComfyUI, builds the img2img graph (input fed
-/// through `LoadImage → VAEEncode`), and runs the shared submit/poll/download
-/// pipeline. Background execution follows the same rules as [`run_krea2`].
+/// Resolves the input image (explicit local path, ComfyUI filename, TUI
+/// attachment, or most recently generated image), uploads it to ComfyUI if
+/// local, builds the img2img graph (input fed through `LoadImage → VAEEncode`),
+/// and runs the shared submit/poll/download pipeline. Background execution
+/// follows the same rules as [`run_krea2`].
 async fn run_krea2_img2img(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
     let mut params = resolve_krea2_img2img_params(args)?;
 
     // Resolve the input image before connecting to ComfyUI so a missing
-    // attachment fails fast with an actionable error instead of an SSRF/DNS
-    // failure.
-    let local_attachment = if args.image.trim().is_empty() {
-        let attachment = ctx.attachment_paths().await.into_iter().last().ok_or_else(|| {
-            anyhow::anyhow!(
-                "No attached image found. Attach an image in the TUI first, or pass `image=<filename>` with a file already on the ComfyUI server."
-            )
-        })?;
-        Some(attachment)
-    } else {
-        params.input_image = Some(args.image.trim().to_string());
-        None
-    };
+    // attachment or invalid local path fails fast with an actionable error
+    // instead of an SSRF/DNS failure.
+    let source = resolve_input_image(&args.image, ctx).await?;
 
     let (client, base) = build_client(&args.server_url, ctx).await?;
-    if let Some(attachment) = local_attachment {
-        params.input_image = Some(upload_image(&client, &base, &attachment).await?);
-    }
+    params.input_image = Some(match source {
+        InputImageSource::LocalUpload(path) => upload_image(&client, &base, &path).await?,
+        InputImageSource::ServerFilename(name) => name,
+    });
 
     let graph = build_krea2_graph(&params);
     let label = format_prompt_label_str("krea2_img2img", &params.prompt);
@@ -3270,5 +3425,274 @@ mod tests {
         assert_eq!(remaining[0].id, other);
 
         spawner.abort_all();
+    }
+
+    #[tokio::test]
+    async fn resolve_input_image_handles_temp_path_bare_name_workspace_session_and_server() {
+        use crate::config::Config;
+        use crate::tools::SessionToolState;
+
+        let ws = tempfile::tempdir().unwrap();
+        let ws_img = ws.path().join("assets").join("hero.png");
+        std::fs::create_dir_all(ws_img.parent().unwrap()).unwrap();
+        std::fs::write(&ws_img, b"\x89PNG\r\n\x1a\n").unwrap();
+
+        let tmp_name = format!(
+            "archon_resolve_test_{}_{}.png",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let tmp_img = std::env::temp_dir().join(&tmp_name);
+        std::fs::write(&tmp_img, b"\x89PNG\r\n\x1a\n").unwrap();
+        let tmp_txt = std::env::temp_dir().join(format!("{tmp_name}.txt"));
+        std::fs::write(&tmp_txt, b"not an image").unwrap();
+
+        let session_id = format!("sess_resolve_{}", std::process::id());
+        let ctx = ToolContext {
+            root: dunce::canonicalize(ws.path()).unwrap(),
+            max_output_size: 4096,
+            active_skill: None,
+            session_id: Some(session_id.clone()),
+            session_tools: SessionToolState::default(),
+            config: Config::default(),
+            attachments: None,
+            bg_tasks: None,
+        };
+
+        // 1. Absolute path inside temp dir → LocalUpload.
+        let got_abs = resolve_input_image(&tmp_img.to_string_lossy(), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(
+            got_abs,
+            InputImageSource::LocalUpload(dunce::canonicalize(&tmp_img).unwrap())
+        );
+
+        // 2. Bare filename matching a downloaded output in temp dir → LocalUpload.
+        let got_bare = resolve_input_image(&tmp_name, &ctx).await.unwrap();
+        assert_eq!(
+            got_bare,
+            InputImageSource::LocalUpload(dunce::canonicalize(&tmp_img).unwrap())
+        );
+
+        // 3. Workspace-relative image path → LocalUpload.
+        let got_ws = resolve_input_image("assets/hero.png", &ctx).await.unwrap();
+        assert_eq!(
+            got_ws,
+            InputImageSource::LocalUpload(dunce::canonicalize(&ws_img).unwrap())
+        );
+
+        // 4. Bare filename not found locally → ComfyUI server filename.
+        let got_srv = resolve_input_image("already_on_server_001.png", &ctx)
+            .await
+            .unwrap();
+        assert_eq!(
+            got_srv,
+            InputImageSource::ServerFilename("already_on_server_001.png".into())
+        );
+
+        // 5. Explicit local path to non-image file in temp dir → refused.
+        let err_txt = resolve_input_image(&tmp_txt.to_string_lossy(), &ctx)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_txt.contains("Refusing to upload non-image"),
+            "{err_txt}"
+        );
+
+        // 6. Explicit local path that does not exist → fails fast.
+        let err_missing = resolve_input_image("/tmp/definitely_missing_archon_999.png", &ctx)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_missing.contains("Local image file not found"),
+            "{err_missing}"
+        );
+
+        // 7. Explicit relative path `./assets/hero.png` resolves against `ctx.root`.
+        let got_rel = resolve_input_image("./assets/hero.png", &ctx)
+            .await
+            .unwrap();
+        assert_eq!(
+            got_rel,
+            InputImageSource::LocalUpload(dunce::canonicalize(&ws_img).unwrap())
+        );
+
+        // 8. Existing hidden file under `ctx.root` preserves the readability error
+        //    rather than falsely reporting "not found" (even though `ctx.root != CWD`).
+        let hidden_img = ws.path().join(".hidden").join("secret.png");
+        std::fs::create_dir_all(hidden_img.parent().unwrap()).unwrap();
+        std::fs::write(&hidden_img, b"\x89PNG\r\n\x1a\n").unwrap();
+        let err_hidden = resolve_input_image("./.hidden/secret.png", &ctx)
+            .await
+            .unwrap_err();
+        let err_hidden_chain = format!("{err_hidden:#}");
+        assert!(
+            !err_hidden_chain.contains("Local image file not found"),
+            "existing hidden file should not report not found: {err_hidden_chain}"
+        );
+        assert!(
+            err_hidden_chain.contains("not readable"),
+            "expected preserved readability context: {err_hidden_chain}"
+        );
+
+        // 9. Directory under temp dir reports "not a file" rather than "outside ...".
+        let tmp_dir = tempfile::tempdir_in(std::env::temp_dir()).unwrap();
+        let err_dir = resolve_input_image(&tmp_dir.path().to_string_lossy(), &ctx)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_dir.contains("Local image path is not a file"),
+            "{err_dir}"
+        );
+
+        // 10. Empty image falls back to most recently generated image in this session.
+        record_generated_images(
+            Some(&session_id),
+            &[SavedImage {
+                filename: tmp_name.clone(),
+                subfolder: String::new(),
+                typ: "output".into(),
+                local_path: Some(tmp_img.clone()),
+                download_error: None,
+            }],
+        );
+        let got_last = resolve_input_image("", &ctx).await.unwrap();
+        assert_eq!(got_last, InputImageSource::LocalUpload(tmp_img.clone()));
+
+        let _ = std::fs::remove_file(&tmp_img);
+        let _ = std::fs::remove_file(&tmp_txt);
+    }
+
+    #[tokio::test]
+    async fn run_edit_auto_uploads_bare_filename_from_temp_dir() {
+        use crate::config::Config;
+        use crate::tools::SessionToolState;
+        use axum::{
+            Router,
+            routing::{get, post},
+        };
+        use std::sync::{Arc, Mutex};
+
+        let tmp_name = format!(
+            "Krea2_turbo_autoupload_{}_{}.png",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let tmp_img = std::env::temp_dir().join(&tmp_name);
+        std::fs::write(&tmp_img, b"\x89PNG\r\n\x1a\nfake-png-bytes").unwrap();
+
+        let uploaded_called = Arc::new(Mutex::new(false));
+        let submitted_image = Arc::new(Mutex::new(String::new()));
+        let up_flag = Arc::clone(&uploaded_called);
+        let sub_img = Arc::clone(&submitted_image);
+
+        let app = Router::new()
+            .route(
+                "/upload/image",
+                post(move |body: axum::body::Bytes| {
+                    let up_flag = Arc::clone(&up_flag);
+                    async move {
+                        assert!(
+                            !body.is_empty(),
+                            "expected multipart upload body to be non-empty"
+                        );
+                        *up_flag.lock().unwrap() = true;
+                        axum::Json(json!({
+                            "name": "uploaded_krea2.png",
+                            "subfolder": "",
+                            "type": "input"
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/prompt",
+                post(move |body: String| {
+                    let sub_img = Arc::clone(&sub_img);
+                    async move {
+                        if let Ok(parsed) = serde_json::from_str::<Value>(&body)
+                            && let Some(name) = parsed["prompt"]["4"]["inputs"]["image"].as_str()
+                        {
+                            *sub_img.lock().unwrap() = name.to_string();
+                        }
+                        axum::Json(json!({ "prompt_id": "pid-auto-1" }))
+                    }
+                }),
+            )
+            .route(
+                "/history/pid-auto-1",
+                get(|| async {
+                    axum::Json(json!({
+                        "pid-auto-1": {
+                            "status": { "completed": true },
+                            "outputs": {
+                                "11": {
+                                    "images": [{
+                                        "filename": "edited_out.png",
+                                        "subfolder": "",
+                                        "type": "output"
+                                    }]
+                                }
+                            }
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/view",
+                get(|| async { b"\x89PNG\r\n\x1a\nedited".to_vec() }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut cfg = Config::default();
+        cfg.app.http_allow_private = true;
+        let ctx = ToolContext {
+            root: std::env::temp_dir(),
+            max_output_size: 4096,
+            active_skill: None,
+            session_id: None,
+            session_tools: SessionToolState::default(),
+            config: cfg,
+            attachments: None,
+            bg_tasks: None,
+        };
+
+        let args: ImageGenArgs = serde_json::from_value(json!({
+            "action": "edit",
+            "image": tmp_name,
+            "prompt": "remove the pillows",
+            "server_url": format!("http://{addr}"),
+            "wait": true
+        }))
+        .unwrap();
+
+        let out = run_edit(&args, &ctx).await.unwrap();
+        assert!(
+            *uploaded_called.lock().unwrap(),
+            "expected /upload/image to be called"
+        );
+        assert_eq!(
+            submitted_image.lock().unwrap().as_str(),
+            "uploaded_krea2.png"
+        );
+        assert!(out.contains("edited_out.png"), "{out}");
+
+        let _ = std::fs::remove_file(&tmp_img);
+        let _ = std::fs::remove_file(std::env::temp_dir().join("edited_out.png"));
     }
 }

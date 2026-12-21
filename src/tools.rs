@@ -1569,10 +1569,13 @@ async fn execute_with_filter(
     let name = &call.function.name;
     let args = &call.function.arguments;
     let capture_limit = env.full_cap.max(env.max_size);
-    // Structured code-inspection tools (`read_file`, `search`, `repo_map`)
-    // paginate cleanly on line/symbol boundaries within `max_size` so they
-    // never get sliced mid-line or summarized into prose that breaks `edit_file`.
-    let tool_output_budget = if matches!(name.as_str(), "read_file" | "search" | "repo_map") {
+    // Structured inspection tools (`read_file`, `search`, `repo_map`, `session`)
+    // paginate cleanly on line/symbol/message boundaries within `max_size` so they
+    // never get sliced mid-line or summarized into prose that breaks callers.
+    let tool_output_budget = if matches!(
+        name.as_str(),
+        "read_file" | "search" | "repo_map" | "session"
+    ) {
         env.max_size
     } else {
         capture_limit
