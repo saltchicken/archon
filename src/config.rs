@@ -198,8 +198,10 @@ pub struct ComfyUiSettings {
     /// precedence over this value.
     pub server_url: String,
     /// Optional Bearer token sent as `Authorization: Bearer <api_key>` on every
-    /// ComfyUI HTTP request. Ignored when blank or when `headers` already
-    /// specifies a non-blank `Authorization` header (case-insensitive).
+    /// ComfyUI HTTP request. When blank, falls back to the `COMFYUI_PASSWORD`
+    /// or `COMFYUI_API_KEY` environment variable (including `.env`). Ignored
+    /// when `headers` already specifies a non-blank `Authorization` header
+    /// (case-insensitive).
     pub api_key: String,
     /// When `true`, allows `image_gen` to connect to private, loopback, and
     /// reserved IP addresses (e.g. `127.0.0.1`, `192.168.x.x`, Tailscale
@@ -230,7 +232,7 @@ pub struct ComfyUiSettings {
 
 impl std::fmt::Debug for ComfyUiSettings {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let redacted_api_key = if self.resolve_api_key().is_some() {
+        let redacted_api_key = if !self.api_key.trim().is_empty() {
             "[REDACTED]"
         } else {
             ""
@@ -320,10 +322,23 @@ impl ComfyUiSettings {
         }
     }
 
-    /// Returns the trimmed `api_key` if non-empty.
-    pub fn resolve_api_key(&self) -> Option<&str> {
-        let trimmed = self.api_key.trim();
-        (!trimmed.is_empty()).then_some(trimmed)
+    /// Returns the trimmed `api_key` if non-empty, otherwise falls back to the
+    /// `COMFYUI_PASSWORD` or `COMFYUI_API_KEY` environment variable (loaded
+    /// from shell env or `.env`).
+    pub fn resolve_api_key(&self) -> Option<String> {
+        self.resolve_api_key_with(|k| std::env::var(k).ok())
+    }
+
+    fn resolve_api_key_with(&self, get_env: impl Fn(&str) -> Option<String>) -> Option<String> {
+        [
+            Some(self.api_key.clone()),
+            get_env("COMFYUI_PASSWORD"),
+            get_env("COMFYUI_API_KEY"),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|k| k.trim().to_string())
+        .find(|k| !k.is_empty())
     }
 
     /// Effective per-request HTTP timeout in seconds (`0` falls back to default).
@@ -1961,7 +1976,23 @@ mod tests {
         );
         assert_eq!(def.poll_timeout_secs, DEFAULT_COMFYUI_POLL_TIMEOUT_SECS);
         assert_eq!(def.poll_interval_ms, DEFAULT_COMFYUI_POLL_INTERVAL_MS);
-        assert_eq!(def.resolve_api_key(), None);
+        assert_eq!(def.resolve_api_key_with(|_| None), None);
+        assert_eq!(
+            def.resolve_api_key_with(|k| (k == "COMFYUI_PASSWORD").then(|| "  from-pw  ".into())),
+            Some("from-pw".into())
+        );
+        assert_eq!(
+            def.resolve_api_key_with(|k| (k == "COMFYUI_API_KEY").then(|| "from-key".into())),
+            Some("from-key".into())
+        );
+        assert_eq!(
+            def.resolve_api_key_with(|k| match k {
+                "COMFYUI_PASSWORD" => Some("pw-wins".into()),
+                "COMFYUI_API_KEY" => Some("key-loses".into()),
+                _ => None,
+            }),
+            Some("pw-wins".into())
+        );
 
         // Partial [comfyui] table fills remaining fields from defaults.
         let partial: Config = toml::from_str(
@@ -2001,7 +2032,15 @@ CF-Access-Client-Id = "abc"
             poll_interval_ms: 0,
         };
         assert_eq!(blank.resolved_server_url(), DEFAULT_COMFYUI_URL);
-        assert_eq!(blank.resolve_api_key(), None);
+        assert_eq!(blank.resolve_api_key_with(|_| None), None);
+        let with_explicit_key = ComfyUiSettings {
+            api_key: "  config-key  ".into(),
+            ..blank.clone()
+        };
+        assert_eq!(
+            with_explicit_key.resolve_api_key_with(|_| Some("env-key".into())),
+            Some("config-key".into())
+        );
         assert_eq!(
             blank.resolved_request_timeout_secs(),
             DEFAULT_COMFYUI_REQUEST_TIMEOUT_SECS
