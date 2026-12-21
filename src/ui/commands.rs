@@ -14,6 +14,7 @@ pub(super) enum SlashCommand {
     Compact,
     Exit,
     Fork,
+    Jobs,
     Memory,
     Pin,
     Pins,
@@ -33,6 +34,7 @@ impl SlashCommand {
         ("compact", Self::Compact),
         ("exit", Self::Exit),
         ("fork", Self::Fork),
+        ("jobs", Self::Jobs),
         ("memory", Self::Memory),
         ("pin", Self::Pin),
         ("pins", Self::Pins),
@@ -359,6 +361,37 @@ impl TuiApp {
         let _ = self.cmd_tx.send(EngineCommand::UnpinPage(target));
     }
 
+    fn handle_jobs_slash_command(&mut self, raw_prompt: &str, args: &str) {
+        self.record_prompt_and_clear(raw_prompt);
+        self.scroll_to_bottom();
+
+        let trimmed = args.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("list") {
+            let _ = self.cmd_tx.send(EngineCommand::ListBackgroundTasks);
+            return;
+        }
+        if trimmed.eq_ignore_ascii_case("clear") {
+            let _ = self.cmd_tx.send(EngineCommand::CancelBackgroundTask(None));
+            return;
+        }
+        if let Some((sub, rest)) = trimmed.split_once(char::is_whitespace)
+            && sub.eq_ignore_ascii_case("cancel")
+        {
+            let target = rest.trim();
+            if target.eq_ignore_ascii_case("all") {
+                let _ = self.cmd_tx.send(EngineCommand::CancelBackgroundTask(None));
+            } else if !target.is_empty() && !target.contains(char::is_whitespace) {
+                let _ = self.cmd_tx.send(EngineCommand::CancelBackgroundTask(Some(
+                    target.to_string(),
+                )));
+            } else {
+                self.push_error_message("Usage: /jobs [list | cancel <id|all> | clear]".into());
+            }
+            return;
+        }
+        self.push_error_message("Usage: /jobs [list | cancel <id|all> | clear]".into());
+    }
+
     fn handle_workspace_slash_command(&mut self, raw_prompt: &str, args: &str) {
         self.record_prompt_and_clear(raw_prompt);
         self.scroll_to_bottom();
@@ -467,6 +500,10 @@ impl TuiApp {
             }
             Some(SlashCommand::Unpin) => {
                 self.handle_unpin_slash_command(raw_prompt, args);
+                false
+            }
+            Some(SlashCommand::Jobs) => {
+                self.handle_jobs_slash_command(raw_prompt, args);
                 false
             }
             Some(_) if !args.is_empty() => false,
@@ -1091,6 +1128,55 @@ mod tests {
             app.modal,
             ActiveModal::Memory,
             "slash command that opens a modal must not be clobbered by the post-submit reset"
+        );
+    }
+
+    #[test]
+    fn jobs_slash_command_dispatches_list_cancel_and_clear() {
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = TuiApp::new(
+            "test-model".into(),
+            crate::config::Config::default(),
+            cmd_tx,
+        );
+
+        app.handle_jobs_slash_command("/jobs", "");
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(EngineCommand::ListBackgroundTasks)
+        ));
+
+        app.handle_jobs_slash_command("/jobs list", "list");
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(EngineCommand::ListBackgroundTasks)
+        ));
+
+        app.handle_jobs_slash_command("/jobs cancel bg-1", "cancel bg-1");
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(EngineCommand::CancelBackgroundTask(Some(ref id))) if id == "bg-1"
+        ));
+
+        app.handle_jobs_slash_command("/jobs cancel all", "cancel all");
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(EngineCommand::CancelBackgroundTask(None))
+        ));
+
+        app.handle_jobs_slash_command("/jobs clear", "clear");
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(EngineCommand::CancelBackgroundTask(None))
+        ));
+
+        // Bare `/jobs cancel` or invalid args emits a local usage error without sending a command.
+        app.handle_jobs_slash_command("/jobs cancel", "cancel");
+        assert!(cmd_rx.try_recv().is_err());
+        assert!(
+            app.messages
+                .last()
+                .is_some_and(|m| m.role == "error" && m.content.contains("Usage: /jobs"))
         );
     }
 }

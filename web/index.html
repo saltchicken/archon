@@ -398,8 +398,15 @@ body {
 }
 .bg-tasks-strip.active { display: flex; }
 .bg-task-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   font-size: 12px;
   color: var(--yellow);
+}
+.bg-task-item .bg-task-text {
+  min-width: 0;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -669,6 +676,7 @@ function connect() {
     if (streaming) {
       endStreaming();
     }
+    onBackgroundTasksUpdated([]);
     setStatus('disconnected');
     setTimeout(connect, 2000);
   };
@@ -1156,10 +1164,11 @@ function renderStatusTab() {
   }
   if (backgroundTasks.length > 0) {
     html += `<hr style="border-color:var(--surface0);margin:8px 0">`;
-    html += `<p style="padding:4px 12px;font-size:12px;color:var(--yellow)">Background Tasks (${backgroundTasks.length})</p>`;
-    for (const t of backgroundTasks) {
+    html += `<div style="display:flex;align-items:center;justify-content:space-between;padding:4px 12px"><span style="font-size:12px;color:var(--yellow)">Background Tasks (${backgroundTasks.length})</span><button class="btn btn-sm btn-danger" onclick="cancelAllBackgroundTasks()" title="Cancel all">Cancel all</button></div>`;
+    for (let i = 0; i < backgroundTasks.length; i++) {
+      const t = backgroundTasks[i];
       const statusPart = t.status && t.status !== 'running' ? `${t.status}, ${t.elapsed_secs}s` : `${t.elapsed_secs}s`;
-      html += `<div class="status-row"><span class="label">⏳ ${escapeHtml(t.label || t.id)}</span><span class="value">${escapeHtml(statusPart)}</span></div>`;
+      html += `<div class="status-row"><span class="label">⏳ ${escapeHtml(t.label || t.id)}</span><span class="value" style="display:flex;align-items:center;gap:6px;justify-content:flex-end"><span>${escapeHtml(statusPart)}</span><button class="btn btn-sm btn-secondary" onclick="cancelBackgroundTask(${i})" title="Cancel">✕</button></span></div>`;
     }
   }
   container.innerHTML = html;
@@ -1392,6 +1401,7 @@ const SLASH_COMMANDS = [
   { cmd: '/pin', desc: 'Pin a page (/pin <url> [selector] [mode]) or /pin session' },
   { cmd: '/pins', desc: 'List pinned pages' },
   { cmd: '/unpin', desc: 'Unpin a page (/unpin [id])' },
+  { cmd: '/jobs', desc: 'List or cancel background jobs (/jobs [list | cancel <id|all> | clear])' },
   { cmd: '/plan', desc: 'Import plan (/plan <file.md|clipboard> [--replace])' },
   { cmd: '/workspace', desc: 'Switch workspace (/workspace <name|path>) or list' },
   { cmd: '/clear-images', desc: 'Clear attached images' },
@@ -1518,6 +1528,23 @@ function handleSlashCommand(text) {
       send({ type: 'unpin_page', id: trimmed || null });
       break;
     }
+    case '/jobs': {
+      const trimmed = arg.trim();
+      if (!trimmed || trimmed.toLowerCase() === 'list') {
+        send({ type: 'list_background_tasks' });
+      } else if (trimmed.toLowerCase() === 'clear') {
+        send({ type: 'cancel_background_task', id: null });
+      } else {
+        const parts = trimmed.split(/\s+/);
+        if (parts[0].toLowerCase() === 'cancel' && parts.length === 2) {
+          const target = parts[1];
+          send({ type: 'cancel_background_task', id: target.toLowerCase() === 'all' ? null : target });
+        } else {
+          onError('Usage: /jobs [list | cancel <id|all> | clear]');
+        }
+      }
+      break;
+    }
     case '/plan': {
       const tokens = arg.split(/\s+/).filter(Boolean);
       let replace = false;
@@ -1633,6 +1660,17 @@ document.getElementById('model-close').onclick = () => {
 };
 
 // ── Background Tasks Strip ───────────────────────────────────────────
+function cancelBackgroundTask(idx) {
+  const task = backgroundTasks[idx];
+  if (task && task.id) {
+    send({ type: 'cancel_background_task', id: task.id });
+  }
+}
+
+function cancelAllBackgroundTasks() {
+  send({ type: 'cancel_background_task', id: null });
+}
+
 function renderBackgroundTasksStrip() {
   const strip = document.getElementById('bg-tasks-strip');
   if (!strip) return;
@@ -1642,12 +1680,12 @@ function renderBackgroundTasksStrip() {
     return;
   }
   strip.classList.add('active');
-  strip.innerHTML = backgroundTasks.map(t => {
+  strip.innerHTML = backgroundTasks.map((t, i) => {
     const label = escapeHtml(t.label || t.id);
     const status = t.status && t.status !== 'running'
       ? `<span class="bg-task-status">· ${escapeHtml(t.status)}</span>`
       : '';
-    return `<div class="bg-task-item">⏳ ${label}${status}</div>`;
+    return `<div class="bg-task-item"><span class="bg-task-text">⏳ ${label}${status}</span><button class="btn btn-sm btn-secondary" onclick="cancelBackgroundTask(${i})" title="Cancel">✕</button></div>`;
   }).join('');
 }
 

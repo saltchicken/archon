@@ -90,9 +90,9 @@ fn image_badge(m: &ChatMessage) -> String {
 
 fn format_bg_tasks_badge(tasks: &[BackgroundTaskSnapshot]) -> Option<String> {
     let first = tasks.first()?;
-    let label = sanitize_line(&first.label);
+    let label = sanitize_line(&first.label).replace('\n', " ");
     if tasks.len() == 1 {
-        let status = sanitize_line(first.status.trim());
+        let status = sanitize_line(first.status.trim()).replace('\n', " ");
         if status.is_empty() || status == "running" {
             Some(format!(" [⏳ {label}]"))
         } else {
@@ -447,6 +447,9 @@ impl TuiApp {
                 }
                 if cmd.eq_ignore_ascii_case("unpin") {
                     return Some(" Prompt — /unpin [id | url | all] ".into());
+                }
+                if cmd.eq_ignore_ascii_case("jobs") {
+                    return Some(" Prompt — /jobs [list | cancel <id|all> | clear] ".into());
                 }
                 if cmd.eq_ignore_ascii_case("plan") {
                     return Some(" Prompt — /plan <file.md> [--replace] ".into());

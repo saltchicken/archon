@@ -165,6 +165,11 @@ pub enum EngineCommand {
     },
     UnpinPage(Option<String>),
     ListPinnedPages,
+    /// List active engine-managed background tasks in chat (local-only).
+    ListBackgroundTasks,
+    /// Cancel one background task by ID (`Some(id)`) or all active background
+    /// tasks (`None`).
+    CancelBackgroundTask(Option<String>),
     /// Toggle `preserve_on_compact` on the message at the given index.
     TogglePreserveOnCompact(usize),
 }

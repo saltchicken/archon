@@ -20,18 +20,45 @@ use super::{CoreEngine, EngineEvent};
 use crate::session::ChatMessage;
 use std::{
     collections::HashMap,
+    fmt::Write as _,
     future::Future,
+    pin::Pin,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio::{
     sync::mpsc::{self, UnboundedReceiver, UnboundedSender},
     task::AbortHandle,
 };
 use tracing::{debug, info};
+
+/// Maximum time an async cancellation hook (e.g. ComfyUI `/queue` delete or
+/// `/interrupt`) is allowed to run before being timed out.
+const CANCEL_HOOK_TIMEOUT_SECS: u64 = 5;
+
+/// Optional async cleanup callback invoked best-effort when a background task
+/// is cancelled (e.g. removing a queued ComfyUI prompt or interrupting an active
+/// GPU render).
+pub type BackgroundCancelHook =
+    Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
+
+/// Construct a [`BackgroundCancelHook`] from an async closure.
+pub fn cancel_hook<F, Fut>(f: F) -> BackgroundCancelHook
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    Box::new(move || Box::pin(f()))
+}
+
+fn spawn_cancel_hook(hook: BackgroundCancelHook) {
+    tokio::spawn(async move {
+        let _ = tokio::time::timeout(Duration::from_secs(CANCEL_HOOK_TIMEOUT_SECS), hook()).await;
+    });
+}
 
 /// Metadata describing a background task launched by a tool.
 #[derive(Debug, Clone)]
@@ -91,6 +118,7 @@ struct ActiveBgTask {
     status: String,
     started_at: Instant,
     abort_handle: AbortHandle,
+    on_cancel: Option<BackgroundCancelHook>,
 }
 
 impl ActiveBgTask {
@@ -205,10 +233,28 @@ impl BackgroundTaskSpawner {
 
     /// Spawn a background Tokio task, returning its unique task ID (e.g. `"bg-1"`).
     ///
+    /// Convenience wrapper around [`Self::spawn_with_cancel`] with no external
+    /// cancellation hook.
+    pub fn spawn<F, Fut>(&self, spec: BackgroundTaskSpec, f: F) -> String
+    where
+        F: FnOnce(BackgroundProgress) -> Fut + Send + 'static,
+        Fut: Future<Output = anyhow::Result<String>> + Send + 'static,
+    {
+        self.spawn_with_cancel(spec, None, f)
+    }
+
+    /// Spawn a background Tokio task with an optional async cancellation hook,
+    /// returning its unique task ID (e.g. `"bg-1"`).
+    ///
     /// The task entry is inserted into the active table while holding the mutex
     /// before releasing it, guaranteeing strict insert-before-remove ordering
     /// even when the spawned future completes immediately on another worker thread.
-    pub fn spawn<F, Fut>(&self, spec: BackgroundTaskSpec, f: F) -> String
+    pub fn spawn_with_cancel<F, Fut>(
+        &self,
+        spec: BackgroundTaskSpec,
+        on_cancel: Option<BackgroundCancelHook>,
+        f: F,
+    ) -> String
     where
         F: FnOnce(BackgroundProgress) -> Fut + Send + 'static,
         Fut: Future<Output = anyhow::Result<String>> + Send + 'static,
@@ -266,6 +312,7 @@ impl BackgroundTaskSpawner {
                 status: "running".to_string(),
                 started_at: Instant::now(),
                 abort_handle: handle.abort_handle(),
+                on_cancel,
             },
         );
         // Send Started while still holding the mutex so it is strictly ordered
@@ -298,25 +345,62 @@ impl BackgroundTaskSpawner {
         entries.into_iter().map(ActiveBgTask::snapshot).collect()
     }
 
-    /// Abort a single running task by ID. Returns `true` if the task was found.
+    /// Abort a single running task by ID and fire its optional async
+    /// cancellation hook best-effort. Returns `true` if the task was found.
     pub fn cancel(&self, id: &str) -> bool {
-        let mut map = self
-            .tasks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(task) = map.remove(id) {
+        let on_cancel = {
+            let mut map = self
+                .tasks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(mut task) = map.remove(id) else {
+                return false;
+            };
             task.abort_handle.abort();
             let _ = self
                 .tx
                 .send(BackgroundTaskEvent::Removed { id: id.to_string() });
-            true
-        } else {
-            false
+            task.on_cancel.take()
+        };
+        if let Some(hook) = on_cancel {
+            spawn_cancel_hook(hook);
         }
+        true
+    }
+
+    /// Abort all running tasks, fire each task's optional cancellation hook
+    /// best-effort, and emit `Removed` events so UIs clear immediately.
+    /// Returns the cancelled task IDs in chronological creation order.
+    pub fn cancel_all(&self) -> Vec<String> {
+        let (ids, hooks) = {
+            let mut map = self
+                .tasks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut entries: Vec<ActiveBgTask> = map.drain().map(|(_, t)| t).collect();
+            entries.sort_by_key(|t| t.seq);
+            let mut ids = Vec::with_capacity(entries.len());
+            let mut hooks = Vec::new();
+            for mut task in entries {
+                task.abort_handle.abort();
+                let _ = self.tx.send(BackgroundTaskEvent::Removed {
+                    id: task.id.clone(),
+                });
+                ids.push(task.id);
+                if let Some(hook) = task.on_cancel.take() {
+                    hooks.push(hook);
+                }
+            }
+            (ids, hooks)
+        };
+        for hook in hooks {
+            spawn_cancel_hook(hook);
+        }
+        ids
     }
 
     /// Abort all currently running background tasks and clear the registry.
-    /// Returns the number of tasks aborted.
+    /// Returns the number of tasks aborted. Called during engine shutdown.
     pub fn abort_all(&self) -> usize {
         let mut map = self
             .tasks
@@ -328,6 +412,25 @@ impl BackgroundTaskSpawner {
         }
         count
     }
+}
+
+/// Format a human-readable summary of active background tasks (shared by
+/// `/jobs` and `image_gen status`).
+pub fn format_background_task_list(tasks: &[BackgroundTaskSnapshot]) -> String {
+    if tasks.is_empty() {
+        return "No active background tasks.".to_string();
+    }
+    let mut out = format!("{} active background task(s):\n", tasks.len());
+    for t in tasks {
+        let status = t.status.trim();
+        let detail = if status.is_empty() || status == "running" {
+            format!("{}s", t.elapsed_secs)
+        } else {
+            format!("{status}, {}s", t.elapsed_secs)
+        };
+        let _ = writeln!(out, "  {} [{}] — {} ({detail})", t.id, t.tool_name, t.label);
+    }
+    out.trim_end().to_string()
 }
 
 /// A finished background task buffered until [`CoreEngine`] is idle so it never
@@ -346,6 +449,70 @@ impl CoreEngine {
         let _ = self.tx.send(EngineEvent::BackgroundTasksUpdated(
             self.bg_spawner.snapshot(),
         ));
+    }
+
+    /// Emit a local-only status message for `/jobs` commands, buffering it
+    /// safely when the engine is busy so an active stream or tool batch is
+    /// never clobbered by `ChatUpdated`.
+    async fn emit_jobs_local_message(&mut self, text: String) {
+        if self.is_busy() || self.inflight.compact.pending_auto_compact.is_some() {
+            self.pending_bg_completions.push(CompletedBgTask {
+                id: "jobs".to_string(),
+                session_id: self.session.id.clone(),
+                tool_name: "jobs".to_string(),
+                label: "/jobs".to_string(),
+                output: Ok(text),
+                include_in_context: false,
+            });
+            return;
+        }
+        self.session.messages.push(ChatMessage {
+            include_in_context: false,
+            tool_name: Some("jobs".to_string()),
+            ..ChatMessage::new("local", text)
+        });
+        self.save_and_emit_chat(Vec::new()).await;
+    }
+
+    pub(super) async fn handle_list_background_tasks(&mut self) {
+        let tasks = self.bg_spawner.snapshot();
+        self.emit_background_tasks();
+        let report = format_background_task_list(&tasks);
+        self.emit_jobs_local_message(report).await;
+    }
+
+    pub(super) async fn handle_cancel_background_task(&mut self, target: Option<String>) {
+        let msg = match target.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(id) if !id.eq_ignore_ascii_case("all") => {
+                if self.bg_spawner.cancel(id) {
+                    info!("User cancelled background task {id}");
+                    format!("Cancelled background task {id}.")
+                } else {
+                    format!(
+                        "No active background task with id '{id}'. Use `/jobs` to list running tasks."
+                    )
+                }
+            }
+            _ => {
+                let cancelled = self.bg_spawner.cancel_all();
+                if cancelled.is_empty() {
+                    "No active background tasks to cancel.".to_string()
+                } else {
+                    info!(
+                        "User cancelled {} background task(s): {:?}",
+                        cancelled.len(),
+                        cancelled
+                    );
+                    format!(
+                        "Cancelled {} background task(s): {}.",
+                        cancelled.len(),
+                        cancelled.join(", ")
+                    )
+                }
+            }
+        };
+        self.emit_background_tasks();
+        self.emit_jobs_local_message(msg).await;
     }
 
     pub(super) async fn handle_background_event(&mut self, ev: BackgroundTaskEvent) {
@@ -1055,5 +1222,144 @@ mod tests {
         assert_eq!(snapshots[1].len(), 1);
         assert_eq!(snapshots[1][0].status, "sampling... 5s elapsed");
         assert!(snapshots[2].is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancel_and_cancel_all_invoke_cancel_hooks() {
+        use std::sync::atomic::AtomicUsize;
+
+        let (spawner, mut rx) = BackgroundTaskSpawner::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        let c1 = Arc::clone(&calls);
+        let id1 = spawner.spawn_with_cancel(
+            sample_spec("sess-1"),
+            Some(cancel_hook(move || async move {
+                c1.fetch_add(1, Ordering::SeqCst);
+            })),
+            |_progress| async move { std::future::pending::<anyhow::Result<String>>().await },
+        );
+
+        let c2 = Arc::clone(&calls);
+        let _id2 = spawner.spawn_with_cancel(
+            sample_spec("sess-1"),
+            Some(cancel_hook(move || async move {
+                c2.fetch_add(1, Ordering::SeqCst);
+            })),
+            |_progress| async move { std::future::pending::<anyhow::Result<String>>().await },
+        );
+
+        let c3 = Arc::clone(&calls);
+        let _id3 = spawner.spawn_with_cancel(
+            sample_spec("sess-1"),
+            Some(cancel_hook(move || async move {
+                c3.fetch_add(1, Ordering::SeqCst);
+            })),
+            |_progress| async move { std::future::pending::<anyhow::Result<String>>().await },
+        );
+
+        assert!(spawner.cancel(&id1));
+        assert!(!spawner.cancel("bg-999"));
+        assert_eq!(spawner.active_count(), 2);
+
+        let cancelled = spawner.cancel_all();
+        assert_eq!(cancelled, vec!["bg-2", "bg-3"]);
+        assert_eq!(spawner.active_count(), 0);
+
+        // Wait briefly for the spawned cancel hooks to run.
+        for _ in 0..50 {
+            if calls.load(Ordering::SeqCst) == 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        // Verify Removed events were emitted for all 3 cancelled tasks.
+        let mut removed_ids = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let BackgroundTaskEvent::Removed { id } = ev {
+                removed_ids.push(id);
+            }
+        }
+        assert_eq!(removed_ids, vec!["bg-1", "bg-2", "bg-3"]);
+    }
+
+    #[tokio::test]
+    async fn engine_list_and_cancel_commands_emit_local_messages_and_snapshots() {
+        use crate::config::Config;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.app.history_dir = tmp.path().to_string_lossy().into_owned();
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut engine = CoreEngine::new("test-model".into(), cfg, tx).unwrap();
+        engine.set_save_session(false);
+        let sid = engine.session.id.clone();
+
+        // Empty list.
+        engine.handle_list_background_tasks().await;
+        assert_eq!(engine.session.messages.len(), 1);
+        assert!(!engine.session.messages[0].include_in_context);
+        assert!(
+            engine.session.messages[0]
+                .content
+                .contains("No active background tasks")
+        );
+
+        // Spawn two tasks, list them, cancel one, then cancel remaining.
+        let spawner = engine.background_spawner().unwrap();
+        let id1 = spawner.spawn(sample_spec(&sid), |_progress| async move {
+            std::future::pending::<anyhow::Result<String>>().await
+        });
+        let _id2 = spawner.spawn(sample_spec(&sid), |_progress| async move {
+            std::future::pending::<anyhow::Result<String>>().await
+        });
+
+        engine.handle_list_background_tasks().await;
+        let list_msg = &engine.session.messages.last().unwrap().content;
+        assert!(
+            list_msg.contains("2 active background task(s)"),
+            "{list_msg}"
+        );
+        assert!(list_msg.contains(&id1), "{list_msg}");
+
+        engine
+            .handle_cancel_background_task(Some(id1.clone()))
+            .await;
+        assert!(
+            engine
+                .session
+                .messages
+                .last()
+                .unwrap()
+                .content
+                .contains("Cancelled background task bg-1")
+        );
+        assert_eq!(spawner.active_count(), 1);
+
+        engine.handle_cancel_background_task(None).await;
+        assert!(
+            engine
+                .session
+                .messages
+                .last()
+                .unwrap()
+                .content
+                .contains("Cancelled 1 background task(s): bg-2")
+        );
+        assert_eq!(spawner.active_count(), 0);
+
+        // Confirm BackgroundTasksUpdated events were emitted.
+        let mut saw_empty_snapshot = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let EngineEvent::BackgroundTasksUpdated(list) = ev
+                && list.is_empty()
+            {
+                saw_empty_snapshot = true;
+            }
+        }
+        assert!(saw_empty_snapshot);
     }
 }

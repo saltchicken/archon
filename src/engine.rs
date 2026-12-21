@@ -11,8 +11,8 @@ mod workflow;
 mod workspace;
 
 pub use background::{
-    BackgroundProgress, BackgroundTaskEvent, BackgroundTaskSnapshot, BackgroundTaskSpawner,
-    BackgroundTaskSpec,
+    BackgroundCancelHook, BackgroundProgress, BackgroundTaskEvent, BackgroundTaskSnapshot,
+    BackgroundTaskSpawner, BackgroundTaskSpec, cancel_hook,
 };
 pub use protocol::{
     EngineCommand, EngineEvent, PlanSource, PlanTaskItem, PlanUpdateKind, SessionToolsAction,
@@ -583,7 +583,9 @@ impl CoreEngine {
             | EngineCommand::ClearImages
             | EngineCommand::PinPage { .. }
             | EngineCommand::UnpinPage(_)
-            | EngineCommand::ListPinnedPages => self.dispatch_ui(cmd).await,
+            | EngineCommand::ListPinnedPages
+            | EngineCommand::ListBackgroundTasks
+            | EngineCommand::CancelBackgroundTask(_) => self.dispatch_ui(cmd).await,
             // Workspace
             EngineCommand::SwitchWorkspace(_) => self.dispatch_workspace(cmd).await,
             // Plan import
@@ -730,6 +732,12 @@ impl CoreEngine {
             }
             EngineCommand::ListPinnedPages => {
                 self.handle_list_pinned_pages().await;
+            }
+            EngineCommand::ListBackgroundTasks => {
+                self.handle_list_background_tasks().await;
+            }
+            EngineCommand::CancelBackgroundTask(target) => {
+                self.handle_cancel_background_task(target).await;
             }
             _ => unreachable!("dispatch_ui called with non-UI command"),
         }

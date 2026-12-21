@@ -574,6 +574,11 @@ pub enum WireCommand {
         id: Option<String>,
     },
     ListPinnedPages,
+    ListBackgroundTasks,
+    CancelBackgroundTask {
+        #[serde(default)]
+        id: Option<String>,
+    },
     TogglePreserveOnCompact {
         index: usize,
     },
@@ -682,6 +687,8 @@ impl WireCommand {
             },
             Self::UnpinPage { id } => EngineCommand::UnpinPage(id),
             Self::ListPinnedPages => EngineCommand::ListPinnedPages,
+            Self::ListBackgroundTasks => EngineCommand::ListBackgroundTasks,
+            Self::CancelBackgroundTask { id } => EngineCommand::CancelBackgroundTask(id),
             Self::TogglePreserveOnCompact { index } => {
                 EngineCommand::TogglePreserveOnCompact(index)
             }
@@ -1106,6 +1113,7 @@ mod tests {
             WireCommand::RefreshSessions,
             WireCommand::ResetChat,
             WireCommand::ListPinnedPages,
+            WireCommand::ListBackgroundTasks,
         ] {
             let json = serde_json::to_string(&cmd).unwrap();
             let back: WireCommand = serde_json::from_str(&json).unwrap();
@@ -1814,5 +1822,22 @@ mod tests {
             }
             other => panic!("expected BackgroundTasksUpdated, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn wire_command_cancel_background_task_roundtrip() {
+        let single: WireCommand =
+            serde_json::from_str(r#"{"type":"cancel_background_task","id":"bg-1"}"#).unwrap();
+        assert!(matches!(
+            single.to_engine_command(),
+            EngineCommand::CancelBackgroundTask(Some(ref id)) if id == "bg-1"
+        ));
+
+        let all: WireCommand =
+            serde_json::from_str(r#"{"type":"cancel_background_task"}"#).unwrap();
+        assert!(matches!(
+            all.to_engine_command(),
+            EngineCommand::CancelBackgroundTask(None)
+        ));
     }
 }

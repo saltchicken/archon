@@ -12,7 +12,9 @@ use super::{
     executor::progress::TOOL_PROGRESS_TX,
     executor::utils::http::{SsrfPolicy, build_pinned_client, validate_public_url},
 };
-use crate::engine::{BackgroundTaskSpec, EngineEvent};
+use crate::engine::{
+    BackgroundTaskSpec, EngineEvent, background::format_background_task_list, cancel_hook,
+};
 use anyhow::{Context, Result, bail};
 use reqwest::{Client, Url};
 use schemars::JsonSchema;
@@ -73,6 +75,10 @@ enum ImageGenAction {
     /// Re-render an input image with the Krea2 Turbo workflow (image-to-image).
     #[serde(rename = "krea2_img2img")]
     Krea2Img2Img,
+    /// List active background `image_gen` jobs (or inspect a specific `job_id`).
+    Status,
+    /// Cancel a running background `image_gen` job (`job_id` or `"all"`).
+    Cancel,
 }
 
 // ── Args ─────────────────────────────────────────────────────────────────────
@@ -193,12 +199,15 @@ pub struct ImageGenArgs {
     /// optional `trigger` is appended to the prompt.
     #[serde(default)]
     loras: Vec<LoraSpec>,
-    /// Wait synchronously for `krea2` generation to finish before returning.
+    /// Wait synchronously for generation/editing to finish before returning.
     /// Defaults to `false` in interactive sessions (submits to ComfyUI and
     /// polls/downloads in the background so chat stays responsive). In headless
-    /// CLI, subagents, hooks, and tests, `krea2` always runs synchronously.
+    /// CLI, subagents, hooks, and tests, actions always run synchronously.
     #[serde(default)]
     wait: Option<bool>,
+    /// Background job ID for `status` or `cancel` (e.g. `"bg-1"`, or `"all"` for `cancel`).
+    #[serde(default)]
+    job_id: String,
 }
 
 /// A single generated image plus where (if anywhere) it was saved locally.
@@ -955,13 +964,135 @@ async fn submit_and_collect(
     poll_and_download(client, base, &prompt_id, timeout_secs, emit_progress).await
 }
 
-// ── Actions: edit / krea2 ───────────────────────────────────────────────────
+/// Best-effort ComfyUI cancellation for a backgrounded prompt.
+///
+/// 1. Posts `{"delete": [prompt_id]}` to `/queue` to remove the prompt if it is
+///    still waiting in `queue_pending`.
+/// 2. Queries `GET /queue` and, only if `prompt_id` is currently executing in
+///    `queue_running`, posts `{"prompt_id": prompt_id}` to `/interrupt` so we
+///    never accidentally interrupt a different generation.
+async fn cancel_comfy_prompt(client: Client, base: Url, prompt_id: String) {
+    const CANCEL_REQ_TIMEOUT_SECS: u64 = 3;
+
+    if let Ok(queue_url) = base.join("queue") {
+        let _ = client
+            .post(queue_url.clone())
+            .json(&json!({ "delete": [&prompt_id] }))
+            .timeout(Duration::from_secs(CANCEL_REQ_TIMEOUT_SECS))
+            .send()
+            .await;
+
+        let is_running = match client
+            .get(queue_url)
+            .timeout(Duration::from_secs(CANCEL_REQ_TIMEOUT_SECS))
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => resp
+                .text()
+                .await
+                .ok()
+                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                .is_some_and(|v| comfy_queue_contains_running(&v, &prompt_id)),
+            _ => false,
+        };
+
+        if is_running && let Ok(interrupt_url) = base.join("interrupt") {
+            let _ = client
+                .post(interrupt_url)
+                .json(&json!({ "prompt_id": &prompt_id }))
+                .timeout(Duration::from_secs(CANCEL_REQ_TIMEOUT_SECS))
+                .send()
+                .await;
+        }
+    }
+}
+
+/// Returns `true` if a ComfyUI `GET /queue` payload lists `prompt_id` in its
+/// `queue_running` array (where each item is `[number, prompt_id, ...]`).
+fn comfy_queue_contains_running(queue_json: &Value, prompt_id: &str) -> bool {
+    queue_json
+        .get("queue_running")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| item.get(1).and_then(Value::as_str) == Some(prompt_id))
+        })
+}
+
+/// Shared execution pipeline for ComfyUI workflows (`edit`, `krea2`, `krea2_img2img`).
+///
+/// Submits to `/prompt` synchronously so validation/connectivity errors fail
+/// fast; when an engine [`crate::engine::BackgroundTaskSpawner`] is available
+/// and `wait != Some(true)`, hands off polling/download to a background task
+/// wired with a ComfyUI cancellation hook.
+#[allow(clippy::too_many_arguments)]
+async fn submit_with_bg_support<F>(
+    client: Client,
+    base: Url,
+    graph: Value,
+    timeout_secs: u64,
+    wait: Option<bool>,
+    ctx: &ToolContext,
+    tool_name: &str,
+    label: String,
+    queued_header: &str,
+    queued_summary: String,
+    format_result: F,
+) -> Result<String>
+where
+    F: FnOnce(&Url, &[SavedImage]) -> String + Send + 'static,
+{
+    let run_in_background = !wait.unwrap_or(false);
+    if run_in_background
+        && let Some(spawner) = ctx.bg_tasks.as_ref()
+        && let Some(session_id) = ctx.session_id.clone()
+    {
+        let prompt_id = submit_prompt(&client, &base, graph).await?;
+        let prompt_id_bg = prompt_id.clone();
+        let cancel_client = client.clone();
+        let cancel_base = base.clone();
+        let cancel_prompt_id = prompt_id.clone();
+
+        let job_id = spawner.spawn_with_cancel(
+            BackgroundTaskSpec {
+                session_id,
+                tool_name: tool_name.to_string(),
+                label,
+                include_in_context: true,
+            },
+            Some(cancel_hook(move || {
+                cancel_comfy_prompt(cancel_client, cancel_base, cancel_prompt_id)
+            })),
+            move |progress| async move {
+                progress.report(format!("submitted (prompt_id={prompt_id_bg})"));
+                let saved =
+                    poll_and_download(&client, &base, &prompt_id_bg, timeout_secs, |status| {
+                        progress.report(status)
+                    })
+                    .await?;
+                Ok(format_result(&base, &saved))
+            },
+        );
+
+        return Ok(format!(
+            "Queued {queued_header} in background (job={job_id}, prompt_id={prompt_id}).\n{queued_summary}\n\nThe generated image will appear in chat automatically once rendering finishes."
+        ));
+    }
+
+    let saved = submit_and_collect(&client, &base, graph, timeout_secs).await?;
+    Ok(format_result(&base, &saved))
+}
+
+// ── Actions: edit / krea2 / krea2_img2img / status / cancel ─────────────────
 
 /// Run the Qwen Image 2.1 image-editing action.
 ///
 /// Resolves the input image (from TUI attachments or an explicit filename),
 /// uploads it to ComfyUI if needed, builds the edit graph, and runs the
-/// shared submit/poll/download pipeline.
+/// shared submit/poll/download pipeline (asynchronously in interactive sessions
+/// unless `wait=true`).
 async fn run_edit(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
     let mut params = resolve_edit_params(args)?;
 
@@ -987,8 +1118,22 @@ async fn run_edit(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
     }
 
     let graph = build_edit_graph(&params);
-    let saved = submit_and_collect(&client, &base, graph, resolve_timeout_secs(args)).await?;
-    Ok(format_edit_result(&base, &params, &saved))
+    let label = format_prompt_label_str("edit", &params.prompt);
+    let queued_summary = format_edit_queued(&params);
+    submit_with_bg_support(
+        client,
+        base,
+        graph,
+        resolve_timeout_secs(args),
+        args.wait,
+        ctx,
+        "image_gen:edit",
+        label,
+        "Qwen Image 2.1 edit",
+        queued_summary,
+        move |base, saved| format_edit_result(base, &params, saved),
+    )
+    .await
 }
 
 /// Run the Krea2 Turbo text-to-image action.
@@ -1003,43 +1148,22 @@ async fn run_krea2(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
     let graph = build_krea2_graph(&params);
 
     let (client, base) = build_client(&args.server_url, ctx).await?;
-    let timeout_secs = resolve_timeout_secs(args);
-
-    let run_in_background = !args.wait.unwrap_or(false);
-    if run_in_background
-        && let Some(spawner) = ctx.bg_tasks.as_ref()
-        && let Some(session_id) = ctx.session_id.clone()
-    {
-        let prompt_id = submit_prompt(&client, &base, graph).await?;
-        let label = format_prompt_label_str("krea2", &params.prompt);
-        let queued_summary = format_krea2_queued(&params);
-        let prompt_id_bg = prompt_id.clone();
-
-        let job_id = spawner.spawn(
-            BackgroundTaskSpec {
-                session_id,
-                tool_name: "image_gen:krea2".to_string(),
-                label,
-                include_in_context: true,
-            },
-            move |progress| async move {
-                progress.report(format!("submitted (prompt_id={prompt_id_bg})"));
-                let saved =
-                    poll_and_download(&client, &base, &prompt_id_bg, timeout_secs, |status| {
-                        progress.report(status)
-                    })
-                    .await?;
-                Ok(format_krea2_result(&base, &params, &saved))
-            },
-        );
-
-        return Ok(format!(
-            "Queued Krea2 Turbo generation in background (job={job_id}, prompt_id={prompt_id}).\n{queued_summary}\n\nThe generated image will appear in chat automatically once rendering finishes."
-        ));
-    }
-
-    let saved = submit_and_collect(&client, &base, graph, timeout_secs).await?;
-    Ok(format_krea2_result(&base, &params, &saved))
+    let label = format_prompt_label_str("krea2", &params.prompt);
+    let queued_summary = format_krea2_queued(&params);
+    submit_with_bg_support(
+        client,
+        base,
+        graph,
+        resolve_timeout_secs(args),
+        args.wait,
+        ctx,
+        "image_gen:krea2",
+        label,
+        "Krea2 Turbo generation",
+        queued_summary,
+        move |base, saved| format_krea2_result(base, &params, saved),
+    )
+    .await
 }
 
 /// Run the Krea2 Turbo image-to-image action.
@@ -1072,43 +1196,136 @@ async fn run_krea2_img2img(args: &ImageGenArgs, ctx: &ToolContext) -> Result<Str
     }
 
     let graph = build_krea2_graph(&params);
-    let timeout_secs = resolve_timeout_secs(args);
+    let label = format_prompt_label_str("krea2_img2img", &params.prompt);
+    let queued_summary = format_krea2_queued(&params);
+    submit_with_bg_support(
+        client,
+        base,
+        graph,
+        resolve_timeout_secs(args),
+        args.wait,
+        ctx,
+        "image_gen:krea2_img2img",
+        label,
+        "Krea2 Turbo image-to-image",
+        queued_summary,
+        move |base, saved| format_krea2_result(base, &params, saved),
+    )
+    .await
+}
 
-    let run_in_background = !args.wait.unwrap_or(false);
-    if run_in_background
-        && let Some(spawner) = ctx.bg_tasks.as_ref()
-        && let Some(session_id) = ctx.session_id.clone()
-    {
-        let prompt_id = submit_prompt(&client, &base, graph).await?;
-        let label = format_prompt_label_str("krea2_img2img", &params.prompt);
-        let queued_summary = format_krea2_queued(&params);
-        let prompt_id_bg = prompt_id.clone();
-
-        let job_id = spawner.spawn(
-            BackgroundTaskSpec {
-                session_id,
-                tool_name: "image_gen:krea2_img2img".to_string(),
-                label,
-                include_in_context: true,
-            },
-            move |progress| async move {
-                progress.report(format!("submitted (prompt_id={prompt_id_bg})"));
-                let saved =
-                    poll_and_download(&client, &base, &prompt_id_bg, timeout_secs, |status| {
-                        progress.report(status)
-                    })
-                    .await?;
-                Ok(format_krea2_result(&base, &params, &saved))
-            },
+/// Inspect currently active background `image_gen` jobs.
+fn run_status(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
+    let Some(spawner) = ctx.bg_tasks.as_ref() else {
+        return Ok(
+            "No active background image_gen tasks (background execution is disabled in this mode)."
+                .to_string(),
         );
+    };
+    let tasks: Vec<_> = spawner
+        .snapshot()
+        .into_iter()
+        .filter(|t| t.tool_name.starts_with("image_gen:"))
+        .collect();
+    let requested = args.job_id.trim();
+    if !requested.is_empty() {
+        let matched: Vec<_> = tasks.into_iter().filter(|t| t.id == requested).collect();
+        if matched.is_empty() {
+            return Ok(format!(
+                "No active background image_gen job with id '{requested}' (it may have already finished or been cancelled)."
+            ));
+        }
+        return Ok(format_background_task_list(&matched));
+    }
+    if tasks.is_empty() {
+        return Ok("No active background image_gen tasks.".to_string());
+    }
+    Ok(format_background_task_list(&tasks))
+}
 
+/// Cancel one or all running background `image_gen` jobs (also triggering
+/// best-effort ComfyUI `/queue` removal or `/interrupt`).
+fn run_cancel(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
+    let Some(spawner) = ctx.bg_tasks.as_ref() else {
+        return Ok("No active background image_gen tasks to cancel.".to_string());
+    };
+    let tasks: Vec<_> = spawner
+        .snapshot()
+        .into_iter()
+        .filter(|t| t.tool_name.starts_with("image_gen:"))
+        .collect();
+    let requested = args.job_id.trim();
+
+    if requested.eq_ignore_ascii_case("all") {
+        if tasks.is_empty() {
+            return Ok("No active background image_gen tasks to cancel.".to_string());
+        }
+        let mut cancelled = Vec::new();
+        for t in tasks {
+            if spawner.cancel(&t.id) {
+                cancelled.push(t.id);
+            }
+        }
         return Ok(format!(
-            "Queued Krea2 Turbo image-to-image in background (job={job_id}, prompt_id={prompt_id}).\n{queued_summary}\n\nThe generated image will appear in chat automatically once rendering finishes."
+            "Cancelled {} image_gen background job(s): {}.",
+            cancelled.len(),
+            cancelled.join(", ")
         ));
     }
 
-    let saved = submit_and_collect(&client, &base, graph, timeout_secs).await?;
-    Ok(format_krea2_result(&base, &params, &saved))
+    if !requested.is_empty() {
+        if !tasks.iter().any(|t| t.id == requested) {
+            let active: Vec<&str> = tasks.iter().map(|t| t.id.as_str()).collect();
+            if active.is_empty() {
+                return Ok(format!(
+                    "No active background image_gen job with id '{requested}' (no image_gen jobs are currently running)."
+                ));
+            }
+            bail!(
+                "No active background image_gen job with id '{requested}'. Running image_gen job(s): {}.",
+                active.join(", ")
+            );
+        }
+        spawner.cancel(requested);
+        return Ok(format!(
+            "Cancelled image_gen background job {requested} (sent ComfyUI cancellation request)."
+        ));
+    }
+
+    match tasks.as_slice() {
+        [] => Ok("No active background image_gen tasks to cancel.".to_string()),
+        [only] => {
+            spawner.cancel(&only.id);
+            Ok(format!(
+                "Cancelled image_gen background job {} (sent ComfyUI cancellation request).",
+                only.id
+            ))
+        }
+        many => {
+            let ids: Vec<&str> = many.iter().map(|t| t.id.as_str()).collect();
+            bail!(
+                "Multiple image_gen jobs are running ({}). Specify `job_id` or `job_id=\"all\"`.",
+                ids.join(", ")
+            );
+        }
+    }
+}
+
+fn format_edit_queued(p: &ResolvedEdit) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "  input_image: {}", p.input_image);
+    if p.use_custom_size {
+        let _ = writeln!(out, "  size: {}x{}  seed: {}", p.width, p.height, p.seed);
+    } else {
+        let _ = writeln!(out, "  size: auto (matches input)  seed: {}", p.seed);
+    }
+    let _ = writeln!(
+        out,
+        "  sampling: steps={} cfg={} sampler={} scheduler={} denoise={}",
+        p.steps, p.cfg, p.sampler_name, p.scheduler, p.denoise
+    );
+    let _ = writeln!(out, "  prompt: {}", p.prompt);
+    out.trim_end().to_string()
 }
 
 fn format_krea2_queued(p: &ResolvedKrea2) -> String {
@@ -1370,12 +1587,13 @@ pub struct Tool;
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "image_gen";
-    const DESCRIPTION: &'static str = "Generate or edit images via a local ComfyUI server. Actions: `edit` (apply an edit instruction to the attached TUI image using Qwen Image 2.1), `krea2` (generate an image using the Krea2 Turbo workflow with optional LoRA — one or more, stacked via the `loras` array), `krea2_img2img` (re-render an input image with the Krea2 Turbo workflow — image-to-image; pass `image=` or attach in the TUI, and set `denoise` < 1.0 to preserve the input's structure). In interactive sessions, `krea2`/`krea2_img2img` submit immediately and poll/download asynchronously in the background so the image appears in chat automatically when finished (pass `wait=true` to block until completion).";
-    const SUBACTIONS: &'static [&'static str] = &["edit", "krea2", "krea2_img2img"];
+    const DESCRIPTION: &'static str = "Generate or edit images via a local ComfyUI server. Actions: `edit` (apply an edit instruction to the attached TUI image using Qwen Image 2.1), `krea2` (generate an image using the Krea2 Turbo workflow with optional LoRA — one or more, stacked via the `loras` array), `krea2_img2img` (re-render an input image with the Krea2 Turbo workflow — image-to-image; pass `image=` or attach in the TUI, and set `denoise` < 1.0 to preserve the input's structure), `status` (list active background image_gen jobs), `cancel` (cancel a running background job by `job_id` or `\"all\"`, also signalling ComfyUI to stop). In interactive sessions, generation/editing actions submit immediately and poll/download asynchronously in the background so the image appears in chat automatically when finished (pass `wait=true` to block until completion).";
+    const SUBACTIONS: &'static [&'static str] =
+        &["edit", "krea2", "krea2_img2img", "status", "cancel"];
     const DEFAULT_ACTION: Option<&'static str> = None;
-    const PARAM_HINT: &'static str = "<edit|krea2|krea2_img2img> [prompt=...] [image=...] [width=..] [height=..] [seed=..] [denoise=..] [lora=.. | loras=[{name,strength,trigger},...]]";
+    const PARAM_HINT: &'static str = "<edit|krea2|krea2_img2img|status|cancel> [prompt=...|job_id=...] [image=...] [width=..] [height=..] [seed=..] [denoise=..] [lora=.. | loras=[{name,strength,trigger},...]]";
     const SHORT_SUMMARY: &'static str =
-        "Generate or edit images via ComfyUI (edit with Qwen Image 2.1, krea2 turbo).";
+        "Generate or edit images via ComfyUI (edit, krea2, krea2_img2img, status, cancel).";
     type Args = ImageGenArgs;
 
     fn positional_keys(
@@ -1389,6 +1607,7 @@ impl ToolMeta for Tool {
             "edit" => &["prompt", "image"],
             "krea2" => &["prompt"],
             "krea2_img2img" => &["prompt", "image"],
+            "status" | "cancel" => &["job_id"],
             _ => &["prompt"],
         }
     }
@@ -1399,6 +1618,18 @@ impl ToolMeta for Tool {
             "edit" => Some(format_prompt_label("edit", args)),
             "krea2" => Some(format_prompt_label("krea2", args)),
             "krea2_img2img" => Some(format_prompt_label("krea2_img2img", args)),
+            "status" | "cancel" => {
+                let id = args
+                    .get("job_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if id.is_empty() {
+                    Some(action.to_string())
+                } else {
+                    Some(format!("{action} {id}"))
+                }
+            }
             _ => Some(action.to_string()),
         }
     }
@@ -1414,6 +1645,8 @@ impl AsyncTool for Tool {
             ImageGenAction::Edit => run_edit(&args, ctx).await,
             ImageGenAction::Krea2 => run_krea2(&args, ctx).await,
             ImageGenAction::Krea2Img2Img => run_krea2_img2img(&args, ctx).await,
+            ImageGenAction::Status => run_status(&args, ctx),
+            ImageGenAction::Cancel => run_cancel(&args, ctx),
         }
     }
 }
@@ -2804,5 +3037,239 @@ mod tests {
         let msg = finished_err.expect("expected Finished(Err)");
         assert!(msg.contains("Model not found: krea2_turbo"), "{msg}");
         server2.abort();
+    }
+
+    #[tokio::test]
+    async fn cancel_comfy_prompt_deletes_queue_and_only_interrupts_if_running() {
+        use axum::{Router, extract::Json, routing::post};
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let deleted_ids = Arc::new(Mutex::new(Vec::<String>::new()));
+        let interrupts = Arc::new(AtomicUsize::new(0));
+        let running_id = Arc::new(Mutex::new(String::from("other-prompt")));
+
+        let deleted_srv = Arc::clone(&deleted_ids);
+        let running_srv = Arc::clone(&running_id);
+        let interrupts_srv = Arc::clone(&interrupts);
+
+        let app = Router::new()
+            .route(
+                "/queue",
+                post(move |Json(body): Json<Value>| {
+                    let deleted = Arc::clone(&deleted_srv);
+                    async move {
+                        if let Some(arr) = body.get("delete").and_then(Value::as_array) {
+                            let mut guard = deleted.lock().unwrap();
+                            for v in arr {
+                                if let Some(s) = v.as_str() {
+                                    guard.push(s.to_string());
+                                }
+                            }
+                        }
+                        axum::http::StatusCode::OK
+                    }
+                })
+                .get(move || {
+                    let running = Arc::clone(&running_srv);
+                    async move {
+                        let cur = running.lock().unwrap().clone();
+                        axum::Json(json!({
+                            "queue_running": [[0, cur, {}, {}, []]],
+                            "queue_pending": []
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/interrupt",
+                post(move || {
+                    let interrupts = Arc::clone(&interrupts_srv);
+                    async move {
+                        interrupts.fetch_add(1, Ordering::SeqCst);
+                        axum::http::StatusCode::OK
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = Client::new();
+        let base = Url::parse(&format!("http://{addr}/")).unwrap();
+
+        // 1. Prompt is NOT currently running → /queue delete called, /interrupt NOT called.
+        cancel_comfy_prompt(client.clone(), base.clone(), "p-queued".into()).await;
+        assert_eq!(*deleted_ids.lock().unwrap(), vec!["p-queued".to_string()]);
+        assert_eq!(interrupts.load(Ordering::SeqCst), 0);
+
+        // 2. Prompt IS currently running → both /queue delete AND /interrupt are called.
+        *running_id.lock().unwrap() = "p-running".to_string();
+        cancel_comfy_prompt(client, base, "p-running".into()).await;
+        assert_eq!(
+            *deleted_ids.lock().unwrap(),
+            vec!["p-queued".to_string(), "p-running".to_string()]
+        );
+        assert_eq!(interrupts.load(Ordering::SeqCst), 1);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn run_edit_async_with_status_and_cancel_triggers_comfy_cancel_hook() {
+        use crate::engine::BackgroundTaskSpawner;
+        use axum::{
+            Router,
+            routing::{get, post},
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let interrupt_hits = Arc::new(AtomicUsize::new(0));
+        let interrupt_srv = Arc::clone(&interrupt_hits);
+
+        let app = Router::new()
+            .route(
+                "/prompt",
+                post(|| async { axum::Json(json!({ "prompt_id": "edit-prompt-1" })) }),
+            )
+            .route(
+                "/history/edit-prompt-1",
+                get(|| async {
+                    // Stay pending so the edit stays active until cancelled.
+                    std::future::pending::<axum::Json<Value>>().await
+                }),
+            )
+            .route(
+                "/queue",
+                post(|| async { axum::http::StatusCode::OK }).get(|| async {
+                    axum::Json(json!({
+                        "queue_running": [[0, "edit-prompt-1", {}, {}, []]],
+                        "queue_pending": []
+                    }))
+                }),
+            )
+            .route(
+                "/interrupt",
+                post(move || {
+                    let hits = Arc::clone(&interrupt_srv);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        axum::http::StatusCode::OK
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let (spawner, _bg_rx) = BackgroundTaskSpawner::new();
+        let ctx = test_krea2_ctx(Some("sess-edit"), Some(spawner.clone()));
+        let edit_args: ImageGenArgs = serde_json::from_value(json!({
+            "action": "edit",
+            "prompt": "make the sky purple",
+            "image": "existing.png",
+            "server_url": format!("http://{addr}")
+        }))
+        .unwrap();
+
+        let ack = run_edit(&edit_args, &ctx).await.unwrap();
+        assert!(ack.contains("Queued Qwen Image 2.1 edit"), "{ack}");
+        assert!(ack.contains("bg-1"), "{ack}");
+        assert!(ack.contains("edit-prompt-1"), "{ack}");
+        assert_eq!(spawner.active_count(), 1);
+
+        // `status` lists the active edit job.
+        let status_args: ImageGenArgs = serde_json::from_value(json!({
+            "action": "status"
+        }))
+        .unwrap();
+        let status_out = run_status(&status_args, &ctx).unwrap();
+        assert!(status_out.contains("bg-1"), "{status_out}");
+        assert!(status_out.contains("image_gen:edit"), "{status_out}");
+
+        // `cancel` with no `job_id` auto-selects the single active image_gen job
+        // and triggers ComfyUI cancellation.
+        let cancel_args: ImageGenArgs = serde_json::from_value(json!({
+            "action": "cancel"
+        }))
+        .unwrap();
+        let cancel_out = run_cancel(&cancel_args, &ctx).unwrap();
+        assert!(
+            cancel_out.contains("Cancelled image_gen background job bg-1"),
+            "{cancel_out}"
+        );
+        assert_eq!(spawner.active_count(), 0);
+
+        for _ in 0..50 {
+            if interrupt_hits.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            interrupt_hits.load(Ordering::SeqCst),
+            1,
+            "expected ComfyUI /interrupt to be called when cancelling running edit"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn run_cancel_handles_multiple_jobs_and_preserves_other_tools() {
+        use crate::engine::BackgroundTaskSpawner;
+
+        let (spawner, _bg_rx) = BackgroundTaskSpawner::new();
+        let ctx = test_krea2_ctx(Some("sess-multi"), Some(spawner.clone()));
+
+        let spawn_pending = |tool_name: &str, label: &str| {
+            spawner.spawn(
+                BackgroundTaskSpec {
+                    session_id: "sess-multi".into(),
+                    tool_name: tool_name.into(),
+                    label: label.into(),
+                    include_in_context: true,
+                },
+                |_p| async move { std::future::pending::<anyhow::Result<String>>().await },
+            )
+        };
+        let _img1 = spawn_pending("image_gen:krea2", "krea2 [one]");
+        let _img2 = spawn_pending("image_gen:edit", "edit [two]");
+        let other = spawn_pending("other_tool:work", "work");
+
+        // Omitting job_id with >1 active image_gen jobs returns an error listing them.
+        let ambiguous: ImageGenArgs =
+            serde_json::from_value(json!({ "action": "cancel" })).unwrap();
+        let err = run_cancel(&ambiguous, &ctx).unwrap_err().to_string();
+        assert!(err.contains("Multiple image_gen jobs"), "{err}");
+        assert_eq!(spawner.active_count(), 3);
+
+        // `job_id: "all"` cancels all image_gen jobs while leaving `other_tool` running.
+        let all: ImageGenArgs = serde_json::from_value(json!({
+            "action": "cancel",
+            "job_id": "all"
+        }))
+        .unwrap();
+        let out = run_cancel(&all, &ctx).unwrap();
+        assert!(
+            out.contains("Cancelled 2 image_gen background job(s)"),
+            "{out}"
+        );
+        assert_eq!(spawner.active_count(), 1);
+        let remaining = spawner.snapshot();
+        assert_eq!(remaining[0].id, other);
+
+        spawner.abort_all();
     }
 }
