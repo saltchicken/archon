@@ -118,7 +118,7 @@ pub fn format_knowledge_collections_for_prompt(
 
 /// Like [`format_knowledge_collections_for_prompt`], but additionally annotates
 /// collections that have active per-tool working knowledge bindings
-/// (e.g. `- image-gen (global; tools: image_gen)`).
+/// (e.g. `- image_gen (global; tools: image_gen)`).
 pub fn format_knowledge_collections_for_prompt_with_tools<F>(
     collections: &[KnowledgeCollectionEntry],
     mut bound_tools: F,

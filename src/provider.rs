@@ -1396,14 +1396,14 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         fx.cfg.knowledge_collections = vec![tools::knowledge::KnowledgeCollectionEntry {
-            name: "image-gen".into(),
+            name: "image_gen".into(),
             has_global: true,
             has_workspace: false,
         }];
         fx.cfg.knowledge.tools.insert(
             "image_gen".into(),
             crate::config::ToolKnowledgeConfig {
-                collections: vec!["image-gen".into()],
+                collections: vec!["image_gen".into()],
                 ..crate::config::ToolKnowledgeConfig::default()
             },
         );
@@ -1420,14 +1420,14 @@ mod tests {
             o_base["messages"][0]["content"]
                 .as_str()
                 .unwrap()
-                .contains("- image-gen (global; tools: image_gen)"),
+                .contains("- image_gen (global; tools: image_gen)"),
             "expected <knowledge> block with bound-tool tag in Ollama system prompt"
         );
         assert!(
             g_base["systemInstruction"]["parts"][0]["text"]
                 .as_str()
                 .unwrap()
-                .contains("- image-gen (global; tools: image_gen)"),
+                .contains("- image_gen (global; tools: image_gen)"),
             "expected <knowledge> block with bound-tool tag in Gemini system prompt"
         );
 

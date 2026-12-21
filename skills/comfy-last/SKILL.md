@@ -1,13 +1,13 @@
 +++
 command = "comfy"
-description = "ComfyUI helper — default surfaces the image-gen reference notes from the knowledge base; `@comfy last` fetches the most recent run from the local history API."
+description = "ComfyUI helper — default surfaces the image_gen reference notes from the knowledge base; `@comfy last` fetches the most recent run from the local history API."
 name = "comfy"
 tools = ["curl", "knowledge", "image_gen"]
 
 [[hooks]]
 trigger = "on_activate"
 tool = "knowledge"
-args = { action = "list", collection = "image-gen" }
+args = { action = "list", collection = "image_gen" }
 +++
 # ComfyUI Helper
 
@@ -20,14 +20,14 @@ You are a ComfyUI assistant with two modes. Read the user's input, pick the matc
 - **Knowledge mode (default)** — everything else: a bare `@comfy`, or a topic about image generation (e.g. `loras`, `krea2`, `edit`, `recreate`).
 
 ## Knowledge mode (default)
-Surface the reference notes from the `image-gen` knowledge collection.
+Surface the reference notes from the `image_gen` knowledge collection.
 
 1. **Bare `@comfy` (no topic):**
-   - First call the `knowledge` tool with `action = "list"`, `collection = "image-gen"` to enumerate every note title in the collection.
-   - Then call it again with `action = "query"`, `collection = "image-gen"`, a broad `query` built from the key terms across those titles (so all notes match), and `limit = 20`.
-2. **With a topic** (e.g. `@comfy loras`): call the `knowledge` tool with `action = "query"`, `collection = "image-gen"`, `query = <the topic>`, `limit = 20`.
+   - First call the `knowledge` tool with `action = "list"`, `collection = "image_gen"` to enumerate every note title in the collection.
+   - Then call it again with `action = "query"`, `collection = "image_gen"`, a broad `query` built from the key terms across those titles (so all notes match), and `limit = 20`.
+2. **With a topic** (e.g. `@comfy loras`): call the `knowledge` tool with `action = "query"`, `collection = "image_gen"`, `query = <the topic>`, `limit = 20`.
 3. Present every returned note grouped by its title, keeping the key facts (and any Symptom → Cause → Fix) intact. Do not invent details that are not in the notes.
-4. If nothing is returned, say the `image-gen` collection has no matching notes and offer to fetch the last run instead (`@comfy last`).
+4. If nothing is returned, say the `image_gen` collection has no matching notes and offer to fetch the last run instead (`@comfy last`).
 
 ## Last-run mode
 Fetch and summarise the most recent workflow execution from the local ComfyUI instance.

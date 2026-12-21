@@ -483,7 +483,7 @@ mod tests {
         <knowledge::Tool as AsyncTool>::execute(
             knowledge::KnowledgeArgs {
                 action: knowledge::KnowledgeAction::Add,
-                collection: Some("image-gen".into()),
+                collection: Some("image_gen".into()),
                 scope: Some(knowledge::KnowledgeScope::Global),
                 content: Some("Krea2 Turbo defaults.".into()),
                 title: Some("Defaults".into()),
@@ -502,7 +502,7 @@ mod tests {
         assert_eq!(
             engine.config.knowledge_collections,
             vec![knowledge::KnowledgeCollectionEntry {
-                name: "image-gen".into(),
+                name: "image_gen".into(),
                 has_global: true,
                 has_workspace: false,
             }]

@@ -1479,7 +1479,7 @@ mod tests {
         cfg.knowledge.tools.insert(
             "image_gen".into(),
             crate::config::ToolKnowledgeConfig {
-                collections: vec!["image-gen".into()],
+                collections: vec!["image_gen".into()],
                 ..crate::config::ToolKnowledgeConfig::default()
             },
         );
@@ -1497,7 +1497,7 @@ mod tests {
         <knowledge::Tool as AsyncTool>::execute(
             knowledge::KnowledgeArgs {
                 action: knowledge::KnowledgeAction::Add,
-                collection: Some("image-gen".into()),
+                collection: Some("image_gen".into()),
                 scope: Some(knowledge::KnowledgeScope::Global),
                 content: Some(
                     "Flux Krea2 Turbo requires cfg=1.0 and 4 to 8 steps in ComfyUI.".into(),
@@ -1568,7 +1568,7 @@ mod tests {
             ok_msg.contains("`image_gen` recovered after an earlier error"),
             "expected recovery nudge on async success, got:\n{ok_msg}"
         );
-        assert!(ok_msg.contains("collection: \"image-gen\""));
+        assert!(ok_msg.contains("collection: \"image_gen\""));
         assert!(!engine.session.errored_knowledge_tools.contains("image_gen"));
 
         // 4. Another async `Ok` does NOT re-emit the nudge.

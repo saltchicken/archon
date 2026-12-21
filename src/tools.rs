@@ -2192,7 +2192,7 @@ mod tests {
                 has_workspace: true,
             },
             KnowledgeCollectionEntry {
-                name: "image-gen".into(),
+                name: "image_gen".into(),
                 has_global: true,
                 has_workspace: false,
             },
@@ -2213,7 +2213,7 @@ mod tests {
         assert!(sys_enabled.contains("<knowledge>"));
         assert!(sys_enabled.contains("- archon-implementation (workspace)"));
         assert!(sys_enabled.contains("- coder (global, workspace)"));
-        assert!(sys_enabled.contains("- image-gen (global)"));
+        assert!(sys_enabled.contains("- image_gen (global)"));
 
         // Loading `knowledge` via `load_tools` keeps the system prompt byte-identical.
         st.apply_loaded(&["knowledge".into()], 1, cfg.app.max_loaded_tools);

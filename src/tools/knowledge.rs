@@ -3178,7 +3178,7 @@ SSRF checks run before requests.
             KnowledgeArgs {
                 action: KnowledgeAction::Add,
                 query: None,
-                collection: Some("image-gen".into()),
+                collection: Some("image_gen".into()),
                 scope: Some(KnowledgeScope::Global),
                 content: Some("Krea2 Turbo defaults.".into()),
                 title: Some("Krea2".into()),
@@ -3268,7 +3268,7 @@ SSRF checks run before requests.
                     has_workspace: true,
                 },
                 KnowledgeCollectionEntry {
-                    name: "image-gen".into(),
+                    name: "image_gen".into(),
                     has_global: true,
                     has_workspace: false,
                 },
@@ -3283,7 +3283,7 @@ SSRF checks run before requests.
             KnowledgeArgs {
                 action: KnowledgeAction::Add,
                 query: None,
-                collection: Some("image-gen".into()),
+                collection: Some("image_gen".into()),
                 scope: Some(KnowledgeScope::Global),
                 content: Some("Second note on LoRA strengths.".into()),
                 title: Some("LoRA".into()),
@@ -3391,7 +3391,7 @@ SSRF checks run before requests.
         settings.tools.insert(
             "image_gen".into(),
             ToolKnowledgeConfig {
-                collections: vec!["image-gen".into()],
+                collections: vec!["image_gen".into()],
                 ..ToolKnowledgeConfig::default()
             },
         );
@@ -3411,7 +3411,7 @@ SSRF checks run before requests.
         ctx.config.knowledge.tools.insert(
             "image_gen".into(),
             ToolKnowledgeConfig {
-                collections: vec!["image-gen".into()],
+                collections: vec!["image_gen".into()],
                 ..ToolKnowledgeConfig::default()
             },
         );
@@ -3428,7 +3428,7 @@ SSRF checks run before requests.
             KnowledgeArgs {
                 action: KnowledgeAction::Add,
                 query: None,
-                collection: Some("image-gen".into()),
+                collection: Some("image_gen".into()),
                 scope: Some(KnowledgeScope::Global),
                 content: Some(
                     "# Krea2 Turbo\n\nComfyUI flux-krea2 requires cfg=1.0 and 4 to 8 steps.".into(),
@@ -3461,9 +3461,9 @@ SSRF checks run before requests.
 
         // 1. Load brief lists titles and respects brief_on_load toggle.
         let brief = format_tool_load_brief(&ctx.config.knowledge, &ws_key, "image_gen").unwrap();
-        assert!(brief.contains("Working knowledge for `image_gen` (collection `image-gen`):"));
-        assert!(brief.contains("[image-gen | global] \"Krea2 Turbo Defaults\""));
-        assert!(brief.contains("collection: \"image-gen\""));
+        assert!(brief.contains("Working knowledge for `image_gen` (collection `image_gen`):"));
+        assert!(brief.contains("[image_gen | global] \"Krea2 Turbo Defaults\""));
+        assert!(brief.contains("collection: \"image_gen\""));
 
         let mut no_brief = ctx.config.knowledge.clone();
         no_brief.tools.get_mut("image_gen").unwrap().brief_on_load = false;

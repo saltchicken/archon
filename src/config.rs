@@ -2156,7 +2156,7 @@ mod tests {
     fn knowledge_tool_bindings_defaults_resolution_and_guards() {
         let raw = r#"
 [tools.image_gen]
-collections = ["image-gen", "  ", "image-gen"]
+collections = ["image_gen", "  ", "image_gen"]
 
 [tools.cargo]
 collections = ["rust-ecosystem", "cargo"]
@@ -2198,13 +2198,13 @@ collections = ["meta"]
         assert!(ig.enabled && ig.brief_on_load && ig.lookup_on_error && ig.nudge_on_recovery);
         assert_eq!(
             settings.resolved_tool_collections("image_gen"),
-            vec!["image-gen"]
+            vec!["image_gen"]
         );
         assert_eq!(
             settings
                 .resolved_tool_write_collection("image_gen")
                 .as_deref(),
-            Some("image-gen")
+            Some("image_gen")
         );
 
         // Multi-collection binding + explicit write_collection + partial flag override.
@@ -2306,7 +2306,7 @@ collections = ["db-notes"]
         let mixed: KnowledgeSettings = toml::from_str(
             r#"
 [tools.Image_Gen]
-collections = ["image-gen"]
+collections = ["image_gen"]
 
 [tools.Cargo]
 collections = ["coder"]
@@ -2318,7 +2318,7 @@ collections = ["coder"]
         )
         .unwrap();
         assert_eq!(
-            mixed.tools_bound_to_collection("image-gen"),
+            mixed.tools_bound_to_collection("image_gen"),
             vec!["image_gen"]
         );
         assert!(mixed.tools_bound_to_collection("coder").is_empty());
