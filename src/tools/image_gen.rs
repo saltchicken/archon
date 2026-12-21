@@ -219,7 +219,10 @@ pub struct ImageGenArgs {
     /// precedence over the single `lora`/`lora_name`/`lora_strength`/
     /// `lora_trigger` fields. Entries are chained in order and each entry's
     /// optional `trigger` is appended to the prompt.
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::executor::utils::serde_helpers::deserialize_object_or_list"
+    )]
     loras: Vec<LoraSpec>,
     /// Wait synchronously for generation/editing to finish before returning.
     /// Defaults to `false` in interactive sessions (submits to ComfyUI and
@@ -4401,5 +4404,67 @@ mod tests {
 
         server.abort();
         other_server.abort();
+    }
+
+    // ── LLM stringification tolerance tests ──────────────────────────────────
+
+    #[test]
+    fn loras_accepts_native_array() {
+        let args: ImageGenArgs = serde_json::from_value(serde_json::json!({
+            "action": "krea2",
+            "prompt": "test",
+            "loras": [
+                {"name": "a.safetensors", "strength": 1.0, "trigger": "char_a"},
+                {"name": "b.safetensors", "strength": 0.8}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(args.loras.len(), 2);
+        assert_eq!(args.loras[0].name, "a.safetensors");
+        assert_eq!(args.loras[0].strength, Some(1.0));
+        assert_eq!(args.loras[1].name, "b.safetensors");
+        assert_eq!(args.loras[1].strength, Some(0.8));
+    }
+
+    #[test]
+    fn loras_accepts_stringified_array() {
+        // LLM sometimes double-serializes the entire array as a JSON string.
+        let args: ImageGenArgs = serde_json::from_value(serde_json::json!({
+            "action": "krea2",
+            "prompt": "test",
+            "loras": "[{\"name\": \"a.safetensors\", \"strength\": 1.0, \"trigger\": \"char_a\"}, {\"name\": \"b.safetensors\"}]"
+        }))
+        .unwrap();
+        assert_eq!(args.loras.len(), 2);
+        assert_eq!(args.loras[0].name, "a.safetensors");
+        assert_eq!(args.loras[0].strength, Some(1.0));
+        assert_eq!(args.loras[1].name, "b.safetensors");
+    }
+
+    #[test]
+    fn loras_accepts_single_object() {
+        // LLM sometimes omits the surrounding array for a single LoRA.
+        let args: ImageGenArgs = serde_json::from_value(serde_json::json!({
+            "action": "krea2",
+            "prompt": "test",
+            "loras": {"name": "solo.safetensors", "strength": 0.9, "trigger": "char_solo"}
+        }))
+        .unwrap();
+        assert_eq!(args.loras.len(), 1);
+        assert_eq!(args.loras[0].name, "solo.safetensors");
+        assert_eq!(args.loras[0].strength, Some(0.9));
+    }
+
+    #[test]
+    fn loras_accepts_stringified_strength() {
+        // LLM sometimes emits numeric values as strings.
+        let args: ImageGenArgs = serde_json::from_value(serde_json::json!({
+            "action": "krea2",
+            "prompt": "test",
+            "loras": [{"name": "a.safetensors", "strength": "1.0"}]
+        }))
+        .unwrap();
+        assert_eq!(args.loras.len(), 1);
+        assert_eq!(args.loras[0].strength, Some(1.0));
     }
 }
