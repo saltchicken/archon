@@ -56,31 +56,19 @@ pub struct SkillArgs {
     #[serde(default)]
     pub command: Option<String>,
     /// Optional parent skill name(s) to inherit tools, hooks, typed args, and prompt from (e.g. `["base-rust"]`).
-    #[serde(
-        default,
-        deserialize_with = "super::executor::utils::serde_helpers::deserialize_optional_string_list"
-    )]
+    #[serde(default)]
     pub extends: Option<Vec<String>>,
     /// If true, marks this skill as a reusable base skill that can be extended via `extends` but not invoked directly via `@name`.
     #[serde(default, rename = "abstract")]
     pub is_abstract: Option<bool>,
     /// Optional list of tool names enabled when this skill is active (for `create` or `modify` frontmatter, e.g. `["cargo", "git"]`; prefix with `!` to exclude an inherited tool).
-    #[serde(
-        default,
-        deserialize_with = "super::executor::utils::serde_helpers::deserialize_optional_string_list"
-    )]
+    #[serde(default)]
     pub tools: Option<Vec<String>>,
     /// Optional list of auto-approval rules active while this skill is running (for `create` or `modify` frontmatter, e.g. `["edit_file", "cargo:check"]`; prefix with `!` to negate an inherited rule).
-    #[serde(
-        default,
-        deserialize_with = "super::executor::utils::serde_helpers::deserialize_optional_string_list"
-    )]
+    #[serde(default)]
     pub auto_approve: Option<Vec<String>>,
     /// Optional list of knowledge collection names associated with this skill (for `create` or `modify` frontmatter, e.g. `["coder", "archon-implementation"]`; prefix with `!` to drop an inherited collection).
-    #[serde(
-        default,
-        deserialize_with = "super::executor::utils::serde_helpers::deserialize_optional_string_list"
-    )]
+    #[serde(default)]
     pub knowledge: Option<Vec<String>>,
     /// Optional list of tool hooks executed automatically when this skill is used (for `create` or `modify` frontmatter, e.g. `[{"trigger": "on_activate", "tool": "repo_map", "args": {"action": "tree"}}]`; string values in `args` may reference `{{last_response}}`, `{{args}}`, or declared `{{arg_name}}` placeholders).
     #[serde(default)]
@@ -92,10 +80,7 @@ pub struct SkillArgs {
     #[serde(default)]
     pub steps: Option<Vec<SkillStep>>,
     /// Optional loop-cycle cap (`max_iterations`) for a multi-step skill.
-    #[serde(
-        default,
-        deserialize_with = "super::executor::utils::serde_helpers::opt_usize"
-    )]
+    #[serde(default)]
     pub max_iterations: Option<usize>,
 
     /// Optional markdown prompt body for `SKILL.md` (without `+++` frontmatter) when `action` is `create` or `modify`.
@@ -105,22 +90,13 @@ pub struct SkillArgs {
     #[serde(default)]
     pub content: Option<String>,
     /// Disjoint search/replace hunks when `action` is `modify` (applied to `SKILL.md`).
-    #[serde(
-        default,
-        deserialize_with = "super::executor::utils::serde_helpers::deserialize_object_or_list"
-    )]
+    #[serde(default)]
     pub edits: Vec<EditHunk>,
     /// Optional 1-based starting line number (inclusive) when `action` is `read`.
-    #[serde(
-        default,
-        deserialize_with = "super::executor::utils::serde_helpers::opt_usize"
-    )]
+    #[serde(default)]
     pub start_line: Option<usize>,
     /// Optional 1-based ending line number (inclusive) when `action` is `read`.
-    #[serde(
-        default,
-        deserialize_with = "super::executor::utils::serde_helpers::opt_usize"
-    )]
+    #[serde(default)]
     pub end_line: Option<usize>,
 }
 

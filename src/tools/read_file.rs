@@ -25,16 +25,10 @@ pub struct FileReadRequest {
     #[serde(alias = "path")]
     pub file_path: String,
     /// Optional 1-based starting line number (inclusive). If set, output lines are prefixed with line numbers.
-    #[serde(
-        default,
-        deserialize_with = "super::executor::utils::serde_helpers::opt_usize"
-    )]
+    #[serde(default)]
     pub start_line: Option<usize>,
     /// Optional 1-based ending line number (inclusive). If set, output lines are prefixed with line numbers.
-    #[serde(
-        default,
-        deserialize_with = "super::executor::utils::serde_helpers::opt_usize"
-    )]
+    #[serde(default)]
     pub end_line: Option<usize>,
 }
 
@@ -578,13 +572,16 @@ mod tests {
     #[test]
     fn deserializes_files_array_and_rejects_legacy_or_empty_args() {
         // Structured multi-file + `path` alias + stringified line numbers + bare string + bracketed filename
-        let multi: ReadFileArgs = serde_json::from_value(json!({
-            "files": [
-                { "file_path": "src/a.rs", "start_line": 1, "end_line": 5 },
-                { "path": "src/b.rs", "start_line": "10" },
-                "src/routes/[id].tsx"
-            ]
-        }))
+        let multi: ReadFileArgs = parse_args(
+            &json!({
+                "files": [
+                    { "file_path": "src/a.rs", "start_line": 1, "end_line": 5 },
+                    { "path": "src/b.rs", "start_line": "10" },
+                    "src/routes/[id].tsx"
+                ]
+            }),
+            Tool::NAME,
+        )
         .unwrap();
         assert_eq!(
             multi.files,
@@ -608,9 +605,12 @@ mod tests {
         );
 
         // Double-serialized JSON array in `files`
-        let stringified: ReadFileArgs = serde_json::from_value(json!({
-            "files": "[{\"file_path\": \"a.rs\", \"start_line\": 1, \"end_line\": 20}, \"b.rs\"]"
-        }))
+        let stringified: ReadFileArgs = parse_args(
+            &json!({
+                "files": "[{\"file_path\": \"a.rs\", \"start_line\": \"1\", \"end_line\": 20}, \"b.rs\"]"
+            }),
+            Tool::NAME,
+        )
         .unwrap();
         assert_eq!(
             stringified.files,
@@ -628,13 +628,14 @@ mod tests {
             ]
         );
 
-        // Legacy top-level `file_path`, missing `files`, empty `files`, and blank string must fail
+        // Legacy top-level `file_path`, missing `files`, empty `files`, null, and blank string must fail
         assert!(
-            serde_json::from_value::<ReadFileArgs>(json!({ "file_path": "src/a.rs" })).is_err()
+            parse_args::<ReadFileArgs>(&json!({ "file_path": "src/a.rs" }), Tool::NAME).is_err()
         );
-        assert!(serde_json::from_value::<ReadFileArgs>(json!({})).is_err());
-        assert!(serde_json::from_value::<ReadFileArgs>(json!({ "files": [] })).is_err());
-        assert!(serde_json::from_value::<ReadFileArgs>(json!({ "files": "   " })).is_err());
+        assert!(parse_args::<ReadFileArgs>(&json!({}), Tool::NAME).is_err());
+        assert!(parse_args::<ReadFileArgs>(&json!({ "files": [] }), Tool::NAME).is_err());
+        assert!(parse_args::<ReadFileArgs>(&json!({ "files": null }), Tool::NAME).is_err());
+        assert!(parse_args::<ReadFileArgs>(&json!({ "files": "   " }), Tool::NAME).is_err());
     }
 
     #[test]

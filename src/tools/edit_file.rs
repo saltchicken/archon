@@ -16,22 +16,41 @@ use std::{fmt::Write as _, fs, path::PathBuf};
 
 pub struct Tool;
 
+/// Accepts an integer or numeric string for the legacy flat `start_line` field
+/// on `RawEditFileArgs` (which is intentionally omitted from `EditFileArgs`'s
+/// public JSON Schema and therefore not covered by schema-driven coercion).
+fn deserialize_flat_start_line<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<usize>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match Option::<Value>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .and_then(|u| usize::try_from(u).ok())
+            .map(Some)
+            .ok_or_else(|| serde::de::Error::custom("expected a non-negative integer")),
+        Some(Value::String(s)) => s
+            .trim()
+            .parse::<usize>()
+            .map(Some)
+            .map_err(|_| serde::de::Error::custom("expected a non-negative integer")),
+        Some(_) => Err(serde::de::Error::custom("expected a non-negative integer")),
+    }
+}
+
 #[derive(Deserialize)]
 struct RawEditFileArgs {
     file_path: String,
-    #[serde(
-        default,
-        deserialize_with = "super::executor::utils::serde_helpers::deserialize_object_or_list"
-    )]
+    #[serde(default)]
     edits: Vec<EditHunk>,
     #[serde(default)]
     search_string: Option<String>,
     #[serde(default)]
     replace_string: Option<String>,
-    #[serde(
-        default,
-        deserialize_with = "super::executor::utils::serde_helpers::opt_usize"
-    )]
+    #[serde(default, deserialize_with = "deserialize_flat_start_line")]
     start_line: Option<usize>,
 }
 
@@ -197,25 +216,32 @@ mod tests {
 
     #[test]
     fn deserializes_flat_and_double_serialized_edits() {
-        let flat: EditFileArgs = serde_json::from_value(json!({
-            "file_path": "src/a.rs",
-            "search_string": "old",
-            "replace_string": "new",
-            "start_line": "12"
-        }))
+        let flat: EditFileArgs = parse_args(
+            &json!({
+                "file_path": "src/a.rs",
+                "search_string": "old",
+                "replace_string": "new",
+                "start_line": "12"
+            }),
+            Tool::NAME,
+        )
         .unwrap();
         assert_eq!(flat.edits.len(), 1);
         assert_eq!(flat.edits[0].search_string, "old");
         assert_eq!(flat.edits[0].replace_string, "new");
         assert_eq!(flat.edits[0].start_line, Some(12));
 
-        let stringified: EditFileArgs = serde_json::from_value(json!({
-            "file_path": "src/a.rs",
-            "edits": "[{\"search_string\": \"a\", \"replace_string\": \"b\"}]"
-        }))
+        let stringified: EditFileArgs = parse_args(
+            &json!({
+                "file_path": "src/a.rs",
+                "edits": "[{\"search_string\": \"a\", \"replace_string\": \"b\", \"start_line\": \"7\"}]"
+            }),
+            Tool::NAME,
+        )
         .unwrap();
         assert_eq!(stringified.edits.len(), 1);
         assert_eq!(stringified.edits[0].replace_string, "b");
+        assert_eq!(stringified.edits[0].start_line, Some(7));
     }
 
     #[test]

@@ -75,16 +75,10 @@ pub struct GithubRepoArgs {
     #[serde(default)]
     pub pattern: String,
     /// Optional glob patterns to filter included files when `action` is `search` (e.g. `["*.rs", "src/**/*.ts"]`).
-    #[serde(
-        default,
-        deserialize_with = "super::executor::utils::serde_helpers::deserialize_string_list"
-    )]
+    #[serde(default)]
     pub include: Vec<String>,
     /// Optional glob patterns to exclude when `action` is `search`.
-    #[serde(
-        default,
-        deserialize_with = "super::executor::utils::serde_helpers::deserialize_string_list"
-    )]
+    #[serde(default)]
     pub exclude: Vec<String>,
     /// If true during `search`, treats `pattern` as a literal string instead of a regular expression.
     #[serde(default)]
@@ -96,16 +90,10 @@ pub struct GithubRepoArgs {
     #[serde(default)]
     pub case_sensitive: Option<bool>,
     /// Surrounding context lines (0 to 5) for `search`.
-    #[serde(
-        default,
-        deserialize_with = "super::executor::utils::serde_helpers::opt_usize"
-    )]
+    #[serde(default)]
     pub context_lines: Option<usize>,
     /// Maximum number of matches to return for `search` (default: 100, max: 500).
-    #[serde(
-        default,
-        deserialize_with = "super::executor::utils::serde_helpers::opt_usize"
-    )]
+    #[serde(default)]
     pub max_results: Option<usize>,
 }
 

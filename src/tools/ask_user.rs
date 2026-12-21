@@ -3,6 +3,7 @@
 use super::BlockingTool;
 use super::ToolContext;
 use super::ToolMeta;
+use super::parse_args;
 use crate::config::Config;
 use anyhow::{Result, bail};
 use schemars::JsonSchema;
@@ -17,10 +18,7 @@ pub struct AskUserArgs {
     /// The concise question to ask the user.
     pub question: String,
     /// Optional list of suggested choices the user can pick from (by number or text).
-    #[serde(
-        default,
-        deserialize_with = "super::executor::utils::serde_helpers::deserialize_optional_string_list"
-    )]
+    #[serde(default)]
     pub options: Option<Vec<String>>,
     /// Optional default answer to use if the user confirms without typing a response or in non-interactive mode.
     #[serde(default)]
@@ -30,7 +28,7 @@ pub struct AskUserArgs {
 /// Resolves the user's response from the approval/prompt flow into the tool output
 /// string returned to the model.
 pub fn resolve_user_answer(args: &Value, approved: bool, feedback: &str) -> String {
-    let parsed = serde_json::from_value::<AskUserArgs>(args.clone()).ok();
+    let parsed = parse_args::<AskUserArgs>(args, Tool::NAME).ok();
     let trimmed = feedback.trim();
 
     if !approved {
@@ -83,7 +81,7 @@ impl ToolMeta for Tool {
         _config: &Config,
         _active_skill: Option<&str>,
     ) {
-        let Ok(parsed) = serde_json::from_value::<AskUserArgs>(args.clone()) else {
+        let Ok(parsed) = parse_args::<AskUserArgs>(args, Self::NAME) else {
             super::executor::approval::format_generic_approval(out, obj);
             return;
         };

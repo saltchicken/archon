@@ -241,9 +241,10 @@ impl CoreEngine {
     }
 
     fn apply_load_tools_side_effect(&mut self, arguments: &serde_json::Value) {
-        let Ok(parsed) =
-            serde_json::from_value::<tools::executor::load_tools::LoadToolsArgs>(arguments.clone())
-        else {
+        let Ok(parsed) = tools::parse_args::<tools::executor::load_tools::LoadToolsArgs>(
+            arguments,
+            tools::LOAD_TOOLS_NAME,
+        ) else {
             return;
         };
         let Ok(res) = tools::executor::load_tools::resolve_load_tools_request(

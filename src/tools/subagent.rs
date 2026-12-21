@@ -20,16 +20,10 @@ pub struct SubAgentArgs {
     #[serde(default)]
     model: Option<String>,
     /// Optional subset of allowed tools or `tool:action` rules (must be within `app.subagents.allowed_tools`; `subagent` and `ask_user` are always excluded).
-    #[serde(
-        default,
-        deserialize_with = "super::executor::utils::serde_helpers::deserialize_optional_string_list"
-    )]
+    #[serde(default)]
     tools: Option<Vec<String>>,
     /// Optional maximum number of model turns before a final report is forced.
-    #[serde(
-        default,
-        deserialize_with = "super::executor::utils::serde_helpers::opt_u32"
-    )]
+    #[serde(default)]
     max_turns: Option<u32>,
 }
 
@@ -155,7 +149,8 @@ mod tests {
             r#"subagent "check auth" tools=search,read_file,git:status max_turns=12"#,
         )
         .unwrap();
-        let parsed: SubAgentArgs = serde_json::from_value(call.function.arguments).unwrap();
+        let parsed: SubAgentArgs =
+            crate::tools::parse_args(&call.function.arguments, Tool::NAME).unwrap();
         assert_eq!(parsed.task, "check auth");
         assert_eq!(parsed.max_turns, Some(12));
         assert_eq!(
@@ -168,11 +163,14 @@ mod tests {
         );
 
         // LLM-tolerant stringified single tool and stringified max_turns.
-        let llm_parsed: SubAgentArgs = serde_json::from_value(json!({
-            "task": "audit config",
-            "tools": "search, repo_map",
-            "max_turns": "10"
-        }))
+        let llm_parsed: SubAgentArgs = crate::tools::parse_args(
+            &json!({
+                "task": "audit config",
+                "tools": "search, repo_map",
+                "max_turns": "10"
+            }),
+            Tool::NAME,
+        )
         .unwrap();
         assert_eq!(llm_parsed.max_turns, Some(10));
         assert_eq!(

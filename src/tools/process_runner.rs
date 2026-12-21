@@ -72,16 +72,10 @@ pub struct ProcessRunnerArgs {
     #[serde(default)]
     cwd: Option<String>,
     /// Timeout in seconds. For `run`: foreground execution budget (default from `[process_runner].default_timeout_secs`, capped by `max_timeout_secs`). For `spawn` with `port`: port-readiness wait budget.
-    #[serde(
-        default,
-        deserialize_with = "super::executor::utils::serde_helpers::opt_u64"
-    )]
+    #[serde(default)]
     timeout_secs: Option<u64>,
     /// For `spawn`: wait until the process opens this localhost TCP port (1-65535) before reporting ready.
-    #[serde(
-        default,
-        deserialize_with = "super::executor::utils::serde_helpers::opt_u16"
-    )]
+    #[serde(default)]
     port: Option<u16>,
 }
 
@@ -720,7 +714,7 @@ mod tests {
                 None,
             ),
         ] {
-            let parsed: ProcessRunnerArgs = serde_json::from_value(raw).unwrap();
+            let parsed: ProcessRunnerArgs = parse_args(&raw, Tool::NAME).unwrap();
             assert_eq!(parsed.port, expected_port);
         }
 

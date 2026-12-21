@@ -73,10 +73,7 @@ pub struct CurlArgs {
     #[serde(default)]
     method: Option<String>,
     /// Request headers as `Name: value` strings (e.g. `["Content-Type: application/json", "Authorization: Bearer <token>"]`).
-    #[serde(
-        default,
-        deserialize_with = "super::executor::utils::serde_helpers::deserialize_string_list"
-    )]
+    #[serde(default)]
     headers: Vec<String>,
     /// Raw request body string. Pair it with an appropriate `Content-Type` header. Mutually exclusive with `json`.
     #[serde(default)]
@@ -91,10 +88,7 @@ pub struct CurlArgs {
     #[serde(default = "default_show_headers")]
     show_headers: bool,
     /// Maximum seconds to wait for the whole request (default: 20).
-    #[serde(
-        default,
-        deserialize_with = "super::executor::utils::serde_helpers::opt_u64"
-    )]
+    #[serde(default)]
     timeout_secs: Option<u64>,
 }
 

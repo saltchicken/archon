@@ -17,16 +17,10 @@ pub struct SearchArgs {
     #[serde(default)]
     path: String,
     /// Optional glob patterns to filter which files are searched (e.g. `["*.rs", "src/**/*.toml"]`).
-    #[serde(
-        default,
-        deserialize_with = "super::executor::utils::serde_helpers::deserialize_string_list"
-    )]
+    #[serde(default)]
     include: Vec<String>,
     /// Optional glob patterns to exclude from search.
-    #[serde(
-        default,
-        deserialize_with = "super::executor::utils::serde_helpers::deserialize_string_list"
-    )]
+    #[serde(default)]
     exclude: Vec<String>,
     /// If true, treats `pattern` as a literal string instead of a regular expression.
     #[serde(default)]
@@ -38,22 +32,13 @@ pub struct SearchArgs {
     #[serde(default)]
     case_sensitive: Option<bool>,
     /// Number of surrounding context lines to show before and after each match (0 to 10, default: 0). Pass 2-3 when searching right before `edit_file` to capture unique surrounding context in one step. Ignored when `files_with_matches: true`.
-    #[serde(
-        default,
-        deserialize_with = "super::executor::utils::serde_helpers::opt_usize"
-    )]
+    #[serde(default)]
     context_lines: Option<usize>,
     /// Maximum number of matching lines (or matching files when `files_with_matches: true`) to return across the workspace (default: 100, max: 500).
-    #[serde(
-        default,
-        deserialize_with = "super::executor::utils::serde_helpers::opt_usize"
-    )]
+    #[serde(default)]
     max_results: Option<usize>,
     /// Maximum matches shown per file during multi-file searches so one noisy file does not starve other files (default: 20 on directory searches, unlimited when `path` is a single file).
-    #[serde(
-        default,
-        deserialize_with = "super::executor::utils::serde_helpers::opt_usize"
-    )]
+    #[serde(default)]
     max_matches_per_file: Option<usize>,
 }
 

@@ -110,22 +110,13 @@ pub struct DotfilesArgs {
     #[serde(default)]
     pub path: String,
     /// Optional 1-based starting line number (inclusive) when `action` is `read`.
-    #[serde(
-        default,
-        deserialize_with = "super::executor::utils::serde_helpers::opt_usize"
-    )]
+    #[serde(default)]
     pub start_line: Option<usize>,
     /// Optional 1-based ending line number (inclusive) when `action` is `read`.
-    #[serde(
-        default,
-        deserialize_with = "super::executor::utils::serde_helpers::opt_usize"
-    )]
+    #[serde(default)]
     pub end_line: Option<usize>,
     /// Disjoint search/replace hunks when `action` is `edit`.
-    #[serde(
-        default,
-        deserialize_with = "super::executor::utils::serde_helpers::deserialize_object_or_list"
-    )]
+    #[serde(default)]
     pub edits: Vec<EditHunk>,
     /// Full file contents when `action` is `create`, or optional commit message when `action` is `sync`.
     #[serde(default)]
@@ -149,25 +140,16 @@ pub struct DotfilesArgs {
     #[serde(default)]
     pub case_sensitive: Option<bool>,
     /// Surrounding context lines (0 to 5) for `search`.
-    #[serde(
-        default,
-        deserialize_with = "super::executor::utils::serde_helpers::opt_usize"
-    )]
+    #[serde(default)]
     pub context_lines: Option<usize>,
     /// Maximum number of matches to return for `search` (default: 100, max: 500).
-    #[serde(
-        default,
-        deserialize_with = "super::executor::utils::serde_helpers::opt_usize"
-    )]
+    #[serde(default)]
     pub max_results: Option<usize>,
     /// Maximum directory traversal depth when `action` is `list` (default: 2, max: 5).
-    #[serde(
-        default,
-        deserialize_with = "super::executor::utils::serde_helpers::opt_usize"
-    )]
+    #[serde(default)]
     pub max_depth: Option<usize>,
     /// If true during `create`, overwrites the file if it already exists. Defaults to false (prefer `edit` for targeted changes; use `overwrite: true` only for full-file rewrites).
-    #[serde(default, deserialize_with = "super::executor::utils::serde_helpers::lenient_bool")]
+    #[serde(default)]
     pub overwrite: bool,
     /// Optional commit hash or ref to import from when `action` is `import`. Defaults to `HEAD` (latest commit in the bare repo). Can be a short hash (e.g. `"3fb08bd"`), full SHA, branch name, or tag.
     #[serde(default)]
@@ -1039,7 +1021,11 @@ fn run_import(commit: &str, scope_path: &str, config: &Config) -> Result<String>
     }
 
     // Resolve the commit ref; fetch if not found locally
-    let ref_str = if commit.trim().is_empty() { "HEAD" } else { commit.trim() };
+    let ref_str = if commit.trim().is_empty() {
+        "HEAD"
+    } else {
+        commit.trim()
+    };
     let rev_check = bare_git_cmd(&git_dir, &root)
         .args(["rev-parse", "--verify", "--quiet", ref_str])
         .output()
@@ -1119,7 +1105,8 @@ fn run_import(commit: &str, scope_path: &str, config: &Config) -> Result<String>
             continue;
         }
         if let Some(ref scope) = scope_rel
-            && !rel.starts_with(scope.as_path()) {
+            && !rel.starts_with(scope.as_path())
+        {
             skipped.push(rel_str.clone());
             continue;
         }
@@ -1129,7 +1116,10 @@ fn run_import(commit: &str, scope_path: &str, config: &Config) -> Result<String>
     if importable.is_empty() {
         bail!(
             "No files to import from commit '{ref_str}' match the allowed directories{}.",
-            scope_rel.as_ref().map(|s| format!(" and scope '{}'", s.display())).unwrap_or_default()
+            scope_rel
+                .as_ref()
+                .map(|s| format!(" and scope '{}'", s.display()))
+                .unwrap_or_default()
         );
     }
 
@@ -1171,7 +1161,10 @@ fn run_import(commit: &str, scope_path: &str, config: &Config) -> Result<String>
         report.push(format!("  ~/.config/{f}"));
     }
     if !skipped.is_empty() {
-        report.push(format!("\nSkipped {} file(s) (blocked or outside allowed_dirs):", skipped.len()));
+        report.push(format!(
+            "\nSkipped {} file(s) (blocked or outside allowed_dirs):",
+            skipped.len()
+        ));
         for f in &skipped {
             report.push(format!("  {f}"));
         }
@@ -1194,13 +1187,19 @@ fn preview_import(commit: &str, scope_path: &str, config: &Config) -> Result<(us
         bail!("Bare git repository has no commits yet. Run `action: \"sync\"` first.");
     }
 
-    let ref_str = if commit.trim().is_empty() { "HEAD" } else { commit.trim() };
+    let ref_str = if commit.trim().is_empty() {
+        "HEAD"
+    } else {
+        commit.trim()
+    };
     let rev_check = bare_git_cmd(&git_dir, &root)
         .args(["rev-parse", "--verify", "--quiet", ref_str])
         .output()
         .context("Failed to check commit")?;
     if !rev_check.status.success() {
-        bail!("Commit '{ref_str}' not found in bare repo (and no fetch attempted for preview). Run import to trigger fetch.");
+        bail!(
+            "Commit '{ref_str}' not found in bare repo (and no fetch attempted for preview). Run import to trigger fetch."
+        );
     }
 
     let ls_out = bare_git_cmd(&git_dir, &root)
@@ -1208,7 +1207,10 @@ fn preview_import(commit: &str, scope_path: &str, config: &Config) -> Result<(us
         .output()
         .context("Failed to list files")?;
     if !ls_out.status.success() {
-        bail!("git ls-tree failed: {}", String::from_utf8_lossy(&ls_out.stderr).trim());
+        bail!(
+            "git ls-tree failed: {}",
+            String::from_utf8_lossy(&ls_out.stderr).trim()
+        );
     }
 
     let all_files: Vec<String> = String::from_utf8_lossy(&ls_out.stdout)
@@ -1230,7 +1232,9 @@ fn preview_import(commit: &str, scope_path: &str, config: &Config) -> Result<(us
         .filter(|rel_str| {
             let rel = Path::new(rel_str);
             check_allowed_file(rel, &blocked, config).is_ok()
-                && scope_rel.as_ref().is_none_or(|s| rel.starts_with(s.as_path()))
+                && scope_rel
+                    .as_ref()
+                    .is_none_or(|s| rel.starts_with(s.as_path()))
         })
         .collect();
 
@@ -1305,7 +1309,8 @@ impl ToolMeta for Tool {
     const NAME: &'static str = "dotfiles";
     const DESCRIPTION: &'static str = "Manage personal user configuration files in `~/.config` (list, read, search, edit, create, validate, status, diff, restore, sync, import). Tracks `dotfiles.allowed_dirs` in a bare git repo (`~/.local/share/archon/dotfiles.git`).";
     const SUBACTIONS: &'static [&'static str] = &[
-        "list", "read", "search", "edit", "create", "validate", "status", "diff", "restore", "sync", "import",
+        "list", "read", "search", "edit", "create", "validate", "status", "diff", "restore",
+        "sync", "import",
     ];
     const DEFAULT_ACTION: Option<&'static str> = Some("list");
     const PARAM_HINT: &'static str =
@@ -1394,16 +1399,26 @@ impl ToolMeta for Tool {
                     }
                     Err(e) => approval::append_warning(out, &e),
                 },
-                DotfilesAction::Import => match preview_import(&parsed.commit, &parsed.path, config) {
-                    Ok((file_count, files)) => {
-                        let _ = writeln!(out, "  commit: {}", if parsed.commit.trim().is_empty() { "HEAD" } else { parsed.commit.trim() });
-                        let _ = writeln!(out, "  files: {file_count}");
-                        for f in &files {
-                            let _ = writeln!(out, "    ~/.config/{f}");
+                DotfilesAction::Import => {
+                    match preview_import(&parsed.commit, &parsed.path, config) {
+                        Ok((file_count, files)) => {
+                            let _ = writeln!(
+                                out,
+                                "  commit: {}",
+                                if parsed.commit.trim().is_empty() {
+                                    "HEAD"
+                                } else {
+                                    parsed.commit.trim()
+                                }
+                            );
+                            let _ = writeln!(out, "  files: {file_count}");
+                            for f in &files {
+                                let _ = writeln!(out, "    ~/.config/{f}");
+                            }
                         }
+                        Err(e) => approval::append_warning(out, &e),
                     }
-                    Err(e) => approval::append_warning(out, &e),
-                },
+                }
                 _ => {}
             }
         }
@@ -1614,13 +1629,16 @@ mod tests {
 
     #[test]
     fn deserializes_flat_edit_form() {
-        let args: DotfilesArgs = serde_json::from_value(json!({
-            "action": "edit",
-            "path": "fish/config.fish",
-            "search_string": "set fish_greeting hello",
-            "replace_string": "set fish_greeting world",
-            "start_line": "12"
-        }))
+        let args: DotfilesArgs = parse_args(
+            &json!({
+                "action": "edit",
+                "path": "fish/config.fish",
+                "search_string": "set fish_greeting hello",
+                "replace_string": "set fish_greeting world",
+                "start_line": "12"
+            }),
+            Tool::NAME,
+        )
         .unwrap();
         assert_eq!(args.action, DotfilesAction::Edit);
         assert_eq!(
@@ -1783,36 +1801,45 @@ mod tests {
 
     #[test]
     fn overwrite_accepts_string_true() {
-        let args: DotfilesArgs = serde_json::from_value(json!({
-            "action": "create",
-            "path": "fish/config.fish",
-            "content": "hello",
-            "overwrite": "true"
-        }))
+        let args: DotfilesArgs = parse_args(
+            &json!({
+                "action": "create",
+                "path": "fish/config.fish",
+                "content": "hello",
+                "overwrite": "true"
+            }),
+            Tool::NAME,
+        )
         .unwrap();
         assert!(args.overwrite);
     }
 
     #[test]
     fn overwrite_accepts_string_false() {
-        let args: DotfilesArgs = serde_json::from_value(json!({
-            "action": "create",
-            "path": "fish/config.fish",
-            "content": "hello",
-            "overwrite": "false"
-        }))
+        let args: DotfilesArgs = parse_args(
+            &json!({
+                "action": "create",
+                "path": "fish/config.fish",
+                "content": "hello",
+                "overwrite": "false"
+            }),
+            Tool::NAME,
+        )
         .unwrap();
         assert!(!args.overwrite);
     }
 
     #[test]
     fn overwrite_accepts_json_boolean() {
-        let args: DotfilesArgs = serde_json::from_value(json!({
-            "action": "create",
-            "path": "fish/config.fish",
-            "content": "hello",
-            "overwrite": true
-        }))
+        let args: DotfilesArgs = parse_args(
+            &json!({
+                "action": "create",
+                "path": "fish/config.fish",
+                "content": "hello",
+                "overwrite": true
+            }),
+            Tool::NAME,
+        )
         .unwrap();
         assert!(args.overwrite);
     }

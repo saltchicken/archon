@@ -250,10 +250,7 @@ pub struct KnowledgeArgs {
     #[serde(default)]
     pub id: Option<String>,
     /// Maximum number of chunks to return for `query` (default: 6, max: 20).
-    #[serde(
-        default,
-        deserialize_with = "super::executor::utils::serde_helpers::opt_usize"
-    )]
+    #[serde(default)]
     pub limit: Option<usize>,
 }
 

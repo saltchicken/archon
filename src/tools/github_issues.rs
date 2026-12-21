@@ -1,8 +1,4 @@
-use super::{
-    AsyncTool, ToolContext, ToolMeta,
-    executor::utils::serde_helpers::{deserialize_string_list, opt_u32, opt_usize},
-    github_repo::parse_repo_slug,
-};
+use super::{AsyncTool, ToolContext, ToolMeta, github_repo::parse_repo_slug};
 use anyhow::{Result, bail};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -40,13 +36,13 @@ pub struct GithubIssuesArgs {
     /// GitHub repository in `owner/repo` format (required for all actions).
     repo: String,
     /// Issue number (required for `get`, `comment`, `close`, `reopen`).
-    #[serde(default, deserialize_with = "opt_u32")]
+    #[serde(default)]
     number: Option<u32>,
     /// Filter by state: `open`, `closed`, or `all` (for `list`, default: `open`).
     #[serde(default)]
     state: String,
     /// Filter by labels (for `list`) or assign labels to a new issue (for `create`).
-    #[serde(default, deserialize_with = "deserialize_string_list")]
+    #[serde(default)]
     labels: Vec<String>,
     /// Sort field: `created`, `updated`, or `comments` (for `list`, default: `created`).
     #[serde(default)]
@@ -55,10 +51,10 @@ pub struct GithubIssuesArgs {
     #[serde(default)]
     direction: String,
     /// Results per page (1-100, default: 30).
-    #[serde(default, deserialize_with = "opt_usize")]
+    #[serde(default)]
     per_page: Option<usize>,
     /// Page number for pagination (default: 1).
-    #[serde(default, deserialize_with = "opt_usize")]
+    #[serde(default)]
     page: Option<usize>,
     /// Search query string (required for `search`). Supports GitHub search qualifiers like `is:issue`, `label:bug`, `author:alice`.
     #[serde(default)]
@@ -70,7 +66,7 @@ pub struct GithubIssuesArgs {
     #[serde(default)]
     body: String,
     /// Assignees to set on a new issue (for `create`).
-    #[serde(default, deserialize_with = "deserialize_string_list")]
+    #[serde(default)]
     assignees: Vec<String>,
     /// Reason for closing: `completed`, `not_planned`, or `duplicate` (for `close`, default: `completed`).
     #[serde(default)]
@@ -546,9 +542,12 @@ mod tests {
 
     #[test]
     fn args_deserialize_number_as_string() {
-        let args: GithubIssuesArgs = serde_json::from_value(serde_json::json!({
-            "action": "get", "repo": "o/r", "number": "42"
-        }))
+        let args: GithubIssuesArgs = crate::tools::parse_args(
+            &serde_json::json!({
+                "action": "get", "repo": "o/r", "number": "42"
+            }),
+            Tool::NAME,
+        )
         .unwrap();
         assert_eq!(args.number, Some(42));
     }
@@ -568,9 +567,12 @@ mod tests {
 
     #[test]
     fn args_deserialize_labels_as_single_string() {
-        let args: GithubIssuesArgs = serde_json::from_value(serde_json::json!({
-            "action": "list", "repo": "o/r", "labels": "bug"
-        }))
+        let args: GithubIssuesArgs = crate::tools::parse_args(
+            &serde_json::json!({
+                "action": "list", "repo": "o/r", "labels": "bug"
+            }),
+            Tool::NAME,
+        )
         .unwrap();
         assert_eq!(args.labels, vec!["bug"]);
     }

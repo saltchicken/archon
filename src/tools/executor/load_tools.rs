@@ -15,7 +15,6 @@ pub struct Tool;
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct LoadToolsArgs {
     /// Tool names (e.g. `["git", "cargo"]`) and/or `@group` names (e.g. `["@mygroup"]`) to activate so their full schemas are included on subsequent turns.
-    #[serde(deserialize_with = "super::utils::serde_helpers::deserialize_string_list")]
     pub names: Vec<String>,
 }
 

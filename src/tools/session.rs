@@ -54,16 +54,10 @@ pub struct SessionArgs {
     #[serde(default)]
     pub pinned_only: bool,
     /// 1-based starting message index for `read` (inclusive, default: 1).
-    #[serde(
-        default,
-        deserialize_with = "super::executor::utils::serde_helpers::opt_usize"
-    )]
+    #[serde(default)]
     pub start_message: Option<usize>,
     /// 1-based ending message index for `read` (inclusive).
-    #[serde(
-        default,
-        deserialize_with = "super::executor::utils::serde_helpers::opt_usize"
-    )]
+    #[serde(default)]
     pub end_message: Option<usize>,
     /// Include full `tool`, `local`, and `hook` outputs when reading a session (default: false).
     #[serde(default)]
@@ -75,10 +69,7 @@ pub struct SessionArgs {
     #[serde(default)]
     pub pinned: Option<bool>,
     /// Maximum number of sessions or matching sessions to return (default: 20, max: 100).
-    #[serde(
-        default,
-        deserialize_with = "super::executor::utils::serde_helpers::opt_usize"
-    )]
+    #[serde(default)]
     pub limit: Option<usize>,
 }
 

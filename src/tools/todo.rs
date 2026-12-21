@@ -46,10 +46,7 @@ pub struct TodoArgs {
     #[serde(default)]
     pub scope: TodoScope,
     /// Todo ID (for `update` or `remove`).
-    #[serde(
-        default,
-        deserialize_with = "super::executor::utils::serde_helpers::opt_i64"
-    )]
+    #[serde(default)]
     pub id: Option<i64>,
     /// Todo title (for single `add` or `update`).
     #[serde(default)]

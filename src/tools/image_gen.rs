@@ -90,10 +90,7 @@ pub struct LoraSpec {
     /// LoRA filename (e.g. `krea2/characters/char_meriel.safetensors`).
     name: String,
     /// LoRA model strength (default `0.8` when omitted).
-    #[serde(
-        default,
-        deserialize_with = "super::executor::utils::serde_helpers::opt_f64"
-    )]
+    #[serde(default)]
     strength: Option<f64>,
     /// Trigger phrase appended to the prompt for this LoRA (optional).
     #[serde(default)]
@@ -115,16 +112,10 @@ pub struct ImageGenArgs {
     #[serde(default)]
     negative_prompt: String,
     /// Output image width in pixels (default 1024).
-    #[serde(
-        default,
-        deserialize_with = "super::executor::utils::serde_helpers::opt_u32"
-    )]
+    #[serde(default)]
     width: Option<u32>,
     /// Output image height in pixels (default 1024).
-    #[serde(
-        default,
-        deserialize_with = "super::executor::utils::serde_helpers::opt_u32"
-    )]
+    #[serde(default)]
     height: Option<u32>,
     /// Aspect ratio to generate at, e.g. `"16:9"`, `"9:16"`, `"4:3"`, `"1:1"`,
     /// `"21:9"` (or a bare number like `"1.78"`). When set and no explicit
@@ -136,22 +127,13 @@ pub struct ImageGenArgs {
     #[serde(default)]
     aspect_ratio: String,
     /// Random seed. Omit to use a fresh random seed on every run.
-    #[serde(
-        default,
-        deserialize_with = "super::executor::utils::serde_helpers::opt_u64"
-    )]
+    #[serde(default)]
     seed: Option<u64>,
     /// Sampling steps (default from the action's workflow, else 20).
-    #[serde(
-        default,
-        deserialize_with = "super::executor::utils::serde_helpers::opt_u32"
-    )]
+    #[serde(default)]
     steps: Option<u32>,
     /// CFG guidance scale (default from the action's workflow, else 7.0).
-    #[serde(
-        default,
-        deserialize_with = "super::executor::utils::serde_helpers::opt_f64"
-    )]
+    #[serde(default)]
     cfg: Option<f64>,
     /// Sampler name (default from the action's workflow, else `euler`).
     #[serde(default)]
@@ -160,10 +142,7 @@ pub struct ImageGenArgs {
     #[serde(default)]
     scheduler: String,
     /// Denoise strength in [0, 1] (default 1.0).
-    #[serde(
-        default,
-        deserialize_with = "super::executor::utils::serde_helpers::opt_f64"
-    )]
+    #[serde(default)]
     denoise: Option<f64>,
     /// Filename prefix for the saved image (default `image_gen`).
     #[serde(default)]
@@ -175,10 +154,7 @@ pub struct ImageGenArgs {
     /// How long (seconds) to keep polling for the generation to finish before
     /// giving up (overrides `[comfyui] poll_timeout_secs`, default 180). Raise
     /// this for high-resolution or many-step runs that take longer than the default.
-    #[serde(
-        default,
-        deserialize_with = "super::executor::utils::serde_helpers::opt_u64"
-    )]
+    #[serde(default)]
     timeout_secs: Option<u64>,
     // ── Edit-specific fields ────────────────────────────────────────────────
     /// Input image for `edit` or `krea2_img2img`: a local image path (e.g. a
@@ -204,10 +180,7 @@ pub struct ImageGenArgs {
     /// e.g. `"Replace the outfit on the woman in <image1> with the outfit shown
     /// in <image2>, keeping her face, pose, and background of <image1> unchanged."`
     /// Accepts a single string or an array of strings.
-    #[serde(
-        default,
-        deserialize_with = "super::executor::utils::serde_helpers::deserialize_string_list"
-    )]
+    #[serde(default)]
     reference_images: Vec<String>,
     /// UNET model filename for `edit` or `krea2` (defaults from the action's workflow).
     #[serde(default)]
@@ -227,10 +200,7 @@ pub struct ImageGenArgs {
     #[serde(default)]
     lora_name: String,
     /// LoRA model strength for `krea2` (default `0.8`).
-    #[serde(
-        default,
-        deserialize_with = "super::executor::utils::serde_helpers::opt_f64"
-    )]
+    #[serde(default)]
     lora_strength: Option<f64>,
     /// Trigger phrase appended to the prompt when LoRA is enabled in `krea2`
     /// (defaults to `"muted minimalist sketch style"` for the default LoRA).
@@ -240,10 +210,7 @@ pub struct ImageGenArgs {
     /// precedence over the single `lora`/`lora_name`/`lora_strength`/
     /// `lora_trigger` fields. Entries are chained in order and each entry's
     /// optional `trigger` is appended to the prompt.
-    #[serde(
-        default,
-        deserialize_with = "super::executor::utils::serde_helpers::deserialize_object_or_list"
-    )]
+    #[serde(default)]
     loras: Vec<LoraSpec>,
     /// Wait synchronously for generation/editing to finish before returning.
     /// Defaults to `false` in interactive sessions (submits to ComfyUI and
@@ -2356,21 +2323,26 @@ mod tests {
         // JSON strings ("1") instead of numbers, which used to fail with
         // `invalid type: string "1", expected f64`. Every float field must now
         // accept both the string and numeric forms.
-        let args: ImageGenArgs = serde_json::from_value(json!({
-            "action": "krea2",
-            "prompt": "x",
-            "cfg": "1",
-            "denoise": "0.75",
-            "lora_strength": "0.8",
-            "loras": [
-                { "name": "a.safetensors", "strength": "1" },
-                { "name": "b.safetensors" }
-            ]
-        }))
+        let args: ImageGenArgs = crate::tools::parse_args(
+            &json!({
+                "action": "krea2",
+                "prompt": "x",
+                "cfg": "1",
+                "denoise": "0.75",
+                "lora_strength": "0.8",
+                "seed": "9.876543210987654e+15",
+                "loras": [
+                    { "name": "a.safetensors", "strength": "1" },
+                    { "name": "b.safetensors" }
+                ]
+            }),
+            Tool::NAME,
+        )
         .unwrap();
         assert_eq!(args.cfg, Some(1.0));
         assert_eq!(args.denoise, Some(0.75));
         assert_eq!(args.lora_strength, Some(0.8));
+        assert_eq!(args.seed, Some(9_876_543_210_987_654));
         assert_eq!(args.loras[0].strength, Some(1.0));
         assert_eq!(args.loras[1].strength, None);
 
@@ -2654,38 +2626,50 @@ mod tests {
 
     #[test]
     fn reference_images_accepts_string_array_null_or_omitted() {
-        let single: ImageGenArgs = serde_json::from_value(json!({
-            "action": "edit",
-            "prompt": "x",
-            "reference_images": "ref.png"
-        }))
+        let single: ImageGenArgs = crate::tools::parse_args(
+            &json!({
+                "action": "edit",
+                "prompt": "x",
+                "reference_images": "ref.png"
+            }),
+            Tool::NAME,
+        )
         .unwrap();
         assert_eq!(single.reference_images, vec!["ref.png".to_string()]);
 
-        let multi: ImageGenArgs = serde_json::from_value(json!({
-            "action": "edit",
-            "prompt": "x",
-            "reference_images": ["a.png", "b.png"]
-        }))
+        let multi: ImageGenArgs = crate::tools::parse_args(
+            &json!({
+                "action": "edit",
+                "prompt": "x",
+                "reference_images": ["a.png", "b.png"]
+            }),
+            Tool::NAME,
+        )
         .unwrap();
         assert_eq!(
             multi.reference_images,
             vec!["a.png".to_string(), "b.png".to_string()]
         );
 
-        let null_val: ImageGenArgs = serde_json::from_value(json!({
-            "action": "edit",
-            "prompt": "x",
-            "reference_images": null
-        }))
+        let null_val: ImageGenArgs = crate::tools::parse_args(
+            &json!({
+                "action": "edit",
+                "prompt": "x",
+                "reference_images": null
+            }),
+            Tool::NAME,
+        )
         .unwrap();
         assert!(null_val.reference_images.is_empty());
 
         // Omitted → empty (canvas-only edit still works).
-        let none: ImageGenArgs = serde_json::from_value(json!({
-            "action": "edit",
-            "prompt": "x"
-        }))
+        let none: ImageGenArgs = crate::tools::parse_args(
+            &json!({
+                "action": "edit",
+                "prompt": "x"
+            }),
+            Tool::NAME,
+        )
         .unwrap();
         assert!(none.reference_images.is_empty());
     }
@@ -4971,14 +4955,17 @@ mod tests {
 
     #[test]
     fn loras_accepts_native_array() {
-        let args: ImageGenArgs = serde_json::from_value(serde_json::json!({
-            "action": "krea2",
-            "prompt": "test",
-            "loras": [
-                {"name": "a.safetensors", "strength": 1.0, "trigger": "char_a"},
-                {"name": "b.safetensors", "strength": 0.8}
-            ]
-        }))
+        let args: ImageGenArgs = crate::tools::parse_args(
+            &serde_json::json!({
+                "action": "krea2",
+                "prompt": "test",
+                "loras": [
+                    {"name": "a.safetensors", "strength": 1.0, "trigger": "char_a"},
+                    {"name": "b.safetensors", "strength": 0.8}
+                ]
+            }),
+            Tool::NAME,
+        )
         .unwrap();
         assert_eq!(args.loras.len(), 2);
         assert_eq!(args.loras[0].name, "a.safetensors");
@@ -4990,11 +4977,14 @@ mod tests {
     #[test]
     fn loras_accepts_stringified_array() {
         // LLM sometimes double-serializes the entire array as a JSON string.
-        let args: ImageGenArgs = serde_json::from_value(serde_json::json!({
-            "action": "krea2",
-            "prompt": "test",
-            "loras": "[{\"name\": \"a.safetensors\", \"strength\": 1.0, \"trigger\": \"char_a\"}, {\"name\": \"b.safetensors\"}]"
-        }))
+        let args: ImageGenArgs = crate::tools::parse_args(
+            &serde_json::json!({
+                "action": "krea2",
+                "prompt": "test",
+                "loras": "[{\"name\": \"a.safetensors\", \"strength\": \"1.0\", \"trigger\": \"char_a\"}, {\"name\": \"b.safetensors\"}]"
+            }),
+            Tool::NAME,
+        )
         .unwrap();
         assert_eq!(args.loras.len(), 2);
         assert_eq!(args.loras[0].name, "a.safetensors");
@@ -5005,11 +4995,14 @@ mod tests {
     #[test]
     fn loras_accepts_single_object() {
         // LLM sometimes omits the surrounding array for a single LoRA.
-        let args: ImageGenArgs = serde_json::from_value(serde_json::json!({
-            "action": "krea2",
-            "prompt": "test",
-            "loras": {"name": "solo.safetensors", "strength": 0.9, "trigger": "char_solo"}
-        }))
+        let args: ImageGenArgs = crate::tools::parse_args(
+            &serde_json::json!({
+                "action": "krea2",
+                "prompt": "test",
+                "loras": {"name": "solo.safetensors", "strength": 0.9, "trigger": "char_solo"}
+            }),
+            Tool::NAME,
+        )
         .unwrap();
         assert_eq!(args.loras.len(), 1);
         assert_eq!(args.loras[0].name, "solo.safetensors");
@@ -5019,11 +5012,14 @@ mod tests {
     #[test]
     fn loras_accepts_stringified_strength() {
         // LLM sometimes emits numeric values as strings.
-        let args: ImageGenArgs = serde_json::from_value(serde_json::json!({
-            "action": "krea2",
-            "prompt": "test",
-            "loras": [{"name": "a.safetensors", "strength": "1.0"}]
-        }))
+        let args: ImageGenArgs = crate::tools::parse_args(
+            &serde_json::json!({
+                "action": "krea2",
+                "prompt": "test",
+                "loras": [{"name": "a.safetensors", "strength": "1.0"}]
+            }),
+            Tool::NAME,
+        )
         .unwrap();
         assert_eq!(args.loras.len(), 1);
         assert_eq!(args.loras[0].strength, Some(1.0));

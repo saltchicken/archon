@@ -1,6 +1,7 @@
 pub(crate) mod ask_user;
 pub(crate) mod browser;
 mod cargo;
+mod coerce;
 mod create_file;
 mod curl;
 pub mod display;
@@ -890,10 +891,7 @@ impl ToolContext {
     }
 }
 
-fn parse_args<T: DeserializeOwned>(json_args: &Value, tool_name: &str) -> Result<T> {
-    serde_json::from_value(json_args.clone())
-        .with_context(|| format!("Invalid arguments provided to {tool_name}"))
-}
+pub(crate) use coerce::parse_args;
 
 fn auto_schema<T: JsonSchema>(name: &str, description: &str) -> Value {
     let mut parameters = serde_json::to_value(schemars::schema_for!(T)).unwrap_or(Value::Null);

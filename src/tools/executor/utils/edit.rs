@@ -12,7 +12,7 @@ pub struct EditHunk {
     pub replace_string: String,
     /// Optional 1-based starting line hint to disambiguate when `search_string`
     /// appears multiple times in the file.
-    #[serde(default, deserialize_with = "super::serde_helpers::opt_usize")]
+    #[serde(default)]
     pub start_line: Option<usize>,
 }
 
