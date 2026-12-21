@@ -40,7 +40,7 @@ shlex = "2.0.1"
 similar = "3.2.1"
 tempfile = "3.27"
 textwrap = "0.16"
-tokio = { version = "1.54", features = ["full", "process"] }
+tokio = { version = "1.54", features = ["fs", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time", "io-util"] }
 tokio-tungstenite = "0.30"
 tokio-util = { version = "0.7", features = ["codec", "io"] }
 toml = "1.2.1"
