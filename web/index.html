@@ -385,6 +385,30 @@ body {
 }
 .memory-enabled-row input[type="checkbox"] { accent-color: var(--blue); }
 
+/* ── Background Tasks Strip ─────────────────────────────────────────── */
+.bg-tasks-strip {
+  display: none;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 12px;
+  background: var(--surface0);
+  border-top: 1px solid var(--surface1);
+  max-height: 90px;
+  overflow-y: auto;
+}
+.bg-tasks-strip.active { display: flex; }
+.bg-task-item {
+  font-size: 12px;
+  color: var(--yellow);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.bg-task-item .bg-task-status {
+  color: var(--subtext0);
+  margin-left: 6px;
+}
+
 /* ── Queued Interjections Strip ─────────────────────────────────────── */
 .queued-strip {
   display: none;
@@ -520,6 +544,7 @@ body {
 
     <div id="messages"></div>
 
+    <div class="bg-tasks-strip" id="bg-tasks-strip"></div>
     <div class="queued-strip" id="queued-strip"></div>
 
     <div id="input-area" style="position:relative">
@@ -622,6 +647,7 @@ let planTasks = [];
 let pinnedPages = [];
 let attachments = [];
 let queuedMessages = [];
+let backgroundTasks = [];
 let currentMessages = [];
 let autoApproveAll = false;
 let promptHistory = [];
@@ -698,6 +724,7 @@ function handleEvent(ev) {
     case 'plan_updated': onPlanUpdated(ev); break;
     case 'attachments_updated': attachments = ev.attachments; renderImagesTab(); break;
     case 'queued_interjections_updated': queuedMessages = ev.messages; renderQueuedStrip(); break;
+    case 'background_tasks_updated': onBackgroundTasksUpdated(ev.tasks); break;
     case 'workflow_step': onWorkflowStep(ev); break;
     case 'workflow_completed': onWorkflowCompleted(ev); break;
     case 'workflow_failed': onWorkflowFailed(ev); break;
@@ -1030,6 +1057,12 @@ function onPlanUpdated(ev) {
   renderPlanTab();
 }
 
+function onBackgroundTasksUpdated(tasks) {
+  backgroundTasks = Array.isArray(tasks) ? tasks : [];
+  renderBackgroundTasksStrip();
+  renderStatusTab();
+}
+
 function onMessagePreserveUpdated(ev) {
   // Reflect the preserve-on-compact badge for the affected message (see Task #5 UI).
   const el = document.querySelector(`.msg[data-msg-idx="${ev.msg_idx}"] .preserve-btn`);
@@ -1119,6 +1152,14 @@ function renderStatusTab() {
   if (sessionTools.force_disabled.length > 0) {
     for (const t of sessionTools.force_disabled) {
       html += `<div class="tool-item"><span class="dot disabled"></span>${escapeHtml(t)}</div>`;
+    }
+  }
+  if (backgroundTasks.length > 0) {
+    html += `<hr style="border-color:var(--surface0);margin:8px 0">`;
+    html += `<p style="padding:4px 12px;font-size:12px;color:var(--yellow)">Background Tasks (${backgroundTasks.length})</p>`;
+    for (const t of backgroundTasks) {
+      const statusPart = t.status && t.status !== 'running' ? `${t.status}, ${t.elapsed_secs}s` : `${t.elapsed_secs}s`;
+      html += `<div class="status-row"><span class="label">⏳ ${escapeHtml(t.label || t.id)}</span><span class="value">${escapeHtml(statusPart)}</span></div>`;
     }
   }
   container.innerHTML = html;
@@ -1590,6 +1631,25 @@ document.getElementById('model-switch').onclick = () => {
 document.getElementById('model-close').onclick = () => {
   document.getElementById('modal-model').classList.remove('active');
 };
+
+// ── Background Tasks Strip ───────────────────────────────────────────
+function renderBackgroundTasksStrip() {
+  const strip = document.getElementById('bg-tasks-strip');
+  if (!strip) return;
+  if (!backgroundTasks || backgroundTasks.length === 0) {
+    strip.classList.remove('active');
+    strip.innerHTML = '';
+    return;
+  }
+  strip.classList.add('active');
+  strip.innerHTML = backgroundTasks.map(t => {
+    const label = escapeHtml(t.label || t.id);
+    const status = t.status && t.status !== 'running'
+      ? `<span class="bg-task-status">· ${escapeHtml(t.status)}</span>`
+      : '';
+    return `<div class="bg-task-item">⏳ ${label}${status}</div>`;
+  }).join('');
+}
 
 // ── Queued Interjections Strip ───────────────────────────────────────
 function renderQueuedStrip() {

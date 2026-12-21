@@ -1,3 +1,4 @@
+use super::BackgroundTaskSnapshot;
 use crate::{
     attachments::ImageAttachment,
     config::{Config, Memory, MemoryScope},
@@ -333,4 +334,8 @@ pub enum EngineEvent {
         kind: PlanUpdateKind,
         tasks: Vec<PlanTaskItem>,
     },
+    /// Snapshot of currently running engine-managed background tool tasks.
+    /// Emitted whenever a task starts, reports progress, finishes, or is
+    /// cancelled/aborted; empty when no background tasks are active.
+    BackgroundTasksUpdated(Vec<BackgroundTaskSnapshot>),
 }

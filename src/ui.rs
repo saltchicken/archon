@@ -13,7 +13,7 @@ use commands::SlashCommand;
 use crate::{
     attachments::ImageAttachment,
     config::{Config, Memory, MemoryScope},
-    engine::{EngineCommand, EngineEvent, SkillState, TurnConfig},
+    engine::{BackgroundTaskSnapshot, EngineCommand, EngineEvent, SkillState, TurnConfig},
     ipc::InjectMessage,
     session::{ChatMessage, PinnedPage, SessionSummary},
     tools::SessionToolState,
@@ -248,6 +248,7 @@ pub struct TuiApp {
     pub(super) streaming_thought: String,
     pub(super) is_streaming: bool,
     pub(super) active_tool_status: Option<String>,
+    pub(super) background_tasks: Vec<BackgroundTaskSnapshot>,
 
     pub(super) model_idx: usize,
     pub(super) memory_scope: MemoryScope,
@@ -398,6 +399,7 @@ impl TuiApp {
             streaming_thought: String::new(),
             is_streaming: false,
             active_tool_status: None,
+            background_tasks: Vec::new(),
             model_idx,
             memory_scope,
             memory_area: create_memory_area(memory_scope, &memory_initial),

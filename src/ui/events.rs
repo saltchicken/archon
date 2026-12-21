@@ -198,6 +198,9 @@ impl TuiApp {
                 self.active_turn_skill = None;
             }
             EngineEvent::PlanUpdated { .. } => {}
+            EngineEvent::BackgroundTasksUpdated(tasks) => {
+                self.background_tasks = tasks;
+            }
         }
     }
 
@@ -601,5 +604,39 @@ mod tests {
             app.msg_states[2].collapsed,
             "image_gen tool output should collapse like all other tools; the assistant response renders the image"
         );
+    }
+
+    #[test]
+    fn background_tasks_updated_does_not_clobber_active_stream() {
+        use crate::engine::BackgroundTaskSnapshot;
+        use tokio::sync::mpsc;
+
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let mut app = TuiApp::new("test-model".into(), Config::default(), cmd_tx);
+
+        // Start a stream and push partial output.
+        app.handle_engine_event(EngineEvent::StreamStarted);
+        app.handle_engine_event(EngineEvent::StreamChunk("Hello ".into()));
+        assert!(app.is_streaming);
+        assert_eq!(app.streaming_text, "Hello ");
+
+        let snap = BackgroundTaskSnapshot {
+            id: "bg-1".into(),
+            session_id: "sess-1".into(),
+            tool_name: "image_gen:krea2".into(),
+            label: "krea2 [a cabin]".into(),
+            status: "sampling... 5s elapsed".into(),
+            elapsed_secs: 5,
+        };
+        app.handle_engine_event(EngineEvent::BackgroundTasksUpdated(vec![snap.clone()]));
+        assert_eq!(app.background_tasks, vec![snap]);
+        assert!(app.is_streaming, "stream state must remain active");
+        assert_eq!(app.streaming_text, "Hello ");
+
+        // Clearing active tasks when finished leaves the stream untouched too.
+        app.handle_engine_event(EngineEvent::BackgroundTasksUpdated(Vec::new()));
+        assert!(app.background_tasks.is_empty());
+        assert!(app.is_streaming);
+        assert_eq!(app.streaming_text, "Hello ");
     }
 }

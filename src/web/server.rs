@@ -46,6 +46,7 @@ pub struct WebStateSnapshot {
     sessions: Option<WireEvent>,
     pending_approval: Option<WireEvent>,
     pending_truncated: Option<WireEvent>,
+    background_tasks: Option<WireEvent>,
 }
 
 impl WebStateSnapshot {
@@ -88,6 +89,7 @@ impl WebStateSnapshot {
             sessions: None,
             pending_approval: None,
             pending_truncated: None,
+            background_tasks: None,
         }
     }
 
@@ -163,6 +165,9 @@ impl WebStateSnapshot {
             EngineEvent::TruncatedToolResolutionRequested { .. } => {
                 self.pending_truncated = Some(wire.clone());
             }
+            EngineEvent::BackgroundTasksUpdated(_) => {
+                self.background_tasks = Some(wire.clone());
+            }
             EngineEvent::ToolStarted { .. }
             | EngineEvent::ToolCompleted
             | EngineEvent::StreamStarted => {
@@ -206,6 +211,9 @@ impl WebStateSnapshot {
             events.push(ev.clone());
         }
         if let Some(ref ev) = self.pending_truncated {
+            events.push(ev.clone());
+        }
+        if let Some(ref ev) = self.background_tasks {
             events.push(ev.clone());
         }
         events
@@ -1088,5 +1096,53 @@ mod tests {
             .await
             .expect("broadcaster hung on shutdown")
             .unwrap();
+    }
+
+    #[test]
+    fn web_state_snapshot_caches_and_replays_background_tasks() {
+        use crate::engine::BackgroundTaskSnapshot;
+
+        let mut snap = WebStateSnapshot::new(Config::default(), "test-model".into());
+        assert!(
+            !snap
+                .initial_events()
+                .iter()
+                .any(|e| matches!(e, WireEvent::BackgroundTasksUpdated { .. }))
+        );
+
+        let ev = EngineEvent::BackgroundTasksUpdated(vec![BackgroundTaskSnapshot {
+            id: "bg-1".into(),
+            session_id: "sess-1".into(),
+            tool_name: "image_gen:krea2".into(),
+            label: "krea2 [a cabin]".into(),
+            status: "sampling... 10s elapsed".into(),
+            elapsed_secs: 10,
+        }]);
+        let wire = WireEvent::from(ev.clone());
+        snap.apply_engine_event(&ev, &wire);
+
+        let replayed = snap.initial_events();
+        let bg = replayed.iter().find_map(|e| match e {
+            WireEvent::BackgroundTasksUpdated { tasks } => Some(tasks),
+            _ => None,
+        });
+        let tasks = bg.expect("expected cached BackgroundTasksUpdated in initial_events");
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].id, "bg-1");
+        assert_eq!(tasks[0].status, "sampling... 10s elapsed");
+
+        // Clearing tasks updates the cached snapshot to empty.
+        let empty_ev = EngineEvent::BackgroundTasksUpdated(Vec::new());
+        let empty_wire = WireEvent::from(empty_ev.clone());
+        snap.apply_engine_event(&empty_ev, &empty_wire);
+        let replayed2 = snap.initial_events();
+        let tasks2 = replayed2
+            .iter()
+            .find_map(|e| match e {
+                WireEvent::BackgroundTasksUpdated { tasks } => Some(tasks),
+                _ => None,
+            })
+            .expect("expected empty BackgroundTasksUpdated");
+        assert!(tasks2.is_empty());
     }
 }

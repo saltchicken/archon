@@ -7,9 +7,12 @@
 use crate::{
     attachments::ImageAttachment,
     config::{Config, Memory, MemoryScope, ModelPreset},
-    engine::protocol::{
-        EngineCommand, EngineEvent, PlanSource, PlanTaskItem, PlanUpdateKind, SessionToolsAction,
-        SkillState, ToolExecSource, TruncatedToolAction, TurnConfig,
+    engine::{
+        BackgroundTaskSnapshot,
+        protocol::{
+            EngineCommand, EngineEvent, PlanSource, PlanTaskItem, PlanUpdateKind,
+            SessionToolsAction, SkillState, ToolExecSource, TruncatedToolAction, TurnConfig,
+        },
     },
     session::{ChatMessage, PinnedPage, SessionSummary, ThoughtPart},
     skills::SkillDefinition,
@@ -690,6 +693,29 @@ impl WireCommand {
 // WireEvent — server → client
 // ─────────────────────────────────────────────────────────────────────────────
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireBackgroundTask {
+    pub id: String,
+    pub session_id: String,
+    pub tool_name: String,
+    pub label: String,
+    pub status: String,
+    pub elapsed_secs: u64,
+}
+
+impl From<&BackgroundTaskSnapshot> for WireBackgroundTask {
+    fn from(s: &BackgroundTaskSnapshot) -> Self {
+        Self {
+            id: s.id.clone(),
+            session_id: s.session_id.clone(),
+            tool_name: s.tool_name.clone(),
+            label: s.label.clone(),
+            status: s.status.clone(),
+            elapsed_secs: s.elapsed_secs,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WireEvent {
@@ -828,6 +854,9 @@ pub enum WireEvent {
     PlanUpdated {
         kind: WirePlanUpdateKind,
         tasks: Vec<WirePlanTaskItem>,
+    },
+    BackgroundTasksUpdated {
+        tasks: Vec<WireBackgroundTask>,
     },
 }
 
@@ -1022,6 +1051,9 @@ impl From<EngineEvent> for WireEvent {
             EngineEvent::PlanUpdated { kind, tasks } => Self::PlanUpdated {
                 kind: WirePlanUpdateKind::from(&kind),
                 tasks: tasks.iter().map(WirePlanTaskItem::from).collect(),
+            },
+            EngineEvent::BackgroundTasksUpdated(tasks) => Self::BackgroundTasksUpdated {
+                tasks: tasks.iter().map(WireBackgroundTask::from).collect(),
             },
         }
     }
@@ -1752,5 +1784,35 @@ mod tests {
         assert!(turn.system_prompt.is_empty());
         assert_eq!(turn.num_ctx, 0);
         assert!(turn.enable_tools);
+    }
+
+    #[test]
+    fn wire_event_background_tasks_updated_roundtrip() {
+        let ev = EngineEvent::BackgroundTasksUpdated(vec![BackgroundTaskSnapshot {
+            id: "bg-1".into(),
+            session_id: "sess-1".into(),
+            tool_name: "image_gen:krea2".into(),
+            label: "krea2 [a neon fox]".into(),
+            status: "sampling... 5s elapsed".into(),
+            elapsed_secs: 5,
+        }]);
+        let wire = WireEvent::from(ev);
+        let json = serde_json::to_string(&wire).unwrap();
+        assert!(json.contains("\"type\":\"background_tasks_updated\""));
+        assert!(json.contains("\"id\":\"bg-1\""));
+        assert!(json.contains("\"sampling... 5s elapsed\""));
+
+        let back: WireEvent = serde_json::from_str(&json).unwrap();
+        match back {
+            WireEvent::BackgroundTasksUpdated { tasks } => {
+                assert_eq!(tasks.len(), 1);
+                assert_eq!(tasks[0].id, "bg-1");
+                assert_eq!(tasks[0].tool_name, "image_gen:krea2");
+                assert_eq!(tasks[0].label, "krea2 [a neon fox]");
+                assert_eq!(tasks[0].status, "sampling... 5s elapsed");
+                assert_eq!(tasks[0].elapsed_secs, 5);
+            }
+            other => panic!("expected BackgroundTasksUpdated, got {other:?}"),
+        }
     }
 }

@@ -8,6 +8,7 @@ use super::{
     theme,
 };
 use crate::{
+    engine::BackgroundTaskSnapshot,
     session::{ChatMessage, truncate_str},
     skills::{self, SkillDefinition},
     tools::{self, ToolCall},
@@ -85,6 +86,22 @@ fn image_badge(m: &ChatMessage) -> String {
     m.images
         .as_ref()
         .map_or_else(String::new, |v| format!(" [+{} img]", v.len()))
+}
+
+fn format_bg_tasks_badge(tasks: &[BackgroundTaskSnapshot]) -> Option<String> {
+    let first = tasks.first()?;
+    let label = sanitize_line(&first.label);
+    if tasks.len() == 1 {
+        let status = sanitize_line(first.status.trim());
+        if status.is_empty() || status == "running" {
+            Some(format!(" [⏳ {label}]"))
+        } else {
+            Some(format!(" [⏳ {label} · {status}]"))
+        }
+    } else {
+        let extra = tasks.len() - 1;
+        Some(format!(" [⏳ {} bg: {label} (+{extra})]", tasks.len()))
+    }
 }
 
 impl TuiApp {
@@ -839,7 +856,7 @@ impl TuiApp {
             ("OFF (blocked)".to_string(), theme::STATUS_DISABLED)
         };
 
-        let lines = vec![
+        let mut lines = vec![
             Line::from(vec![
                 Span::raw("Dir:     "),
                 Span::styled(
@@ -916,6 +933,35 @@ impl TuiApp {
                 Span::styled(hidden_str, Style::default().fg(hidden_color)),
             ]),
         ];
+
+        if !self.background_tasks.is_empty() {
+            lines.push(Line::from(vec![
+                Span::raw("BgJobs:  "),
+                Span::styled(
+                    format!("{} running", self.background_tasks.len()),
+                    Style::default()
+                        .fg(theme::BADGE_BG_TASK)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]));
+            for task in &self.background_tasks {
+                let label = truncate_str(&sanitize_line(&task.label), 28);
+                let status = sanitize_line(task.status.trim());
+                let detail = if status.is_empty() || status == "running" {
+                    format!("{}s", task.elapsed_secs)
+                } else {
+                    format!("{status}, {}s", task.elapsed_secs)
+                };
+                lines.push(Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(
+                        format!("⏳ {} ", task.id),
+                        Style::default().fg(theme::BADGE_BG_TASK),
+                    ),
+                    Span::raw(format!("{label} ({detail})")),
+                ]));
+            }
+        }
 
         (config_title, lines)
     }
@@ -1161,6 +1207,14 @@ impl TuiApp {
         if !badges.is_empty() {
             title_spans.push(Span::raw(badges));
         }
+        if let Some(bg_badge) = format_bg_tasks_badge(&self.background_tasks) {
+            title_spans.push(Span::styled(
+                bg_badge,
+                Style::default()
+                    .fg(theme::BADGE_BG_TASK)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
         let chat_title = Line::from(title_spans);
         f.render_widget(
             Paragraph::new(visible_lines).block(self.chat_area_block(chat_title)),
@@ -1405,6 +1459,92 @@ mod tests {
             cell.bg,
             Color::Rgb(30, 180, 90),
             "expected embedded green image pixel at ({screen_x}, {screen_y})"
+        );
+    }
+
+    #[test]
+    fn format_bg_tasks_badge_handles_empty_single_and_multiple_tasks() {
+        assert_eq!(format_bg_tasks_badge(&[]), None);
+
+        let t1 = BackgroundTaskSnapshot {
+            id: "bg-1".into(),
+            session_id: "sess-1".into(),
+            tool_name: "image_gen:krea2".into(),
+            label: "krea2 [a fox]".into(),
+            status: "running".into(),
+            elapsed_secs: 1,
+        };
+        assert_eq!(
+            format_bg_tasks_badge(std::slice::from_ref(&t1)).as_deref(),
+            Some(" [⏳ krea2 [a fox]]")
+        );
+
+        let mut t1_sampling = t1.clone();
+        t1_sampling.status = "sampling... 10s elapsed".into();
+        assert_eq!(
+            format_bg_tasks_badge(std::slice::from_ref(&t1_sampling)).as_deref(),
+            Some(" [⏳ krea2 [a fox] · sampling... 10s elapsed]")
+        );
+
+        let t2 = BackgroundTaskSnapshot {
+            id: "bg-2".into(),
+            session_id: "sess-1".into(),
+            tool_name: "image_gen:krea2".into(),
+            label: "krea2 [a cabin]".into(),
+            status: "submitted".into(),
+            elapsed_secs: 0,
+        };
+        assert_eq!(
+            format_bg_tasks_badge(&[t1_sampling, t2]).as_deref(),
+            Some(" [⏳ 2 bg: krea2 [a fox] (+1)]")
+        );
+    }
+
+    #[test]
+    fn status_config_lines_include_active_background_tasks_when_present() {
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let mut app = TuiApp::new("test-model".into(), Config::default(), cmd_tx);
+
+        // No background tasks → no BgJobs row.
+        let (_, empty_lines) = app.build_status_config_lines();
+        let empty_text: String = empty_lines
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!empty_text.contains("BgJobs:"), "{empty_text}");
+
+        app.background_tasks.push(BackgroundTaskSnapshot {
+            id: "bg-1".into(),
+            session_id: "sess-1".into(),
+            tool_name: "image_gen:krea2".into(),
+            label: "krea2 [a fox]".into(),
+            status: "sampling... 5s elapsed".into(),
+            elapsed_secs: 5,
+        });
+        let (_, active_lines) = app.build_status_config_lines();
+        let active_text: String = active_lines
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(active_text.contains("BgJobs:"), "{active_text}");
+        assert!(active_text.contains("1 running"), "{active_text}");
+        assert!(active_text.contains("bg-1"), "{active_text}");
+        assert!(active_text.contains("krea2 [a fox]"), "{active_text}");
+        assert!(
+            active_text.contains("sampling... 5s elapsed"),
+            "{active_text}"
         );
     }
 }

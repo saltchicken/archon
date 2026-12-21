@@ -25,6 +25,8 @@ pub const BADGE_PRESERVE: Color = Color::Cyan;
 pub const BADGE_PRESERVE_ACTIVE: Color = Color::Green;
 pub const BADGE_CODE_COPY: Color = Color::Yellow;
 pub const BADGE_FLASH_SUCCESS: Color = Color::Green;
+/// Active engine-managed background task indicator in the chat title bar & status modal.
+pub const BADGE_BG_TASK: Color = Color::Yellow;
 /// Clickable URL rendered inline in message content (opens in the browser).
 pub const HYPERLINK: Color = Color::LightCyan;
 /// Animated "Thinking…" processing indicator shown while the model reasons

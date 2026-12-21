@@ -16,7 +16,7 @@
 //! processing queued interjections) so they never corrupt unresolved tool-call
 //! pairing or wipe an in-progress UI stream.
 
-use super::CoreEngine;
+use super::{CoreEngine, EngineEvent};
 use crate::session::ChatMessage;
 use std::{
     collections::HashMap,
@@ -64,8 +64,13 @@ pub struct BackgroundTaskSnapshot {
 /// Internal lifecycle events sent from background tasks to [`crate::engine::CoreEngine`].
 #[derive(Debug, Clone)]
 pub enum BackgroundTaskEvent {
+    /// A new background task was registered and started running.
+    Started { id: String },
     /// Periodic progress update from a running background task.
     Progress { id: String, status: String },
+    /// A background task was cancelled or exited abnormally (e.g. panicked)
+    /// without producing a [`Self::Finished`] event.
+    Removed { id: String },
     /// Terminal completion of a background task.
     Finished {
         id: String,
@@ -103,18 +108,36 @@ impl ActiveBgTask {
 
 /// Drop guard that ensures a background task's registry entry is always removed
 /// whether the task completes normally, panics, or is aborted.
+///
+/// Unless disarmed right before sending [`BackgroundTaskEvent::Finished`], if
+/// this guard is the one that removes the entry (e.g. on panic), it emits
+/// [`BackgroundTaskEvent::Removed`] so the engine refreshes UI snapshots.
 struct CleanupGuard {
     id: String,
     tasks: Arc<Mutex<HashMap<String, ActiveBgTask>>>,
+    notify_on_drop: Option<UnboundedSender<BackgroundTaskEvent>>,
+}
+
+impl CleanupGuard {
+    fn disarm(&mut self) {
+        self.notify_on_drop = None;
+    }
 }
 
 impl Drop for CleanupGuard {
     fn drop(&mut self) {
-        let mut map = self
-            .tasks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        map.remove(&self.id);
+        let removed = {
+            let mut map = self
+                .tasks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.remove(&self.id).is_some()
+        };
+        if removed && let Some(tx) = self.notify_on_drop.take() {
+            let _ = tx.send(BackgroundTaskEvent::Removed {
+                id: self.id.clone(),
+            });
+        }
     }
 }
 
@@ -211,13 +234,16 @@ impl BackgroundTaskSpawner {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let handle = tokio::spawn(async move {
-            let guard = CleanupGuard {
+            let mut guard = CleanupGuard {
                 id: id_for_task.clone(),
                 tasks: tasks_for_guard,
+                notify_on_drop: Some(tx.clone()),
             };
             let output = f(progress).await.map_err(|e| format!("{e:#}"));
-            // Drop the registry entry BEFORE delivering Finished so any
-            // snapshot taken by the receiver already excludes this task.
+            // Disarm the abnormal-exit notification and drop the registry entry
+            // BEFORE delivering Finished so any snapshot taken by the receiver
+            // already excludes this task.
+            guard.disarm();
             drop(guard);
             let _ = tx.send(BackgroundTaskEvent::Finished {
                 id: id_for_task,
@@ -242,6 +268,11 @@ impl BackgroundTaskSpawner {
                 abort_handle: handle.abort_handle(),
             },
         );
+        // Send Started while still holding the mutex so it is strictly ordered
+        // before any Progress/Removed/Finished event from the spawned task.
+        let _ = self
+            .tx
+            .send(BackgroundTaskEvent::Started { id: id.clone() });
         drop(map);
 
         id
@@ -275,6 +306,9 @@ impl BackgroundTaskSpawner {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(task) = map.remove(id) {
             task.abort_handle.abort();
+            let _ = self
+                .tx
+                .send(BackgroundTaskEvent::Removed { id: id.to_string() });
             true
         } else {
             false
@@ -308,10 +342,25 @@ pub(super) struct CompletedBgTask {
 }
 
 impl CoreEngine {
+    pub(super) fn emit_background_tasks(&self) {
+        let _ = self.tx.send(EngineEvent::BackgroundTasksUpdated(
+            self.bg_spawner.snapshot(),
+        ));
+    }
+
     pub(super) async fn handle_background_event(&mut self, ev: BackgroundTaskEvent) {
         match ev {
+            BackgroundTaskEvent::Started { id } => {
+                debug!("Background task {id} started");
+                self.emit_background_tasks();
+            }
             BackgroundTaskEvent::Progress { id, status } => {
                 debug!("Background task {id}: {status}");
+                self.emit_background_tasks();
+            }
+            BackgroundTaskEvent::Removed { id } => {
+                debug!("Background task {id} removed");
+                self.emit_background_tasks();
             }
             BackgroundTaskEvent::Finished {
                 id,
@@ -325,6 +374,7 @@ impl CoreEngine {
                     "Background task {id} ({tool_name}: {label}) finished (ok={})",
                     output.is_ok()
                 );
+                self.emit_background_tasks();
                 self.pending_bg_completions.push(CompletedBgTask {
                     id,
                     session_id,
@@ -433,6 +483,12 @@ mod tests {
         assert_eq!(id, "bg-1");
         assert_eq!(spawner.active_count(), 1);
 
+        // Started arrives strictly before Progress.
+        let started_ev = rx.recv().await.expect("expected Started event");
+        assert!(
+            matches!(started_ev, BackgroundTaskEvent::Started { id: ref ev_id } if ev_id == "bg-1")
+        );
+
         // Wait for the progress event and verify snapshot reflects it.
         let ev = rx.recv().await.expect("expected Progress event");
         match ev {
@@ -486,9 +542,16 @@ mod tests {
         assert_eq!(aborted, 2);
         assert_eq!(spawner.active_count(), 0);
 
-        // Give the runtime a tick to observe cancellation; no Finished event should arrive.
+        // Give the runtime a tick to observe cancellation; only the initial
+        // Started events should be in the channel (never Finished).
         tokio::task::yield_now().await;
-        assert!(rx.try_recv().is_err());
+        let mut saw_finished = false;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, BackgroundTaskEvent::Finished { .. }) {
+                saw_finished = true;
+            }
+        }
+        assert!(!saw_finished, "aborted tasks must not emit Finished");
     }
 
     #[tokio::test]
@@ -507,7 +570,21 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         assert_eq!(spawner.active_count(), 0);
-        assert!(rx.try_recv().is_err());
+        // Should emit Started + Removed (never Finished) so UI refreshes cleanly.
+        let mut saw_removed = false;
+        let mut saw_finished = false;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                BackgroundTaskEvent::Removed { .. } => saw_removed = true,
+                BackgroundTaskEvent::Finished { .. } => saw_finished = true,
+                _ => {}
+            }
+        }
+        assert!(
+            saw_removed,
+            "panicked task should emit Removed for UI cleanup"
+        );
+        assert!(!saw_finished, "panicked task must not emit Finished");
     }
 
     #[tokio::test]
@@ -517,6 +594,11 @@ mod tests {
         let id = spawner.spawn(sample_spec("sess-err"), |_progress| async move {
             anyhow::bail!("ComfyUI generation failed");
         });
+
+        let started_ev = rx.recv().await.expect("expected Started event");
+        assert!(
+            matches!(started_ev, BackgroundTaskEvent::Started { id: ref ev_id } if ev_id == &id)
+        );
 
         let ev = rx.recv().await.expect("expected Finished event");
         match ev {
@@ -622,11 +704,25 @@ mod tests {
             })
             .await;
 
-        // Must stay buffered — messages unchanged, unresolved_tool_names intact, no ChatUpdated.
+        // Must stay buffered — messages unchanged, unresolved_tool_names intact,
+        // no ChatUpdated (only BackgroundTasksUpdated is safe while busy).
         assert_eq!(engine.session.messages.len(), 1);
         assert_eq!(engine.unresolved_tool_names(), vec!["read_file"]);
         assert_eq!(engine.pending_bg_completions.len(), 1);
-        assert!(rx.try_recv().is_err());
+        let mut saw_bg_updated = false;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                EngineEvent::BackgroundTasksUpdated(tasks) => {
+                    assert!(tasks.is_empty());
+                    saw_bg_updated = true;
+                }
+                other => panic!("unexpected event while busy: {other:?}"),
+            }
+        }
+        assert!(
+            saw_bg_updated,
+            "expected BackgroundTasksUpdated on Finished"
+        );
 
         // Resolve the pending tool call so the engine becomes idle, then flush.
         engine.close_unresolved_tool_calls("done");
@@ -664,7 +760,12 @@ mod tests {
             .await;
 
         assert!(engine.session.messages.is_empty());
-        assert!(rx.try_recv().is_err());
+        while let Ok(ev) = rx.try_recv() {
+            assert!(
+                matches!(ev, EngineEvent::BackgroundTasksUpdated(_)),
+                "unexpected event for inactive session: {ev:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -794,8 +895,14 @@ mod tests {
             Ok("Local-only image".into())
         });
 
-        let ev = rx.recv().await.expect("expected Finished event");
-        match ev {
+        let mut finished1 = None;
+        while let Some(ev) = rx.recv().await {
+            if let BackgroundTaskEvent::Finished { .. } = ev {
+                finished1 = Some(ev);
+                break;
+            }
+        }
+        match finished1.expect("expected Finished event") {
             BackgroundTaskEvent::Finished {
                 include_in_context,
                 output,
@@ -811,8 +918,14 @@ mod tests {
         spawner.spawn(sample_spec("sess-1"), |_progress| async move {
             Ok("Context image".into())
         });
-        let ev2 = rx.recv().await.expect("expected Finished event");
-        match ev2 {
+        let mut finished2 = None;
+        while let Some(ev) = rx.recv().await {
+            if let BackgroundTaskEvent::Finished { .. } = ev {
+                finished2 = Some(ev);
+                break;
+            }
+        }
+        match finished2.expect("expected Finished event") {
             BackgroundTaskEvent::Finished {
                 include_in_context, ..
             } => assert!(include_in_context),
@@ -891,5 +1004,56 @@ mod tests {
         assert!(engine.session.messages[0].content.contains("/tmp/fox.png"));
         assert_eq!(engine.session.messages[1].role, "user");
         assert_eq!(engine.session.messages[1].content, "Now edit that image");
+    }
+
+    #[tokio::test]
+    async fn engine_emits_background_tasks_updated_on_start_progress_and_cancel() {
+        use crate::config::Config;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.app.history_dir = tmp.path().to_string_lossy().into_owned();
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut engine = CoreEngine::new("test-model".into(), cfg, tx).unwrap();
+        engine.set_save_session(false);
+        let sid = engine.session.id.clone();
+
+        let spawner = engine.background_spawner().unwrap();
+        let (gate_tx, gate_rx) = oneshot::channel::<()>();
+        let id = spawner.spawn(sample_spec(&sid), move |progress| async move {
+            progress.report("sampling... 5s elapsed");
+            let _ = gate_rx.await;
+            Ok("done".into())
+        });
+
+        // Drain Started + Progress from engine.bg_rx into handle_background_event.
+        let ev1 = engine.bg_rx.recv().await.unwrap();
+        assert!(matches!(ev1, BackgroundTaskEvent::Started { .. }));
+        engine.handle_background_event(ev1).await;
+
+        let ev2 = engine.bg_rx.recv().await.unwrap();
+        assert!(matches!(ev2, BackgroundTaskEvent::Progress { .. }));
+        engine.handle_background_event(ev2).await;
+
+        // Cancel the task → emits Removed → BackgroundTasksUpdated(empty).
+        assert!(spawner.cancel(&id));
+        let ev3 = engine.bg_rx.recv().await.unwrap();
+        assert!(matches!(ev3, BackgroundTaskEvent::Removed { .. }));
+        engine.handle_background_event(ev3).await;
+        drop(gate_tx);
+
+        let mut snapshots = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let EngineEvent::BackgroundTasksUpdated(list) = ev {
+                snapshots.push(list);
+            }
+        }
+        assert_eq!(snapshots.len(), 3);
+        assert_eq!(snapshots[0].len(), 1);
+        assert_eq!(snapshots[0][0].id, "bg-1");
+        assert_eq!(snapshots[1].len(), 1);
+        assert_eq!(snapshots[1][0].status, "sampling... 5s elapsed");
+        assert!(snapshots[2].is_empty());
     }
 }
