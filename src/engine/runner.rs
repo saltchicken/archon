@@ -348,7 +348,11 @@ impl CoreEngine {
     /// Tracks per-session failure/recovery state for tools opted into
     /// `knowledge.tools.<name>.nudge_on_recovery` and returns a one-line
     /// lesson-capture reminder when a previously failing tool succeeds.
-    fn record_tool_knowledge_outcome(&mut self, tool_name: &str, failed: bool) -> Option<String> {
+    pub(super) fn record_tool_knowledge_outcome(
+        &mut self,
+        tool_name: &str,
+        failed: bool,
+    ) -> Option<String> {
         if !tools::is_tool_enabled_for_turn(
             <tools::knowledge::Tool as tools::ToolMeta>::NAME,
             &self.config,
@@ -405,6 +409,7 @@ impl CoreEngine {
                 self.apply_tool_side_effects(&tool_name, &arguments, &output, is_error)
                     .await;
                 if let Some(failed) = knowledge_failed_outcome
+                    && (failed || !self.has_pending_bg_task_for_tool(&tool_name))
                     && let Some(nudge) = self.record_tool_knowledge_outcome(&tool_name, failed)
                 {
                     if !output.is_empty() {

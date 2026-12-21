@@ -534,7 +534,7 @@ impl CoreEngine {
                 session_id,
                 tool_name,
                 label,
-                output,
+                mut output,
                 include_in_context,
             } => {
                 info!(
@@ -542,6 +542,58 @@ impl CoreEngine {
                     output.is_ok()
                 );
                 self.emit_background_tasks();
+                if include_in_context && session_id == self.session.id {
+                    let base_tool = tool_name.split(':').next().unwrap_or(&tool_name);
+                    let should_lookup = self
+                        .config
+                        .knowledge
+                        .tool_config(base_tool)
+                        .is_some_and(|c| c.lookup_on_error)
+                        && crate::tools::is_tool_enabled_for_turn(
+                            <crate::tools::knowledge::Tool as crate::tools::ToolMeta>::NAME,
+                            &self.config,
+                            &self.session.tools,
+                            self.turn.skill.name.as_deref(),
+                        );
+                    if should_lookup {
+                        let error_text = match &output {
+                            Err(err) => Some(err.clone()),
+                            Ok(text)
+                                if crate::tools::knowledge::output_indicates_failure(
+                                    text, false,
+                                ) =>
+                            {
+                                Some(text.clone())
+                            }
+                            Ok(_) => None,
+                        };
+                        if let Some(err_text) = error_text {
+                            let settings = self.config.knowledge.clone();
+                            let ws_key = self.config.workspace_key();
+                            let tool = base_tool.to_string();
+                            if let Some(hint) = tokio::task::spawn_blocking(move || {
+                                crate::tools::knowledge::format_tool_error_hints(
+                                    &settings, &ws_key, &tool, &err_text,
+                                )
+                            })
+                            .await
+                            .ok()
+                            .flatten()
+                            {
+                                match &mut output {
+                                    Err(err) => {
+                                        err.push_str("\n\n");
+                                        err.push_str(&hint);
+                                    }
+                                    Ok(text) => {
+                                        text.push_str("\n\n");
+                                        text.push_str(&hint);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 self.pending_bg_completions.push(CompletedBgTask {
                     id,
                     session_id,
@@ -553,6 +605,18 @@ impl CoreEngine {
                 self.flush_pending_bg_completions().await;
             }
         }
+    }
+
+    /// Returns `true` when `tool_name` (base name without `:subaction`) has an
+    /// active or buffered background task in the current session, used to avoid
+    /// firing a premature recovery nudge when a tool merely queues work into
+    /// the background.
+    pub(super) fn has_pending_bg_task_for_tool(&self, tool_name: &str) -> bool {
+        self.bg_spawner.snapshot().iter().any(|t| {
+            t.session_id == self.session.id && t.tool_name.split(':').next() == Some(tool_name)
+        }) || self.pending_bg_completions.iter().any(|t| {
+            t.session_id == self.session.id && t.tool_name.split(':').next() == Some(tool_name)
+        })
     }
 
     /// Drains all buffered background completions into `self.session.messages`
@@ -576,24 +640,48 @@ impl CoreEngine {
                 );
                 continue;
             }
+            let base_tool = item
+                .tool_name
+                .split(':')
+                .next()
+                .unwrap_or(&item.tool_name)
+                .to_string();
             let msg = match item.output {
-                Ok(text) => ChatMessage {
-                    include_in_context: item.include_in_context,
-                    tool_name: Some(item.tool_name),
-                    ..ChatMessage::new("local", text)
-                },
-                Err(err) => ChatMessage {
-                    is_error: true,
-                    include_in_context: item.include_in_context,
-                    tool_name: Some(item.tool_name),
-                    ..ChatMessage::new(
-                        "local",
-                        format!(
-                            "Background task '{}' ({}) failed: {err}",
-                            item.label, item.id
-                        ),
-                    )
-                },
+                Ok(mut text) => {
+                    if item.include_in_context {
+                        let failed =
+                            crate::tools::knowledge::output_indicates_failure(&text, false);
+                        if let Some(nudge) = self.record_tool_knowledge_outcome(&base_tool, failed)
+                        {
+                            if !text.is_empty() {
+                                text.push_str("\n\n");
+                            }
+                            text.push_str(&nudge);
+                        }
+                    }
+                    ChatMessage {
+                        include_in_context: item.include_in_context,
+                        tool_name: Some(item.tool_name),
+                        ..ChatMessage::new("local", text)
+                    }
+                }
+                Err(err) => {
+                    if item.include_in_context {
+                        let _ = self.record_tool_knowledge_outcome(&base_tool, true);
+                    }
+                    ChatMessage {
+                        is_error: true,
+                        include_in_context: item.include_in_context,
+                        tool_name: Some(item.tool_name),
+                        ..ChatMessage::new(
+                            "local",
+                            format!(
+                                "Background task '{}' ({}) failed: {err}",
+                                item.label, item.id
+                            ),
+                        )
+                    }
+                }
             };
             self.session.messages.push(msg);
             appended = true;
@@ -1361,5 +1449,155 @@ mod tests {
             }
         }
         assert!(saw_empty_snapshot);
+    }
+
+    #[tokio::test]
+    async fn background_task_working_knowledge_hints_and_recovery_nudges() {
+        use crate::tools::{AsyncTool, SessionToolState, ToolContext, knowledge};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config {
+            workspace: Some(tmp.path().to_string_lossy().into_owned()),
+            ..crate::config::Config::default()
+        };
+        cfg.app.history_dir = tmp.path().join("sessions").to_string_lossy().into_owned();
+        cfg.knowledge.db_path = tmp
+            .path()
+            .join("knowledge.db")
+            .to_string_lossy()
+            .into_owned();
+        cfg.knowledge.tools.insert(
+            "image_gen".into(),
+            crate::config::ToolKnowledgeConfig {
+                collections: vec!["image-gen".into()],
+                ..crate::config::ToolKnowledgeConfig::default()
+            },
+        );
+
+        let kb_ctx = ToolContext {
+            root: tmp.path().to_path_buf(),
+            max_output_size: 4096,
+            active_skill: None,
+            session_id: None,
+            session_tools: SessionToolState::default(),
+            config: cfg.clone(),
+            attachments: None,
+            bg_tasks: None,
+        };
+        <knowledge::Tool as AsyncTool>::execute(
+            knowledge::KnowledgeArgs {
+                action: knowledge::KnowledgeAction::Add,
+                query: None,
+                collection: Some("image-gen".into()),
+                scope: Some(knowledge::KnowledgeScope::Global),
+                content: Some(
+                    "Flux Krea2 Turbo requires cfg=1.0 and 4 to 8 steps in ComfyUI.".into(),
+                ),
+                title: Some("Krea2 Turbo Defaults".into()),
+                target: None,
+                id: None,
+                limit: None,
+            },
+            &kb_ctx,
+        )
+        .await
+        .unwrap();
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut engine = CoreEngine::new("test-model".to_string(), cfg, tx).unwrap();
+        engine.set_save_session(false);
+        let sid = engine.session.id.clone();
+
+        // 1. Background failure with `include_in_context = true` attaches error hint & arms recovery.
+        engine
+            .handle_background_event(BackgroundTaskEvent::Finished {
+                id: "bg-1".into(),
+                session_id: sid.clone(),
+                tool_name: "image_gen:krea2".into(),
+                label: "krea2 [sunset]".into(),
+                output: Err("ComfyUI rejected flux-krea2 workflow due to bad cfg".into()),
+                include_in_context: true,
+            })
+            .await;
+        let err_msg = &engine.session.messages.last().unwrap().content;
+        assert!(
+            err_msg.contains("[Working knowledge match for `image_gen`]"),
+            "expected knowledge match on async failure, got:\n{err_msg}"
+        );
+        assert!(err_msg.contains("Krea2 Turbo Defaults"));
+        assert!(engine.session.errored_knowledge_tools.contains("image_gen"));
+
+        // 2. Active background job suppresses premature recovery on the sync `Queued` handoff.
+        let spawner = engine.bg_spawner.clone();
+        let (gate_tx, gate_rx) = oneshot::channel::<()>();
+        let _bg_id = spawner.spawn(
+            BackgroundTaskSpec {
+                session_id: sid.clone(),
+                tool_name: "image_gen:krea2".into(),
+                label: "krea2 [retry]".into(),
+                include_in_context: true,
+            },
+            move |_| async move {
+                let _ = gate_rx.await;
+                Ok("Generated 1 image(s)".into())
+            },
+        );
+        assert!(engine.has_pending_bg_task_for_tool("image_gen"));
+        let _ = gate_tx.send(());
+
+        // 3. Subsequent async `Ok` completion emits recovery nudge once and clears the flag.
+        engine
+            .handle_background_event(BackgroundTaskEvent::Finished {
+                id: "bg-2".into(),
+                session_id: sid.clone(),
+                tool_name: "image_gen:krea2".into(),
+                label: "krea2 [retry]".into(),
+                output: Ok("Generated 1 image(s)".into()),
+                include_in_context: true,
+            })
+            .await;
+        let ok_msg = &engine.session.messages.last().unwrap().content;
+        assert!(
+            ok_msg.contains("`image_gen` recovered after an earlier error"),
+            "expected recovery nudge on async success, got:\n{ok_msg}"
+        );
+        assert!(ok_msg.contains("collection: \"image-gen\""));
+        assert!(!engine.session.errored_knowledge_tools.contains("image_gen"));
+
+        // 4. Another async `Ok` does NOT re-emit the nudge.
+        engine
+            .handle_background_event(BackgroundTaskEvent::Finished {
+                id: "bg-3".into(),
+                session_id: sid.clone(),
+                tool_name: "image_gen:krea2".into(),
+                label: "krea2 [third]".into(),
+                output: Ok("Generated 1 image(s)".into()),
+                include_in_context: true,
+            })
+            .await;
+        assert!(
+            !engine
+                .session
+                .messages
+                .last()
+                .unwrap()
+                .content
+                .contains("Working knowledge:")
+        );
+
+        // 5. Local-only (`include_in_context = false`) background failure emits no hint and does not arm recovery.
+        engine
+            .handle_background_event(BackgroundTaskEvent::Finished {
+                id: "bg-4".into(),
+                session_id: sid,
+                tool_name: "image_gen:krea2".into(),
+                label: "krea2 [manual]".into(),
+                output: Err("ComfyUI rejected flux-krea2 workflow due to bad cfg".into()),
+                include_in_context: false,
+            })
+            .await;
+        let local_msg = &engine.session.messages.last().unwrap().content;
+        assert!(!local_msg.contains("Working knowledge"));
+        assert!(!engine.session.errored_knowledge_tools.contains("image_gen"));
     }
 }
