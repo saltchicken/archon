@@ -483,14 +483,11 @@ mod tests {
         <knowledge::Tool as AsyncTool>::execute(
             knowledge::KnowledgeArgs {
                 action: knowledge::KnowledgeAction::Add,
-                query: None,
                 collection: Some("image-gen".into()),
                 scope: Some(knowledge::KnowledgeScope::Global),
                 content: Some("Krea2 Turbo defaults.".into()),
                 title: Some("Defaults".into()),
-                target: None,
-                id: None,
-                limit: None,
+                ..Default::default()
             },
             &ctx,
         )

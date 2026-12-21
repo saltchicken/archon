@@ -1572,13 +1572,20 @@ async fn lookup_tool_error_hints_async(
     config: &Config,
     tool_name: &str,
     error_text: &str,
+    extra_collections: Vec<String>,
 ) -> Option<String> {
     let settings = config.knowledge.clone();
     let ws_key = config.workspace_key();
     let tool = tool_name.to_string();
     let err = error_text.to_string();
     tokio::task::spawn_blocking(move || {
-        knowledge::format_tool_error_hints(&settings, &ws_key, &tool, &err)
+        knowledge::format_tool_error_hints_with_extra_collections(
+            &settings,
+            &ws_key,
+            &tool,
+            &err,
+            &extra_collections,
+        )
     })
     .await
     .ok()
@@ -1604,12 +1611,19 @@ async fn execute_with_filter(
     } else {
         capture_limit
     };
+    let skill_knowledge_collections = if matches!(filter, ToolFilter::Turn) {
+        crate::skills::active_skill_knowledge_collections(env.config, env.active_skill)
+    } else {
+        Vec::new()
+    };
     let should_lookup_error = matches!(filter, ToolFilter::Turn)
-        && env
+        && env.config.knowledge.tool_knowledge
+        && (env
             .config
             .knowledge
             .tool_config(name)
             .is_some_and(|c| c.lookup_on_error)
+            || !skill_knowledge_collections.is_empty())
         && is_tool_enabled_for_turn(
             knowledge::Tool::NAME,
             env.config,
@@ -1624,7 +1638,8 @@ async fn execute_with_filter(
             let soft_failed =
                 should_lookup_error && knowledge::output_indicates_failure(&out, false);
             let error_hint = if soft_failed {
-                lookup_tool_error_hints_async(env.config, name, &out).await
+                lookup_tool_error_hints_async(env.config, name, &out, skill_knowledge_collections)
+                    .await
             } else {
                 None
             };
@@ -1652,7 +1667,13 @@ async fn execute_with_filter(
             error!("Tool '{name}' failed: {e:#}");
             let mut err_msg = format!("Error: {e:#}");
             if should_lookup_error
-                && let Some(hint) = lookup_tool_error_hints_async(env.config, name, &err_msg).await
+                && let Some(hint) = lookup_tool_error_hints_async(
+                    env.config,
+                    name,
+                    &err_msg,
+                    skill_knowledge_collections,
+                )
+                .await
             {
                 let _ = write!(err_msg, "\n\n{hint}");
             }
@@ -2595,14 +2616,11 @@ mod tests {
         <knowledge::Tool as AsyncTool>::execute(
             knowledge::KnowledgeArgs {
                 action: knowledge::KnowledgeAction::Add,
-                query: None,
                 collection: Some("cargo-notes".into()),
                 scope: Some(knowledge::KnowledgeScope::Global),
                 content: Some("Always run fmt before clippy.".into()),
                 title: Some("Cargo Verification Order".into()),
-                target: None,
-                id: None,
-                limit: None,
+                ..Default::default()
             },
             &ctx,
         )
@@ -2702,7 +2720,6 @@ mod tests {
         <knowledge::Tool as AsyncTool>::execute(
             knowledge::KnowledgeArgs {
                 action: knowledge::KnowledgeAction::Add,
-                query: None,
                 collection: Some("read-notes".into()),
                 scope: Some(knowledge::KnowledgeScope::Global),
                 content: Some(
@@ -2710,9 +2727,7 @@ mod tests {
                         .into(),
                 ),
                 title: Some("missing_alpha_fixture setup".into()),
-                target: None,
-                id: None,
-                limit: None,
+                ..Default::default()
             },
             &ctx,
         )
@@ -2721,7 +2736,6 @@ mod tests {
         <knowledge::Tool as AsyncTool>::execute(
             knowledge::KnowledgeArgs {
                 action: knowledge::KnowledgeAction::Add,
-                query: None,
                 collection: Some("git-notes".into()),
                 scope: Some(knowledge::KnowledgeScope::Global),
                 content: Some(
@@ -2729,9 +2743,7 @@ mod tests {
                         .into(),
                 ),
                 title: Some("Git repository missing".into()),
-                target: None,
-                id: None,
-                limit: None,
+                ..Default::default()
             },
             &ctx,
         )
@@ -2824,5 +2836,108 @@ mod tests {
             &packaged.full_output,
             packaged.is_error
         ));
+    }
+
+    #[tokio::test]
+    async fn active_skill_knowledge_renders_in_prompt_and_joins_error_hints() {
+        use super::{AsyncTool, ToolCall, ToolFunction, knowledge};
+        use crate::config::ToolKnowledgeConfig;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config {
+            workspace: Some(tmp.path().to_string_lossy().into_owned()),
+            ..Config::default()
+        };
+        cfg.knowledge.db_path = tmp
+            .path()
+            .join("knowledge.db")
+            .to_string_lossy()
+            .into_owned();
+        cfg.skills.push(
+            crate::skills::parse_skill_markdown(
+                "+++\nname = \"rust-dev\"\ntools = [\"read_file\", \"knowledge\"]\nknowledge = [\"coder\"]\n+++\nWrite Rust.",
+                Path::new("/tmp/rust-dev"),
+            )
+            .unwrap(),
+        );
+
+        let ctx = test_tool_ctx(&cfg);
+        <knowledge::Tool as AsyncTool>::execute(
+            knowledge::KnowledgeArgs {
+                action: knowledge::KnowledgeAction::Add,
+                collection: Some("coder".into()),
+                scope: Some(knowledge::KnowledgeScope::Global),
+                kind: Some(knowledge::KnowledgeKind::Lesson),
+                content: Some("When skill_fixture_missing fails, run generator first.".into()),
+                title: Some("skill_fixture_missing fix".into()),
+                ..Default::default()
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+        // 1. Active skill prompt lists declared knowledge collections cleanly inside `<skill>`.
+        let st = SessionToolState::default();
+        let empty = std::collections::BTreeMap::new();
+        let sys = crate::skills::compose_system_prompt_for_turn(
+            "Base.",
+            Some("rust-dev"),
+            None,
+            None,
+            &empty,
+            &cfg,
+            true,
+            &st,
+            &[],
+        );
+        assert!(
+            sys.contains("Skill knowledge collections: coder"),
+            "expected skill knowledge line in prompt:\n{sys}"
+        );
+
+        // 2. Failing tool call while `@rust-dev` is active searches `coder` even without `[knowledge.tools.read_file]`.
+        let fail_read = ToolCall {
+            function: ToolFunction {
+                name: "read_file".into(),
+                arguments: serde_json::json!({
+                    "files": [{ "file_path": "skill_fixture_missing.txt" }]
+                }),
+            },
+            thought_signature: None,
+        };
+        let err_out = super::execute(
+            &fail_read,
+            super::ToolExecEnv::new(&cfg, 4096, 8192).with_active_skill(Some("rust-dev")),
+        )
+        .await;
+        assert!(err_out.is_error);
+        assert!(
+            err_out
+                .truncated_output
+                .contains("skill_fixture_missing fix"),
+            "expected active skill collection hit on error, got:\n{}",
+            err_out.truncated_output
+        );
+
+        // 3. Explicit per-tool opt-out (`enabled = false`) still suppresses error hints under the skill.
+        cfg.knowledge.tools.insert(
+            "read_file".into(),
+            ToolKnowledgeConfig {
+                enabled: false,
+                ..ToolKnowledgeConfig::default()
+            },
+        );
+        let opted_out = super::execute(
+            &fail_read,
+            super::ToolExecEnv::new(&cfg, 4096, 8192).with_active_skill(Some("rust-dev")),
+        )
+        .await;
+        assert!(opted_out.is_error);
+        assert!(
+            !opted_out
+                .truncated_output
+                .contains("skill_fixture_missing fix")
+        );
     }
 }

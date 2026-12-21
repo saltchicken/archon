@@ -55,6 +55,7 @@ pub struct SkillCheckResult {
     pub extends: Vec<String>,
     pub is_abstract: bool,
     pub tool_count: usize,
+    pub knowledge_count: usize,
     pub hook_count: usize,
     pub arg_count: usize,
     pub step_count: usize,
@@ -136,6 +137,10 @@ impl SkillCheckReport {
             if res.tool_count > 0 {
                 let s = if res.tool_count == 1 { "" } else { "s" };
                 meta.push(format!("{} tool{s}", res.tool_count));
+            }
+            if res.knowledge_count > 0 {
+                let s = if res.knowledge_count == 1 { "" } else { "s" };
+                meta.push(format!("{} knowledge collection{s}", res.knowledge_count));
             }
             if res.hook_count > 0 {
                 let s = if res.hook_count == 1 { "" } else { "s" };
@@ -717,6 +722,11 @@ fn validate_steps(
             "`auto_approve` is ignored on a multi-step skill (each step uses its target skill's auto-approve rules)",
         ));
     }
+    if !parsed.raw_knowledge.is_empty() {
+        diagnostics.push(SkillDiagnostic::warning(
+            "`knowledge` is ignored on a multi-step skill (each step uses its target skill's knowledge collections)",
+        ));
+    }
     if !parsed.raw_hooks.is_empty() {
         diagnostics.push(SkillDiagnostic::warning(
             "`hooks` is ignored on a multi-step skill (each step runs its target skill's hooks)",
@@ -894,6 +904,7 @@ fn check_scanned_registry(
                 extends: Vec::new(),
                 is_abstract: false,
                 tool_count: 0,
+                knowledge_count: 0,
                 hook_count: 0,
                 arg_count: 0,
                 step_count: 0,
@@ -962,6 +973,7 @@ fn check_scanned_registry(
                 extends: Vec::new(),
                 is_abstract: false,
                 tool_count: 0,
+                knowledge_count: 0,
                 hook_count: 0,
                 arg_count: 0,
                 step_count: 0,
@@ -1218,6 +1230,32 @@ fn check_scanned_registry(
             &mut diagnostics,
         );
 
+        // 4b. Knowledge collection declarations
+        for raw_col in &parsed.raw_knowledge {
+            let trimmed = raw_col.trim();
+            if let Some(neg) = trimmed.strip_prefix('!') {
+                if raw_skill.extends.is_empty() {
+                    diagnostics.push(SkillDiagnostic::warning(format!(
+                        "Knowledge negation '{trimmed}' has no effect on a skill without `extends`"
+                    )));
+                }
+                if neg.trim().is_empty() {
+                    diagnostics.push(SkillDiagnostic::error(
+                        "Empty knowledge negation '!' in `knowledge`",
+                    ));
+                }
+            }
+        }
+        if !effective.is_multi_step()
+            && !effective.knowledge.is_empty()
+            && !effective
+                .allows_tool(<crate::tools::knowledge::Tool as crate::tools::ToolMeta>::NAME)
+        {
+            diagnostics.push(SkillDiagnostic::warning(
+                "Skill declares `knowledge` collections, but does not allow the `knowledge` tool",
+            ));
+        }
+
         results.push(SkillCheckResult {
             name: effective.name.clone(),
             scope_label: item.scope_label,
@@ -1225,6 +1263,7 @@ fn check_scanned_registry(
             extends: effective.extends.clone(),
             is_abstract: effective.is_abstract,
             tool_count: effective.tools.len(),
+            knowledge_count: effective.knowledge.len(),
             hook_count: effective.hooks.len(),
             arg_count: effective.args.len(),
             step_count: effective.steps.len(),

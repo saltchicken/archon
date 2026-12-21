@@ -128,6 +128,14 @@ fn resolve_skill_at(
         }
         resolved.auto_approve = deduped_auto_approve;
         resolved.excluded_auto_approve.clear();
+        let mut deduped_knowledge = Vec::new();
+        for col in &resolved.knowledge {
+            let c = col.trim();
+            if !c.is_empty() && !c.starts_with('!') {
+                push_unique_string(&mut deduped_knowledge, c);
+            }
+        }
+        resolved.knowledge = deduped_knowledge;
         resolved.excluded_tools.clear();
         resolved.tools_restricted = declared_restricted && !resolved.tools.iter().any(|t| t == "*");
         if resolved.is_multi_step() && resolved.is_abstract {
@@ -151,6 +159,7 @@ fn resolve_skill_at(
     let mut merged_auto_approve: Vec<String> = Vec::new();
     let mut excluded_auto_approve: Vec<String> = Vec::new();
     let mut parent_auto_approve: Vec<(Vec<String>, Vec<String>)> = Vec::new();
+    let mut merged_knowledge: Vec<String> = Vec::new();
     let mut merged_hooks: Vec<super::types::SkillHook> = Vec::new();
     let mut merged_args: Vec<SkillArgDef> = Vec::new();
     let mut inherited_dirs: Vec<PathBuf> = Vec::new();
@@ -245,6 +254,12 @@ fn resolve_skill_at(
             parent.auto_approve.clone(),
             parent.excluded_auto_approve.clone(),
         ));
+        for col in &parent.knowledge {
+            let c = col.trim();
+            if !c.is_empty() {
+                push_unique_string(&mut merged_knowledge, c);
+            }
+        }
         for hook in &parent.hooks {
             if !merged_hooks.contains(hook) {
                 merged_hooks.push(hook.clone());
@@ -350,6 +365,19 @@ fn resolve_skill_at(
         }
     }
 
+    // Apply child's knowledge collections (supporting `!collection` removal).
+    for raw_col in &child.knowledge {
+        let trimmed = raw_col.trim();
+        if let Some(neg) = trimmed.strip_prefix('!') {
+            let neg = neg.trim();
+            if !neg.is_empty() {
+                merged_knowledge.retain(|c| c != neg);
+            }
+        } else if !trimmed.is_empty() {
+            push_unique_string(&mut merged_knowledge, trimmed);
+        }
+    }
+
     // Apply child's hooks after inherited hooks, deduplicating exact matches.
     for hook in &child.hooks {
         if !merged_hooks.contains(hook) {
@@ -393,6 +421,7 @@ fn resolve_skill_at(
         tools_restricted,
         auto_approve: merged_auto_approve,
         excluded_auto_approve,
+        knowledge: merged_knowledge,
         hooks: merged_hooks,
         args: merged_args,
         steps: child.steps.clone(),

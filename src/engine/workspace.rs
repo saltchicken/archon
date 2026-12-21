@@ -215,6 +215,7 @@ impl CoreEngine {
         self.clear_attachments().await;
 
         let model_changed = final_model != self.model;
+        self.default_knowledge = new_config.knowledge.clone();
         self.config = new_config;
         self.sessions = new_sessions;
         self.session = ActiveSessionState::new();

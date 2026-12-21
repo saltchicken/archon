@@ -416,6 +416,44 @@ impl Default for ToolKnowledgeConfig {
     }
 }
 
+impl ToolKnowledgeConfig {
+    /// Resolves this entry's ordered, deduplicated collections, falling back to
+    /// `[tool_name]` when `collections` is empty or blank.
+    #[must_use]
+    pub fn resolved_collections(&self, tool_name: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for col in &self.collections {
+            let trimmed = col.trim();
+            if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+                out.push(trimmed.to_string());
+            }
+        }
+        if out.is_empty() {
+            out.push(tool_name.trim().to_string());
+        }
+        out
+    }
+
+    /// Resolves this entry's target lesson collection, preferring an explicit
+    /// non-blank `write_collection` and falling back to the first resolved
+    /// collection.
+    #[must_use]
+    pub fn resolved_write_collection(&self, tool_name: &str) -> String {
+        if let Some(col) = self
+            .write_collection
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return col.to_string();
+        }
+        self.resolved_collections(tool_name)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| tool_name.trim().to_string())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct KnowledgeSettings {
@@ -463,15 +501,11 @@ impl KnowledgeSettings {
         expand_tilde(effective)
     }
 
-    /// Returns the active per-tool working knowledge configuration for
-    /// `tool_name`, or `None` if tool knowledge is globally disabled, the tool
-    /// is not opted in / explicitly disabled, or the tool is a meta/knowledge
-    /// tool (`knowledge`, `load_tools`) that must not self-bind.
+    /// Returns the configured [`ToolKnowledgeConfig`] entry for `tool_name`
+    /// regardless of the master `tool_knowledge` switch or `entry.enabled`
+    /// flag, or `None` if unconfigured or a meta/knowledge tool.
     #[must_use]
-    pub fn tool_config(&self, tool_name: &str) -> Option<&ToolKnowledgeConfig> {
-        if !self.tool_knowledge {
-            return None;
-        }
+    pub fn configured_tool_entry(&self, tool_name: &str) -> Option<&ToolKnowledgeConfig> {
         let trimmed = tool_name.trim();
         if trimmed.is_empty()
             || trimmed.eq_ignore_ascii_case(
@@ -481,12 +515,24 @@ impl KnowledgeSettings {
         {
             return None;
         }
-        let cfg = self.tools.get(trimmed).or_else(|| {
+        self.tools.get(trimmed).or_else(|| {
             self.tools
                 .iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case(trimmed))
                 .map(|(_, v)| v)
-        })?;
+        })
+    }
+
+    /// Returns the active per-tool working knowledge configuration for
+    /// `tool_name`, or `None` if tool knowledge is globally disabled, the tool
+    /// is not opted in / explicitly disabled, or the tool is a meta/knowledge
+    /// tool (`knowledge`, `load_tools`) that must not self-bind.
+    #[must_use]
+    pub fn tool_config(&self, tool_name: &str) -> Option<&ToolKnowledgeConfig> {
+        if !self.tool_knowledge {
+            return None;
+        }
+        let cfg = self.configured_tool_entry(tool_name)?;
         cfg.enabled.then_some(cfg)
     }
 
@@ -499,17 +545,7 @@ impl KnowledgeSettings {
         let Some(cfg) = self.tool_config(tool_name) else {
             return Vec::new();
         };
-        let mut out = Vec::new();
-        for col in &cfg.collections {
-            let trimmed = col.trim();
-            if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
-                out.push(trimmed.to_string());
-            }
-        }
-        if out.is_empty() {
-            out.push(tool_name.trim().to_string());
-        }
-        out
+        cfg.resolved_collections(tool_name)
     }
 
     /// Resolves the target collection suggested when recording new lessons for
@@ -518,15 +554,7 @@ impl KnowledgeSettings {
     #[must_use]
     pub fn resolved_tool_write_collection(&self, tool_name: &str) -> Option<String> {
         let cfg = self.tool_config(tool_name)?;
-        if let Some(col) = cfg
-            .write_collection
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return Some(col.to_string());
-        }
-        self.resolved_tool_collections(tool_name).into_iter().next()
+        Some(cfg.resolved_write_collection(tool_name))
     }
 
     /// Returns the sorted list of canonical active tool names whose bound
@@ -1694,6 +1722,26 @@ impl Config {
         unknown
     }
 
+    /// Returns tool keys under `[knowledge.tools.*]` that do not match any
+    /// registered built-in tool (or attempt to self-bind `knowledge` / `load_tools`).
+    #[must_use]
+    pub fn unresolved_knowledge_tools(&self) -> Vec<String> {
+        let mut unknown = Vec::new();
+        for key in self.knowledge.tools.keys() {
+            let trimmed = key.trim();
+            let is_meta = trimmed.eq_ignore_ascii_case(
+                <crate::tools::knowledge::Tool as crate::tools::ToolMeta>::NAME,
+            ) || trimmed.eq_ignore_ascii_case(crate::tools::LOAD_TOOLS_NAME);
+            let is_known = crate::tools::ALL_TOOL_NAMES
+                .iter()
+                .any(|&name| name.eq_ignore_ascii_case(trimmed));
+            if trimmed.is_empty() || is_meta || !is_known {
+                unknown.push(key.clone());
+            }
+        }
+        unknown
+    }
+
     pub fn restrict_enabled_tools(&mut self, allowed: &[String]) {
         self.cli_allowed_tools = Some(
             allowed
@@ -2274,6 +2322,28 @@ collections = ["coder"]
             vec!["image_gen"]
         );
         assert!(mixed.tools_bound_to_collection("coder").is_empty());
+
+        // `unresolved_knowledge_tools` flags unknown/typoed keys and self-binding meta tools.
+        let mut cfg = Config::default();
+        cfg.knowledge
+            .tools
+            .insert("cargo".into(), ToolKnowledgeConfig::default());
+        cfg.knowledge
+            .tools
+            .insert("Image_Gen".into(), ToolKnowledgeConfig::default());
+        cfg.knowledge
+            .tools
+            .insert("brwoser".into(), ToolKnowledgeConfig::default());
+        cfg.knowledge
+            .tools
+            .insert("knowledge".into(), ToolKnowledgeConfig::default());
+        cfg.knowledge
+            .tools
+            .insert("load_tools".into(), ToolKnowledgeConfig::default());
+        assert_eq!(
+            cfg.unresolved_knowledge_tools(),
+            vec!["brwoser", "knowledge", "load_tools"]
+        );
     }
 
     #[test]

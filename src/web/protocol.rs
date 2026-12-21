@@ -11,7 +11,8 @@ use crate::{
         BackgroundTaskSnapshot,
         protocol::{
             EngineCommand, EngineEvent, PlanSource, PlanTaskItem, PlanUpdateKind,
-            SessionToolsAction, SkillState, ToolExecSource, TruncatedToolAction, TurnConfig,
+            SessionKnowledgeAction, SessionToolsAction, SkillState, ToolExecSource,
+            TruncatedToolAction, TurnConfig,
         },
     },
     session::{ChatMessage, PinnedPage, SessionSummary, ThoughtPart},
@@ -390,6 +391,48 @@ impl From<WireSessionToolsAction> for SessionToolsAction {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WireKnowledgeToolBinding {
+    pub tool: String,
+    #[serde(default)]
+    pub collections: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum WireSessionKnowledgeAction {
+    Status,
+    SetMaster {
+        enabled: bool,
+    },
+    UpdateTools {
+        #[serde(default)]
+        enable: Vec<WireKnowledgeToolBinding>,
+        #[serde(default)]
+        disable: Vec<String>,
+    },
+    Reload,
+    Reset,
+}
+
+impl From<WireSessionKnowledgeAction> for SessionKnowledgeAction {
+    fn from(w: WireSessionKnowledgeAction) -> Self {
+        match w {
+            WireSessionKnowledgeAction::Status => Self::Status,
+            WireSessionKnowledgeAction::SetMaster { enabled } => Self::SetMaster(enabled),
+            WireSessionKnowledgeAction::UpdateTools { enable, disable } => Self::UpdateTools {
+                enable: enable
+                    .into_iter()
+                    .map(|b| (b.tool, b.collections))
+                    .collect(),
+                disable,
+            },
+            WireSessionKnowledgeAction::Reload => Self::Reload,
+            WireSessionKnowledgeAction::Reset => Self::Reset,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WirePlanUpdateKind {
     Imported {
@@ -564,6 +607,9 @@ pub enum WireCommand {
     ManageSessionTools {
         action: WireSessionToolsAction,
     },
+    ManageKnowledge {
+        action: WireSessionKnowledgeAction,
+    },
     PinPage {
         url: Option<String>,
         tab_id: Option<String>,
@@ -665,6 +711,7 @@ impl WireCommand {
                 include_in_context,
             },
             Self::ManageSessionTools { action } => EngineCommand::ManageSessionTools(action.into()),
+            Self::ManageKnowledge { action } => EngineCommand::ManageKnowledge(action.into()),
             Self::PinPage {
                 url,
                 tab_id,
@@ -1249,6 +1296,7 @@ mod tests {
             tools_restricted: false,
             auto_approve: vec![],
             excluded_auto_approve: vec![],
+            knowledge: vec![],
             hooks: vec![],
             args: vec![],
             steps: vec![],
@@ -1370,6 +1418,15 @@ mod tests {
                 action: WireSessionToolsAction::Update {
                     add: vec!["git".into()],
                     remove: vec![],
+                },
+            },
+            WireCommand::ManageKnowledge {
+                action: WireSessionKnowledgeAction::UpdateTools {
+                    enable: vec![WireKnowledgeToolBinding {
+                        tool: "cargo".into(),
+                        collections: vec!["rust-ecosystem".into()],
+                    }],
+                    disable: vec!["browser".into()],
                 },
             },
             WireCommand::UnpinPage {

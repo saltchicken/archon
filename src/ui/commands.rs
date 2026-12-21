@@ -1,7 +1,7 @@
 use super::{ActiveModal, TuiApp, create_text_area, create_text_area_with};
 use crate::{
     config::{Memory, MemoryScope, clean_memory_item, load_scoped_memory},
-    engine::{EngineCommand, PlanSource, SessionToolsAction},
+    engine::{EngineCommand, PlanSource, SessionKnowledgeAction, SessionToolsAction},
     session::ChatMessage,
     skills,
     tools::browser::CaptureMode,
@@ -15,6 +15,7 @@ pub(super) enum SlashCommand {
     Exit,
     Fork,
     Jobs,
+    Knowledge,
     Memory,
     Pin,
     Pins,
@@ -35,6 +36,7 @@ impl SlashCommand {
         ("exit", Self::Exit),
         ("fork", Self::Fork),
         ("jobs", Self::Jobs),
+        ("knowledge", Self::Knowledge),
         ("memory", Self::Memory),
         ("pin", Self::Pin),
         ("pins", Self::Pins),
@@ -299,6 +301,20 @@ impl TuiApp {
         let _ = self.cmd_tx.send(EngineCommand::ManageSessionTools(action));
     }
 
+    fn handle_knowledge_slash_command(&mut self, raw_prompt: &str, args: &str) {
+        self.record_prompt_and_clear(raw_prompt);
+        self.scroll_to_bottom();
+
+        match parse_knowledge_slash_args(args) {
+            Ok(action) => {
+                let _ = self.cmd_tx.send(EngineCommand::ManageKnowledge(action));
+            }
+            Err(err) => {
+                self.push_error_message(err);
+            }
+        }
+    }
+
     fn handle_auto_approve_slash_command(&mut self, raw_prompt: &str, args: &str) {
         self.record_prompt_and_clear(raw_prompt);
         self.scroll_to_bottom();
@@ -443,6 +459,10 @@ impl TuiApp {
             }
             Some(SlashCommand::Tools) => {
                 self.handle_tools_slash_command(raw_prompt, args);
+                false
+            }
+            Some(SlashCommand::Knowledge) => {
+                self.handle_knowledge_slash_command(raw_prompt, args);
                 false
             }
             Some(SlashCommand::AutoApproveAll) => {
@@ -892,6 +912,69 @@ fn parse_plan_slash_args(args: &str) -> Result<(PlanSource, bool), String> {
     Ok((source, replace))
 }
 
+fn parse_knowledge_slash_args(args: &str) -> Result<SessionKnowledgeAction, String> {
+    const USAGE: &str =
+        "Usage: /knowledge [status | on | off | +<tool>[=<col1,col2>] | -<tool> | reload | reset]";
+    let trimmed = args.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("status")
+        || trimmed.eq_ignore_ascii_case("list")
+    {
+        return Ok(SessionKnowledgeAction::Status);
+    }
+    if trimmed.eq_ignore_ascii_case("on") || trimmed.eq_ignore_ascii_case("enable") {
+        return Ok(SessionKnowledgeAction::SetMaster(true));
+    }
+    if trimmed.eq_ignore_ascii_case("off") || trimmed.eq_ignore_ascii_case("disable") {
+        return Ok(SessionKnowledgeAction::SetMaster(false));
+    }
+    if trimmed.eq_ignore_ascii_case("reload") || trimmed.eq_ignore_ascii_case("refresh") {
+        return Ok(SessionKnowledgeAction::Reload);
+    }
+    if trimmed.eq_ignore_ascii_case("reset") {
+        return Ok(SessionKnowledgeAction::Reset);
+    }
+
+    let mut enable = Vec::new();
+    let mut disable = Vec::new();
+    for tok in trimmed.split_whitespace() {
+        if let Some(rest) = tok.strip_prefix('+') {
+            if let Some((tool_part, cols_part)) = rest.split_once('=') {
+                let tool = tool_part.trim();
+                let cols: Vec<String> = cols_part
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect();
+                if tool.is_empty() || cols.is_empty() {
+                    return Err(USAGE.to_string());
+                }
+                enable.push((tool.to_string(), cols));
+            } else {
+                let tool = rest.trim();
+                if tool.is_empty() {
+                    return Err(USAGE.to_string());
+                }
+                enable.push((tool.to_string(), Vec::new()));
+            }
+        } else if let Some(rest) = tok.strip_prefix('-') {
+            let tool = rest.trim();
+            if tool.is_empty() {
+                return Err(USAGE.to_string());
+            }
+            disable.push(tool.to_string());
+        } else {
+            return Err(USAGE.to_string());
+        }
+    }
+
+    if enable.is_empty() && disable.is_empty() {
+        return Err(USAGE.to_string());
+    }
+    Ok(SessionKnowledgeAction::UpdateTools { enable, disable })
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -1178,5 +1261,54 @@ mod tests {
                 .last()
                 .is_some_and(|m| m.role == "error" && m.content.contains("Usage: /jobs"))
         );
+    }
+
+    #[test]
+    fn knowledge_slash_command_parses_all_forms_and_rejects_invalid() {
+        assert_eq!(
+            parse_knowledge_slash_args("").unwrap(),
+            SessionKnowledgeAction::Status
+        );
+        assert_eq!(
+            parse_knowledge_slash_args("status").unwrap(),
+            SessionKnowledgeAction::Status
+        );
+        assert_eq!(
+            parse_knowledge_slash_args("list").unwrap(),
+            SessionKnowledgeAction::Status
+        );
+        assert_eq!(
+            parse_knowledge_slash_args("on").unwrap(),
+            SessionKnowledgeAction::SetMaster(true)
+        );
+        assert_eq!(
+            parse_knowledge_slash_args("off").unwrap(),
+            SessionKnowledgeAction::SetMaster(false)
+        );
+        assert_eq!(
+            parse_knowledge_slash_args("reload").unwrap(),
+            SessionKnowledgeAction::Reload
+        );
+        assert_eq!(
+            parse_knowledge_slash_args("reset").unwrap(),
+            SessionKnowledgeAction::Reset
+        );
+        assert_eq!(
+            parse_knowledge_slash_args("+cargo=rust-ecosystem,cargo +image_gen -browser").unwrap(),
+            SessionKnowledgeAction::UpdateTools {
+                enable: vec![
+                    (
+                        "cargo".into(),
+                        vec!["rust-ecosystem".into(), "cargo".into()]
+                    ),
+                    ("image_gen".into(), vec![]),
+                ],
+                disable: vec!["browser".into()],
+            }
+        );
+        assert!(parse_knowledge_slash_args("bogus").is_err());
+        assert!(parse_knowledge_slash_args("+").is_err());
+        assert!(parse_knowledge_slash_args("+cargo=").is_err());
+        assert!(parse_knowledge_slash_args("-").is_err());
     }
 }

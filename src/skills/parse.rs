@@ -52,6 +52,8 @@ struct SkillFrontmatter {
     model: Option<String>,
     tools: Vec<String>,
     auto_approve: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_string_or_vec")]
+    knowledge: Vec<String>,
     hooks: Vec<SkillHook>,
     args: Vec<SkillArgDef>,
     steps: Vec<SkillStep>,
@@ -67,6 +69,7 @@ pub struct DetailedSkillParse {
     pub unknown_frontmatter_keys: Vec<String>,
     pub raw_tools: Vec<String>,
     pub raw_auto_approve: Vec<String>,
+    pub raw_knowledge: Vec<String>,
     pub raw_hooks: Vec<SkillHook>,
     pub raw_steps: Vec<SkillStep>,
 }
@@ -142,6 +145,7 @@ pub fn parse_skill_markdown_detailed(raw: &str, dir_path: &Path) -> DetailedSkil
             unknown_frontmatter_keys,
             raw_tools: Vec::new(),
             raw_auto_approve: Vec::new(),
+            raw_knowledge: Vec::new(),
             raw_hooks: Vec::new(),
             raw_steps: Vec::new(),
         };
@@ -181,6 +185,7 @@ pub fn parse_skill_markdown_detailed(raw: &str, dir_path: &Path) -> DetailedSkil
 
     let raw_tools = fm.tools.clone();
     let raw_auto_approve = fm.auto_approve.clone();
+    let raw_knowledge = fm.knowledge.clone();
     let raw_hooks = fm.hooks.clone();
 
     let hooks = fm
@@ -239,6 +244,7 @@ pub fn parse_skill_markdown_detailed(raw: &str, dir_path: &Path) -> DetailedSkil
             tools_restricted: false,
             auto_approve: fm.auto_approve,
             excluded_auto_approve: Vec::new(),
+            knowledge: fm.knowledge,
             hooks,
             args,
             steps,
@@ -253,6 +259,7 @@ pub fn parse_skill_markdown_detailed(raw: &str, dir_path: &Path) -> DetailedSkil
         unknown_frontmatter_keys,
         raw_tools,
         raw_auto_approve,
+        raw_knowledge,
         raw_hooks,
         raw_steps,
     }

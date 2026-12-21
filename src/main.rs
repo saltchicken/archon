@@ -253,6 +253,17 @@ async fn main() -> Result<()> {
         warn!("Define them under [tool_groups] in your config or remove the references.");
     }
 
+    let unresolved_kb_tools = config.unresolved_knowledge_tools();
+    if !unresolved_kb_tools.is_empty() {
+        warn!(
+            "Unknown or unsupported tool(s) under [knowledge.tools.*]: {}.",
+            unresolved_kb_tools.join(", "),
+        );
+        warn!(
+            "Check tool names in config.toml / workspaces.toml (note: `knowledge` and `load_tools` cannot self-bind)."
+        );
+    }
+
     let target_model = cli_args
         .model
         .clone()

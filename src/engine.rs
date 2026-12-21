@@ -15,8 +15,8 @@ pub use background::{
     BackgroundTaskSpawner, BackgroundTaskSpec, cancel_hook,
 };
 pub use protocol::{
-    EngineCommand, EngineEvent, PlanSource, PlanTaskItem, PlanUpdateKind, SessionToolsAction,
-    SkillState, ToolExecSource, TruncatedToolAction, TurnConfig,
+    EngineCommand, EngineEvent, PlanSource, PlanTaskItem, PlanUpdateKind, SessionKnowledgeAction,
+    SessionToolsAction, SkillState, ToolExecSource, TruncatedToolAction, TurnConfig,
 };
 
 use crate::attachments::ImageStaging;
@@ -251,6 +251,9 @@ pub struct CoreEngine {
     model: String,
     provider: Provider,
     config: Config,
+    /// Snapshot of `config.knowledge` as loaded from disk/workspace config,
+    /// used by `/knowledge reset` to revert runtime overrides cleanly.
+    default_knowledge: crate::config::KnowledgeSettings,
     config_path: PathBuf,
     workspaces_path: PathBuf,
     profile_path: Option<PathBuf>,
@@ -286,6 +289,7 @@ impl CoreEngine {
         let client = provider.build_client(&config)?;
         let num_ctx = config.context_for_model(&model);
         let active_max_tool_output_size = config.max_tool_output_for_model(&model);
+        let default_knowledge = config.knowledge.clone();
         let config_path = crate::config::archon_config_root().join("config.toml");
         let workspaces_path = crate::config::workspaces_config_path();
         let (bg_spawner, bg_rx) = BackgroundTaskSpawner::new();
@@ -294,6 +298,7 @@ impl CoreEngine {
             model,
             provider,
             config,
+            default_knowledge,
             config_path,
             workspaces_path,
             profile_path: None,
@@ -582,7 +587,8 @@ impl CoreEngine {
             // Config & memory
             EngineCommand::SetMemory { .. }
             | EngineCommand::TogglePreserveOnCompact(_)
-            | EngineCommand::SetAutoApproveAll(_) => self.dispatch_config(cmd).await,
+            | EngineCommand::SetAutoApproveAll(_)
+            | EngineCommand::ManageKnowledge(_) => self.dispatch_config(cmd).await,
             // UI / attachments / pinned pages
             EngineCommand::PasteClipboard
             | EngineCommand::ImportFile(_)
@@ -705,6 +711,9 @@ impl CoreEngine {
             }
             EngineCommand::SetAutoApproveAll(enabled) => {
                 self.handle_set_auto_approve_all(enabled).await;
+            }
+            EngineCommand::ManageKnowledge(action) => {
+                self.handle_manage_knowledge(action).await;
             }
             _ => unreachable!("dispatch_config called with non-config command"),
         }

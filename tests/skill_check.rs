@@ -696,3 +696,67 @@ gate_model = "known-model"
         "{flow_msgs:?}"
     );
 }
+
+#[test]
+fn skill_check_and_resolve_support_knowledge_frontmatter() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+
+    fs::create_dir_all(dir.join("base-kb")).unwrap();
+    fs::write(
+        dir.join("base-kb/SKILL.md"),
+        "+++\nname = \"base-kb\"\nabstract = true\ntools = [\"read_file\", \"knowledge\"]\nknowledge = [\"coder\", \"rust-ecosystem\"]\n+++\nBase KB.",
+    )
+    .unwrap();
+
+    fs::create_dir_all(dir.join("child-kb")).unwrap();
+    fs::write(
+        dir.join("child-kb/SKILL.md"),
+        "+++\nname = \"child-kb\"\nextends = \"base-kb\"\nknowledge = [\"!rust-ecosystem\", \"archon-implementation\"]\n+++\nChild KB.",
+    )
+    .unwrap();
+
+    // Skill declaring `knowledge` while disallowing the `knowledge` tool -> warning.
+    fs::create_dir_all(dir.join("no-kb-tool")).unwrap();
+    fs::write(
+        dir.join("no-kb-tool/SKILL.md"),
+        "+++\nname = \"no-kb-tool\"\ntools = [\"read_file\"]\nknowledge = [\"coder\"]\n+++\nNo KB tool.",
+    )
+    .unwrap();
+
+    // Verify inheritance + `!negation` resolution.
+    let scanned = archon::skills::scan_skills_dir(dir);
+    let resolved = archon::skills::resolve_skills(scanned);
+    let child = resolved.iter().find(|s| s.name == "child-kb").unwrap();
+    assert_eq!(child.knowledge, vec!["coder", "archon-implementation"]);
+
+    // Verify `skill check` diagnostics and report metadata.
+    let cfg = Config::default();
+    let report = check_skills_in_dir(dir, "test", &cfg, false, None);
+    let child_res = report
+        .results
+        .iter()
+        .find(|r| r.name == "child-kb")
+        .unwrap();
+    assert!(child_res.is_ok(true), "{:?}", child_res.diagnostics);
+    assert_eq!(child_res.knowledge_count, 2);
+    assert!(
+        report
+            .format_report(false)
+            .contains("2 knowledge collections")
+    );
+
+    let no_kb_res = report
+        .results
+        .iter()
+        .find(|r| r.name == "no-kb-tool")
+        .unwrap();
+    assert!(
+        no_kb_res
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("does not allow the `knowledge` tool")),
+        "{:?}",
+        no_kb_res.diagnostics
+    );
+}

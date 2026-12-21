@@ -18,6 +18,7 @@ pub const KNOWN_FRONTMATTER_KEYS: &[&str] = &[
     "model",
     "tools",
     "auto_approve",
+    "knowledge",
     "hooks",
     "args",
     "steps",
@@ -181,6 +182,8 @@ pub struct SkillDefinition {
     pub tools_restricted: bool,
     pub auto_approve: Vec<String>,
     pub excluded_auto_approve: Vec<String>,
+    /// Knowledge collection names declared/inherited by this skill (e.g. `knowledge = ["coder"]`).
+    pub knowledge: Vec<String>,
     pub hooks: Vec<SkillHook>,
     pub args: Vec<SkillArgDef>,
     pub steps: Vec<SkillStep>,

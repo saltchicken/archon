@@ -158,7 +158,7 @@ const ERROR_QUERY_STOP_WORDS: &[&str] = &[
 
 pub struct Tool;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum KnowledgeAction {
     /// Full-text search indexed knowledge via SQLite FTS5 BM25 ranking. Use directly for lookups — do not call `list` before or alongside `query`.
@@ -168,6 +168,7 @@ pub enum KnowledgeAction {
     /// Index a local file, directory, or HTTP(S) URL into a collection.
     Ingest,
     /// Only for explicit inventory, curation, or finding IDs to `remove` (not for lookups). Without `collection`, returns a compact per-collection summary; pass `collection` to list its individual sources.
+    #[default]
     List,
     /// Remove a source by ID, or remove all sources in a collection.
     Remove,
@@ -182,7 +183,42 @@ pub enum KnowledgeScope {
     Workspace,
 }
 
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
+/// Classification of a knowledge source used to prioritize concise lessons and
+/// pinned playbooks above bulk ingested documentation in working-knowledge
+/// briefs and error hints.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum KnowledgeKind {
+    /// General curated note (default for `add`).
+    #[default]
+    Note,
+    /// Distilled troubleshooting lesson or gotcha (Symptom -> Cause -> Fix).
+    Lesson,
+    /// Ingested reference document, file, or web page (default for `ingest`).
+    Doc,
+}
+
+impl KnowledgeKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Note => "note",
+            Self::Lesson => "lesson",
+            Self::Doc => "doc",
+        }
+    }
+
+    #[must_use]
+    pub fn from_db(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "lesson" => Self::Lesson,
+            "doc" => Self::Doc,
+            _ => Self::Note,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct KnowledgeArgs {
     /// Operation to perform: `query`, `add`, `ingest`, `list`, or `remove`. Use `query` directly for lookups; reserve `list` for explicit inventory, curation, or finding IDs to `remove`.
     pub action: KnowledgeAction,
@@ -195,6 +231,12 @@ pub struct KnowledgeArgs {
     /// Scope: `global` or `workspace`. For `query`, `list`, and `remove`, omitting targets both global and the current workspace. For `add` and `ingest`, defaults to `global`.
     #[serde(default)]
     pub scope: Option<KnowledgeScope>,
+    /// Source kind: `note` (default for `add`), `lesson` (prioritized gotcha/fix), or `doc` (default for `ingest`). Also accepted as an optional filter for `query` and `list`.
+    #[serde(default)]
+    pub kind: Option<KnowledgeKind>,
+    /// Pin this source so it always surfaces first in tool working-knowledge load briefs and receives a ranking boost in error hints (for `add` or `ingest`; default `false`).
+    #[serde(default)]
+    pub pinned: Option<bool>,
     /// Note or lesson body text (required for `add`).
     #[serde(default)]
     pub content: Option<String>,
@@ -223,7 +265,15 @@ struct Chunk {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UpsertOutcome {
-    Indexed(usize),
+    Indexed {
+        chunks: usize,
+        kind: KnowledgeKind,
+        pinned: bool,
+    },
+    MetadataUpdated {
+        kind: KnowledgeKind,
+        pinned: bool,
+    },
     Unchanged,
 }
 
@@ -235,6 +285,8 @@ struct QueryHit {
     locator: String,
     content: String,
     score: f64,
+    kind: KnowledgeKind,
+    pinned: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -246,14 +298,16 @@ struct SourceSummary {
     locator: String,
     updated_at: String,
     chunk_count: i64,
+    kind: KnowledgeKind,
+    pinned: bool,
 }
 
 #[derive(Debug, Clone)]
-struct CollectionSummary {
-    collection: String,
-    scope: String,
-    source_count: i64,
-    chunk_count: i64,
+pub struct CollectionSummary {
+    pub collection: String,
+    pub scope: String,
+    pub source_count: i64,
+    pub chunk_count: i64,
 }
 
 /// Compact, scope-merged entry representing an indexed knowledge collection
@@ -444,6 +498,23 @@ fn open_knowledge_db(settings: &KnowledgeSettings) -> Result<Connection> {
     Ok(conn)
 }
 
+fn source_table_columns(conn: &Connection) -> HashSet<String> {
+    let mut cols = HashSet::new();
+    if let Ok(mut stmt) = conn.prepare("PRAGMA table_info(knowledge_sources)")
+        && let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(1))
+    {
+        for col in rows.flatten() {
+            cols.insert(col.to_ascii_lowercase());
+        }
+    }
+    cols
+}
+
+fn source_table_has_kind_and_pinned(conn: &Connection) -> bool {
+    let cols = source_table_columns(conn);
+    cols.contains("kind") && cols.contains("pinned")
+}
+
 fn init_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS knowledge_sources (
@@ -453,7 +524,9 @@ fn init_schema(conn: &Connection) -> Result<()> {
              title TEXT NOT NULL,
              locator TEXT NOT NULL,
              content_hash TEXT NOT NULL,
-             updated_at TEXT NOT NULL
+             updated_at TEXT NOT NULL,
+             kind TEXT NOT NULL DEFAULT 'note',
+             pinned INTEGER NOT NULL DEFAULT 0
          );
 
          CREATE INDEX IF NOT EXISTS idx_knowledge_sources_collection_scope
@@ -489,6 +562,25 @@ fn init_schema(conn: &Connection) -> Result<()> {
          END;",
     )
     .context("Failed to initialize knowledge FTS5 schema")?;
+
+    // Additive, backward-compatible migration for existing databases created
+    // before `kind` and `pinned` columns were added.
+    let existing_cols = source_table_columns(conn);
+    if !existing_cols.contains("kind") {
+        conn.execute(
+            "ALTER TABLE knowledge_sources ADD COLUMN kind TEXT NOT NULL DEFAULT 'note'",
+            [],
+        )
+        .context("Failed to migrate knowledge_sources.kind column")?;
+    }
+    if !existing_cols.contains("pinned") {
+        conn.execute(
+            "ALTER TABLE knowledge_sources ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .context("Failed to migrate knowledge_sources.pinned column")?;
+    }
+
     Ok(())
 }
 
@@ -501,21 +593,49 @@ fn upsert_source(
     title: &str,
     locator: &str,
     content: &str,
+    kind: Option<KnowledgeKind>,
+    default_kind: KnowledgeKind,
+    pinned: Option<bool>,
     chunk_chars: usize,
     chunk_overlap: usize,
 ) -> Result<UpsertOutcome> {
     let content_hash = sha256_hex(content.as_bytes());
 
-    let existing_hash: Option<String> = conn
+    let existing: Option<(String, String, i64, String)> = conn
         .query_row(
-            "SELECT content_hash FROM knowledge_sources WHERE id = ?1",
+            "SELECT content_hash, kind, pinned, title FROM knowledge_sources WHERE id = ?1",
             params![id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?;
 
-    if existing_hash.as_deref() == Some(content_hash.as_str()) {
-        return Ok(UpsertOutcome::Unchanged);
+    let effective_kind = kind.unwrap_or_else(|| {
+        existing
+            .as_ref()
+            .map_or(default_kind, |(_, k, _, _)| KnowledgeKind::from_db(k))
+    });
+    let effective_pinned =
+        pinned.unwrap_or_else(|| existing.as_ref().is_some_and(|(_, _, p, _)| *p != 0));
+    let kind_str = effective_kind.as_str();
+    let pinned_int = i64::from(effective_pinned);
+
+    if let Some((existing_hash, existing_kind, existing_pinned, existing_title)) = existing
+        && existing_hash == content_hash
+    {
+        if existing_kind == kind_str && existing_pinned == pinned_int && existing_title == title {
+            return Ok(UpsertOutcome::Unchanged);
+        }
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "UPDATE knowledge_sources
+             SET title = ?1, kind = ?2, pinned = ?3, updated_at = ?4
+             WHERE id = ?5",
+            params![title, kind_str, pinned_int, now, id],
+        )?;
+        return Ok(UpsertOutcome::MetadataUpdated {
+            kind: effective_kind,
+            pinned: effective_pinned,
+        });
     }
 
     let chunks = chunk_markdown(content, chunk_chars, chunk_overlap);
@@ -528,16 +648,28 @@ fn upsert_source(
     )?;
 
     tx.execute(
-        "INSERT INTO knowledge_sources (id, collection, scope, title, locator, content_hash, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+        "INSERT INTO knowledge_sources (id, collection, scope, title, locator, content_hash, updated_at, kind, pinned)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
          ON CONFLICT(id) DO UPDATE SET
              collection = excluded.collection,
              scope = excluded.scope,
              title = excluded.title,
              locator = excluded.locator,
              content_hash = excluded.content_hash,
-             updated_at = excluded.updated_at",
-        params![id, collection, scope, title, locator, content_hash, now],
+             updated_at = excluded.updated_at,
+             kind = excluded.kind,
+             pinned = excluded.pinned",
+        params![
+            id,
+            collection,
+            scope,
+            title,
+            locator,
+            content_hash,
+            now,
+            kind_str,
+            pinned_int
+        ],
     )?;
 
     {
@@ -551,7 +683,11 @@ fn upsert_source(
     }
 
     tx.commit()?;
-    Ok(UpsertOutcome::Indexed(chunks.len()))
+    Ok(UpsertOutcome::Indexed {
+        chunks: chunks.len(),
+        kind: effective_kind,
+        pinned: effective_pinned,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -605,11 +741,13 @@ fn query_chunks(
     fts_expr: &str,
     collection: Option<&str>,
     scope: Option<KnowledgeScope>,
+    kind: Option<KnowledgeKind>,
     workspace_key: &str,
     limit: usize,
 ) -> Result<Vec<QueryHit>> {
     let collection_filter = collection.unwrap_or("");
     let scope_mode = scope_filter_mode(scope);
+    let kind_filter = kind.map_or("", KnowledgeKind::as_str);
 
     let mut stmt = conn.prepare(
         "SELECT
@@ -618,7 +756,9 @@ fn query_chunks(
              c.heading,
              s.locator,
              c.content,
-             bm25(knowledge_fts, 2.0, 1.0) AS score
+             bm25(knowledge_fts, 2.0, 1.0) AS score,
+             s.kind,
+             s.pinned
          FROM knowledge_fts
          JOIN knowledge_chunks c ON c.id = knowledge_fts.rowid
          JOIN knowledge_sources s ON s.id = c.source_id
@@ -629,8 +769,13 @@ fn query_chunks(
                OR (?3 = 'global' AND s.scope = '')
                OR (?3 = 'workspace' AND s.scope = ?4)
            )
-         ORDER BY score ASC, c.id ASC
-         LIMIT ?5",
+           AND (?5 = '' OR s.kind = ?5)
+         ORDER BY
+             (score
+              - CASE WHEN s.pinned != 0 THEN 1.5 ELSE 0.0 END
+              - CASE WHEN s.kind = 'lesson' THEN 0.75 ELSE 0.0 END) ASC,
+             c.id ASC
+         LIMIT ?6",
     )?;
 
     let hits = stmt
@@ -640,9 +785,12 @@ fn query_chunks(
                 collection_filter,
                 scope_mode,
                 workspace_key,
+                kind_filter,
                 limit as i64
             ],
             |row| {
+                let kind_raw: String = row.get(6)?;
+                let pinned_int: i64 = row.get(7)?;
                 Ok(QueryHit {
                     collection: row.get(0)?,
                     title: row.get(1)?,
@@ -650,6 +798,8 @@ fn query_chunks(
                     locator: row.get(3)?,
                     content: row.get(4)?,
                     score: row.get(5)?,
+                    kind: KnowledgeKind::from_db(&kind_raw),
+                    pinned: pinned_int != 0,
                 })
             },
         )?
@@ -662,10 +812,12 @@ fn list_sources(
     conn: &Connection,
     collection: Option<&str>,
     scope: Option<KnowledgeScope>,
+    kind: Option<KnowledgeKind>,
     workspace_key: &str,
 ) -> Result<Vec<SourceSummary>> {
     let collection_filter = collection.unwrap_or("");
     let scope_mode = scope_filter_mode(scope);
+    let kind_filter = kind.map_or("", KnowledgeKind::as_str);
 
     let mut stmt = conn.prepare(
         "SELECT
@@ -675,7 +827,9 @@ fn list_sources(
              s.title,
              s.locator,
              s.updated_at,
-             COUNT(c.id) AS chunk_count
+             COUNT(c.id) AS chunk_count,
+             s.kind,
+             s.pinned
          FROM knowledge_sources s
          LEFT JOIN knowledge_chunks c ON c.source_id = s.id
          WHERE (?1 = '' OR s.collection = ?1)
@@ -684,14 +838,17 @@ fn list_sources(
                OR (?2 = 'global' AND s.scope = '')
                OR (?2 = 'workspace' AND s.scope = ?3)
            )
+           AND (?4 = '' OR s.kind = ?4)
          GROUP BY s.id
-         ORDER BY s.updated_at DESC, s.collection ASC, s.title ASC",
+         ORDER BY s.pinned DESC, (s.kind = 'lesson') DESC, s.updated_at DESC, s.collection ASC, s.title ASC",
     )?;
 
     let rows = stmt
         .query_map(
-            params![collection_filter, scope_mode, workspace_key],
+            params![collection_filter, scope_mode, workspace_key, kind_filter],
             |row| {
+                let kind_raw: String = row.get(7)?;
+                let pinned_int: i64 = row.get(8)?;
                 Ok(SourceSummary {
                     id: row.get(0)?,
                     collection: row.get(1)?,
@@ -700,6 +857,8 @@ fn list_sources(
                     locator: row.get(4)?,
                     updated_at: row.get(5)?,
                     chunk_count: row.get(6)?,
+                    kind: KnowledgeKind::from_db(&kind_raw),
+                    pinned: pinned_int != 0,
                 })
             },
         )?
@@ -770,6 +929,19 @@ fn open_readonly_knowledge_db(settings: &KnowledgeSettings) -> Option<Connection
             None
         }
     }
+}
+
+/// Loads per-collection source/chunk counts visible to `workspace_key` strictly
+/// read-only without creating or mutating `knowledge.db`. Used by `/knowledge`.
+#[must_use]
+pub fn load_collection_summaries(
+    settings: &KnowledgeSettings,
+    workspace_key: &str,
+) -> Vec<CollectionSummary> {
+    let Some(conn) = open_readonly_knowledge_db(settings) else {
+        return Vec::new();
+    };
+    list_collections(&conn, None, workspace_key).unwrap_or_default()
 }
 
 /// Loads the sorted, scope-merged list of knowledge collections visible to the
@@ -1119,6 +1291,17 @@ fn truncate_snippet_bytes(text: &str, max_bytes: usize) -> String {
     format!("{}...", trimmed[..cut].trim_end())
 }
 
+fn format_source_meta_tag(kind: KnowledgeKind, pinned: bool) -> String {
+    match (pinned, kind) {
+        (true, KnowledgeKind::Lesson) => " | pinned, lesson".to_string(),
+        (true, KnowledgeKind::Doc) => " | pinned, doc".to_string(),
+        (true, KnowledgeKind::Note) => " | pinned".to_string(),
+        (false, KnowledgeKind::Lesson) => " | lesson".to_string(),
+        (false, KnowledgeKind::Doc) => " | doc".to_string(),
+        (false, KnowledgeKind::Note) => String::new(),
+    }
+}
+
 fn query_chunks_in_collections(
     conn: &Connection,
     fts_expr: &str,
@@ -1129,6 +1312,7 @@ fn query_chunks_in_collections(
     if collections.is_empty() {
         return Ok(Vec::new());
     }
+    let has_meta = source_table_has_kind_and_pinned(conn);
     let placeholders = (0..collections.len())
         .map(|i| format!("?{}", i + 2))
         .collect::<Vec<_>>()
@@ -1136,23 +1320,49 @@ fn query_chunks_in_collections(
     let ws_idx = collections.len() + 2;
     let limit_idx = collections.len() + 3;
 
-    let sql = format!(
-        "SELECT
-             s.collection,
-             s.title,
-             c.heading,
-             s.locator,
-             c.content,
-             bm25(knowledge_fts, 2.0, 1.0) AS score
-         FROM knowledge_fts
-         JOIN knowledge_chunks c ON c.id = knowledge_fts.rowid
-         JOIN knowledge_sources s ON s.id = c.source_id
-         WHERE knowledge_fts MATCH ?1
-           AND s.collection IN ({placeholders})
-           AND s.scope IN ('', ?{ws_idx})
-         ORDER BY score ASC, c.id ASC
-         LIMIT ?{limit_idx}"
-    );
+    let sql = if has_meta {
+        format!(
+            "SELECT
+                 s.collection,
+                 s.title,
+                 c.heading,
+                 s.locator,
+                 c.content,
+                 bm25(knowledge_fts, 2.0, 1.0) AS score,
+                 s.kind,
+                 s.pinned
+             FROM knowledge_fts
+             JOIN knowledge_chunks c ON c.id = knowledge_fts.rowid
+             JOIN knowledge_sources s ON s.id = c.source_id
+             WHERE knowledge_fts MATCH ?1
+               AND s.collection IN ({placeholders})
+               AND s.scope IN ('', ?{ws_idx})
+             ORDER BY
+                 (score
+                  - CASE WHEN s.pinned != 0 THEN 1.5 ELSE 0.0 END
+                  - CASE WHEN s.kind = 'lesson' THEN 0.75 ELSE 0.0 END) ASC,
+                 c.id ASC
+             LIMIT ?{limit_idx}"
+        )
+    } else {
+        format!(
+            "SELECT
+                 s.collection,
+                 s.title,
+                 c.heading,
+                 s.locator,
+                 c.content,
+                 bm25(knowledge_fts, 2.0, 1.0) AS score
+             FROM knowledge_fts
+             JOIN knowledge_chunks c ON c.id = knowledge_fts.rowid
+             JOIN knowledge_sources s ON s.id = c.source_id
+             WHERE knowledge_fts MATCH ?1
+               AND s.collection IN ({placeholders})
+               AND s.scope IN ('', ?{ws_idx})
+             ORDER BY score ASC, c.id ASC
+             LIMIT ?{limit_idx}"
+        )
+    };
 
     let mut bound: Vec<SqlValue> = Vec::with_capacity(collections.len() + 3);
     bound.push(SqlValue::from(fts_expr.to_string()));
@@ -1165,6 +1375,13 @@ fn query_chunks_in_collections(
     let mut stmt = conn.prepare(&sql)?;
     let hits = stmt
         .query_map(params_from_iter(bound), |row| {
+            let (kind, pinned) = if has_meta {
+                let kind_raw: String = row.get(6)?;
+                let pinned_int: i64 = row.get(7)?;
+                (KnowledgeKind::from_db(&kind_raw), pinned_int != 0)
+            } else {
+                (KnowledgeKind::Note, false)
+            };
             Ok(QueryHit {
                 collection: row.get(0)?,
                 title: row.get(1)?,
@@ -1172,6 +1389,8 @@ fn query_chunks_in_collections(
                 locator: row.get(3)?,
                 content: row.get(4)?,
                 score: row.get(5)?,
+                kind,
+                pinned,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1183,6 +1402,8 @@ struct BriefSourceRow {
     collection: String,
     scope: String,
     title: String,
+    kind: KnowledgeKind,
+    pinned: bool,
 }
 
 fn load_tool_brief_sources(
@@ -1194,6 +1415,7 @@ fn load_tool_brief_sources(
     if collections.is_empty() {
         return Ok((0, Vec::new()));
     }
+    let has_meta = source_table_has_kind_and_pinned(conn);
     let placeholders = (0..collections.len())
         .map(|i| format!("?{}", i + 1))
         .collect::<Vec<_>>()
@@ -1223,23 +1445,43 @@ fn load_tool_brief_sources(
         return Ok((0, Vec::new()));
     }
 
-    let list_sql = format!(
-        "SELECT collection, scope, title
-         FROM knowledge_sources
-         WHERE collection IN ({placeholders})
-           AND scope IN ('', ?{ws_idx})
-         ORDER BY updated_at DESC, collection ASC, title ASC
-         LIMIT ?{limit_idx}"
-    );
+    let list_sql = if has_meta {
+        format!(
+            "SELECT collection, scope, title, kind, pinned
+             FROM knowledge_sources
+             WHERE collection IN ({placeholders})
+               AND scope IN ('', ?{ws_idx})
+             ORDER BY pinned DESC, (kind = 'lesson') DESC, updated_at DESC, collection ASC, title ASC
+             LIMIT ?{limit_idx}"
+        )
+    } else {
+        format!(
+            "SELECT collection, scope, title
+             FROM knowledge_sources
+             WHERE collection IN ({placeholders})
+               AND scope IN ('', ?{ws_idx})
+             ORDER BY updated_at DESC, collection ASC, title ASC
+             LIMIT ?{limit_idx}"
+        )
+    };
     base_params.push(SqlValue::from(limit as i64));
 
     let mut stmt = conn.prepare(&list_sql)?;
     let rows = stmt
         .query_map(params_from_iter(base_params), |row| {
+            let (kind, pinned) = if has_meta {
+                let kind_raw: String = row.get(3)?;
+                let pinned_int: i64 = row.get(4)?;
+                (KnowledgeKind::from_db(&kind_raw), pinned_int != 0)
+            } else {
+                (KnowledgeKind::Note, false)
+            };
             Ok(BriefSourceRow {
                 collection: row.get(0)?,
                 scope: row.get(1)?,
                 title: row.get(2)?,
+                kind,
+                pinned,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1250,9 +1492,10 @@ fn load_tool_brief_sources(
 /// Formats a compact read-only index of recent knowledge source titles for
 /// `tool_name` when it is newly activated via `load_tools`.
 ///
-/// Returns `None` if tool working knowledge or `brief_on_load` is disabled for
-/// `tool_name`, the database does not exist, or the bound collections have no
-/// sources visible to `workspace_key`.
+/// Pinned playbooks and `lesson` entries always sort ahead of general notes
+/// and bulk ingested docs. Returns `None` if tool working knowledge or
+/// `brief_on_load` is disabled for `tool_name`, the database does not exist,
+/// or the bound collections have no sources visible to `workspace_key`.
 #[must_use]
 pub fn format_tool_load_brief(
     settings: &KnowledgeSettings,
@@ -1294,9 +1537,10 @@ pub fn format_tool_load_brief(
     let mut out = format!("Working knowledge for `{tool_name}` ({col_desc}):\n");
     for row in &rows {
         let scope_label = format_scope_label(&row.scope, workspace_key);
+        let meta_tag = format_source_meta_tag(row.kind, row.pinned);
         let _ = writeln!(
             out,
-            "- [{} | {}] \"{}\"",
+            "- [{} | {}{meta_tag}] \"{}\"",
             row.collection, scope_label, row.title
         );
     }
@@ -1330,14 +1574,63 @@ pub fn format_tool_error_hints(
     tool_name: &str,
     error_text: &str,
 ) -> Option<String> {
-    let cfg = settings.tool_config(tool_name)?;
-    if !cfg.lookup_on_error {
+    format_tool_error_hints_with_extra_collections(
+        settings,
+        workspace_key,
+        tool_name,
+        error_text,
+        &[],
+    )
+}
+
+/// Like [`format_tool_error_hints`], but also includes `extra_collections`
+/// (e.g. collections declared in an active skill's `knowledge = [...]`
+/// frontmatter) when `tool_knowledge` is enabled and `tool_name` has not
+/// explicitly disabled working knowledge or `lookup_on_error`.
+#[must_use]
+pub fn format_tool_error_hints_with_extra_collections(
+    settings: &KnowledgeSettings,
+    workspace_key: &str,
+    tool_name: &str,
+    error_text: &str,
+    extra_collections: &[String],
+) -> Option<String> {
+    if !settings.tool_knowledge {
         return None;
     }
-    let collections = settings.resolved_tool_collections(tool_name);
+    let trimmed_tool = tool_name.trim();
+    if trimmed_tool.is_empty()
+        || trimmed_tool.eq_ignore_ascii_case(Tool::NAME)
+        || trimmed_tool.eq_ignore_ascii_case(crate::tools::LOAD_TOOLS_NAME)
+    {
+        return None;
+    }
+
+    // Respect explicit opt-out (`enabled = false` or `lookup_on_error = false`).
+    let raw_entry = settings.tools.get(trimmed_tool).or_else(|| {
+        settings
+            .tools
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(trimmed_tool))
+            .map(|(_, v)| v)
+    });
+    if let Some(entry) = raw_entry
+        && (!entry.enabled || !entry.lookup_on_error)
+    {
+        return None;
+    }
+
+    let mut collections = settings.resolved_tool_collections(trimmed_tool);
+    for col in extra_collections {
+        let trimmed = col.trim();
+        if !trimmed.is_empty() && !collections.iter().any(|existing| existing == trimmed) {
+            collections.push(trimmed.to_string());
+        }
+    }
     if collections.is_empty() {
         return None;
     }
+
     let tokens = extract_error_signal_tokens(error_text);
     if tokens.is_empty() {
         return None;
@@ -1391,7 +1684,7 @@ pub fn format_tool_recovery_nudge(settings: &KnowledgeSettings, tool_name: &str)
     }
     let write_col = settings.resolved_tool_write_collection(tool_name)?;
     Some(format!(
-        "[Working knowledge: `{tool_name}` recovered after an earlier error. If the fix is reusable, record a concise lesson via `knowledge(action: \"add\", collection: \"{write_col}\", ...)`]"
+        "[Working knowledge: `{tool_name}` recovered after an earlier error. If the fix is reusable, record a concise lesson via `knowledge(action: \"add\", collection: \"{write_col}\", kind: \"lesson\", ...)`]"
     ))
 }
 
@@ -1753,9 +2046,10 @@ fn format_query_results(hits: &[QueryHit]) -> String {
     let mut out = format!("Found {} matching knowledge chunk(s):\n", hits.len());
     for (idx, hit) in hits.iter().enumerate() {
         let header = format_hit_header(hit);
+        let meta_tag = format_source_meta_tag(hit.kind, hit.pinned);
         let _ = writeln!(
             out,
-            "\n{}. {} (bm25: {:.2} | {})\n{}",
+            "\n{}. {} (bm25: {:.2} | {}{meta_tag})\n{}",
             idx + 1,
             header,
             hit.score,
@@ -1813,6 +2107,7 @@ fn format_source_list(sources: &[SourceSummary], workspace_key: &str) -> String 
     let mut out = format!("Indexed knowledge sources ({}):\n", sources.len());
     for s in sources {
         let scope_label = format_scope_label(&s.scope, workspace_key);
+        let meta_tag = format_source_meta_tag(s.kind, s.pinned);
         let chunk_word = if s.chunk_count == 1 {
             "chunk"
         } else {
@@ -1820,7 +2115,7 @@ fn format_source_list(sources: &[SourceSummary], workspace_key: &str) -> String 
         };
         let _ = writeln!(
             out,
-            "- {} | [{} | {}] \"{}\" ({} {}, {}) — {}",
+            "- {} | [{} | {}{meta_tag}] \"{}\" ({} {}, {}) — {}",
             s.id,
             s.collection,
             scope_label,
@@ -1881,6 +2176,9 @@ async fn run_ingest(args: KnowledgeArgs, ctx: &ToolContext) -> Result<String> {
             &title,
             &final_url,
             &body,
+            args.kind,
+            KnowledgeKind::Doc,
+            args.pinned,
             chunk_chars,
             chunk_overlap,
         )?;
@@ -1888,8 +2186,17 @@ async fn run_ingest(args: KnowledgeArgs, ctx: &ToolContext) -> Result<String> {
             UpsertOutcome::Unchanged => format!(
                 "Knowledge source '{id}' in '{collection}' (scope: {scope_label}) is unchanged (skipped re-indexing; locator: {final_url})."
             ),
-            UpsertOutcome::Indexed(n) => format!(
-                "Ingested URL into '{collection}' (scope: {scope_label}, id: {id}, {n} chunk(s), title: \"{title}\", locator: {final_url})."
+            UpsertOutcome::MetadataUpdated { kind, pinned } => format!(
+                "Updated metadata for knowledge source '{id}' in '{collection}' (scope: {scope_label}, kind: {}, pinned: {pinned}, locator: {final_url}).",
+                kind.as_str()
+            ),
+            UpsertOutcome::Indexed {
+                chunks: n,
+                kind,
+                pinned,
+            } => format!(
+                "Ingested URL into '{collection}' (scope: {scope_label}, kind: {}, pinned: {pinned}, id: {id}, {n} chunk(s), title: \"{title}\", locator: {final_url}).",
+                kind.as_str()
             ),
         });
     }
@@ -1922,6 +2229,9 @@ async fn run_ingest(args: KnowledgeArgs, ctx: &ToolContext) -> Result<String> {
             &title,
             &locator,
             &body,
+            args.kind,
+            KnowledgeKind::Doc,
+            args.pinned,
             chunk_chars,
             chunk_overlap,
         )?;
@@ -1929,8 +2239,17 @@ async fn run_ingest(args: KnowledgeArgs, ctx: &ToolContext) -> Result<String> {
             UpsertOutcome::Unchanged => format!(
                 "Knowledge source '{id}' in '{collection}' (scope: {scope_label}) is unchanged (skipped re-indexing; locator: {locator})."
             ),
-            UpsertOutcome::Indexed(n) => format!(
-                "Ingested file into '{collection}' (scope: {scope_label}, id: {id}, {n} chunk(s), title: \"{title}\", locator: {locator})."
+            UpsertOutcome::MetadataUpdated { kind, pinned } => format!(
+                "Updated metadata for knowledge source '{id}' in '{collection}' (scope: {scope_label}, kind: {}, pinned: {pinned}, locator: {locator}).",
+                kind.as_str()
+            ),
+            UpsertOutcome::Indexed {
+                chunks: n,
+                kind,
+                pinned,
+            } => format!(
+                "Ingested file into '{collection}' (scope: {scope_label}, kind: {}, pinned: {pinned}, id: {id}, {n} chunk(s), title: \"{title}\", locator: {locator}).",
+                kind.as_str()
             ),
         });
     }
@@ -1968,12 +2287,18 @@ async fn run_ingest(args: KnowledgeArgs, ctx: &ToolContext) -> Result<String> {
                 &title,
                 &locator,
                 &body,
+                args.kind,
+                KnowledgeKind::Doc,
+                args.pinned,
                 chunk_chars,
                 chunk_overlap,
             )? {
-                UpsertOutcome::Indexed(n) => {
+                UpsertOutcome::Indexed { chunks: n, .. } => {
                     indexed += 1;
                     total_chunks += n;
+                }
+                UpsertOutcome::MetadataUpdated { .. } => {
+                    indexed += 1;
                 }
                 UpsertOutcome::Unchanged => {
                     unchanged += 1;
@@ -2058,6 +2383,7 @@ impl AsyncTool for Tool {
                     &fts_expr,
                     collection,
                     args.scope,
+                    args.kind,
                     &workspace_key,
                     limit,
                 )?;
@@ -2104,6 +2430,9 @@ impl AsyncTool for Tool {
                     &title,
                     &locator,
                     content,
+                    args.kind,
+                    KnowledgeKind::Note,
+                    args.pinned,
                     ctx.config.knowledge.chunk_chars,
                     ctx.config.knowledge.chunk_overlap,
                 )?;
@@ -2111,8 +2440,17 @@ impl AsyncTool for Tool {
                     UpsertOutcome::Unchanged => format!(
                         "Knowledge note '{id}' in '{collection}' (scope: {scope_label}) is unchanged (skipped re-indexing; locator: {locator})."
                     ),
-                    UpsertOutcome::Indexed(n) => format!(
-                        "Stored knowledge note '{id}' in '{collection}' (scope: {scope_label}, {n} chunk(s), title: \"{title}\", locator: {locator})."
+                    UpsertOutcome::MetadataUpdated { kind, pinned } => format!(
+                        "Updated metadata for knowledge note '{id}' in '{collection}' (scope: {scope_label}, kind: {}, pinned: {pinned}, title: \"{title}\", locator: {locator}).",
+                        kind.as_str()
+                    ),
+                    UpsertOutcome::Indexed {
+                        chunks: n,
+                        kind,
+                        pinned,
+                    } => format!(
+                        "Stored knowledge note '{id}' in '{collection}' (scope: {scope_label}, kind: {}, pinned: {pinned}, {n} chunk(s), title: \"{title}\", locator: {locator}).",
+                        kind.as_str()
                     ),
                 })
             }
@@ -2126,9 +2464,9 @@ impl AsyncTool for Tool {
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
                 let conn = open_knowledge_db(&ctx.config.knowledge)?;
-                if let Some(collection) = collection {
+                if collection.is_some() || args.kind.is_some() {
                     let sources =
-                        list_sources(&conn, Some(collection), args.scope, &workspace_key)?;
+                        list_sources(&conn, collection, args.scope, args.kind, &workspace_key)?;
                     Ok(format_source_list(&sources, &workspace_key))
                 } else {
                     let collections = list_collections(&conn, args.scope, &workspace_key)?;
@@ -2342,9 +2680,7 @@ SSRF checks run before requests.
                     "# Lifetimes\n\nBorrow checker validates references.\n\n## Elision\n\nCompiler infers common lifetime patterns.".into(),
                 ),
                 title: Some("Rust Lifetimes".into()),
-                target: None,
-                id: None,
-                limit: None,
+                ..Default::default()
             },
             &ctx,
         )
@@ -2364,9 +2700,7 @@ SSRF checks run before requests.
                     "# Lifetimes\n\nBorrow checker validates references.\n\n## Elision\n\nCompiler infers common lifetime patterns.".into(),
                 ),
                 title: Some("Rust Lifetimes".into()),
-                target: None,
-                id: None,
-                limit: None,
+                ..Default::default()
             },
             &ctx,
         )
@@ -2385,9 +2719,7 @@ SSRF checks run before requests.
                     "# Deployment\n\nRun systemd daemon-reload before restarting services.".into(),
                 ),
                 title: Some("Deploy Checklist".into()),
-                target: None,
-                id: None,
-                limit: None,
+                ..Default::default()
             },
             &ctx,
         )
@@ -2400,13 +2732,7 @@ SSRF checks run before requests.
             KnowledgeArgs {
                 action: KnowledgeAction::Query,
                 query: Some("elision: lifetime??? (NOT broken)".into()),
-                collection: None,
-                scope: None,
-                content: None,
-                title: None,
-                target: None,
-                id: None,
-                limit: None,
+                ..Default::default()
             },
             &ctx,
         )
@@ -2421,13 +2747,8 @@ SSRF checks run before requests.
             KnowledgeArgs {
                 action: KnowledgeAction::Query,
                 query: Some("systemd deployment".into()),
-                collection: None,
                 scope: Some(KnowledgeScope::Global),
-                content: None,
-                title: None,
-                target: None,
-                id: None,
-                limit: None,
+                ..Default::default()
             },
             &ctx,
         )
@@ -2442,11 +2763,7 @@ SSRF checks run before requests.
                 query: Some("systemd deployment".into()),
                 collection: Some("ops".into()),
                 scope: Some(KnowledgeScope::Workspace),
-                content: None,
-                title: None,
-                target: None,
-                id: None,
-                limit: None,
+                ..Default::default()
             },
             &ctx,
         )
@@ -2465,9 +2782,7 @@ SSRF checks run before requests.
                 scope: Some(KnowledgeScope::Global),
                 content: Some("# Ownership\n\nEach value has a single owner.".into()),
                 title: Some("Rust Ownership".into()),
-                target: None,
-                id: None,
-                limit: None,
+                ..Default::default()
             },
             &ctx,
         )
@@ -2481,9 +2796,7 @@ SSRF checks run before requests.
                 scope: Some(KnowledgeScope::Workspace),
                 content: Some("# Crate Layout\n\nWorkspace-specific module notes.".into()),
                 title: Some("Workspace Rust".into()),
-                target: None,
-                id: None,
-                limit: None,
+                ..Default::default()
             },
             &ctx,
         )
@@ -2494,14 +2807,8 @@ SSRF checks run before requests.
             let list_summary = Tool::execute(
                 KnowledgeArgs {
                     action: KnowledgeAction::List,
-                    query: None,
                     collection: blank_col,
-                    scope: None,
-                    content: None,
-                    title: None,
-                    target: None,
-                    id: None,
-                    limit: None,
+                    ..Default::default()
                 },
                 &ctx,
             )
@@ -2520,14 +2827,8 @@ SSRF checks run before requests.
         let global_summary = Tool::execute(
             KnowledgeArgs {
                 action: KnowledgeAction::List,
-                query: None,
-                collection: None,
                 scope: Some(KnowledgeScope::Global),
-                content: None,
-                title: None,
-                target: None,
-                id: None,
-                limit: None,
+                ..Default::default()
             },
             &ctx,
         )
@@ -2542,14 +2843,8 @@ SSRF checks run before requests.
         let list_rust = Tool::execute(
             KnowledgeArgs {
                 action: KnowledgeAction::List,
-                query: None,
                 collection: Some("rust".into()),
-                scope: None,
-                content: None,
-                title: None,
-                target: None,
-                id: None,
-                limit: None,
+                ..Default::default()
             },
             &ctx,
         )
@@ -2568,14 +2863,8 @@ SSRF checks run before requests.
         let rm_res = Tool::execute(
             KnowledgeArgs {
                 action: KnowledgeAction::Remove,
-                query: None,
-                collection: None,
-                scope: None,
-                content: None,
-                title: None,
-                target: None,
                 id: Some(rust_id),
-                limit: None,
+                ..Default::default()
             },
             &ctx,
         )
@@ -2587,13 +2876,7 @@ SSRF checks run before requests.
             KnowledgeArgs {
                 action: KnowledgeAction::Query,
                 query: Some("elision lifetime".into()),
-                collection: None,
-                scope: None,
-                content: None,
-                title: None,
-                target: None,
-                id: None,
-                limit: None,
+                ..Default::default()
             },
             &ctx,
         )
@@ -2605,14 +2888,8 @@ SSRF checks run before requests.
         let rm_rust = Tool::execute(
             KnowledgeArgs {
                 action: KnowledgeAction::Remove,
-                query: None,
                 collection: Some("rust".into()),
-                scope: None,
-                content: None,
-                title: None,
-                target: None,
-                id: None,
-                limit: None,
+                ..Default::default()
             },
             &ctx,
         )
@@ -2624,14 +2901,9 @@ SSRF checks run before requests.
         let rm_col = Tool::execute(
             KnowledgeArgs {
                 action: KnowledgeAction::Remove,
-                query: None,
                 collection: Some("ops".into()),
                 scope: Some(KnowledgeScope::Workspace),
-                content: None,
-                title: None,
-                target: None,
-                id: None,
-                limit: None,
+                ..Default::default()
             },
             &ctx,
         )
@@ -2643,14 +2915,7 @@ SSRF checks run before requests.
         let empty_summary = Tool::execute(
             KnowledgeArgs {
                 action: KnowledgeAction::List,
-                query: None,
-                collection: None,
-                scope: None,
-                content: None,
-                title: None,
-                target: None,
-                id: None,
-                limit: None,
+                ..Default::default()
             },
             &ctx,
         )
@@ -2686,9 +2951,7 @@ SSRF checks run before requests.
                 scope: Some(KnowledgeScope::Global),
                 content: Some("# Decoupling\n\nKnowledge lives in its own SQLite file.".into()),
                 title: Some("Separate DB".into()),
-                target: None,
-                id: None,
-                limit: None,
+                ..Default::default()
             },
             &ctx,
         )
@@ -2706,12 +2969,7 @@ SSRF checks run before requests.
                 action: KnowledgeAction::Query,
                 query: Some("decoupling sqlite".into()),
                 collection: Some("arch".into()),
-                scope: None,
-                content: None,
-                title: None,
-                target: None,
-                id: None,
-                limit: None,
+                ..Default::default()
             },
             &ctx,
         )
@@ -2758,8 +3016,7 @@ SSRF checks run before requests.
                 content: None,
                 title: None,
                 target: Some("docs/setup.md".into()),
-                id: None,
-                limit: None,
+                ..Default::default()
             },
             &ctx,
         )
@@ -2778,8 +3035,7 @@ SSRF checks run before requests.
                 content: None,
                 title: None,
                 target: Some("docs".into()),
-                id: None,
-                limit: None,
+                ..Default::default()
             },
             &ctx,
         )
@@ -2793,12 +3049,7 @@ SSRF checks run before requests.
                 action: KnowledgeAction::Query,
                 query: Some("zero daemon sqlite".into()),
                 collection: Some("docs".into()),
-                scope: None,
-                content: None,
-                title: None,
-                target: None,
-                id: None,
-                limit: None,
+                ..Default::default()
             },
             &ctx,
         )
@@ -2823,9 +3074,7 @@ SSRF checks run before requests.
                     "# Overview\n\nThis section mentions quasar once in the body.".into(),
                 ),
                 title: Some("Body Match".into()),
-                target: None,
-                id: None,
-                limit: None,
+                ..Default::default()
             },
             &ctx,
         )
@@ -2840,9 +3089,7 @@ SSRF checks run before requests.
                 scope: Some(KnowledgeScope::Global),
                 content: Some("# Quasar\n\nDetailed documentation about radio sources.".into()),
                 title: Some("Heading Match".into()),
-                target: None,
-                id: None,
-                limit: None,
+                ..Default::default()
             },
             &ctx,
         )
@@ -2854,12 +3101,8 @@ SSRF checks run before requests.
                 action: KnowledgeAction::Query,
                 query: Some("quasar".into()),
                 collection: Some("guide".into()),
-                scope: None,
-                content: None,
-                title: None,
-                target: None,
-                id: None,
                 limit: Some(2),
+                ..Default::default()
             },
             &ctx,
         )
@@ -2939,9 +3182,7 @@ SSRF checks run before requests.
                 scope: Some(KnowledgeScope::Global),
                 content: Some("Krea2 Turbo defaults.".into()),
                 title: Some("Krea2".into()),
-                target: None,
-                id: None,
-                limit: None,
+                ..Default::default()
             },
             &ctx_a,
         )
@@ -2956,9 +3197,7 @@ SSRF checks run before requests.
                 scope: Some(KnowledgeScope::Global),
                 content: Some("Global Rust tip.".into()),
                 title: Some("Global Tip".into()),
-                target: None,
-                id: None,
-                limit: None,
+                ..Default::default()
             },
             &ctx_a,
         )
@@ -2973,9 +3212,7 @@ SSRF checks run before requests.
                 scope: Some(KnowledgeScope::Workspace),
                 content: Some("Workspace-specific tip.".into()),
                 title: Some("Workspace Tip".into()),
-                target: None,
-                id: None,
-                limit: None,
+                ..Default::default()
             },
             &ctx_a,
         )
@@ -2990,9 +3227,7 @@ SSRF checks run before requests.
                 scope: Some(KnowledgeScope::Workspace),
                 content: Some("KV cache invariant.".into()),
                 title: Some("KV Cache".into()),
-                target: None,
-                id: None,
-                limit: None,
+                ..Default::default()
             },
             &ctx_a,
         )
@@ -3011,9 +3246,7 @@ SSRF checks run before requests.
                 scope: Some(KnowledgeScope::Workspace),
                 content: Some("Private to workspace B.".into()),
                 title: Some("Other".into()),
-                target: None,
-                id: None,
-                limit: None,
+                ..Default::default()
             },
             &ctx_b,
         )
@@ -3054,9 +3287,7 @@ SSRF checks run before requests.
                 scope: Some(KnowledgeScope::Global),
                 content: Some("Second note on LoRA strengths.".into()),
                 title: Some("LoRA".into()),
-                target: None,
-                id: None,
-                limit: None,
+                ..Default::default()
             },
             &ctx_a,
         )
@@ -3203,9 +3434,7 @@ SSRF checks run before requests.
                     "# Krea2 Turbo\n\nComfyUI flux-krea2 requires cfg=1.0 and 4 to 8 steps.".into(),
                 ),
                 title: Some("Krea2 Turbo Defaults".into()),
-                target: None,
-                id: None,
-                limit: None,
+                ..Default::default()
             },
             &ctx,
         )
@@ -3223,9 +3452,7 @@ SSRF checks run before requests.
                         .into(),
                 ),
                 title: Some("macroquad draw_text E0308".into()),
-                target: None,
-                id: None,
-                limit: None,
+                ..Default::default()
             },
             &ctx,
         )
@@ -3288,13 +3515,319 @@ SSRF checks run before requests.
         );
         assert!(cross_tool.is_none());
 
-        // 3. Recovery nudge targets write_collection and respects nudge_on_recovery.
+        // 3. Recovery nudge targets write_collection and suggests `kind: "lesson"`.
         let nudge = format_tool_recovery_nudge(&ctx.config.knowledge, "cargo").unwrap();
         assert!(nudge.contains("`cargo` recovered"));
         assert!(nudge.contains("collection: \"cargo\""));
+        assert!(nudge.contains("kind: \"lesson\""));
 
         let mut no_nudge = ctx.config.knowledge.clone();
         no_nudge.tools.get_mut("cargo").unwrap().nudge_on_recovery = false;
         assert!(format_tool_recovery_nudge(&no_nudge, "cargo").is_none());
+    }
+
+    #[tokio::test]
+    async fn kind_and_pinned_prioritize_playbooks_lessons_filter_and_migrate_legacy_db() {
+        use crate::config::ToolKnowledgeConfig;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut ctx = test_ctx(&tmp);
+        let ws_key = ctx.config.workspace_key();
+        ctx.config.knowledge.tools.insert(
+            "cargo".into(),
+            ToolKnowledgeConfig {
+                collections: vec!["rust".into()],
+                ..ToolKnowledgeConfig::default()
+            },
+        );
+
+        // 1. Add a pinned playbook and a lesson first.
+        Tool::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Add,
+                collection: Some("rust".into()),
+                scope: Some(KnowledgeScope::Global),
+                kind: Some(KnowledgeKind::Note),
+                pinned: Some(true),
+                content: Some("Run fmt, clippy, test, build in order.".into()),
+                title: Some("Pinned Verification Playbook".into()),
+                ..Default::default()
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+        Tool::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Add,
+                collection: Some("rust".into()),
+                scope: Some(KnowledgeScope::Global),
+                kind: Some(KnowledgeKind::Lesson),
+                pinned: Some(false),
+                content: Some(
+                    "draw_text requires f32 font_size; passing u16 triggers E0308.".into(),
+                ),
+                title: Some("Lesson: draw_text E0308".into()),
+                ..Default::default()
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+        // Re-adding identical content with updated `pinned = true` performs metadata-only update.
+        let meta_res = Tool::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Add,
+                collection: Some("rust".into()),
+                scope: Some(KnowledgeScope::Global),
+                kind: Some(KnowledgeKind::Lesson),
+                pinned: Some(true),
+                content: Some(
+                    "draw_text requires f32 font_size; passing u16 triggers E0308.".into(),
+                ),
+                title: Some("Lesson: draw_text E0308".into()),
+                ..Default::default()
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(meta_res.contains("Updated metadata"));
+
+        // Re-adding identical content while omitting `kind`/`pinned` preserves existing metadata as unchanged.
+        let preserved_res = Tool::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Add,
+                collection: Some("rust".into()),
+                scope: Some(KnowledgeScope::Global),
+                content: Some(
+                    "draw_text requires f32 font_size; passing u16 triggers E0308.".into(),
+                ),
+                title: Some("Lesson: draw_text E0308".into()),
+                ..Default::default()
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(preserved_res.contains("unchanged"), "{preserved_res}");
+
+        // Unpin back to false explicitly so we test pinned > lesson > doc ordering distinctly.
+        Tool::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Add,
+                collection: Some("rust".into()),
+                scope: Some(KnowledgeScope::Global),
+                kind: Some(KnowledgeKind::Lesson),
+                pinned: Some(false),
+                content: Some(
+                    "draw_text requires f32 font_size; passing u16 triggers E0308.".into(),
+                ),
+                title: Some("Lesson: draw_text E0308".into()),
+                ..Default::default()
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+        // 2. Ingest 10 newer reference docs into the same collection (> MAX_TOOL_BRIEF_SOURCES = 8).
+        let docs_dir = ctx.root.join("refdocs");
+        std::fs::create_dir_all(&docs_dir).unwrap();
+        for i in 0..10 {
+            std::fs::write(
+                docs_dir.join(format!("doc_{i:02}.md")),
+                format!(
+                    "# Reference Doc {i:02}\n\nBackground draw_text E0308 reference doc {i}.\n"
+                ),
+            )
+            .unwrap();
+        }
+        Tool::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Ingest,
+                collection: Some("rust".into()),
+                scope: Some(KnowledgeScope::Global),
+                target: Some("refdocs".into()),
+                ..Default::default()
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+        // Pin one doc and re-ingest the entire directory without `pinned` -> must stay pinned & unchanged.
+        Tool::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Ingest,
+                collection: Some("rust".into()),
+                scope: Some(KnowledgeScope::Global),
+                pinned: Some(true),
+                target: Some("refdocs/doc_00.md".into()),
+                ..Default::default()
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+        let reingest_dir = Tool::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Ingest,
+                collection: Some("rust".into()),
+                scope: Some(KnowledgeScope::Global),
+                target: Some("refdocs".into()),
+                ..Default::default()
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(
+            reingest_dir.contains("0 indexed") && reingest_dir.contains("10 unchanged"),
+            "re-ingesting directory must preserve pinned doc without churning: {reingest_dir}"
+        );
+        // Unpin doc_00 again so the brief ordering assertions below stay clean.
+        Tool::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Ingest,
+                collection: Some("rust".into()),
+                scope: Some(KnowledgeScope::Global),
+                pinned: Some(false),
+                target: Some("refdocs/doc_00.md".into()),
+                ..Default::default()
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+        // Load brief must surface pinned playbook first, then lesson, despite 10 newer docs!
+        let brief = format_tool_load_brief(&ctx.config.knowledge, &ws_key, "cargo").unwrap();
+        let pinned_pos = brief
+            .find("[rust | global | pinned] \"Pinned Verification Playbook\"")
+            .expect("pinned playbook should appear in load brief");
+        let lesson_pos = brief
+            .find("[rust | global | lesson] \"Lesson: draw_text E0308\"")
+            .expect("lesson should appear in load brief");
+        assert!(
+            pinned_pos < lesson_pos,
+            "pinned playbook must sort before unpinned lesson:\n{brief}"
+        );
+        assert!(brief.contains("... and 4 more"), "{brief}");
+
+        // Error hint lookup ranks the `lesson` above bulk `doc` entries matching the same tokens.
+        let hint = format_tool_error_hints(
+            &ctx.config.knowledge,
+            &ws_key,
+            "cargo",
+            "error[E0308]: draw_text font_size mismatch",
+        )
+        .unwrap();
+        let first_line_idx = hint
+            .find("1. [rust | Lesson: draw_text E0308]")
+            .expect("lesson should rank #1 above ingested docs");
+        assert!(first_line_idx > 0);
+
+        // `query` and `list` respect optional `kind` filter.
+        let lesson_list = Tool::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::List,
+                kind: Some(KnowledgeKind::Lesson),
+                ..Default::default()
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(lesson_list.contains("Indexed knowledge sources (1):"));
+        assert!(lesson_list.contains("Lesson: draw_text E0308"));
+        assert!(!lesson_list.contains("Reference Doc 00"));
+
+        let doc_query = Tool::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Query,
+                query: Some("draw_text E0308".into()),
+                collection: Some("rust".into()),
+                kind: Some(KnowledgeKind::Doc),
+                ..Default::default()
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(doc_query.contains("Reference Doc"));
+        assert!(!doc_query.contains("Lesson: draw_text E0308"));
+
+        // 3. Legacy DB without `kind` / `pinned` columns: read-only helpers work gracefully,
+        //    and opening via `open_knowledge_db` migrates additively.
+        let legacy_path = tmp.path().join("legacy.db");
+        let legacy_conn = Connection::open(&legacy_path).unwrap();
+        legacy_conn
+            .execute_batch(
+                "CREATE TABLE knowledge_sources (
+                     id TEXT PRIMARY KEY,
+                     collection TEXT NOT NULL,
+                     scope TEXT NOT NULL DEFAULT '',
+                     title TEXT NOT NULL,
+                     locator TEXT NOT NULL,
+                     content_hash TEXT NOT NULL,
+                     updated_at TEXT NOT NULL
+                 );
+                 CREATE TABLE knowledge_chunks (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     source_id TEXT NOT NULL,
+                     chunk_index INTEGER NOT NULL,
+                     heading TEXT NOT NULL DEFAULT '',
+                     content TEXT NOT NULL
+                 );
+                 CREATE VIRTUAL TABLE knowledge_fts USING fts5(
+                     heading, content, content='knowledge_chunks', content_rowid='id'
+                 );
+                 INSERT INTO knowledge_sources VALUES ('id1', 'rust', '', 'Legacy Tip', 'note:legacy', 'h1', '2026-01-01T00:00:00Z');
+                 INSERT INTO knowledge_chunks(id, source_id, chunk_index, heading, content)
+                 VALUES (1, 'id1', 0, 'Legacy Tip', 'Fix legacy_e0308_trap by casting to f32.');
+                 INSERT INTO knowledge_fts(rowid, heading, content)
+                 VALUES (1, 'Legacy Tip', 'Fix legacy_e0308_trap by casting to f32.');",
+            )
+            .unwrap();
+        drop(legacy_conn);
+
+        let mut legacy_settings = KnowledgeSettings {
+            db_path: legacy_path.to_string_lossy().into_owned(),
+            ..KnowledgeSettings::default()
+        };
+        legacy_settings.tools.insert(
+            "cargo".into(),
+            ToolKnowledgeConfig {
+                collections: vec!["rust".into()],
+                ..ToolKnowledgeConfig::default()
+            },
+        );
+
+        let legacy_brief = format_tool_load_brief(&legacy_settings, &ws_key, "cargo").unwrap();
+        assert!(legacy_brief.contains("Legacy Tip"));
+        let legacy_hint = format_tool_error_hints(
+            &legacy_settings,
+            &ws_key,
+            "cargo",
+            "error: hit legacy_e0308_trap",
+        )
+        .unwrap();
+        assert!(legacy_hint.contains("Legacy Tip"));
+
+        // Migrating via `open_knowledge_db` adds `kind` and `pinned` cleanly without losing rows.
+        let migrated = open_knowledge_db(&legacy_settings).unwrap();
+        assert!(source_table_has_kind_and_pinned(&migrated));
+        let (k, p): (String, i64) = migrated
+            .query_row(
+                "SELECT kind, pinned FROM knowledge_sources WHERE id = 'id1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(k, "note");
+        assert_eq!(p, 0);
     }
 }

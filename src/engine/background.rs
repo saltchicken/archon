@@ -544,11 +544,17 @@ impl CoreEngine {
                 self.emit_background_tasks();
                 if include_in_context && session_id == self.session.id {
                     let base_tool = tool_name.split(':').next().unwrap_or(&tool_name);
-                    let should_lookup = self
-                        .config
-                        .knowledge
-                        .tool_config(base_tool)
-                        .is_some_and(|c| c.lookup_on_error)
+                    let skill_collections = crate::skills::active_skill_knowledge_collections(
+                        &self.config,
+                        self.turn.skill.name.as_deref(),
+                    );
+                    let should_lookup = self.config.knowledge.tool_knowledge
+                        && (self
+                            .config
+                            .knowledge
+                            .tool_config(base_tool)
+                            .is_some_and(|c| c.lookup_on_error)
+                            || !skill_collections.is_empty())
                         && crate::tools::is_tool_enabled_for_turn(
                             <crate::tools::knowledge::Tool as crate::tools::ToolMeta>::NAME,
                             &self.config,
@@ -572,8 +578,12 @@ impl CoreEngine {
                             let ws_key = self.config.workspace_key();
                             let tool = base_tool.to_string();
                             if let Some(hint) = tokio::task::spawn_blocking(move || {
-                                crate::tools::knowledge::format_tool_error_hints(
-                                    &settings, &ws_key, &tool, &err_text,
+                                crate::tools::knowledge::format_tool_error_hints_with_extra_collections(
+                                    &settings,
+                                    &ws_key,
+                                    &tool,
+                                    &err_text,
+                                    &skill_collections,
                                 )
                             })
                             .await
@@ -1487,16 +1497,13 @@ mod tests {
         <knowledge::Tool as AsyncTool>::execute(
             knowledge::KnowledgeArgs {
                 action: knowledge::KnowledgeAction::Add,
-                query: None,
                 collection: Some("image-gen".into()),
                 scope: Some(knowledge::KnowledgeScope::Global),
                 content: Some(
                     "Flux Krea2 Turbo requires cfg=1.0 and 4 to 8 steps in ComfyUI.".into(),
                 ),
                 title: Some("Krea2 Turbo Defaults".into()),
-                target: None,
-                id: None,
-                limit: None,
+                ..Default::default()
             },
             &kb_ctx,
         )

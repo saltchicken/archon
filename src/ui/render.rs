@@ -440,6 +440,11 @@ impl TuiApp {
                         " Prompt — /tools [list | +<name|@group> | -<name|@group> | reset] ".into(),
                     );
                 }
+                if cmd.eq_ignore_ascii_case("knowledge") {
+                    return Some(
+                        " Prompt — /knowledge [status | on | off | +<tool>[=cols] | -<tool> | reload | reset] ".into(),
+                    );
+                }
                 if cmd.eq_ignore_ascii_case("pin") {
                     return Some(
                         " Prompt — /pin [url|tab_id] [auto|selection|article|full] [selector=<css>] | /pin session ".into(),

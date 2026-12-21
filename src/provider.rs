@@ -1445,14 +1445,11 @@ mod tests {
         <tools::knowledge::Tool as tools::AsyncTool>::execute(
             tools::knowledge::KnowledgeArgs {
                 action: tools::knowledge::KnowledgeAction::Add,
-                query: None,
                 collection: Some("brand-new-topic".into()),
                 scope: Some(tools::knowledge::KnowledgeScope::Global),
                 content: Some("Fresh note added mid-session.".into()),
                 title: Some("Mid-session".into()),
-                target: None,
-                id: None,
-                limit: None,
+                ..Default::default()
             },
             &ctx,
         )

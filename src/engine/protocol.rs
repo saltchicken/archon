@@ -18,6 +18,27 @@ pub enum SessionToolsAction {
     Reset,
 }
 
+/// Session-scoped `/knowledge` management actions (runtime-only; not persisted
+/// to `config.toml`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionKnowledgeAction {
+    /// Display working-knowledge status, bound tools, active skill collections,
+    /// and indexed collections from `knowledge.db`.
+    Status,
+    /// Toggle the master `knowledge.tool_knowledge` switch for this session.
+    SetMaster(bool),
+    /// Enable (`+<tool>[=<col1,col2>]`) and/or disable (`-<tool>`) per-tool
+    /// working knowledge bindings for this session.
+    UpdateTools {
+        enable: Vec<(String, Vec<String>)>,
+        disable: Vec<String>,
+    },
+    /// Refresh the `<knowledge>` collection catalog snapshot from `knowledge.db`.
+    Reload,
+    /// Restore `config.knowledge` back to the loaded config defaults.
+    Reset,
+}
+
 #[derive(Debug, Clone)]
 pub enum ToolExecSource {
     Model {
@@ -157,6 +178,8 @@ pub enum EngineCommand {
         include_in_context: bool,
     },
     ManageSessionTools(SessionToolsAction),
+    /// Inspect or adjust per-tool working knowledge bindings for the current session (`/knowledge`).
+    ManageKnowledge(SessionKnowledgeAction),
     PinPage {
         url: Option<String>,
         tab_id: Option<String>,

@@ -160,6 +160,21 @@ where
     Some(out)
 }
 
+/// Returns the knowledge collections declared/inherited by `active_skill` (if any).
+#[must_use]
+pub fn active_skill_knowledge_collections(
+    config: &Config,
+    active_skill: Option<&str>,
+) -> Vec<String> {
+    let Some(skill_name) = active_skill else {
+        return Vec::new();
+    };
+    let Some(skill) = find_skill(config, skill_name) else {
+        return Vec::new();
+    };
+    skill.knowledge.clone()
+}
+
 /// Composes the full system prompt for a turn, incorporating the base prompt,
 /// memory blocks, pinned pages, active skill prompt, and (when applicable) the
 /// compact `<deferred_tools>` and `<knowledge>` catalogs.
@@ -219,6 +234,22 @@ pub fn compose_system_prompt_for_turn(
             .collect();
         if !unreferenced_inputs.is_empty() {
             let _ = writeln!(block, "Skill inputs: {}", unreferenced_inputs.join(", "));
+        }
+
+        if !skill.knowledge.is_empty()
+            && enable_tools
+            && crate::tools::is_tool_enabled_for_turn(
+                crate::tools::knowledge::Tool::NAME,
+                config,
+                session_tools,
+                active_skill,
+            )
+        {
+            let _ = writeln!(
+                block,
+                "Skill knowledge collections: {} (query with `knowledge(action: \"query\", collection: \"...\")`)",
+                skill.knowledge.join(", ")
+            );
         }
 
         if !prompt_body.is_empty() {

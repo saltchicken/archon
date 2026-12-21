@@ -35,7 +35,7 @@ pub enum SkillAction {
     Read,
     /// Create a new skill (`SKILL.md` with `+++` TOML frontmatter and markdown prompt).
     Create,
-    /// Modify an existing skill by updating its frontmatter fields (`description`, `command`, `extends`, `abstract`, `tools`, `auto_approve`, `hooks`, `args`, `steps`, `max_iterations`), replacing its `prompt`/`content`, or applying disjoint search/replace `edits` hunks to `SKILL.md`.
+    /// Modify an existing skill by updating its frontmatter fields (`description`, `command`, `extends`, `abstract`, `tools`, `auto_approve`, `knowledge`, `hooks`, `args`, `steps`, `max_iterations`), replacing its `prompt`/`content`, or applying disjoint search/replace `edits` hunks to `SKILL.md`.
     #[serde(alias = "edit", alias = "update")]
     Modify,
     /// Validate skills (`SKILL.md` frontmatter, `extends` chains, tool names, hook argument JSON Schemas, typed `[[args]]`, and template variables).
@@ -76,6 +76,12 @@ pub struct SkillArgs {
         deserialize_with = "super::executor::utils::serde_helpers::deserialize_optional_string_list"
     )]
     pub auto_approve: Option<Vec<String>>,
+    /// Optional list of knowledge collection names associated with this skill (for `create` or `modify` frontmatter, e.g. `["coder", "archon-implementation"]`; prefix with `!` to drop an inherited collection).
+    #[serde(
+        default,
+        deserialize_with = "super::executor::utils::serde_helpers::deserialize_optional_string_list"
+    )]
+    pub knowledge: Option<Vec<String>>,
     /// Optional list of tool hooks executed automatically when this skill is used (for `create` or `modify` frontmatter, e.g. `[{"trigger": "on_activate", "tool": "repo_map", "args": {"action": "tree"}}]`; string values in `args` may reference `{{last_response}}`, `{{args}}`, or declared `{{arg_name}}` placeholders).
     #[serde(default)]
     pub hooks: Option<Vec<SkillHook>>,
@@ -126,6 +132,7 @@ impl SkillArgs {
             || self.is_abstract.is_some()
             || self.tools.is_some()
             || self.auto_approve.is_some()
+            || self.knowledge.is_some()
             || self.hooks.is_some()
             || self.args.is_some()
             || self.steps.is_some()
@@ -212,6 +219,7 @@ fn format_skill_document(
     is_abstract: bool,
     tools: &[String],
     auto_approve: &[String],
+    knowledge: &[String],
     hooks: &[SkillHook],
     skill_args: &[SkillArgDef],
     steps: &[SkillStep],
@@ -270,6 +278,16 @@ fn format_skill_document(
             "auto_approve".into(),
             toml::Value::Array(clean_auto_approve),
         );
+    }
+
+    let clean_knowledge: Vec<toml::Value> = knowledge
+        .iter()
+        .map(|k| k.trim())
+        .filter(|k| !k.is_empty())
+        .map(|k| toml::Value::String(k.to_string()))
+        .collect();
+    if !clean_knowledge.is_empty() {
+        table.insert("knowledge".into(), toml::Value::Array(clean_knowledge));
     }
 
     let mut clean_args = Vec::new();
@@ -367,6 +385,7 @@ fn format_skill_document(
                     | "abstract"
                     | "tools"
                     | "auto_approve"
+                    | "knowledge"
                     | "hooks"
                     | "args"
                     | "steps"
@@ -431,8 +450,8 @@ fn table_hooks(table: &toml::Table) -> Option<Vec<SkillHook>> {
     val.try_into::<Vec<SkillHook>>().ok()
 }
 
-fn table_extends(table: &toml::Table) -> Option<Vec<String>> {
-    match table.get("extends")? {
+fn table_string_or_vec(table: &toml::Table, key: &str) -> Option<Vec<String>> {
+    match table.get(key)? {
         toml::Value::String(s) => Some(vec![s.clone()]),
         toml::Value::Array(arr) => Some(
             arr.iter()
@@ -502,6 +521,7 @@ fn merge_and_format_skill_doc(
     fallback_abstract: bool,
     fallback_tools: &[String],
     fallback_auto_approve: &[String],
+    fallback_knowledge: &[String],
     fallback_hooks: &[SkillHook],
     fallback_args: &[SkillArgDef],
     fallback_steps: &[SkillStep],
@@ -526,7 +546,7 @@ fn merge_and_format_skill_doc(
     let extends = args
         .extends
         .clone()
-        .or_else(|| table_extends(table))
+        .or_else(|| table_string_or_vec(table, "extends"))
         .unwrap_or_else(|| fallback_extends.to_vec());
     let is_abstract = args
         .is_abstract
@@ -542,6 +562,11 @@ fn merge_and_format_skill_doc(
         .clone()
         .or_else(|| table_string_vec(table, "auto_approve"))
         .unwrap_or_else(|| fallback_auto_approve.to_vec());
+    let knowledge = args
+        .knowledge
+        .clone()
+        .or_else(|| table_string_or_vec(table, "knowledge"))
+        .unwrap_or_else(|| fallback_knowledge.to_vec());
     let hooks = args
         .hooks
         .clone()
@@ -569,6 +594,7 @@ fn merge_and_format_skill_doc(
         is_abstract,
         &tools,
         &auto_approve,
+        &knowledge,
         &hooks,
         &skill_args,
         &steps,
@@ -635,6 +661,7 @@ fn preview_create(args: &SkillArgs, ctx: &ToolContext) -> Result<(PathBuf, Strin
                 &[],
                 &[],
                 &[],
+                &[],
                 None,
                 prompt_body,
                 false,
@@ -685,6 +712,7 @@ fn preview_create(args: &SkillArgs, ctx: &ToolContext) -> Result<(PathBuf, Strin
         let extends = args.extends.as_deref().unwrap_or(&[]);
         let tools = args.tools.as_deref().unwrap_or(&[]);
         let auto_approve = args.auto_approve.as_deref().unwrap_or(&[]);
+        let knowledge = args.knowledge.as_deref().unwrap_or(&[]);
         let hooks = args.hooks.as_deref().unwrap_or(&[]);
         let skill_args = args.args.as_deref().unwrap_or(&[]);
         let steps = args.steps.as_deref().unwrap_or(&[]);
@@ -696,6 +724,7 @@ fn preview_create(args: &SkillArgs, ctx: &ToolContext) -> Result<(PathBuf, Strin
             is_abstract,
             tools,
             auto_approve,
+            knowledge,
             hooks,
             skill_args,
             steps,
@@ -730,7 +759,7 @@ fn preview_modify(
 
     if args.edits.is_empty() && !has_field_updates {
         bail!(
-            "Nothing to modify for skill '{}': provide 'edits' hunks or at least one of 'description', 'command', 'extends', 'abstract', 'tools', 'auto_approve', 'hooks', 'args', 'steps', 'max_iterations', 'prompt', or 'content'",
+            "Nothing to modify for skill '{}': provide 'edits' hunks or at least one of 'description', 'command', 'extends', 'abstract', 'tools', 'auto_approve', 'knowledge', 'hooks', 'args', 'steps', 'max_iterations', 'prompt', or 'content'",
             resolved.definition.name
         );
     }
@@ -762,6 +791,7 @@ fn preview_modify(
             def.is_abstract,
             &def.tools,
             &def.auto_approve,
+            &def.knowledge,
             &def.hooks,
             &def.args,
             &def.steps,
@@ -1066,6 +1096,7 @@ mod tests {
             is_abstract: None,
             tools: Some(vec!["create_file".to_string()]),
             auto_approve: Some(vec!["create_file".to_string()]),
+            knowledge: None,
             hooks: None,
             args: Some(vec![SkillArgDef {
                 name: "mood".to_string(),
@@ -1172,6 +1203,7 @@ mod tests {
             is_abstract: None,
             tools: None,
             auto_approve: None,
+            knowledge: None,
             hooks: None,
             args: None,
             steps: Some(vec![
@@ -1227,6 +1259,7 @@ mod tests {
                 is_abstract: None,
                 tools: None,
                 auto_approve: None,
+                knowledge: None,
                 hooks: None,
                 args: None,
                 steps: None,
@@ -1250,5 +1283,54 @@ mod tests {
             "{list_out}"
         );
         assert!(list_out.contains("max_iter:    4"), "{list_out}");
+    }
+
+    #[test]
+    fn skill_create_and_modify_preserve_single_string_knowledge_frontmatter() {
+        let tmp = tempfile::tempdir().unwrap();
+        let skills_dir = tmp.path().join("skills");
+        let ctx = test_ctx(&skills_dir);
+
+        // Create from full `content` with single-string `knowledge = "coder"` AND a frontmatter override.
+        let mut create = create_args("rust-helper");
+        create.description = Some("Updated description".into());
+        create.command = None;
+        create.tools = None;
+        create.auto_approve = None;
+        create.args = None;
+        create.prompt = None;
+        create.content = Some(
+            "+++\nname = \"rust-helper\"\ntools = [\"read_file\", \"knowledge\"]\nknowledge = \"coder\"\n+++\nBody.\n"
+                .into(),
+        );
+        Tool::execute(create, &ctx).unwrap();
+
+        let md_path = skills_dir.join("rust-helper").join("SKILL.md");
+        let parsed = parse_skill_markdown(
+            &fs::read_to_string(&md_path).unwrap(),
+            md_path.parent().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(parsed.description, "Updated description");
+        assert_eq!(parsed.knowledge, vec!["coder"]);
+
+        // Modify `description` only -> must still preserve `knowledge`.
+        let mut modify = create_args("rust-helper");
+        modify.action = SkillAction::Modify;
+        modify.description = Some("Second description".into());
+        modify.command = None;
+        modify.tools = None;
+        modify.auto_approve = None;
+        modify.args = None;
+        modify.prompt = None;
+        Tool::execute(modify, &ctx).unwrap();
+
+        let parsed2 = parse_skill_markdown(
+            &fs::read_to_string(&md_path).unwrap(),
+            md_path.parent().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(parsed2.description, "Second description");
+        assert_eq!(parsed2.knowledge, vec!["coder"]);
     }
 }

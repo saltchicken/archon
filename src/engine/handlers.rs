@@ -1,6 +1,6 @@
 use super::{
-    CoreEngine, EngineEvent, PlanSource, PlanTaskItem, PlanUpdateKind, SessionToolsAction,
-    TurnConfig, spawn_and_flatten,
+    CoreEngine, EngineEvent, PlanSource, PlanTaskItem, PlanUpdateKind, SessionKnowledgeAction,
+    SessionToolsAction, TurnConfig, spawn_and_flatten,
 };
 use crate::config::{self, Config, Memory, MemoryScope};
 use crate::session::ChatMessage;
@@ -197,6 +197,287 @@ impl CoreEngine {
         });
         self.emit_chat();
         self.emit_estimated_token_usage();
+    }
+
+    fn resolve_knowledge_tool_name(raw: &str) -> Result<String, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("Tool name cannot be empty.".to_string());
+        }
+        if trimmed.eq_ignore_ascii_case(<tools::knowledge::Tool as tools::ToolMeta>::NAME)
+            || trimmed.eq_ignore_ascii_case(tools::LOAD_TOOLS_NAME)
+        {
+            return Err(format!(
+                "Tool '{trimmed}' cannot have per-tool working knowledge bindings."
+            ));
+        }
+        tools::ALL_TOOL_NAMES
+            .iter()
+            .find(|&&name| name.eq_ignore_ascii_case(trimmed))
+            .map(|&canonical| canonical.to_string())
+            .ok_or_else(|| {
+                format!(
+                    "Unknown tool '{trimmed}'. Available tools: {}.",
+                    tools::ALL_TOOL_NAMES.join(", ")
+                )
+            })
+    }
+
+    async fn format_knowledge_status(&self) -> String {
+        let settings = self.config.knowledge.clone();
+        let ws_key = self.config.workspace_key();
+        let summaries = tokio::task::spawn_blocking(move || {
+            tools::knowledge::load_collection_summaries(&settings, &ws_key)
+        })
+        .await
+        .unwrap_or_default();
+
+        let master = if self.config.knowledge.tool_knowledge {
+            "ENABLED"
+        } else {
+            "DISABLED"
+        };
+        let mut out = format!("Tool working knowledge: {master}\n");
+
+        let active_skill_cols = crate::skills::active_skill_knowledge_collections(
+            &self.config,
+            self.active_turn_skill(),
+        );
+        if !active_skill_cols.is_empty()
+            && let Some(skill_name) = self.active_turn_skill()
+        {
+            let _ = writeln!(
+                out,
+                "Active skill (@{skill_name}) collections: {}",
+                active_skill_cols.join(", ")
+            );
+        }
+
+        let mut active_bindings = Vec::new();
+        let mut disabled_bindings = Vec::new();
+        for &tool_name in tools::ALL_TOOL_NAMES {
+            if let Some(cfg) = self.config.knowledge.configured_tool_entry(tool_name) {
+                if cfg.enabled {
+                    let cols = cfg.resolved_collections(tool_name);
+                    let write_col = cfg.resolved_write_collection(tool_name);
+                    let mut hooks = Vec::new();
+                    if cfg.brief_on_load {
+                        hooks.push("brief");
+                    }
+                    if cfg.lookup_on_error {
+                        hooks.push("error");
+                    }
+                    if cfg.nudge_on_recovery {
+                        hooks.push("nudge");
+                    }
+                    let hooks_str = if hooks.is_empty() {
+                        "none".to_string()
+                    } else {
+                        hooks.join(", ")
+                    };
+                    active_bindings.push(format!(
+                        "- {tool_name} -> {} (write: {write_col}; hooks: {hooks_str})",
+                        cols.join(", ")
+                    ));
+                } else {
+                    disabled_bindings.push(tool_name);
+                }
+            }
+        }
+
+        if !self.config.knowledge.tool_knowledge && !active_bindings.is_empty() {
+            out.push_str("\nBound tools (paused — run `/knowledge on` to activate):\n");
+        } else {
+            out.push_str("\nBound tools:\n");
+        }
+        if active_bindings.is_empty() {
+            out.push_str("  (none — enable with `/knowledge +<tool>[=col1,col2]`)\n");
+        } else {
+            for line in &active_bindings {
+                let _ = writeln!(out, "  {line}");
+            }
+        }
+        if !disabled_bindings.is_empty() {
+            let _ = writeln!(out, "Disabled tools: {}", disabled_bindings.join(", "));
+        }
+
+        out.push_str("\nIndexed collections:\n");
+        if summaries.is_empty() {
+            out.push_str("  (none)");
+        } else {
+            let ws_key = self.config.workspace_key();
+            for s in &summaries {
+                let scope_label = if s.scope.is_empty() {
+                    "global".to_string()
+                } else if s.scope == ws_key {
+                    "workspace".to_string()
+                } else {
+                    config::format_tilde_path(std::path::Path::new(&s.scope))
+                };
+                let src_w = if s.source_count == 1 {
+                    "source"
+                } else {
+                    "sources"
+                };
+                let chk_w = if s.chunk_count == 1 {
+                    "chunk"
+                } else {
+                    "chunks"
+                };
+                let _ = writeln!(
+                    out,
+                    "  - [{} | {}] {} {src_w}, {} {chk_w}",
+                    s.collection, scope_label, s.source_count, s.chunk_count
+                );
+            }
+        }
+        out.trim_end().to_string()
+    }
+
+    pub(super) async fn handle_manage_knowledge(&mut self, action: SessionKnowledgeAction) {
+        let mut affects_prompt = false;
+        let report = match action {
+            SessionKnowledgeAction::Status => self.format_knowledge_status().await,
+            SessionKnowledgeAction::SetMaster(enabled) => {
+                self.config.knowledge.tool_knowledge = enabled;
+                if !enabled {
+                    self.session.errored_knowledge_tools.clear();
+                }
+                affects_prompt = true;
+                let state = if enabled { "ENABLED" } else { "DISABLED" };
+                format!(
+                    "Tool working knowledge {state} for this session.\n\n{}",
+                    self.format_knowledge_status().await
+                )
+            }
+            SessionKnowledgeAction::UpdateTools { enable, disable } => {
+                let mut resolved_enable = Vec::new();
+                for (raw_tool, cols) in enable {
+                    match Self::resolve_knowledge_tool_name(&raw_tool) {
+                        Ok(canonical) => {
+                            let clean_cols: Vec<String> = cols
+                                .into_iter()
+                                .map(|c| c.trim().to_string())
+                                .filter(|c| !c.is_empty())
+                                .collect();
+                            resolved_enable.push((canonical, clean_cols));
+                        }
+                        Err(e) => {
+                            self.emit_error(e).await;
+                            return;
+                        }
+                    }
+                }
+                let mut resolved_disable = Vec::new();
+                for raw_tool in disable {
+                    match Self::resolve_knowledge_tool_name(&raw_tool) {
+                        Ok(canonical) => resolved_disable.push(canonical),
+                        Err(e) => {
+                            self.emit_error(e).await;
+                            return;
+                        }
+                    }
+                }
+
+                let mut notes = Vec::new();
+                for (tool_name, cols) in resolved_enable {
+                    // Remove any non-canonical mixed-case duplicate so the canonical key wins.
+                    let existing_case = self
+                        .config
+                        .knowledge
+                        .tools
+                        .iter()
+                        .find(|(k, _)| {
+                            k.eq_ignore_ascii_case(&tool_name) && k.as_str() != tool_name
+                        })
+                        .map(|(k, v)| (k.clone(), v.clone()));
+                    if let Some((old_key, old_cfg)) = existing_case {
+                        self.config.knowledge.tools.remove(&old_key);
+                        self.config
+                            .knowledge
+                            .tools
+                            .entry(tool_name.clone())
+                            .or_insert(old_cfg);
+                    }
+                    let entry = self
+                        .config
+                        .knowledge
+                        .tools
+                        .entry(tool_name.clone())
+                        .or_default();
+                    entry.enabled = true;
+                    if !cols.is_empty() {
+                        entry.collections = cols;
+                        entry.write_collection = None;
+                    }
+                    let effective = entry.resolved_collections(&tool_name);
+                    let pause_note = if self.config.knowledge.tool_knowledge {
+                        ""
+                    } else {
+                        " (paused — run `/knowledge on` to activate)"
+                    };
+                    notes.push(format!(
+                        "Enabled working knowledge for `{tool_name}` -> {}{pause_note}",
+                        effective.join(", ")
+                    ));
+                }
+                for tool_name in resolved_disable {
+                    self.config
+                        .knowledge
+                        .tools
+                        .retain(|k, _| !k.eq_ignore_ascii_case(&tool_name) || k == &tool_name);
+                    let entry = self
+                        .config
+                        .knowledge
+                        .tools
+                        .entry(tool_name.clone())
+                        .or_default();
+                    entry.enabled = false;
+                    self.session.errored_knowledge_tools.remove(&tool_name);
+                    notes.push(format!("Disabled working knowledge for `{tool_name}`"));
+                }
+
+                affects_prompt = true;
+                format!(
+                    "{}\n\n{}",
+                    notes.join("\n"),
+                    self.format_knowledge_status().await
+                )
+            }
+            SessionKnowledgeAction::Reload => {
+                self.refresh_knowledge_collections().await;
+                affects_prompt = true;
+                let count = self.config.knowledge_collections.len();
+                let word = if count == 1 {
+                    "collection"
+                } else {
+                    "collections"
+                };
+                format!(
+                    "Refreshed knowledge prompt catalog ({count} {word}).\n\n{}",
+                    self.format_knowledge_status().await
+                )
+            }
+            SessionKnowledgeAction::Reset => {
+                self.config.knowledge = self.default_knowledge.clone();
+                self.session.errored_knowledge_tools.clear();
+                affects_prompt = true;
+                format!(
+                    "Reset session working-knowledge overrides to config defaults.\n\n{}",
+                    self.format_knowledge_status().await
+                )
+            }
+        };
+
+        self.session.messages.push(ChatMessage {
+            include_in_context: false,
+            tool_name: Some("/knowledge".into()),
+            ..ChatMessage::new("local", report)
+        });
+        self.emit_chat();
+        if affects_prompt {
+            self.emit_estimated_token_usage();
+        }
     }
 
     pub(super) async fn handle_set_turn_config(&mut self, new_turn: TurnConfig) {
@@ -647,5 +928,138 @@ mod tests {
         assert_eq!(tasks[0].title, "Alpha");
         assert_eq!(tasks[0].notes, "detail");
         assert_eq!(tasks[1].title, "Beta");
+    }
+
+    #[tokio::test]
+    async fn handle_manage_knowledge_toggles_updates_reloads_and_resets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = config::Config {
+            workspace: Some(tmp.path().to_string_lossy().into_owned()),
+            ..config::Config::default()
+        };
+        cfg.app.history_dir = tmp.path().join("sessions").to_string_lossy().into_owned();
+        cfg.knowledge.db_path = tmp
+            .path()
+            .join("knowledge.db")
+            .to_string_lossy()
+            .into_owned();
+        cfg.knowledge.tools.insert(
+            "browser".into(),
+            config::ToolKnowledgeConfig {
+                collections: vec!["browser".into()],
+                ..config::ToolKnowledgeConfig::default()
+            },
+        );
+
+        let (tx, _rx) = unbounded_channel();
+        let mut engine = CoreEngine::new("test-model".to_string(), cfg, tx).unwrap();
+        engine.set_save_session(false);
+
+        // 1. Status lists bound tools and stays local-only.
+        engine
+            .handle_manage_knowledge(SessionKnowledgeAction::Status)
+            .await;
+        let last = engine.session.messages.last().unwrap();
+        assert!(!last.include_in_context);
+        assert!(last.content.contains("Tool working knowledge: ENABLED"));
+        assert!(last.content.contains("browser -> browser"));
+
+        // 2. Enable `cargo` with explicit collections and disable `browser`.
+        engine
+            .handle_manage_knowledge(SessionKnowledgeAction::UpdateTools {
+                enable: vec![(
+                    "cargo".into(),
+                    vec!["rust-ecosystem".into(), "cargo".into()],
+                )],
+                disable: vec!["browser".into()],
+            })
+            .await;
+        assert_eq!(
+            engine.config.knowledge.resolved_tool_collections("cargo"),
+            vec!["rust-ecosystem", "cargo"]
+        );
+        assert!(engine.config.knowledge.tool_config("browser").is_none());
+
+        // 3. Reject unknown tool and self-binding `knowledge`.
+        engine
+            .handle_manage_knowledge(SessionKnowledgeAction::UpdateTools {
+                enable: vec![("knowledge".into(), vec![])],
+                disable: vec![],
+            })
+            .await;
+        let err_msg = engine.session.messages.last().unwrap();
+        assert_eq!(err_msg.role, "error");
+        assert!(
+            err_msg
+                .content
+                .contains("cannot have per-tool working knowledge")
+        );
+        assert!(!engine.config.knowledge.tools.contains_key("knowledge"));
+
+        // 4. Master off disables all active hooks, yet `/knowledge status` and
+        //    `/knowledge +tool` still show configured bindings clearly as paused.
+        engine
+            .handle_manage_knowledge(SessionKnowledgeAction::SetMaster(false))
+            .await;
+        assert!(!engine.config.knowledge.tool_knowledge);
+        assert!(engine.config.knowledge.tool_config("cargo").is_none());
+        let paused_status = &engine.session.messages.last().unwrap().content;
+        assert!(
+            paused_status.contains("Bound tools (paused — run `/knowledge on` to activate):"),
+            "{paused_status}"
+        );
+        assert!(paused_status.contains("cargo -> rust-ecosystem, cargo"));
+
+        engine
+            .handle_manage_knowledge(SessionKnowledgeAction::UpdateTools {
+                enable: vec![("git".into(), vec!["git-notes".into()])],
+                disable: vec![],
+            })
+            .await;
+        let paused_add = &engine.session.messages.last().unwrap().content;
+        assert!(
+            paused_add.contains("Enabled working knowledge for `git` -> git-notes (paused"),
+            "{paused_add}"
+        );
+
+        // 5. Reload refreshes prompt collection catalog from knowledge.db.
+        let kb_ctx = tools::ToolContext {
+            root: tmp.path().to_path_buf(),
+            max_output_size: 4096,
+            active_skill: None,
+            session_id: None,
+            session_tools: tools::SessionToolState::default(),
+            config: engine.config.clone(),
+            attachments: None,
+            bg_tasks: None,
+        };
+        <tools::knowledge::Tool as tools::AsyncTool>::execute(
+            tools::knowledge::KnowledgeArgs {
+                action: tools::knowledge::KnowledgeAction::Add,
+                collection: Some("git-notes".into()),
+                scope: Some(tools::knowledge::KnowledgeScope::Global),
+                content: Some("Rebase tip.".into()),
+                title: Some("Rebase".into()),
+                ..Default::default()
+            },
+            &kb_ctx,
+        )
+        .await
+        .unwrap();
+        assert!(engine.config.knowledge_collections.is_empty());
+        engine
+            .handle_manage_knowledge(SessionKnowledgeAction::Reload)
+            .await;
+        assert_eq!(engine.config.knowledge_collections.len(), 1);
+        assert_eq!(engine.config.knowledge_collections[0].name, "git-notes");
+
+        // 6. Reset restores initial config defaults.
+        engine
+            .handle_manage_knowledge(SessionKnowledgeAction::Reset)
+            .await;
+        assert!(engine.config.knowledge.tool_knowledge);
+        assert!(engine.config.knowledge.tool_config("browser").is_some());
+        assert!(engine.config.knowledge.tool_config("cargo").is_none());
+        assert!(engine.config.knowledge.tool_config("git").is_none());
     }
 }
