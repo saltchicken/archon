@@ -1400,6 +1400,13 @@ mod tests {
             has_global: true,
             has_workspace: false,
         }];
+        fx.cfg.knowledge.tools.insert(
+            "image_gen".into(),
+            crate::config::ToolKnowledgeConfig {
+                collections: vec!["image-gen".into()],
+                ..crate::config::ToolKnowledgeConfig::default()
+            },
+        );
         let st_base = tools::SessionToolState::default();
 
         let (o_base, g_base) = build_both(
@@ -1413,15 +1420,15 @@ mod tests {
             o_base["messages"][0]["content"]
                 .as_str()
                 .unwrap()
-                .contains("<knowledge>"),
-            "expected <knowledge> block in Ollama system prompt"
+                .contains("- image-gen (global; tools: image_gen)"),
+            "expected <knowledge> block with bound-tool tag in Ollama system prompt"
         );
         assert!(
             g_base["systemInstruction"]["parts"][0]["text"]
                 .as_str()
                 .unwrap()
-                .contains("<knowledge>"),
-            "expected <knowledge> block in Gemini system prompt"
+                .contains("- image-gen (global; tools: image_gen)"),
+            "expected <knowledge> block with bound-tool tag in Gemini system prompt"
         );
 
         // Mutate the SQLite knowledge DB mid-session (new note + brand-new collection).
@@ -1454,6 +1461,7 @@ mod tests {
 
         let mut st_loaded = st_base.clone();
         st_loaded.loaded.push("knowledge".to_string());
+        st_loaded.loaded.push("image_gen".to_string());
 
         let (o_mut, g_mut) = build_both(
             &fx.cfg,

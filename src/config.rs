@@ -372,6 +372,50 @@ impl ComfyUiSettings {
 
 pub const DEFAULT_KNOWLEDGE_DB_PATH: &str = "~/.local/share/archon/knowledge.db";
 
+/// Per-tool working knowledge configuration declared under
+/// `[knowledge.tools.<tool_name>]`.
+///
+/// Tool working knowledge is opt-in per tool: only tools declared in
+/// `KnowledgeSettings::tools` with `enabled = true` participate in load briefs,
+/// error-triggered lookups, and recovery lesson nudges.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ToolKnowledgeConfig {
+    /// Whether working knowledge is enabled for this tool. Defaults to `true`
+    /// when a `[knowledge.tools.<tool>]` table is present so declaring a table
+    /// opts the tool in, and setting `enabled = false` (e.g. in a workspace
+    /// override) disables it cleanly.
+    pub enabled: bool,
+    /// Knowledge collections bound to this tool. When empty, defaults to
+    /// `[<tool_name>]`.
+    pub collections: Vec<String>,
+    /// Target collection suggested when recording new lessons for this tool.
+    /// Defaults to the first resolved collection when omitted or blank.
+    pub write_collection: Option<String>,
+    /// Surface a compact index of recent source titles in `load_tools` output
+    /// when this tool is newly activated for a session. Default: `true`.
+    pub brief_on_load: bool,
+    /// Run a high-precision FTS5 lookup against bound collections when this
+    /// tool fails and attach strong matches to the error output. Default: `true`.
+    pub lookup_on_error: bool,
+    /// Append a one-line reminder to record a reusable lesson when this tool
+    /// succeeds after failing earlier in the same session. Default: `true`.
+    pub nudge_on_recovery: bool,
+}
+
+impl Default for ToolKnowledgeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            collections: Vec::new(),
+            write_collection: None,
+            brief_on_load: true,
+            lookup_on_error: true,
+            nudge_on_recovery: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct KnowledgeSettings {
@@ -382,6 +426,14 @@ pub struct KnowledgeSettings {
     /// collection names into the system prompt whenever the `knowledge` tool is
     /// available for the turn.
     pub prompt_collections: bool,
+    /// Master switch for per-tool working knowledge hooks (`brief_on_load`,
+    /// `lookup_on_error`, `nudge_on_recovery`, and catalog tool tags).
+    /// Individual tools remain opt-in via `[knowledge.tools.<name>]`.
+    /// Default: `true`.
+    pub tool_knowledge: bool,
+    /// Opt-in per-tool working knowledge bindings keyed by tool name
+    /// (e.g. `[knowledge.tools.image_gen]`).
+    pub tools: BTreeMap<String, ToolKnowledgeConfig>,
 }
 
 impl Default for KnowledgeSettings {
@@ -391,6 +443,8 @@ impl Default for KnowledgeSettings {
             chunk_chars: 1500,
             chunk_overlap: 200,
             prompt_collections: true,
+            tool_knowledge: true,
+            tools: BTreeMap::new(),
         }
     }
 }
@@ -407,6 +461,97 @@ impl KnowledgeSettings {
             raw
         };
         expand_tilde(effective)
+    }
+
+    /// Returns the active per-tool working knowledge configuration for
+    /// `tool_name`, or `None` if tool knowledge is globally disabled, the tool
+    /// is not opted in / explicitly disabled, or the tool is a meta/knowledge
+    /// tool (`knowledge`, `load_tools`) that must not self-bind.
+    #[must_use]
+    pub fn tool_config(&self, tool_name: &str) -> Option<&ToolKnowledgeConfig> {
+        if !self.tool_knowledge {
+            return None;
+        }
+        let trimmed = tool_name.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case(
+                <crate::tools::knowledge::Tool as crate::tools::ToolMeta>::NAME,
+            )
+            || trimmed.eq_ignore_ascii_case(crate::tools::LOAD_TOOLS_NAME)
+        {
+            return None;
+        }
+        let cfg = self.tools.get(trimmed).or_else(|| {
+            self.tools
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(trimmed))
+                .map(|(_, v)| v)
+        })?;
+        cfg.enabled.then_some(cfg)
+    }
+
+    /// Resolves the ordered, deduplicated list of knowledge collections bound
+    /// to `tool_name`. Returns an empty `Vec` if working knowledge is inactive
+    /// for `tool_name`; falls back to `[tool_name]` when `collections` is empty
+    /// or contains only blank entries.
+    #[must_use]
+    pub fn resolved_tool_collections(&self, tool_name: &str) -> Vec<String> {
+        let Some(cfg) = self.tool_config(tool_name) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for col in &cfg.collections {
+            let trimmed = col.trim();
+            if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+                out.push(trimmed.to_string());
+            }
+        }
+        if out.is_empty() {
+            out.push(tool_name.trim().to_string());
+        }
+        out
+    }
+
+    /// Resolves the target collection suggested when recording new lessons for
+    /// `tool_name`, preferring an explicit non-blank `write_collection` and
+    /// falling back to the first resolved collection.
+    #[must_use]
+    pub fn resolved_tool_write_collection(&self, tool_name: &str) -> Option<String> {
+        let cfg = self.tool_config(tool_name)?;
+        if let Some(col) = cfg
+            .write_collection
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(col.to_string());
+        }
+        self.resolved_tool_collections(tool_name).into_iter().next()
+    }
+
+    /// Returns the sorted list of canonical active tool names whose bound
+    /// collections include `collection`.
+    #[must_use]
+    pub fn tools_bound_to_collection(&self, collection: &str) -> Vec<String> {
+        if !self.tool_knowledge {
+            return Vec::new();
+        }
+        let target = collection.trim();
+        if target.is_empty() {
+            return Vec::new();
+        }
+        let mut bound = Vec::new();
+        for &tool_name in crate::tools::ALL_TOOL_NAMES {
+            if self
+                .resolved_tool_collections(tool_name)
+                .iter()
+                .any(|c| c == target)
+            {
+                bound.push(tool_name.to_string());
+            }
+        }
+        bound.sort();
+        bound
     }
 }
 
@@ -1947,13 +2092,188 @@ mod tests {
     fn knowledge_settings_prompt_collections_defaults_true() {
         let settings = KnowledgeSettings::default();
         assert!(settings.prompt_collections);
+        assert!(settings.tool_knowledge);
+        assert!(settings.tools.is_empty());
 
         let from_partial: KnowledgeSettings = toml::from_str("chunk_chars = 1000\n").unwrap();
         assert!(from_partial.prompt_collections);
+        assert!(from_partial.tool_knowledge);
         assert_eq!(from_partial.chunk_chars, 1000);
 
         let disabled: KnowledgeSettings = toml::from_str("prompt_collections = false\n").unwrap();
         assert!(!disabled.prompt_collections);
+    }
+
+    #[test]
+    fn knowledge_tool_bindings_defaults_resolution_and_guards() {
+        let raw = r#"
+[tools.image_gen]
+collections = ["image-gen", "  ", "image-gen"]
+
+[tools.cargo]
+collections = ["rust-ecosystem", "cargo"]
+write_collection = "cargo"
+brief_on_load = false
+
+[tools.browser]
+
+[tools.disabled_tool]
+enabled = false
+collections = ["browser"]
+
+[tools.knowledge]
+collections = ["meta"]
+
+[tools.load_tools]
+collections = ["meta"]
+"#;
+        let settings: KnowledgeSettings = toml::from_str(raw).unwrap();
+
+        // Unconfigured tools are opt-in (inactive).
+        assert!(settings.tool_config("read_file").is_none());
+        assert!(settings.resolved_tool_collections("read_file").is_empty());
+        assert!(
+            settings
+                .resolved_tool_write_collection("read_file")
+                .is_none()
+        );
+
+        // Self-binding meta/knowledge tools are rejected even if configured.
+        assert!(settings.tool_config("knowledge").is_none());
+        assert!(settings.tool_config("load_tools").is_none());
+
+        // Disabled tool returns None.
+        assert!(settings.tool_config("disabled_tool").is_none());
+
+        // Explicit collections are trimmed & deduplicated; write_collection falls back to first.
+        let ig = settings.tool_config("image_gen").unwrap();
+        assert!(ig.enabled && ig.brief_on_load && ig.lookup_on_error && ig.nudge_on_recovery);
+        assert_eq!(
+            settings.resolved_tool_collections("image_gen"),
+            vec!["image-gen"]
+        );
+        assert_eq!(
+            settings
+                .resolved_tool_write_collection("image_gen")
+                .as_deref(),
+            Some("image-gen")
+        );
+
+        // Multi-collection binding + explicit write_collection + partial flag override.
+        let cargo = settings.tool_config("cargo").unwrap();
+        assert!(!cargo.brief_on_load);
+        assert!(cargo.lookup_on_error);
+        assert!(cargo.nudge_on_recovery);
+        assert_eq!(
+            settings.resolved_tool_collections("cargo"),
+            vec!["rust-ecosystem", "cargo"]
+        );
+        assert_eq!(
+            settings.resolved_tool_write_collection("cargo").as_deref(),
+            Some("cargo")
+        );
+
+        // Empty collections defaults to [tool_name].
+        assert_eq!(
+            settings.resolved_tool_collections("browser"),
+            vec!["browser"]
+        );
+        assert_eq!(
+            settings
+                .resolved_tool_write_collection("browser")
+                .as_deref(),
+            Some("browser")
+        );
+
+        // Reverse lookup: collection -> bound tools (sorted, excludes disabled/meta).
+        assert_eq!(
+            settings.tools_bound_to_collection("browser"),
+            vec!["browser"]
+        );
+        assert_eq!(
+            settings.tools_bound_to_collection("rust-ecosystem"),
+            vec!["cargo"]
+        );
+        assert!(settings.tools_bound_to_collection("meta").is_empty());
+
+        // Master switch disables all tool bindings without deleting config entries.
+        let mut master_off = settings;
+        master_off.tool_knowledge = false;
+        assert!(master_off.tool_config("image_gen").is_none());
+        assert!(master_off.resolved_tool_collections("cargo").is_empty());
+        assert!(master_off.tools_bound_to_collection("browser").is_empty());
+    }
+
+    #[test]
+    fn knowledge_tool_bindings_merge_with_workspace_overrides() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_dir = tmp.path().join("myproj");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let base_path = tmp.path().join("config.toml");
+        let ws_path = tmp.path().join("workspaces.toml");
+
+        std::fs::write(
+            &base_path,
+            r#"
+[knowledge.tools.cargo]
+collections = ["rust-ecosystem", "cargo"]
+write_collection = "cargo"
+
+[knowledge.tools.browser]
+collections = ["browser"]
+"#,
+        )
+        .unwrap();
+
+        let ws_str = ws_dir.to_string_lossy().replace('\\', "\\\\");
+        std::fs::write(
+            &ws_path,
+            format!(
+                r#"
+[workspaces.myproj]
+workspace = "{ws_str}"
+
+[workspaces.myproj.knowledge.tools.browser]
+enabled = false
+
+[workspaces.myproj.knowledge.tools.sqlite]
+collections = ["db-notes"]
+"#
+            ),
+        )
+        .unwrap();
+
+        let (cfg, err) = Config::load(&base_path, &ws_path, &ws_dir);
+        assert!(err.is_none(), "unexpected config error: {err:?}");
+        assert!(cfg.knowledge.tool_config("cargo").is_some());
+        assert!(cfg.knowledge.tool_config("browser").is_none());
+        assert_eq!(
+            cfg.knowledge.resolved_tool_collections("sqlite"),
+            vec!["db-notes"]
+        );
+
+        // Mixed-case TOML key resolves to canonical lowercase tool name in
+        // `tools_bound_to_collection`, and a lowercase `enabled = false` entry
+        // overrides a mixed-case base entry cleanly.
+        let mixed: KnowledgeSettings = toml::from_str(
+            r#"
+[tools.Image_Gen]
+collections = ["image-gen"]
+
+[tools.Cargo]
+collections = ["coder"]
+
+[tools.cargo]
+enabled = false
+collections = ["coder"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            mixed.tools_bound_to_collection("image-gen"),
+            vec!["image_gen"]
+        );
+        assert!(mixed.tools_bound_to_collection("coder").is_empty());
     }
 
     #[test]

@@ -8,7 +8,9 @@ use super::{
 use crate::config::{KnowledgeSettings, format_tilde_path};
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, params, params_from_iter, types::Value as SqlValue,
+};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use std::{
@@ -22,6 +24,137 @@ const MAX_QUERY_LIMIT: usize = 20;
 const MAX_FILE_BYTES: u64 = 1_048_576; // 1 MiB
 const MAX_DIR_FILES: usize = 200;
 const MAX_AUTO_TITLE_CHARS: usize = 80;
+/// Maximum number of recent source titles shown in a `load_tools` working-knowledge brief.
+const MAX_TOOL_BRIEF_SOURCES: usize = 8;
+/// Maximum number of FTS5 hits attached to a failing tool output.
+const MAX_ERROR_HINT_HITS: usize = 2;
+/// Candidate pool fetched from FTS5 before applying the error precision gate.
+const MAX_ERROR_HINT_CANDIDATES: usize = 6;
+/// Maximum number of distinctive error tokens forwarded to FTS5.
+const MAX_ERROR_HINT_TOKENS: usize = 16;
+/// Maximum byte budget per chunk snippet attached to a failing tool output.
+const MAX_ERROR_HINT_CHARS: usize = 500;
+
+/// High-frequency English and generic CLI/error words stripped from automated
+/// error-triggered FTS5 queries so `OR` lookups don't produce noisy matches.
+const ERROR_QUERY_STOP_WORDS: &[&str] = &[
+    "about",
+    "after",
+    "again",
+    "all",
+    "already",
+    "also",
+    "and",
+    "any",
+    "are",
+    "bad",
+    "been",
+    "before",
+    "being",
+    "between",
+    "but",
+    "call",
+    "called",
+    "can",
+    "cannot",
+    "cant",
+    "check",
+    "code",
+    "command",
+    "could",
+    "did",
+    "does",
+    "done",
+    "due",
+    "end",
+    "err",
+    "error",
+    "errors",
+    "exit",
+    "expected",
+    "fail",
+    "failed",
+    "failing",
+    "failure",
+    "file",
+    "files",
+    "for",
+    "found",
+    "from",
+    "get",
+    "got",
+    "has",
+    "have",
+    "help",
+    "here",
+    "into",
+    "invalid",
+    "its",
+    "line",
+    "lines",
+    "message",
+    "missing",
+    "more",
+    "must",
+    "new",
+    "none",
+    "not",
+    "note",
+    "now",
+    "off",
+    "one",
+    "only",
+    "out",
+    "output",
+    "path",
+    "please",
+    "process",
+    "returned",
+    "run",
+    "running",
+    "see",
+    "set",
+    "should",
+    "some",
+    "status",
+    "stderr",
+    "stdout",
+    "still",
+    "such",
+    "target",
+    "terminated",
+    "that",
+    "the",
+    "their",
+    "then",
+    "there",
+    "these",
+    "they",
+    "this",
+    "those",
+    "through",
+    "tool",
+    "try",
+    "unable",
+    "unexpected",
+    "unknown",
+    "use",
+    "used",
+    "using",
+    "value",
+    "was",
+    "were",
+    "what",
+    "when",
+    "where",
+    "which",
+    "while",
+    "with",
+    "without",
+    "would",
+    "you",
+    "your",
+];
 
 pub struct Tool;
 
@@ -613,6 +746,32 @@ fn list_collections(
     Ok(rows)
 }
 
+/// Opens the knowledge SQLite database strictly read-only without creating
+/// missing parent directories or database files. Returns `None` if the file
+/// does not exist or cannot be opened read-only.
+fn open_readonly_knowledge_db(settings: &KnowledgeSettings) -> Option<Connection> {
+    let db_path = settings.resolved_db_path();
+    if !db_path.is_file() {
+        return None;
+    }
+    match Connection::open_with_flags(
+        &db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) {
+        Ok(conn) => {
+            let _ = conn.execute_batch("PRAGMA busy_timeout = 1000;");
+            Some(conn)
+        }
+        Err(err) => {
+            tracing::debug!(
+                "Skipping read-only knowledge database open at {}: {err}",
+                db_path.display()
+            );
+            None
+        }
+    }
+}
+
 /// Loads the sorted, scope-merged list of knowledge collections visible to the
 /// given `workspace_key` (global + workspace) without creating or mutating the
 /// database file on disk. Returns an empty `Vec` if the database does not exist,
@@ -622,39 +781,26 @@ pub fn load_collection_catalog(
     settings: &KnowledgeSettings,
     workspace_key: &str,
 ) -> Vec<KnowledgeCollectionEntry> {
-    let db_path = settings.resolved_db_path();
-    if !db_path.is_file() {
+    let Some(conn) = open_readonly_knowledge_db(settings) else {
         return Vec::new();
-    }
+    };
 
-    match load_collection_catalog_from_path(&db_path, workspace_key) {
+    match load_collection_catalog_from_conn(&conn, workspace_key) {
         Ok(entries) => entries,
         Err(err) => {
             tracing::debug!(
                 "Skipping knowledge collection catalog read from {}: {err}",
-                db_path.display()
+                settings.resolved_db_path().display()
             );
             Vec::new()
         }
     }
 }
 
-fn load_collection_catalog_from_path(
-    db_path: &Path,
+fn load_collection_catalog_from_conn(
+    conn: &Connection,
     workspace_key: &str,
 ) -> Result<Vec<KnowledgeCollectionEntry>> {
-    let conn = Connection::open_with_flags(
-        db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .with_context(|| {
-        format!(
-            "Failed to open knowledge database read-only at {}",
-            db_path.display()
-        )
-    })?;
-    let _ = conn.execute_batch("PRAGMA busy_timeout = 1000;");
-
     let mut stmt = conn.prepare(
         "SELECT DISTINCT collection, scope
          FROM knowledge_sources
@@ -692,6 +838,561 @@ fn load_collection_catalog_from_path(
             },
         )
         .collect())
+}
+
+// ---------------------------------------------------------------------------
+// Per-Tool Working Knowledge Helpers (Read-Only)
+// ---------------------------------------------------------------------------
+
+/// Prefix marker used when error-triggered working knowledge hints are
+/// appended to a failing tool output.
+const TOOL_ERROR_HINT_HEADER_PREFIX: &str = "[Working knowledge match for `";
+/// Maximum total bytes inspected by `extract_error_signal_tokens` (first half
+/// from head + second half from tail) so huge stderr logs stay bounded.
+const MAX_ERROR_SCAN_BYTES: usize = 64 * 1024;
+
+/// If `text` (trimmed) ends with a non-zero command exit marker
+/// (`[Exit code: N]` for `N != 0`, or `[Process terminated by signal]`),
+/// returns that trailing marker line.
+#[must_use]
+pub(crate) fn extract_trailing_failure_marker(text: &str) -> Option<&str> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let last_line = trimmed.rsplit('\n').next().unwrap_or("").trim();
+    if last_line == "[Process terminated by signal]" {
+        return Some(last_line);
+    }
+    if let Some(code_str) = last_line
+        .strip_prefix("[Exit code: ")
+        .and_then(|rest| rest.strip_suffix(']'))
+        && let Ok(code) = code_str.trim().parse::<i32>()
+        && code != 0
+    {
+        return Some(last_line);
+    }
+    None
+}
+
+/// Returns `true` when a tool execution failed — either via an explicit tool
+/// error (`is_error == true`) or via a command tool returning `Ok(...)` with a
+/// non-zero exit marker (`[Exit code: N]`, `[Process terminated by signal]`, or
+/// a failed `cargo test` summary). Ignores trailing engine/tool annotation
+/// suffixes (user approval feedback, appended working-knowledge hints, and
+/// truncation notices) so downstream failure tracking sees the underlying
+/// command outcome.
+#[must_use]
+pub fn output_indicates_failure(output: &str, is_error: bool) -> bool {
+    if is_error {
+        return true;
+    }
+    // Strip trailing annotations in reverse append order:
+    // runner user feedback -> working-knowledge error hint -> truncation notice.
+    let mut body = output;
+    for marker in [
+        "\n\n[User attached a message]: ",
+        &format!("\n\n{TOOL_ERROR_HINT_HEADER_PREFIX}"),
+        "\n\n[TRUNCATED: Output exceeded the ",
+    ] {
+        if let Some(idx) = body.rfind(marker) {
+            body = &body[..idx];
+        }
+    }
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with("cargo test: FAILED") {
+        return true;
+    }
+    extract_trailing_failure_marker(trimmed).is_some()
+}
+
+fn is_diagnostic_line(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    [
+        "error",
+        "failed",
+        "panicked",
+        "panic",
+        "fatal",
+        "exception",
+        "aborted",
+        "denied",
+        "refused",
+        "timed out",
+        "timeout",
+        "rejected",
+        "cannot",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+/// Extracts distinctive lowercase tokens from an error message for automated
+/// FTS5 error-hint retrieval, discarding short fragments, pure numbers, and
+/// common English/CLI stop words.
+///
+/// Tokens from diagnostic lines and high-specificity technical identifiers
+/// (`e0308`, `draw_text`, `krea2`, etc.) are prioritized ahead of general
+/// preamble tokens so long compiler/command logs do not drown out the actual
+/// error before hitting `MAX_ERROR_HINT_TOKENS`.
+pub(crate) fn extract_error_signal_tokens(error_text: &str) -> Vec<String> {
+    let slices: [&str; 2] = if error_text.len() > MAX_ERROR_SCAN_BYTES {
+        let half = MAX_ERROR_SCAN_BYTES / 2;
+        let head_end = error_text.floor_char_boundary(half);
+        let tail_start = error_text.ceil_char_boundary(error_text.len().saturating_sub(half));
+        [&error_text[..head_end], &error_text[tail_start..]]
+    } else {
+        [error_text, ""]
+    };
+
+    let mut diag_strong = Vec::new();
+    let mut diag_strong_seen = HashSet::new();
+    let mut diag_other = Vec::new();
+    let mut diag_other_seen = HashSet::new();
+    let mut post_diag_strong = Vec::new();
+    let mut post_diag_strong_seen = HashSet::new();
+    let mut preamble_strong = Vec::new();
+    let mut preamble_strong_seen = HashSet::new();
+    let mut general = Vec::new();
+    let mut general_seen = HashSet::new();
+
+    let mut saw_diag = false;
+
+    for slice in slices {
+        for line in slice.lines() {
+            let diag = is_diagnostic_line(line);
+            if diag {
+                saw_diag = true;
+            }
+            let mut current = String::new();
+            let mut flush = |buf: &mut String| {
+                if buf.is_empty() {
+                    return;
+                }
+                let lower = buf.to_lowercase();
+                buf.clear();
+                if lower.chars().count() < 3
+                    || lower.chars().all(|c| c.is_ascii_digit())
+                    || ERROR_QUERY_STOP_WORDS.contains(&lower.as_str())
+                {
+                    return;
+                }
+                let strong = is_strong_technical_token(&lower);
+                if diag && strong {
+                    if diag_strong.len() < MAX_ERROR_HINT_TOKENS
+                        && diag_strong_seen.insert(lower.clone())
+                    {
+                        diag_strong.push(lower);
+                    }
+                } else if diag {
+                    if diag_other.len() < MAX_ERROR_HINT_TOKENS
+                        && diag_other_seen.insert(lower.clone())
+                    {
+                        diag_other.push(lower);
+                    }
+                } else if strong && saw_diag {
+                    if post_diag_strong.len() < MAX_ERROR_HINT_TOKENS
+                        && post_diag_strong_seen.insert(lower.clone())
+                    {
+                        post_diag_strong.push(lower);
+                    }
+                } else if strong {
+                    if preamble_strong.len() < MAX_ERROR_HINT_TOKENS
+                        && preamble_strong_seen.insert(lower.clone())
+                    {
+                        preamble_strong.push(lower);
+                    }
+                } else if general.len() < MAX_ERROR_HINT_TOKENS
+                    && general_seen.insert(lower.clone())
+                {
+                    general.push(lower);
+                }
+            };
+
+            for ch in line.chars() {
+                if ch.is_alphanumeric() || ch == '_' {
+                    current.push(ch);
+                } else {
+                    flush(&mut current);
+                }
+            }
+            flush(&mut current);
+        }
+    }
+
+    let mut out = Vec::with_capacity(MAX_ERROR_HINT_TOKENS);
+    let mut emitted = HashSet::new();
+    for tok in diag_strong
+        .into_iter()
+        .chain(diag_other)
+        .chain(post_diag_strong)
+        .chain(preamble_strong)
+        .chain(general)
+    {
+        if out.len() >= MAX_ERROR_HINT_TOKENS {
+            break;
+        }
+        if emitted.insert(tok.clone()) {
+            out.push(tok);
+        }
+    }
+    out
+}
+
+/// Returns `true` for high-specificity technical tokens (snake_case identifiers
+/// or alphanumeric codes such as `e0308`, `krea2`, `fts5`, `http403`).
+fn is_strong_technical_token(token: &str) -> bool {
+    if token.contains('_') {
+        return true;
+    }
+    let has_alpha = token.chars().any(char::is_alphabetic);
+    let has_digit = token.chars().any(|c| c.is_ascii_digit());
+    has_alpha && has_digit
+}
+
+fn tokenize_lowercase_set(text: &str) -> HashSet<String> {
+    let mut set = HashSet::new();
+    let mut current = String::new();
+    for ch in text.chars() {
+        if ch.is_alphanumeric() || ch == '_' {
+            current.push(ch);
+        } else if !current.is_empty() {
+            set.insert(current.to_lowercase());
+            current.clear();
+        }
+    }
+    if !current.is_empty() {
+        set.insert(current.to_lowercase());
+    }
+    set
+}
+
+fn token_matches_hit_vocab(query_tok: &str, hit_vocab: &HashSet<String>) -> bool {
+    if hit_vocab.contains(query_tok) {
+        return true;
+    }
+    if query_tok.chars().count() < 4 {
+        return false;
+    }
+    hit_vocab.iter().any(|h| {
+        h.chars().count() >= 4 && (h.starts_with(query_tok) || query_tok.starts_with(h.as_str()))
+    })
+}
+
+/// Precision gate applied to candidate FTS5 hits returned for an automated
+/// error lookup: prevents weak single-word `OR` noise from being attached to
+/// unrelated errors.
+fn hit_passes_error_precision(hit: &QueryHit, query_tokens: &[String]) -> bool {
+    if query_tokens.is_empty() {
+        return false;
+    }
+    let combined = format!("{} {} {}", hit.title, hit.heading, hit.content);
+    let vocab = tokenize_lowercase_set(&combined);
+
+    let mut matched = 0usize;
+    let mut matched_strong = false;
+    for tok in query_tokens {
+        if token_matches_hit_vocab(tok, &vocab) {
+            matched += 1;
+            if is_strong_technical_token(tok) {
+                matched_strong = true;
+            }
+        }
+    }
+
+    if query_tokens.len() <= 1 {
+        matched >= 1
+    } else {
+        matched >= 2 || (matched >= 1 && matched_strong)
+    }
+}
+
+fn truncate_snippet_bytes(text: &str, max_bytes: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.len() <= max_bytes {
+        return trimmed.to_string();
+    }
+    let cut = trimmed.floor_char_boundary(max_bytes);
+    format!("{}...", trimmed[..cut].trim_end())
+}
+
+fn query_chunks_in_collections(
+    conn: &Connection,
+    fts_expr: &str,
+    collections: &[String],
+    workspace_key: &str,
+    limit: usize,
+) -> Result<Vec<QueryHit>> {
+    if collections.is_empty() {
+        return Ok(Vec::new());
+    }
+    let placeholders = (0..collections.len())
+        .map(|i| format!("?{}", i + 2))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let ws_idx = collections.len() + 2;
+    let limit_idx = collections.len() + 3;
+
+    let sql = format!(
+        "SELECT
+             s.collection,
+             s.title,
+             c.heading,
+             s.locator,
+             c.content,
+             bm25(knowledge_fts, 2.0, 1.0) AS score
+         FROM knowledge_fts
+         JOIN knowledge_chunks c ON c.id = knowledge_fts.rowid
+         JOIN knowledge_sources s ON s.id = c.source_id
+         WHERE knowledge_fts MATCH ?1
+           AND s.collection IN ({placeholders})
+           AND s.scope IN ('', ?{ws_idx})
+         ORDER BY score ASC, c.id ASC
+         LIMIT ?{limit_idx}"
+    );
+
+    let mut bound: Vec<SqlValue> = Vec::with_capacity(collections.len() + 3);
+    bound.push(SqlValue::from(fts_expr.to_string()));
+    for col in collections {
+        bound.push(SqlValue::from(col.clone()));
+    }
+    bound.push(SqlValue::from(workspace_key.to_string()));
+    bound.push(SqlValue::from(limit as i64));
+
+    let mut stmt = conn.prepare(&sql)?;
+    let hits = stmt
+        .query_map(params_from_iter(bound), |row| {
+            Ok(QueryHit {
+                collection: row.get(0)?,
+                title: row.get(1)?,
+                heading: row.get(2)?,
+                locator: row.get(3)?,
+                content: row.get(4)?,
+                score: row.get(5)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    Ok(hits)
+}
+
+struct BriefSourceRow {
+    collection: String,
+    scope: String,
+    title: String,
+}
+
+fn load_tool_brief_sources(
+    conn: &Connection,
+    collections: &[String],
+    workspace_key: &str,
+    limit: usize,
+) -> Result<(usize, Vec<BriefSourceRow>)> {
+    if collections.is_empty() {
+        return Ok((0, Vec::new()));
+    }
+    let placeholders = (0..collections.len())
+        .map(|i| format!("?{}", i + 1))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let ws_idx = collections.len() + 1;
+    let limit_idx = collections.len() + 2;
+
+    let mut base_params: Vec<SqlValue> = Vec::with_capacity(collections.len() + 2);
+    for col in collections {
+        base_params.push(SqlValue::from(col.clone()));
+    }
+    base_params.push(SqlValue::from(workspace_key.to_string()));
+
+    let count_sql = format!(
+        "SELECT COUNT(*)
+         FROM knowledge_sources
+         WHERE collection IN ({placeholders})
+           AND scope IN ('', ?{ws_idx})"
+    );
+    let total: i64 = conn.query_row(
+        &count_sql,
+        params_from_iter(base_params.iter().cloned()),
+        |r| r.get(0),
+    )?;
+    let total = usize::try_from(total).unwrap_or(0);
+    if total == 0 {
+        return Ok((0, Vec::new()));
+    }
+
+    let list_sql = format!(
+        "SELECT collection, scope, title
+         FROM knowledge_sources
+         WHERE collection IN ({placeholders})
+           AND scope IN ('', ?{ws_idx})
+         ORDER BY updated_at DESC, collection ASC, title ASC
+         LIMIT ?{limit_idx}"
+    );
+    base_params.push(SqlValue::from(limit as i64));
+
+    let mut stmt = conn.prepare(&list_sql)?;
+    let rows = stmt
+        .query_map(params_from_iter(base_params), |row| {
+            Ok(BriefSourceRow {
+                collection: row.get(0)?,
+                scope: row.get(1)?,
+                title: row.get(2)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    Ok((total, rows))
+}
+
+/// Formats a compact read-only index of recent knowledge source titles for
+/// `tool_name` when it is newly activated via `load_tools`.
+///
+/// Returns `None` if tool working knowledge or `brief_on_load` is disabled for
+/// `tool_name`, the database does not exist, or the bound collections have no
+/// sources visible to `workspace_key`.
+#[must_use]
+pub fn format_tool_load_brief(
+    settings: &KnowledgeSettings,
+    workspace_key: &str,
+    tool_name: &str,
+) -> Option<String> {
+    let cfg = settings.tool_config(tool_name)?;
+    if !cfg.brief_on_load {
+        return None;
+    }
+    let collections = settings.resolved_tool_collections(tool_name);
+    if collections.is_empty() {
+        return None;
+    }
+    let conn = open_readonly_knowledge_db(settings)?;
+    let (total, rows) =
+        match load_tool_brief_sources(&conn, &collections, workspace_key, MAX_TOOL_BRIEF_SOURCES) {
+            Ok(res) => res,
+            Err(err) => {
+                tracing::debug!("Skipping tool load brief for '{tool_name}': {err}");
+                return None;
+            }
+        };
+    if rows.is_empty() {
+        return None;
+    }
+
+    let col_desc = if collections.len() == 1 {
+        format!("collection `{}`", collections[0])
+    } else {
+        let joined = collections
+            .iter()
+            .map(|c| format!("`{c}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("collections {joined}")
+    };
+
+    let mut out = format!("Working knowledge for `{tool_name}` ({col_desc}):\n");
+    for row in &rows {
+        let scope_label = format_scope_label(&row.scope, workspace_key);
+        let _ = writeln!(
+            out,
+            "- [{} | {}] \"{}\"",
+            row.collection, scope_label, row.title
+        );
+    }
+    let omitted = total.saturating_sub(rows.len());
+    if omitted > 0 {
+        let _ = writeln!(out, "... and {omitted} more");
+    }
+    if collections.len() == 1 {
+        let _ = write!(
+            out,
+            "Query with `knowledge(action: \"query\", collection: \"{}\", query: \"...\")` if relevant.",
+            collections[0]
+        );
+    } else {
+        out.push_str(
+            "Query with `knowledge(action: \"query\", collection: \"...\", query: \"...\")` if relevant.",
+        );
+    }
+    Some(out)
+}
+
+/// Runs a high-precision, read-only FTS5 lookup against `tool_name`'s bound
+/// collections using distinctive tokens from `error_text`.
+///
+/// Returns `None` if tool working knowledge or `lookup_on_error` is disabled,
+/// the database does not exist, or no candidate passes the precision gate.
+#[must_use]
+pub fn format_tool_error_hints(
+    settings: &KnowledgeSettings,
+    workspace_key: &str,
+    tool_name: &str,
+    error_text: &str,
+) -> Option<String> {
+    let cfg = settings.tool_config(tool_name)?;
+    if !cfg.lookup_on_error {
+        return None;
+    }
+    let collections = settings.resolved_tool_collections(tool_name);
+    if collections.is_empty() {
+        return None;
+    }
+    let tokens = extract_error_signal_tokens(error_text);
+    if tokens.is_empty() {
+        return None;
+    }
+    let fts_expr = tokens
+        .iter()
+        .map(|t| format!("\"{t}\""))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+
+    let conn = open_readonly_knowledge_db(settings)?;
+    let candidates = match query_chunks_in_collections(
+        &conn,
+        &fts_expr,
+        &collections,
+        workspace_key,
+        MAX_ERROR_HINT_CANDIDATES,
+    ) {
+        Ok(hits) => hits,
+        Err(err) => {
+            tracing::debug!("Skipping tool error lookup for '{tool_name}': {err}");
+            return None;
+        }
+    };
+
+    let matched: Vec<QueryHit> = candidates
+        .into_iter()
+        .filter(|hit| hit_passes_error_precision(hit, &tokens))
+        .take(MAX_ERROR_HINT_HITS)
+        .collect();
+    if matched.is_empty() {
+        return None;
+    }
+
+    let mut out = format!("{TOOL_ERROR_HINT_HEADER_PREFIX}{tool_name}`]");
+    for (idx, hit) in matched.iter().enumerate() {
+        let header = format_hit_header(hit);
+        let snippet = truncate_snippet_bytes(&hit.content, MAX_ERROR_HINT_CHARS);
+        let _ = write!(out, "\n{}. {}\n{}", idx + 1, header, snippet);
+    }
+    Some(out)
+}
+
+/// Formats a compact one-line reminder to save a reusable lesson after
+/// `tool_name` recovers from an earlier failure in the same session.
+#[must_use]
+pub fn format_tool_recovery_nudge(settings: &KnowledgeSettings, tool_name: &str) -> Option<String> {
+    let cfg = settings.tool_config(tool_name)?;
+    if !cfg.nudge_on_recovery {
+        return None;
+    }
+    let write_col = settings.resolved_tool_write_collection(tool_name)?;
+    Some(format!(
+        "[Working knowledge: `{tool_name}` recovered after an earlier error. If the fix is reusable, record a concise lesson via `knowledge(action: \"add\", collection: \"{write_col}\", ...)`]"
+    ))
 }
 
 fn delete_by_id(
@@ -1030,6 +1731,20 @@ fn normalize_locator_path(path: &Path, root: &Path) -> String {
     format_tilde_path(path).replace('\\', "/")
 }
 
+fn format_hit_header(hit: &QueryHit) -> String {
+    if hit.heading.is_empty() || hit.heading == hit.title {
+        format!("[{} | {}]", hit.collection, hit.title)
+    } else if let Some(sub) = hit
+        .heading
+        .strip_prefix(&hit.title)
+        .and_then(|rest| rest.strip_prefix(" > "))
+    {
+        format!("[{} | {} > {}]", hit.collection, hit.title, sub)
+    } else {
+        format!("[{} | {} > {}]", hit.collection, hit.title, hit.heading)
+    }
+}
+
 fn format_query_results(hits: &[QueryHit]) -> String {
     if hits.is_empty() {
         return "No matching knowledge chunks found.".to_string();
@@ -1037,17 +1752,7 @@ fn format_query_results(hits: &[QueryHit]) -> String {
 
     let mut out = format!("Found {} matching knowledge chunk(s):\n", hits.len());
     for (idx, hit) in hits.iter().enumerate() {
-        let header = if hit.heading.is_empty() || hit.heading == hit.title {
-            format!("[{} | {}]", hit.collection, hit.title)
-        } else if let Some(sub) = hit
-            .heading
-            .strip_prefix(&hit.title)
-            .and_then(|rest| rest.strip_prefix(" > "))
-        {
-            format!("[{} | {} > {}]", hit.collection, hit.title, sub)
-        } else {
-            format!("[{} | {} > {}]", hit.collection, hit.title, hit.heading)
-        };
+        let header = format_hit_header(hit);
         let _ = writeln!(
             out,
             "\n{}. {} (bm25: {:.2} | {})\n{}",
@@ -2368,5 +3073,228 @@ SSRF checks run before requests.
         ctx_a.config.knowledge.prompt_collections = false;
         ctx_a.config.reload_knowledge_collections();
         assert!(ctx_a.config.knowledge_collections.is_empty());
+    }
+
+    #[test]
+    fn output_indicates_failure_detects_errors_and_nonzero_exits() {
+        assert!(output_indicates_failure("anything", true));
+        assert!(!output_indicates_failure("all good", false));
+        assert!(!output_indicates_failure("done\n[Exit code: 0]", false));
+        assert!(output_indicates_failure("boom\n[Exit code: 101]", false));
+        assert!(output_indicates_failure(
+            "killed\n[Process terminated by signal]",
+            false
+        ));
+        assert!(output_indicates_failure(
+            "cargo test: FAILED (compilation error)\nerror[E0308]: mismatched types",
+            false
+        ));
+        assert!(!output_indicates_failure(
+            "cargo test: PASSED — 12 passed, 0 failed",
+            false
+        ));
+        // Appended working-knowledge hints, truncation notices, and user feedback
+        // must not mask an underlying non-zero exit status.
+        assert!(output_indicates_failure(
+            "error[E0308]: mismatched types\n[Exit code: 101]\n\n[TRUNCATED: Output exceeded the 4096 byte limit — 100 bytes were dropped. Content is incomplete.]\n\n[Working knowledge match for `cargo`]\n1. [coder | E0308]\nCast to f32.\n\n[User attached a message]: please check line 42",
+            false
+        ));
+        assert!(output_indicates_failure(
+            "boom\n[Process terminated by signal]\n\n[User attached a message]: retry cleanly",
+            false
+        ));
+        assert!(!output_indicates_failure(
+            "Finished dev\n\n[User attached a message]: looks great",
+            false
+        ));
+    }
+
+    #[test]
+    fn extract_error_signal_tokens_filters_noise_and_keeps_identifiers() {
+        let tokens = extract_error_signal_tokens(
+            "Error: failed on line 42: error[E0308]: mismatched types in draw_text (code 101)",
+        );
+        assert!(tokens.contains(&"e0308".to_string()));
+        assert!(tokens.contains(&"mismatched".to_string()));
+        assert!(tokens.contains(&"draw_text".to_string()));
+        assert!(!tokens.contains(&"error".to_string()));
+        assert!(!tokens.contains(&"failed".to_string()));
+        assert!(!tokens.contains(&"line".to_string()));
+        assert!(!tokens.contains(&"42".to_string()));
+        assert!(!tokens.contains(&"101".to_string()));
+
+        // Multi-line compiler preamble (>20 crates) must not crowd out the real
+        // diagnostic tokens near the bottom of stderr.
+        let mut long_cargo = String::from("[STDERR]\n");
+        for i in 0..25 {
+            let _ = writeln!(long_cargo, "   Compiling dependencycrate{i} v0.1.{i}");
+        }
+        long_cargo.push_str(
+            "error[E0308]: mismatched types\n   --> src/ui.rs:42:10\n    |\n 42 |     draw_text(\"hi\", 10.0, 20.0, 16u16, WHITE);\n[Exit code: 101]\n",
+        );
+        let long_tokens = extract_error_signal_tokens(&long_cargo);
+        assert!(
+            long_tokens.contains(&"e0308".to_string()),
+            "expected e0308 to survive long preamble: {long_tokens:?}"
+        );
+        assert!(
+            long_tokens.contains(&"mismatched".to_string()),
+            "expected mismatched to survive long preamble: {long_tokens:?}"
+        );
+        assert!(
+            long_tokens.contains(&"draw_text".to_string()),
+            "expected draw_text to survive long preamble: {long_tokens:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn tool_working_knowledge_helpers_are_readonly_precise_and_respect_flags() {
+        use crate::config::ToolKnowledgeConfig;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let missing_db = tmp.path().join("missing_dir").join("knowledge.db");
+        let mut settings = KnowledgeSettings {
+            db_path: missing_db.to_string_lossy().into_owned(),
+            ..KnowledgeSettings::default()
+        };
+        settings.tools.insert(
+            "image_gen".into(),
+            ToolKnowledgeConfig {
+                collections: vec!["image-gen".into()],
+                ..ToolKnowledgeConfig::default()
+            },
+        );
+
+        // Missing DB must return None without creating directories or files.
+        assert!(format_tool_load_brief(&settings, "/ws/a", "image_gen").is_none());
+        assert!(
+            format_tool_error_hints(&settings, "/ws/a", "image_gen", "ComfyUI flux krea2 cfg")
+                .is_none()
+        );
+        assert!(!missing_db.exists());
+        assert!(!missing_db.parent().unwrap().exists());
+
+        // Populate a real DB with notes across collections and scopes.
+        let mut ctx = test_ctx(&tmp);
+        let ws_key = ctx.config.workspace_key();
+        ctx.config.knowledge.tools.insert(
+            "image_gen".into(),
+            ToolKnowledgeConfig {
+                collections: vec!["image-gen".into()],
+                ..ToolKnowledgeConfig::default()
+            },
+        );
+        ctx.config.knowledge.tools.insert(
+            "cargo".into(),
+            ToolKnowledgeConfig {
+                collections: vec!["rust-ecosystem".into(), "cargo".into()],
+                write_collection: Some("cargo".into()),
+                ..ToolKnowledgeConfig::default()
+            },
+        );
+
+        Tool::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Add,
+                query: None,
+                collection: Some("image-gen".into()),
+                scope: Some(KnowledgeScope::Global),
+                content: Some(
+                    "# Krea2 Turbo\n\nComfyUI flux-krea2 requires cfg=1.0 and 4 to 8 steps.".into(),
+                ),
+                title: Some("Krea2 Turbo Defaults".into()),
+                target: None,
+                id: None,
+                limit: None,
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+        Tool::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Add,
+                query: None,
+                collection: Some("rust-ecosystem".into()),
+                scope: Some(KnowledgeScope::Global),
+                content: Some(
+                    "macroquad draw_text requires f32 font_size; passing u16 triggers E0308."
+                        .into(),
+                ),
+                title: Some("macroquad draw_text E0308".into()),
+                target: None,
+                id: None,
+                limit: None,
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+        // 1. Load brief lists titles and respects brief_on_load toggle.
+        let brief = format_tool_load_brief(&ctx.config.knowledge, &ws_key, "image_gen").unwrap();
+        assert!(brief.contains("Working knowledge for `image_gen` (collection `image-gen`):"));
+        assert!(brief.contains("[image-gen | global] \"Krea2 Turbo Defaults\""));
+        assert!(brief.contains("collection: \"image-gen\""));
+
+        let mut no_brief = ctx.config.knowledge.clone();
+        no_brief.tools.get_mut("image_gen").unwrap().brief_on_load = false;
+        assert!(format_tool_load_brief(&no_brief, &ws_key, "image_gen").is_none());
+
+        // Unconfigured tools get None.
+        assert!(format_tool_load_brief(&ctx.config.knowledge, &ws_key, "read_file").is_none());
+
+        // 2. Error hints match strong multi-token or technical-token errors.
+        let hint = format_tool_error_hints(
+            &ctx.config.knowledge,
+            &ws_key,
+            "image_gen",
+            "Error: ComfyUI rejected flux-krea2 workflow due to bad cfg",
+        )
+        .unwrap();
+        assert!(hint.contains("[Working knowledge match for `image_gen`]"));
+        assert!(hint.contains("Krea2 Turbo Defaults"));
+        assert!(hint.contains("cfg=1.0"));
+
+        // Strong technical identifier (E0308) matches across multi-collection binding for cargo.
+        let cargo_hint = format_tool_error_hints(
+            &ctx.config.knowledge,
+            &ws_key,
+            "cargo",
+            "error[E0308]: mismatched types in rendering widget",
+        )
+        .unwrap();
+        assert!(cargo_hint.contains("macroquad draw_text E0308"));
+
+        // Weak single generic word overlap (only "steps" matches out of unrelated words) is rejected.
+        let noise = format_tool_error_hints(
+            &ctx.config.knowledge,
+            &ws_key,
+            "image_gen",
+            "Error: network socket closed while verifying authentication steps",
+        );
+        assert!(
+            noise.is_none(),
+            "expected weak single-word overlap to be filtered out, got: {noise:?}"
+        );
+
+        // Unbound collection is never queried for another tool.
+        let cross_tool = format_tool_error_hints(
+            &ctx.config.knowledge,
+            &ws_key,
+            "cargo",
+            "ComfyUI flux-krea2 cfg error",
+        );
+        assert!(cross_tool.is_none());
+
+        // 3. Recovery nudge targets write_collection and respects nudge_on_recovery.
+        let nudge = format_tool_recovery_nudge(&ctx.config.knowledge, "cargo").unwrap();
+        assert!(nudge.contains("`cargo` recovered"));
+        assert!(nudge.contains("collection: \"cargo\""));
+
+        let mut no_nudge = ctx.config.knowledge.clone();
+        no_nudge.tools.get_mut("cargo").unwrap().nudge_on_recovery = false;
+        assert!(format_tool_recovery_nudge(&no_nudge, "cargo").is_none());
     }
 }

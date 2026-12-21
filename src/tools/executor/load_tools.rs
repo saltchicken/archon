@@ -289,10 +289,39 @@ impl BlockingTool for Tool {
             ));
         }
 
-        if parts.is_empty() {
-            Ok("No tools needed to be loaded.".to_string())
+        let summary = if parts.is_empty() {
+            "No tools needed to be loaded.".to_string()
         } else {
-            Ok(parts.join(" "))
+            parts.join(" ")
+        };
+
+        // Surface read-only working-knowledge briefs once per newly activated
+        // tool when the `knowledge` tool is enabled for this turn.
+        let mut briefs = Vec::new();
+        if !res.newly_loaded.is_empty()
+            && crate::tools::is_tool_enabled_for_turn(
+                crate::tools::knowledge::Tool::NAME,
+                &ctx.config,
+                &ctx.session_tools,
+                ctx.active_skill.as_deref(),
+            )
+        {
+            let ws_key = ctx.config.workspace_key();
+            for tool_name in &res.newly_loaded {
+                if let Some(brief) = crate::tools::knowledge::format_tool_load_brief(
+                    &ctx.config.knowledge,
+                    &ws_key,
+                    tool_name,
+                ) {
+                    briefs.push(brief);
+                }
+            }
+        }
+
+        if briefs.is_empty() {
+            Ok(summary)
+        } else {
+            Ok(format!("{summary}\n\n{}", briefs.join("\n\n")))
         }
     }
 }

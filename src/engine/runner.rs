@@ -16,6 +16,7 @@ pub(super) struct PendingTruncatedTool {
     pub(super) full_output: String,
     pub(super) raw_bytes: usize,
     pub(super) full_cap_bytes: usize,
+    pub(super) had_failure: bool,
     pub(super) index: usize,
     pub(super) total: usize,
 }
@@ -344,12 +345,45 @@ impl CoreEngine {
         self.sync_tool_side_effects(tool_name);
     }
 
+    /// Tracks per-session failure/recovery state for tools opted into
+    /// `knowledge.tools.<name>.nudge_on_recovery` and returns a one-line
+    /// lesson-capture reminder when a previously failing tool succeeds.
+    fn record_tool_knowledge_outcome(&mut self, tool_name: &str, failed: bool) -> Option<String> {
+        if !tools::is_tool_enabled_for_turn(
+            <tools::knowledge::Tool as tools::ToolMeta>::NAME,
+            &self.config,
+            &self.session.tools,
+            self.turn.skill.name.as_deref(),
+        ) {
+            return None;
+        }
+        let nudge_enabled = self
+            .config
+            .knowledge
+            .tool_config(tool_name)
+            .is_some_and(|c| c.nudge_on_recovery);
+        if !nudge_enabled {
+            return None;
+        }
+        if failed {
+            self.session
+                .errored_knowledge_tools
+                .insert(tool_name.to_string());
+            None
+        } else if self.session.errored_knowledge_tools.remove(tool_name) {
+            tools::knowledge::format_tool_recovery_nudge(&self.config.knowledge, tool_name)
+        } else {
+            None
+        }
+    }
+
     async fn complete_tool_exec(
         &mut self,
         source: ToolExecSource,
-        output: String,
+        mut output: String,
         truncated: bool,
         is_error: bool,
+        knowledge_failed_outcome: Option<bool>,
     ) {
         let is_model_tool = matches!(source, ToolExecSource::Model { .. });
         let affects_context = source.include_in_context()
@@ -370,6 +404,14 @@ impl CoreEngine {
                     .record_outcome(&tool_name, &arguments, is_error);
                 self.apply_tool_side_effects(&tool_name, &arguments, &output, is_error)
                     .await;
+                if let Some(failed) = knowledge_failed_outcome
+                    && let Some(nudge) = self.record_tool_knowledge_outcome(&tool_name, failed)
+                {
+                    if !output.is_empty() {
+                        output.push_str("\n\n");
+                    }
+                    output.push_str(&nudge);
+                }
                 self.session.messages.push(ChatMessage::new_tool(
                     tool_name, output, truncated, is_error,
                 ));
@@ -852,8 +894,14 @@ impl CoreEngine {
 
         match action {
             TruncatedToolAction::ProceedTruncated => {
-                self.complete_tool_exec(pending.source, pending.truncated_output, true, false)
-                    .await;
+                self.complete_tool_exec(
+                    pending.source,
+                    pending.truncated_output,
+                    true,
+                    false,
+                    Some(pending.had_failure),
+                )
+                .await;
             }
             TruncatedToolAction::ProceedFull => {
                 let still_truncated = pending.raw_bytes > pending.full_cap_bytes;
@@ -862,6 +910,7 @@ impl CoreEngine {
                     pending.full_output,
                     still_truncated,
                     false,
+                    Some(pending.had_failure),
                 )
                 .await;
             }
@@ -874,7 +923,7 @@ impl CoreEngine {
                     if let Some(ref note) = guide_opt {
                         let _ = write!(msg, "\n\n[User attached a message]: {note}");
                     }
-                    self.complete_tool_exec(pending.source, msg, false, false)
+                    self.complete_tool_exec(pending.source, msg, false, false, None)
                         .await;
                 }
                 ToolExecSource::ManualShell { .. } | ToolExecSource::ManualTool { .. } => {
@@ -997,6 +1046,9 @@ impl CoreEngine {
             self.sync_tool_side_effects(tool_name);
         }
 
+        let had_failure =
+            tools::knowledge::output_indicates_failure(&res.full_output, res.is_error);
+
         if res.truncated
             && source.include_in_context()
             && self.inflight.queued_interjections.is_empty()
@@ -1030,6 +1082,7 @@ impl CoreEngine {
                 full_output: res.full_output,
                 raw_bytes: res.raw_bytes,
                 full_cap_bytes,
+                had_failure,
                 index,
                 total,
             });
@@ -1046,8 +1099,14 @@ impl CoreEngine {
             return;
         }
 
-        self.complete_tool_exec(source, res.truncated_output, res.truncated, res.is_error)
-            .await;
+        self.complete_tool_exec(
+            source,
+            res.truncated_output,
+            res.truncated,
+            res.is_error,
+            Some(had_failure),
+        )
+        .await;
     }
 
     pub(super) async fn on_tool_condensed(&mut self, res: Result<String, String>) {
@@ -1065,8 +1124,14 @@ impl CoreEngine {
                     self.active_max_tool_output_size,
                     condensed.trim()
                 );
-                self.complete_tool_exec(pending.source, final_out, false, false)
-                    .await;
+                self.complete_tool_exec(
+                    pending.source,
+                    final_out,
+                    false,
+                    false,
+                    Some(pending.had_failure),
+                )
+                .await;
             }
             Err(err) => {
                 error!(
@@ -1077,8 +1142,14 @@ impl CoreEngine {
                     "Failed to condense truncated tool output: {err}. Proceeding with truncated output."
                 ))
                 .await;
-                self.complete_tool_exec(pending.source, pending.truncated_output, true, false)
-                    .await;
+                self.complete_tool_exec(
+                    pending.source,
+                    pending.truncated_output,
+                    true,
+                    false,
+                    Some(pending.had_failure),
+                )
+                .await;
             }
         }
     }
@@ -1641,6 +1712,161 @@ Coder."#,
         assert!(
             !err2.contains("Finish this step"),
             "plan-gated step must not tell model to stop early: {err2}"
+        );
+    }
+
+    #[tokio::test]
+    async fn recovery_nudge_fires_once_after_tool_recovers_from_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = config::Config::default();
+        cfg.app.history_dir = tmp.path().join("sessions").to_string_lossy().into_owned();
+        cfg.workspace = Some(tmp.path().to_string_lossy().into_owned());
+        cfg.knowledge.tools.insert(
+            "cargo".into(),
+            config::ToolKnowledgeConfig {
+                collections: vec!["rust-ecosystem".into(), "cargo".into()],
+                write_collection: Some("cargo".into()),
+                ..config::ToolKnowledgeConfig::default()
+            },
+        );
+
+        let (tx, _rx) = unbounded_channel();
+        let mut engine = CoreEngine::new("test-model".to_string(), cfg, tx).unwrap();
+        engine.set_save_session(false);
+
+        let model_source = || ToolExecSource::Model {
+            tool_name: "cargo".into(),
+            summary: "cargo check".into(),
+            arguments: json!({"action": "check"}),
+        };
+
+        // 1. Initial success with no prior failure produces no nudge.
+        engine
+            .complete_tool_exec(
+                model_source(),
+                "Finished dev".into(),
+                false,
+                false,
+                Some(false),
+            )
+            .await;
+        let msg0 = &engine.session.messages.last().unwrap().content;
+        assert!(!msg0.contains("Working knowledge:"));
+
+        // 2. Soft command failure (`[Exit code: 101]`) arms the recovery flag without nudging yet.
+        engine
+            .complete_tool_exec(
+                model_source(),
+                "error[E0308]: mismatched types\n[Exit code: 101]".into(),
+                false,
+                false,
+                Some(true),
+            )
+            .await;
+        let msg1 = &engine.session.messages.last().unwrap().content;
+        assert!(!msg1.contains("Working knowledge:"));
+        assert!(engine.session.errored_knowledge_tools.contains("cargo"));
+
+        // 3. Subsequent success emits the recovery nudge once and clears the flag.
+        engine
+            .complete_tool_exec(
+                model_source(),
+                "Finished dev".into(),
+                false,
+                false,
+                Some(false),
+            )
+            .await;
+        let msg2 = &engine.session.messages.last().unwrap().content;
+        assert!(
+            msg2.contains("`cargo` recovered after an earlier error"),
+            "expected recovery nudge, got: {msg2}"
+        );
+        assert!(msg2.contains("collection: \"cargo\""));
+        assert!(!engine.session.errored_knowledge_tools.contains("cargo"));
+
+        // 4. Another success does NOT re-emit the nudge.
+        engine
+            .complete_tool_exec(
+                model_source(),
+                "Finished dev".into(),
+                false,
+                false,
+                Some(false),
+            )
+            .await;
+        let msg3 = &engine.session.messages.last().unwrap().content;
+        assert!(!msg3.contains("Working knowledge:"));
+
+        // 5. Unconfigured tool (`git`) never tracks or nudges.
+        let git_source = || ToolExecSource::Model {
+            tool_name: "git".into(),
+            summary: "git status".into(),
+            arguments: json!({"action": "status"}),
+        };
+        engine
+            .complete_tool_exec(git_source(), "Error: boom".into(), false, true, Some(true))
+            .await;
+        engine
+            .complete_tool_exec(git_source(), "clean".into(), false, false, Some(false))
+            .await;
+        assert!(
+            !engine
+                .session
+                .messages
+                .last()
+                .unwrap()
+                .content
+                .contains("Working knowledge:")
+        );
+
+        // 6. User-attached feedback suffix on a failing soft command still arms
+        //    recovery via `on_tool_exec_finished` (does not misclassify as success).
+        let fail_with_feedback = ToolExecutionOutput {
+            truncated_output:
+                "error[E0308]: bad\n[Exit code: 101]\n\n[User attached a message]: check line 10"
+                    .into(),
+            full_output:
+                "error[E0308]: bad\n[Exit code: 101]\n\n[User attached a message]: check line 10"
+                    .into(),
+            raw_bytes: 79,
+            truncated: false,
+            is_error: false,
+        };
+        engine
+            .on_tool_exec_finished(model_source(), fail_with_feedback)
+            .await;
+        assert!(engine.session.errored_knowledge_tools.contains("cargo"));
+        assert!(
+            !engine
+                .session
+                .messages
+                .last()
+                .unwrap()
+                .content
+                .contains("Working knowledge:")
+        );
+
+        // 7. Discarding a truncated output (`knowledge_failed_outcome = None`)
+        //    must NOT emit a spurious recovery nudge or clear the armed failure flag.
+        engine
+            .complete_tool_exec(
+                model_source(),
+                "[DISCARDED: Output exceeded limit]".into(),
+                false,
+                false,
+                None,
+            )
+            .await;
+        assert!(engine.session.errored_knowledge_tools.contains("cargo"));
+        assert!(
+            !engine
+                .session
+                .messages
+                .last()
+                .unwrap()
+                .content
+                .contains("Working knowledge:")
         );
     }
 }

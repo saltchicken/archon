@@ -70,6 +70,10 @@ struct ActiveSessionState {
     sent_images: HashSet<PathBuf>,
     auto_approve: HashSet<String>,
     executed_skill_hooks: HashSet<String>,
+    /// Tools with `knowledge.tools.<name>.nudge_on_recovery` enabled that have
+    /// failed earlier in this session and have not yet recovered. Cleared on
+    /// recovery, session load/fork, or chat reset.
+    errored_knowledge_tools: HashSet<String>,
     auto_plan_turns: usize,
     turns_since_auto_compact: u32,
     /// Cumulative input (prompt) tokens consumed across all model calls this
@@ -122,6 +126,7 @@ impl ActiveSessionState {
             sent_images: HashSet::new(),
             auto_approve: HashSet::new(),
             executed_skill_hooks: HashSet::new(),
+            errored_knowledge_tools: HashSet::new(),
             auto_plan_turns: 0,
             turns_since_auto_compact: u32::MAX,
             total_input_tokens: 0,
@@ -138,6 +143,7 @@ impl ActiveSessionState {
     fn reset_transient_state(&mut self) {
         self.auto_approve.clear();
         self.executed_skill_hooks.clear();
+        self.errored_knowledge_tools.clear();
         self.auto_plan_turns = 0;
         self.turns_since_auto_compact = u32::MAX;
         self.total_input_tokens = 0;

@@ -1445,9 +1445,16 @@ impl ToolExecutionOutput {
 fn truncate_at_limit(mut out: String, limit: usize) -> (String, bool) {
     let truncated = out.len() > limit;
     if truncated {
+        let failure_marker = knowledge::extract_trailing_failure_marker(&out).map(str::to_string);
         let truncate_at = out.floor_char_boundary(limit);
         let dropped = out.len() - truncate_at;
         out.truncate(truncate_at);
+        if let Some(marker) = failure_marker {
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(&marker);
+        }
         let _ = write!(
             out,
             "\n\n[TRUNCATED: Output exceeded the {limit} byte limit — {dropped} bytes were dropped. Content is incomplete.]"
@@ -1561,6 +1568,23 @@ enum ToolFilter {
     Manual,
 }
 
+async fn lookup_tool_error_hints_async(
+    config: &Config,
+    tool_name: &str,
+    error_text: &str,
+) -> Option<String> {
+    let settings = config.knowledge.clone();
+    let ws_key = config.workspace_key();
+    let tool = tool_name.to_string();
+    let err = error_text.to_string();
+    tokio::task::spawn_blocking(move || {
+        knowledge::format_tool_error_hints(&settings, &ws_key, &tool, &err)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 async fn execute_with_filter(
     call: &ToolCall,
     env: ToolExecEnv<'_>,
@@ -1580,12 +1604,35 @@ async fn execute_with_filter(
     } else {
         capture_limit
     };
+    let should_lookup_error = matches!(filter, ToolFilter::Turn)
+        && env
+            .config
+            .knowledge
+            .tool_config(name)
+            .is_some_and(|c| c.lookup_on_error)
+        && is_tool_enabled_for_turn(
+            knowledge::Tool::NAME,
+            env.config,
+            env.session_tools,
+            env.active_skill,
+        );
     info!("Executing tool: {name}");
     debug!("Tool arguments: {args}");
 
-    match dispatch_tool(name, args, env, tool_output_budget, filter).await {
+    match Box::pin(dispatch_tool(name, args, env, tool_output_budget, filter)).await {
         Ok(out) => {
-            let packaged = package_tool_output(out, env.max_size, env.full_cap);
+            let soft_failed =
+                should_lookup_error && knowledge::output_indicates_failure(&out, false);
+            let error_hint = if soft_failed {
+                lookup_tool_error_hints_async(env.config, name, &out).await
+            } else {
+                None
+            };
+            let mut packaged = package_tool_output(out, env.max_size, env.full_cap);
+            if let Some(hint) = error_hint {
+                let _ = write!(packaged.truncated_output, "\n\n{hint}");
+                let _ = write!(packaged.full_output, "\n\n{hint}");
+            }
             info!(
                 "Tool '{name}' executed successfully. Raw bytes: {}, Truncated: {}",
                 packaged.raw_bytes, packaged.truncated
@@ -1603,7 +1650,13 @@ async fn execute_with_filter(
         }
         Err(e) => {
             error!("Tool '{name}' failed: {e:#}");
-            ToolExecutionOutput::error(format!("Error: {e:#}"))
+            let mut err_msg = format!("Error: {e:#}");
+            if should_lookup_error
+                && let Some(hint) = lookup_tool_error_hints_async(env.config, name, &err_msg).await
+            {
+                let _ = write!(err_msg, "\n\n{hint}");
+            }
+            ToolExecutionOutput::error(err_msg)
         }
     }
 }
@@ -2249,6 +2302,34 @@ mod tests {
             crate::skills::MAX_PROMPT_KNOWLEDGE_COLLECTIONS
         )));
         assert!(capped.contains("... and 3 more"));
+        // Bound-tool tags appear only for enabled bound tools and omit disabled ones.
+        cfg.knowledge.tools.insert(
+            "git".into(),
+            crate::config::ToolKnowledgeConfig {
+                collections: vec!["coder".into()],
+                ..crate::config::ToolKnowledgeConfig::default()
+            },
+        );
+        cfg.knowledge.tools.insert(
+            "browser".into(),
+            crate::config::ToolKnowledgeConfig {
+                collections: vec!["coder".into()],
+                ..crate::config::ToolKnowledgeConfig::default()
+            },
+        );
+        let sys_tagged = crate::skills::compose_system_prompt_for_turn(
+            "Base.",
+            None,
+            None,
+            None,
+            &empty,
+            &cfg,
+            true,
+            &st,
+            &[],
+        );
+        assert!(sys_tagged.contains("- coder (global, workspace; tools: git)"));
+        assert!(!sys_tagged.contains("browser"));
     }
 
     #[tokio::test]
@@ -2485,5 +2566,263 @@ mod tests {
         );
         assert!(evicted.is_empty());
         assert_eq!(st.loaded, vec!["git", "cargo", "browser"]);
+    }
+
+    #[tokio::test]
+    async fn load_tools_surfaces_brief_once_and_gates_on_knowledge() {
+        use super::{AsyncTool, LOAD_TOOLS_NAME, ToolCall, ToolFunction, ToolMeta, knowledge};
+        use crate::config::ToolKnowledgeConfig;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config {
+            workspace: Some(tmp.path().to_string_lossy().into_owned()),
+            ..Config::default()
+        };
+        cfg.knowledge.db_path = tmp
+            .path()
+            .join("knowledge.db")
+            .to_string_lossy()
+            .into_owned();
+        cfg.knowledge.tools.insert(
+            "cargo".into(),
+            ToolKnowledgeConfig {
+                collections: vec!["cargo-notes".into()],
+                ..ToolKnowledgeConfig::default()
+            },
+        );
+
+        let ctx = test_tool_ctx(&cfg);
+        <knowledge::Tool as AsyncTool>::execute(
+            knowledge::KnowledgeArgs {
+                action: knowledge::KnowledgeAction::Add,
+                query: None,
+                collection: Some("cargo-notes".into()),
+                scope: Some(knowledge::KnowledgeScope::Global),
+                content: Some("Always run fmt before clippy.".into()),
+                title: Some("Cargo Verification Order".into()),
+                target: None,
+                id: None,
+                limit: None,
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+        // 1. `load_tools` surfaces the brief when newly loading `cargo`.
+        let mut st = SessionToolState::default();
+        let load_call = ToolCall {
+            function: ToolFunction {
+                name: LOAD_TOOLS_NAME.into(),
+                arguments: serde_json::json!({ "names": ["cargo"] }),
+            },
+            thought_signature: None,
+        };
+        let load_out = super::execute(
+            &load_call,
+            super::ToolExecEnv::new(&cfg, 4096, 8192).with_session_tools(&st),
+        )
+        .await;
+        assert!(!load_out.is_error, "{}", load_out.truncated_output);
+        assert!(
+            load_out
+                .truncated_output
+                .contains("Working knowledge for `cargo`")
+        );
+        assert!(
+            load_out
+                .truncated_output
+                .contains("Cargo Verification Order")
+        );
+
+        // 2. Re-loading an already-active tool does NOT re-emit the brief.
+        st.loaded.push("cargo".into());
+        let reload_out = super::execute(
+            &load_call,
+            super::ToolExecEnv::new(&cfg, 4096, 8192).with_session_tools(&st),
+        )
+        .await;
+        assert!(
+            reload_out
+                .truncated_output
+                .contains("Already active: cargo")
+        );
+        assert!(
+            !reload_out
+                .truncated_output
+                .contains("Working knowledge for `cargo`")
+        );
+
+        // 3. Disabling `knowledge` tool suppresses the brief.
+        let mut no_kb_cfg = cfg.clone();
+        no_kb_cfg
+            .app
+            .enabled_tools
+            .retain(|t| t != knowledge::Tool::NAME);
+        let load_no_kb =
+            super::execute(&load_call, super::ToolExecEnv::new(&no_kb_cfg, 4096, 8192)).await;
+        assert!(
+            !load_no_kb
+                .truncated_output
+                .contains("Working knowledge for `cargo`")
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_attaches_error_hints_for_hard_and_soft_failures() {
+        use super::{AsyncTool, ToolCall, ToolFunction, knowledge};
+        use crate::config::ToolKnowledgeConfig;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config {
+            workspace: Some(tmp.path().to_string_lossy().into_owned()),
+            ..Config::default()
+        };
+        cfg.knowledge.db_path = tmp
+            .path()
+            .join("knowledge.db")
+            .to_string_lossy()
+            .into_owned();
+        cfg.knowledge.tools.insert(
+            "read_file".into(),
+            ToolKnowledgeConfig {
+                collections: vec!["read-notes".into()],
+                ..ToolKnowledgeConfig::default()
+            },
+        );
+        cfg.knowledge.tools.insert(
+            "git".into(),
+            ToolKnowledgeConfig {
+                collections: vec!["git-notes".into()],
+                ..ToolKnowledgeConfig::default()
+            },
+        );
+
+        let ctx = test_tool_ctx(&cfg);
+        <knowledge::Tool as AsyncTool>::execute(
+            knowledge::KnowledgeArgs {
+                action: knowledge::KnowledgeAction::Add,
+                query: None,
+                collection: Some("read-notes".into()),
+                scope: Some(knowledge::KnowledgeScope::Global),
+                content: Some(
+                    "When missing_alpha_fixture fails to resolve, generate it under fixtures/ first."
+                        .into(),
+                ),
+                title: Some("missing_alpha_fixture setup".into()),
+                target: None,
+                id: None,
+                limit: None,
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+        <knowledge::Tool as AsyncTool>::execute(
+            knowledge::KnowledgeArgs {
+                action: knowledge::KnowledgeAction::Add,
+                query: None,
+                collection: Some("git-notes".into()),
+                scope: Some(knowledge::KnowledgeScope::Global),
+                content: Some(
+                    "If git reports 'not a git repository', initialize with git init or verify workspace root."
+                        .into(),
+                ),
+                title: Some("Git repository missing".into()),
+                target: None,
+                id: None,
+                limit: None,
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+        // 1. Failing tool call (`Err`) attaches high-precision working-knowledge match on `ToolFilter::Turn`.
+        let fail_read = ToolCall {
+            function: ToolFunction {
+                name: "read_file".into(),
+                arguments: serde_json::json!({
+                    "files": [{ "file_path": "missing_alpha_fixture.txt" }]
+                }),
+            },
+            thought_signature: None,
+        };
+        let err_out = super::execute(&fail_read, super::ToolExecEnv::new(&cfg, 4096, 8192)).await;
+        assert!(err_out.is_error);
+        assert!(
+            err_out
+                .truncated_output
+                .contains("[Working knowledge match for `read_file`]"),
+            "expected knowledge match on error, got:\n{}",
+            err_out.truncated_output
+        );
+        assert!(
+            err_out
+                .truncated_output
+                .contains("missing_alpha_fixture setup")
+        );
+
+        // 2. Manual execution (`execute_manual`) does NOT attach automated hints.
+        let manual_out =
+            super::execute_manual(&fail_read, super::ToolExecEnv::new(&cfg, 4096, 8192)).await;
+        assert!(manual_out.is_error);
+        assert!(
+            !manual_out
+                .truncated_output
+                .contains("[Working knowledge match for `read_file`]")
+        );
+
+        // 3. Happy-path tool call incurs zero working-knowledge injection.
+        std::fs::write(tmp.path().join("ok.txt"), "hello world\n").unwrap();
+        let ok_read = ToolCall {
+            function: ToolFunction {
+                name: "read_file".into(),
+                arguments: serde_json::json!({
+                    "files": [{ "file_path": "ok.txt" }]
+                }),
+            },
+            thought_signature: None,
+        };
+        let ok_out = super::execute(&ok_read, super::ToolExecEnv::new(&cfg, 4096, 8192)).await;
+        assert!(!ok_out.is_error);
+        assert!(!ok_out.truncated_output.contains("Working knowledge"));
+
+        // 4. Soft command failure (`Ok` with non-zero `[Exit code: ...]`) attaches hints.
+        let git_fail = ToolCall {
+            function: ToolFunction {
+                name: "git".into(),
+                arguments: serde_json::json!({ "action": "status" }),
+            },
+            thought_signature: None,
+        };
+        let git_out = super::execute(&git_fail, super::ToolExecEnv::new(&cfg, 4096, 8192)).await;
+        assert!(
+            !git_out.is_error,
+            "git status returns soft Ok with Exit code"
+        );
+        assert!(
+            git_out
+                .truncated_output
+                .contains("[Working knowledge match for `git`]"),
+            "expected knowledge match on soft command failure, got:\n{}",
+            git_out.truncated_output
+        );
+        assert!(git_out.truncated_output.contains("Git repository missing"));
+        assert!(knowledge::output_indicates_failure(
+            &git_out.full_output,
+            git_out.is_error
+        ));
+
+        // 5. Truncating a failing command output preserves `[Exit code: ...]` so
+        //    downstream failure tracking still classifies it as a failure.
+        let huge_fail = format!("{}\n[Exit code: 101]", "x".repeat(500));
+        let packaged = super::package_tool_output(huge_fail, 100, 120);
+        assert!(packaged.truncated);
+        assert!(packaged.truncated_output.contains("[Exit code: 101]"));
+        assert!(knowledge::output_indicates_failure(
+            &packaged.full_output,
+            packaged.is_error
+        ));
     }
 }
