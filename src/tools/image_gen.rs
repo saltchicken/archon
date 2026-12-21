@@ -183,11 +183,32 @@ pub struct ImageGenArgs {
     // ── Edit-specific fields ────────────────────────────────────────────────
     /// Input image for `edit` or `krea2_img2img`: a local image path (e.g. a
     /// `/tmp/...` file from a prior `image_gen` run or a workspace image —
-    /// uploaded automatically to ComfyUI) or a filename already in ComfyUI's
-    /// input folder. When omitted, uses the most recent TUI attachment (or the
+    /// uploaded automatically to ComfyUI), a filename already in ComfyUI's
+    /// input folder, or a session selector (`"attachment"` / `"attachment:N"`
+    /// for staged TUI/Web attachments 1-based oldest-first, or `"last_generated"`
+    /// for the latest generated image in this session). For `edit` this is the
+    /// **canvas** — the image to be changed (wired as `images.image_1` /
+    /// `<image1>`). When omitted, uses the most recent TUI attachment (or the
     /// most recently generated image in this session).
     #[serde(default)]
     image: String,
+    /// Additional **reference** image(s) for `edit`, in order: local paths,
+    /// ComfyUI server filenames, or session selectors (`"attachment"` for the
+    /// latest pasted/attached TUI/Web image, `"attachment:1"` / `"attachment:2"`
+    /// for specific 1-based attachments oldest-first, or `"last_generated"`).
+    /// The primary `image` is always `images.image_1` (`<image1>`, the canvas);
+    /// each entry here becomes `images.image_2` (`<image2>`), `images.image_3`
+    /// (`<image3>`), ... fed to `TextEncodeQwenImage21` as reference material
+    /// (e.g. an outfit or style reference). For multi-image edits (N >= 2),
+    /// Qwen Image 2.1 expects `<image1>`, `<image2>`, ... tags in `prompt`,
+    /// e.g. `"Replace the outfit on the woman in <image1> with the outfit shown
+    /// in <image2>, keeping her face, pose, and background of <image1> unchanged."`
+    /// Accepts a single string or an array of strings.
+    #[serde(
+        default,
+        deserialize_with = "super::executor::utils::serde_helpers::deserialize_string_list"
+    )]
+    reference_images: Vec<String>,
     /// UNET model filename for `edit` or `krea2` (defaults from the action's workflow).
     #[serde(default)]
     unet_name: String,
@@ -341,8 +362,10 @@ struct ResolvedEdit {
     unet_name: String,
     clip_name: String,
     vae_name: String,
-    /// The ComfyUI server-side filename of the input image (after upload).
-    input_image: String,
+    /// ComfyUI server-side filenames of all input images, in order (after
+    /// upload): index 0 is the canvas/subject (→ `images.image_1`), the rest are
+    /// references (→ `images.image_2`, `image_3`, ...). Always non-empty for edit.
+    images: Vec<String>,
     prompt: String,
     negative_prompt: String,
     /// When true, `ComfySwitchNode` selects `EmptyLatentImage` (`width`×`height`)
@@ -386,7 +409,7 @@ fn resolve_edit_params(args: &ImageGenArgs) -> Result<ResolvedEdit> {
         } else {
             args.vae_name.trim().to_string()
         },
-        input_image: String::new(), // filled in at runtime after upload
+        images: Vec::new(), // filled in at runtime after upload
         prompt: args.prompt.trim().to_string(),
         negative_prompt: args.negative_prompt.trim().to_string(),
         use_custom_size,
@@ -567,48 +590,100 @@ fn resolve_krea2_img2img_params(args: &ImageGenArgs) -> Result<ResolvedKrea2> {
 ///
 /// Node wiring:
 /// - `UNETLoader` / `CLIPLoader` / `VAELoader` load the Qwen Image 2.1 models
-/// - `LoadImage` loads the reference image (must be pre-uploaded to ComfyUI)
-/// - `TextEncodeQwenImage21` encodes prompt + reference image → [0]=positive, [1]=negative, [2]=latent
+/// - `LoadImage` node `4` loads the canvas image (→ `images.image_1`) and
+///   optional `LoadImage` nodes `12`, `13`, ... load additional reference images
+///   (→ `images.image_2`, `images.image_3`, ...), all pre-uploaded to ComfyUI
+/// - `TextEncodeQwenImage21` encodes prompt + all input images → [0]=positive, [1]=negative, [2]=latent
 /// - `QwenImage21Cache` wraps the UNET model for efficient sampling
 /// - `KSampler` samples using the encoded conditioning and latent
 /// - `ComfySwitchNode` selects the encoded-image latent by default (`switch=false`),
 ///   or `EmptyLatentImage` (`switch=true`) when explicit `width`/`height` are requested
 /// - `VAEDecode` decodes samples
 /// - `SaveImage` writes the PNG result
-fn build_edit_graph(p: &ResolvedEdit) -> Value {
-    json!({
-        "1": {
+fn build_edit_graph(p: &ResolvedEdit) -> Result<Value> {
+    let Some((canvas, refs)) = p.images.split_first() else {
+        bail!(
+            "image_gen edit requires at least one input image (the canvas); pass `image=` or attach an image in the TUI."
+        );
+    };
+    let mut graph = serde_json::Map::new();
+
+    // Base loaders (fixed IDs 1-3).
+    graph.insert(
+        "1".to_string(),
+        json!({
             "class_type": "UNETLoader",
             "inputs": { "unet_name": p.unet_name, "weight_dtype": "default" }
-        },
-        "2": {
+        }),
+    );
+    graph.insert(
+        "2".to_string(),
+        json!({
             "class_type": "CLIPLoader",
             "inputs": { "clip_name": p.clip_name, "type": "qwen_image", "device": "default" }
-        },
-        "3": {
+        }),
+    );
+    graph.insert(
+        "3".to_string(),
+        json!({
             "class_type": "VAELoader",
             "inputs": { "vae_name": p.vae_name }
-        },
-        "4": {
+        }),
+    );
+
+    // Canvas image → `images.image_1`.
+    graph.insert(
+        "4".to_string(),
+        json!({
             "class_type": "LoadImage",
-            "inputs": { "image": p.input_image }
-        },
-        "5": {
+            "inputs": { "image": canvas }
+        }),
+    );
+
+    // TextEncodeQwenImage21: wire the canvas as `images.image_1` and each
+    // reference image as `images.image_2`, `images.image_3`, ... — each backed
+    // by its own LoadImage node (IDs 12, 13, ...) so any number of references
+    // can be stacked without colliding with the fixed tail nodes.
+    let mut te_inputs = serde_json::Map::new();
+    te_inputs.insert("prompt".to_string(), json!(p.prompt));
+    te_inputs.insert("negative_prompt".to_string(), json!(p.negative_prompt));
+    te_inputs.insert("resolution".to_string(), json!(0));
+    te_inputs.insert("clip".to_string(), json!(["2", 0]));
+    te_inputs.insert("images.image_1".to_string(), json!(["4", 0]));
+    te_inputs.insert("vae".to_string(), json!(["3", 0]));
+
+    for (i, ref_name) in refs.iter().enumerate() {
+        let slot = i + 2; // image_2, image_3, ...
+        let node_id = (12 + i).to_string(); // 12, 13, ...
+        graph.insert(
+            node_id.clone(),
+            json!({
+                "class_type": "LoadImage",
+                "inputs": { "image": ref_name }
+            }),
+        );
+        te_inputs.insert(format!("images.image_{slot}"), json!([node_id, 0]));
+    }
+
+    graph.insert(
+        "5".to_string(),
+        json!({
             "class_type": "TextEncodeQwenImage21",
-            "inputs": {
-                "prompt": p.prompt,
-                "negative_prompt": p.negative_prompt,
-                "resolution": 0,
-                "clip": ["2", 0],
-                "images.image_1": ["4", 0],
-                "vae": ["3", 0]
-            }
-        },
-        "6": {
+            "inputs": te_inputs
+        }),
+    );
+
+    // Fixed tail (IDs 6-11): cache → sampler → latent switch → decode → save.
+    graph.insert(
+        "6".to_string(),
+        json!({
             "class_type": "QwenImage21Cache",
             "inputs": { "device": "auto", "dtype": "default", "model": ["1", 0] }
-        },
-        "7": {
+        }),
+    );
+    graph.insert(
+        "7".to_string(),
+        json!({
             "class_type": "KSampler",
             "inputs": {
                 "seed": p.seed,
@@ -622,31 +697,42 @@ fn build_edit_graph(p: &ResolvedEdit) -> Value {
                 "negative": ["5", 1],
                 "latent_image": ["8", 0]
             }
-        },
-        "8": {
+        }),
+    );
+    graph.insert(
+        "8".to_string(),
+        json!({
             "class_type": "ComfySwitchNode",
             "inputs": {
                 "switch": p.use_custom_size,
                 "on_false": ["5", 2],
                 "on_true": ["9", 0]
             }
-        },
-        "9": {
+        }),
+    );
+    graph.insert(
+        "9".to_string(),
+        json!({
             "class_type": "EmptyLatentImage",
             "inputs": { "width": p.width, "height": p.height, "batch_size": 1 }
-        },
-        "10": {
+        }),
+    );
+    graph.insert(
+        "10".to_string(),
+        json!({
             "class_type": "VAEDecode",
             "inputs": { "samples": ["7", 0], "vae": ["3", 0] }
-        },
-        "11": {
+        }),
+    );
+    graph.insert(
+        "11".to_string(),
+        json!({
             "class_type": "SaveImage",
-            "inputs": {
-                "filename_prefix": p.filename_prefix,
-                "images": ["10", 0]
-            }
-        }
-    })
+            "inputs": { "filename_prefix": p.filename_prefix, "images": ["10", 0] }
+        }),
+    );
+
+    Ok(Value::Object(graph))
 }
 
 /// Build a Krea2 Turbo text-to-image ComfyUI node graph (matching `krea2.json`).
@@ -1382,10 +1468,66 @@ fn canonical_if_under_temp_dir(path: &Path) -> Option<PathBuf> {
     canon_path.starts_with(&canon_tmp).then_some(canon_path)
 }
 
+/// Resolve special session image selectors (`"attachment"`, `"attachment:N"`,
+/// `"attachment:last"`, `"last_generated"`, with optional leading `@`).
+///
+/// Returns `None` if `trimmed` is not a recognized selector token so callers
+/// fall through to normal local-path / server-filename resolution.
+async fn resolve_special_image_token(
+    trimmed: &str,
+    ctx: &ToolContext,
+) -> Option<Result<InputImageSource>> {
+    let token = trimmed.strip_prefix('@').unwrap_or(trimmed);
+    let lower = token.to_ascii_lowercase();
+
+    if lower == "attachment" || lower == "attachment:last" {
+        let attachments = ctx.attachment_paths().await;
+        return Some(match attachments.into_iter().last() {
+            Some(path) => Ok(InputImageSource::LocalUpload(path)),
+            None => Err(anyhow::anyhow!(
+                "No attached image found for `{trimmed}`. Attach an image in the TUI/Web UI first, or pass a local path or ComfyUI server filename."
+            )),
+        });
+    }
+
+    if let Some(idx_str) = lower.strip_prefix("attachment:") {
+        let attachments = ctx.attachment_paths().await;
+        let parsed = idx_str.parse::<usize>().ok().filter(|&n| n >= 1);
+        return Some(match parsed {
+            Some(n) => match attachments.into_iter().nth(n - 1) {
+                Some(path) => Ok(InputImageSource::LocalUpload(path)),
+                None => Err(anyhow::anyhow!(
+                    "Attachment `{trimmed}` not found (1-based index out of range; attach at least {n} image(s) or use `attachment` for the latest)."
+                )),
+            },
+            None => Err(anyhow::anyhow!(
+                "Invalid attachment selector `{trimmed}`. Use `attachment` (latest) or a 1-based index like `attachment:1`, `attachment:2` (oldest-first)."
+            )),
+        });
+    }
+
+    if lower == "last_generated" {
+        return Some(
+            match ctx.session_id.as_deref().and_then(last_generated_image) {
+                Some(path) => Ok(InputImageSource::LocalUpload(path)),
+                None => Err(anyhow::anyhow!(
+                    "No previously generated image found in this session for `{trimmed}`."
+                )),
+            },
+        );
+    }
+
+    None
+}
+
 /// Resolve the input image for `edit` or `krea2_img2img`.
 ///
 /// - When `raw_image` is empty: uses the most recent TUI attachment, falling
 ///   back to the most recently generated image in the current session.
+/// - When `raw_image` is a session selector (`"attachment"`, `"attachment:N"`,
+///   `"attachment:last"`, or `"last_generated"`, with optional leading `@`):
+///   resolves directly from staged attachments or the session's last generated
+///   image (failing fast if absent).
 /// - When `raw_image` is a bare filename: checks the system temp dir (where
 ///   `image_gen` saves downloaded outputs) and the workspace first so bare
 ///   names like `Krea2_turbo_00151_.png` auto-upload seamlessly; otherwise
@@ -1406,6 +1548,10 @@ async fn resolve_input_image(raw_image: &str, ctx: &ToolContext) -> Result<Input
         bail!(
             "No attached image found. Attach an image in the TUI first, or pass `image=<path-or-filename>` with a local image path or a file already on the ComfyUI server."
         );
+    }
+
+    if let Some(resolved) = resolve_special_image_token(trimmed, ctx).await {
+        return resolved;
     }
 
     if is_single_normal_filename(trimmed) {
@@ -1481,22 +1627,35 @@ async fn resolve_input_image(raw_image: &str, ctx: &ToolContext) -> Result<Input
 async fn run_edit(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
     let mut params = resolve_edit_params(args)?;
 
-    // Resolve the input image before connecting to ComfyUI so a missing
-    // attachment or invalid local path fails fast with an actionable error
-    // instead of an SSRF/DNS failure.
-    let source = resolve_input_image(&args.image, ctx).await?;
+    // Resolve ALL input images (canvas + every non-empty reference) before
+    // connecting to ComfyUI so a missing attachment or invalid local path fails
+    // fast with an actionable error instead of an SSRF/DNS failure or a leaked
+    // canvas upload.
+    let mut sources = Vec::with_capacity(1 + args.reference_images.len());
+    sources.push(resolve_input_image(&args.image, ctx).await?);
+    for ref_raw in &args.reference_images {
+        // Skip empty entries so a stray `""` never falls back to the last
+        // attachment / generated image.
+        if ref_raw.trim().is_empty() {
+            continue;
+        }
+        sources.push(resolve_input_image(ref_raw, ctx).await?);
+    }
 
     let timeouts = ComfyTimeouts::from_config(args, &ctx.config.comfyui);
     let (client, base) = build_client(&args.server_url, ctx).await?;
 
-    params.input_image = match source {
-        InputImageSource::LocalUpload(path) => {
-            upload_image(&client, &base, &path, timeouts.request_secs).await?
-        }
-        InputImageSource::ServerFilename(name) => name,
-    };
+    // Upload local files (canvas → `images.image_1`, refs → `image_2`, ...).
+    for source in sources {
+        params.images.push(match source {
+            InputImageSource::LocalUpload(path) => {
+                upload_image(&client, &base, &path, timeouts.request_secs).await?
+            }
+            InputImageSource::ServerFilename(name) => name,
+        });
+    }
 
-    let graph = build_edit_graph(&params);
+    let graph = build_edit_graph(&params)?;
     let label = format_prompt_label_str("edit", &params.prompt);
     let queued_summary = format_edit_queued(&params);
     submit_with_bg_support(
@@ -1686,9 +1845,23 @@ fn run_cancel(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
     }
 }
 
+fn format_edit_inputs(out: &mut String, images: &[String]) {
+    if let Some((canvas, refs)) = images.split_first() {
+        if refs.is_empty() {
+            let _ = writeln!(out, "  input_image: {canvas}");
+        } else {
+            let _ = writeln!(out, "  input_image (<image1>): {canvas}");
+            let _ = writeln!(out, "  reference_images ({}):", refs.len());
+            for (i, ref_name) in refs.iter().enumerate() {
+                let _ = writeln!(out, "    - <image{}>: {ref_name}", i + 2);
+            }
+        }
+    }
+}
+
 fn format_edit_queued(p: &ResolvedEdit) -> String {
     let mut out = String::new();
-    let _ = writeln!(out, "  input_image: {}", p.input_image);
+    format_edit_inputs(&mut out, &p.images);
     if p.use_custom_size {
         let _ = writeln!(out, "  size: {}x{}  seed: {}", p.width, p.height, p.seed);
     } else {
@@ -1800,7 +1973,7 @@ fn format_edit_result(base: &Url, p: &ResolvedEdit, images: &[SavedImage]) -> St
         "Edited image via Qwen Image 2.1 ({} output(s)).",
         images.len()
     );
-    let _ = writeln!(out, "  input_image: {}", p.input_image);
+    format_edit_inputs(&mut out, &p.images);
     let _ = writeln!(out, "  unet: {}", p.unet_name);
     let _ = writeln!(out, "  clip: {}", p.clip_name);
     let _ = writeln!(out, "  vae: {}", p.vae_name);
@@ -1962,11 +2135,11 @@ pub struct Tool;
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "image_gen";
-    const DESCRIPTION: &'static str = "Generate or edit images via a local or remote ComfyUI server (configured under `[comfyui]` in config). Actions: `edit` (apply an edit instruction to the attached TUI image using Qwen Image 2.1), `krea2` (generate an image using the Krea2 Turbo workflow with optional LoRA — one or more, stacked via the `loras` array), `krea2_img2img` (re-render an input image with the Krea2 Turbo workflow — image-to-image; pass `image=` or attach in the TUI, and set `denoise` < 1.0 to preserve the input's structure), `status` (list active background image_gen jobs), `cancel` (cancel a running background job by `job_id` or `\"all\"`, also signalling ComfyUI to stop). In interactive sessions, generation/editing actions submit immediately and poll/download asynchronously in the background so the image appears in chat automatically when finished (pass `wait=true` to block until completion).";
+    const DESCRIPTION: &'static str = "Generate or edit images via a local or remote ComfyUI server (configured under `[comfyui]` in config). Actions: `edit` (apply an edit instruction using Qwen Image 2.1; pass `image=` as the canvas `<image1>` and optional `reference_images=[...]` for reference images `<image2>`, `<image3>`, ... — accepts local paths, ComfyUI filenames, or session selectors `attachment`, `attachment:1`, `last_generated`; in multi-image prompts refer to images as `<image1>`, `<image2>`, ...), `krea2` (generate an image using the Krea2 Turbo workflow with optional LoRA — one or more, stacked via the `loras` array), `krea2_img2img` (re-render an input image with the Krea2 Turbo workflow — image-to-image; pass `image=` or attach in the TUI, and set `denoise` < 1.0 to preserve the input's structure), `status` (list active background image_gen jobs), `cancel` (cancel a running background job by `job_id` or `\"all\"`, also signalling ComfyUI to stop). In interactive sessions, generation/editing actions submit immediately and poll/download asynchronously in the background so the image appears in chat automatically when finished (pass `wait=true` to block until completion).";
     const SUBACTIONS: &'static [&'static str] =
         &["edit", "krea2", "krea2_img2img", "status", "cancel"];
     const DEFAULT_ACTION: Option<&'static str> = None;
-    const PARAM_HINT: &'static str = "<edit|krea2|krea2_img2img|status|cancel> [prompt=...|job_id=...] [image=...] [width=..] [height=..] [aspect_ratio=16:9] [seed=..] [denoise=..] [lora=.. | loras=[{name,strength,trigger},...]]";
+    const PARAM_HINT: &'static str = "<edit|krea2|krea2_img2img|status|cancel> [prompt=...|job_id=...] [image=...] [reference_images=[...]] [width=..] [height=..] [aspect_ratio=16:9] [seed=..] [denoise=..] [lora=.. | loras=[{name,strength,trigger},...]]";
     const SHORT_SUMMARY: &'static str =
         "Generate or edit images via ComfyUI (edit, krea2, krea2_img2img, status, cancel).";
     type Args = ImageGenArgs;
@@ -2308,7 +2481,7 @@ mod tests {
             unet_name: EDIT_DEFAULT_UNET.to_string(),
             clip_name: EDIT_DEFAULT_CLIP.to_string(),
             vae_name: EDIT_DEFAULT_VAE.to_string(),
-            input_image: input_image.into(),
+            images: vec![input_image.to_string()],
             prompt: prompt.into(),
             negative_prompt: String::new(),
             use_custom_size: false,
@@ -2328,7 +2501,7 @@ mod tests {
     fn build_edit_graph_has_expected_nodes_and_wiring() {
         let mut p = resolved_edit("input.png", "change shirt to blue");
         p.negative_prompt = "blurry, watermark".into();
-        let g = build_edit_graph(&p);
+        let g = build_edit_graph(&p).unwrap();
         let obj = g.as_object().unwrap();
         assert_eq!(obj.len(), 11);
 
@@ -2393,10 +2566,128 @@ mod tests {
         p.use_custom_size = true;
         p.width = 512;
         p.height = 768;
-        let g_custom = build_edit_graph(&p);
+        let g_custom = build_edit_graph(&p).unwrap();
         assert_eq!(g_custom["8"]["inputs"]["switch"], true);
         assert_eq!(g_custom["9"]["inputs"]["width"], 512);
         assert_eq!(g_custom["9"]["inputs"]["height"], 768);
+    }
+
+    #[test]
+    fn build_edit_graph_wires_reference_images_as_image_2_and_beyond() {
+        let mut p = resolved_edit(
+            "canvas.png",
+            "Replace the outfit on the person in <image1> with the outfit in <image2>",
+        );
+        p.images.push("outfit_ref.png".to_string());
+        p.images.push("style_ref.png".to_string());
+        let g = build_edit_graph(&p).unwrap();
+        let obj = g.as_object().unwrap();
+
+        // Canvas is image_1 (node 4).
+        assert_eq!(obj["4"]["inputs"]["image"], "canvas.png");
+        let te = &obj["5"]["inputs"];
+        assert_eq!(te["images.image_1"], json!(["4", 0]));
+        assert_eq!(te["images.image_2"], json!(["12", 0]));
+        assert_eq!(te["images.image_3"], json!(["13", 0]));
+
+        // Each reference has its own LoadImage node.
+        assert_eq!(obj["12"]["class_type"], "LoadImage");
+        assert_eq!(obj["12"]["inputs"]["image"], "outfit_ref.png");
+        assert_eq!(obj["13"]["class_type"], "LoadImage");
+        assert_eq!(obj["13"]["inputs"]["image"], "style_ref.png");
+
+        // No image_4 slot (only two references).
+        assert!(te.get("images.image_4").is_none());
+    }
+
+    #[test]
+    fn build_edit_graph_errors_when_images_empty() {
+        let mut p = resolved_edit("canvas.png", "edit something");
+        p.images.clear();
+        let err = build_edit_graph(&p).unwrap_err().to_string();
+        assert!(err.contains("at least one input image"), "{err}");
+    }
+
+    #[test]
+    fn format_edit_queued_and_result_handle_single_multi_and_empty_images() {
+        let base = Url::parse("http://localhost:8188").unwrap();
+        let img = SavedImage {
+            filename: "out.png".to_string(),
+            subfolder: String::new(),
+            typ: "output".to_string(),
+            local_path: Some(PathBuf::from("/tmp/out.png")),
+            download_error: None,
+        };
+
+        // Single image: plain `input_image:`.
+        let single = resolved_edit("canvas.png", "brighten");
+        let q_single = format_edit_queued(&single);
+        assert!(q_single.contains("input_image: canvas.png"), "{q_single}");
+        assert!(!q_single.contains("reference_images"), "{q_single}");
+
+        // Multi-image: labels `<image1>` and each reference `<image2>`, `<image3>`.
+        let mut multi = resolved_edit("canvas.png", "swap outfit from <image2>");
+        multi.images.push("outfit.png".to_string());
+        multi.images.push("style.png".to_string());
+        let q_multi = format_edit_queued(&multi);
+        assert!(
+            q_multi.contains("input_image (<image1>): canvas.png"),
+            "{q_multi}"
+        );
+        assert!(q_multi.contains("reference_images (2):"), "{q_multi}");
+        assert!(q_multi.contains("- <image2>: outfit.png"), "{q_multi}");
+        assert!(q_multi.contains("- <image3>: style.png"), "{q_multi}");
+
+        let r_multi = format_edit_result(&base, &multi, std::slice::from_ref(&img));
+        assert!(
+            r_multi.contains("input_image (<image1>): canvas.png"),
+            "{r_multi}"
+        );
+        assert!(r_multi.contains("- <image2>: outfit.png"), "{r_multi}");
+
+        // Empty images must never panic.
+        let mut empty = resolved_edit("canvas.png", "test");
+        empty.images.clear();
+        let _ = format_edit_queued(&empty);
+        let _ = format_edit_result(&base, &empty, &[img]);
+    }
+
+    #[test]
+    fn reference_images_accepts_string_array_null_or_omitted() {
+        let single: ImageGenArgs = serde_json::from_value(json!({
+            "action": "edit",
+            "prompt": "x",
+            "reference_images": "ref.png"
+        }))
+        .unwrap();
+        assert_eq!(single.reference_images, vec!["ref.png".to_string()]);
+
+        let multi: ImageGenArgs = serde_json::from_value(json!({
+            "action": "edit",
+            "prompt": "x",
+            "reference_images": ["a.png", "b.png"]
+        }))
+        .unwrap();
+        assert_eq!(
+            multi.reference_images,
+            vec!["a.png".to_string(), "b.png".to_string()]
+        );
+
+        let null_val: ImageGenArgs = serde_json::from_value(json!({
+            "action": "edit",
+            "prompt": "x",
+            "reference_images": null
+        }))
+        .unwrap();
+        assert!(null_val.reference_images.is_empty());
+
+        // Omitted → empty (canvas-only edit still works).
+        let none: ImageGenArgs = serde_json::from_value(json!({
+            "action": "edit",
+            "prompt": "x"
+        }))
+        .unwrap();
+        assert!(none.reference_images.is_empty());
     }
 
     #[test]
@@ -4140,6 +4431,276 @@ mod tests {
 
         let _ = std::fs::remove_file(&tmp_img);
         let _ = std::fs::remove_file(std::env::temp_dir().join("edited_out.png"));
+    }
+
+    #[tokio::test]
+    async fn resolve_input_image_handles_attachment_and_last_generated_tokens() {
+        use crate::attachments::ImageStaging;
+        use crate::config::Config;
+        use crate::tools::SessionToolState;
+        use std::sync::Arc;
+
+        let staging = Arc::new(ImageStaging::new().unwrap());
+        let src_dir = tempfile::tempdir().unwrap();
+        let src_png = src_dir.path().join("dot.png");
+        image::ImageBuffer::from_fn(1, 1, |_, _| image::Rgba([255u8, 0, 0, 255]))
+            .save(&src_png)
+            .unwrap();
+
+        let session_id = format!(
+            "test-token-session-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+
+        let ctx = ToolContext {
+            root: src_dir.path().to_path_buf(),
+            max_output_size: 4096,
+            active_skill: None,
+            session_id: Some(session_id.clone()),
+            session_tools: SessionToolState::default(),
+            config: Config::default(),
+            attachments: Some(Arc::clone(&staging)),
+            bg_tasks: None,
+        };
+
+        // 1. No attachments yet → `attachment` fails fast (does NOT fall back to last_generated).
+        record_generated_images(
+            Some(&session_id),
+            &[SavedImage {
+                filename: "gen.png".into(),
+                subfolder: String::new(),
+                typ: "output".into(),
+                local_path: Some(src_png.clone()),
+                download_error: None,
+            }],
+        );
+        let err = resolve_input_image("attachment", &ctx)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("No attached image found"), "{err}");
+
+        // 2. `last_generated` resolves the recorded generated image.
+        let got_gen = resolve_input_image("last_generated", &ctx).await.unwrap();
+        assert_eq!(got_gen, InputImageSource::LocalUpload(src_png.clone()));
+        let got_gen_at = resolve_input_image("@last_generated", &ctx).await.unwrap();
+        assert_eq!(got_gen_at, InputImageSource::LocalUpload(src_png.clone()));
+
+        // 3. Stage two attachments oldest-first and address them individually.
+        let first = staging.import_file(&src_png).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        let second = staging.import_file(&src_png).unwrap();
+
+        assert_eq!(
+            resolve_input_image("attachment", &ctx).await.unwrap(),
+            InputImageSource::LocalUpload(second.clone())
+        );
+        assert_eq!(
+            resolve_input_image("@attachment", &ctx).await.unwrap(),
+            InputImageSource::LocalUpload(second.clone())
+        );
+        assert_eq!(
+            resolve_input_image("attachment:last", &ctx).await.unwrap(),
+            InputImageSource::LocalUpload(second.clone())
+        );
+        assert_eq!(
+            resolve_input_image("attachment:1", &ctx).await.unwrap(),
+            InputImageSource::LocalUpload(first.clone())
+        );
+        assert_eq!(
+            resolve_input_image("attachment:2", &ctx).await.unwrap(),
+            InputImageSource::LocalUpload(second.clone())
+        );
+
+        // 4. Out-of-range and 0-based indices fail fast with actionable messages.
+        let err_oob = resolve_input_image("attachment:3", &ctx)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err_oob.contains("out of range"), "{err_oob}");
+        let err_zero = resolve_input_image("attachment:0", &ctx)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_zero.contains("Invalid attachment selector"),
+            "{err_zero}"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_edit_fails_fast_on_invalid_reference_image_before_connecting() {
+        use crate::config::Config;
+        use crate::tools::SessionToolState;
+
+        let mut cfg = Config::default();
+        cfg.app.http_allow_private = false;
+        cfg.comfyui.allow_private = false;
+
+        let ctx = ToolContext {
+            root: std::env::temp_dir(),
+            max_output_size: 4096,
+            active_skill: None,
+            session_id: None,
+            session_tools: SessionToolState::default(),
+            config: cfg,
+            attachments: None,
+            bg_tasks: None,
+        };
+
+        let args: ImageGenArgs = serde_json::from_value(json!({
+            "action": "edit",
+            "image": "existing_on_server.png",
+            "reference_images": ["/tmp/definitely_missing_ref_image_99999.png"],
+            "prompt": "Transfer the outfit from <image2> onto <image1>",
+            "server_url": "http://127.0.0.1:8188",
+            "wait": true
+        }))
+        .unwrap();
+
+        let err = run_edit(&args, &ctx).await.unwrap_err().to_string();
+        assert!(
+            err.contains("Local image file not found"),
+            "expected fail-fast path error before SSRF/connection check, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_edit_uploads_canvas_and_attachment_reference_and_wires_multi_image_graph() {
+        use crate::attachments::ImageStaging;
+        use crate::config::Config;
+        use crate::tools::SessionToolState;
+        use axum::{
+            Router,
+            routing::{get, post},
+        };
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let staging = Arc::new(ImageStaging::new().unwrap());
+        let src_dir = tempfile::tempdir().unwrap();
+        let canvas_png = src_dir.path().join("canvas.png");
+        let ref_png = src_dir.path().join("outfit.png");
+        image::ImageBuffer::from_fn(1, 1, |_, _| image::Rgba([10u8, 20, 30, 255]))
+            .save(&canvas_png)
+            .unwrap();
+        image::ImageBuffer::from_fn(1, 1, |_, _| image::Rgba([200u8, 100, 50, 255]))
+            .save(&ref_png)
+            .unwrap();
+        let _staged_ref = staging.import_file(&ref_png).unwrap();
+
+        let upload_count = Arc::new(AtomicUsize::new(0));
+        let submitted_graph = Arc::new(Mutex::new(Value::Null));
+        let up_cnt = Arc::clone(&upload_count);
+        let sub_graph = Arc::clone(&submitted_graph);
+
+        let app = Router::new()
+            .route(
+                "/upload/image",
+                post(move |_body: axum::body::Bytes| {
+                    let up_cnt = Arc::clone(&up_cnt);
+                    async move {
+                        let idx = up_cnt.fetch_add(1, Ordering::SeqCst) + 1;
+                        axum::Json(json!({
+                            "name": format!("uploaded_{idx}.png"),
+                            "subfolder": "",
+                            "type": "input"
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/prompt",
+                post(move |body: String| {
+                    let sub_graph = Arc::clone(&sub_graph);
+                    async move {
+                        if let Ok(parsed) = serde_json::from_str::<Value>(&body) {
+                            *sub_graph.lock().unwrap() = parsed["prompt"].clone();
+                        }
+                        axum::Json(json!({ "prompt_id": "pid-multi-1" }))
+                    }
+                }),
+            )
+            .route(
+                "/history/pid-multi-1",
+                get(|| async {
+                    axum::Json(json!({
+                        "pid-multi-1": {
+                            "status": { "completed": true },
+                            "outputs": {
+                                "11": {
+                                    "images": [{
+                                        "filename": "multi_edited_out.png",
+                                        "subfolder": "",
+                                        "type": "output"
+                                    }]
+                                }
+                            }
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/view",
+                get(|| async { b"\x89PNG\r\n\x1a\nmulti".to_vec() }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut cfg = Config::default();
+        cfg.app.http_allow_private = true;
+        let ctx = ToolContext {
+            root: src_dir.path().to_path_buf(),
+            max_output_size: 4096,
+            active_skill: None,
+            session_id: None,
+            session_tools: SessionToolState::default(),
+            config: cfg,
+            attachments: Some(staging),
+            bg_tasks: None,
+        };
+
+        let args: ImageGenArgs = serde_json::from_value(json!({
+            "action": "edit",
+            "image": canvas_png.to_string_lossy(),
+            "reference_images": ["attachment", ""],
+            "prompt": "Replace the outfit on the person in <image1> with the outfit in <image2>",
+            "server_url": format!("http://{addr}"),
+            "wait": true
+        }))
+        .unwrap();
+
+        let out = run_edit(&args, &ctx).await.unwrap();
+        assert_eq!(upload_count.load(Ordering::SeqCst), 2);
+
+        let graph = submitted_graph.lock().unwrap().clone();
+        assert_eq!(graph["4"]["class_type"], "LoadImage");
+        assert_eq!(graph["4"]["inputs"]["image"], "uploaded_1.png");
+        assert_eq!(graph["12"]["class_type"], "LoadImage");
+        assert_eq!(graph["12"]["inputs"]["image"], "uploaded_2.png");
+        assert_eq!(graph["5"]["inputs"]["images.image_1"], json!(["4", 0]));
+        assert_eq!(graph["5"]["inputs"]["images.image_2"], json!(["12", 0]));
+        assert!(graph["5"]["inputs"].get("images.image_3").is_none());
+
+        assert!(
+            out.contains("input_image (<image1>): uploaded_1.png"),
+            "{out}"
+        );
+        assert!(out.contains("- <image2>: uploaded_2.png"), "{out}");
+        assert!(out.contains("multi_edited_out.png"), "{out}");
+
+        server.abort();
+        let _ = std::fs::remove_file(std::env::temp_dir().join("multi_edited_out.png"));
     }
 
     #[test]

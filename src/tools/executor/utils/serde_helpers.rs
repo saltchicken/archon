@@ -5,11 +5,11 @@
 
 use serde::Deserialize as _;
 
-/// Deserializes a JSON value into `Vec<String>`, accepting either
-/// a single string (`"*.rs"`) or an array of strings (`["*.rs", "src/**/*.toml"]`).
+/// Deserializes a JSON value into `Vec<String>`, accepting `null` (as empty),
+/// a single string (`"*.rs"`), or an array of strings (`["*.rs", "src/**/*.toml"]`).
 ///
 /// This is used on tool-args fields that LLMs sometimes "flatten" from
-/// a single-element array into a bare string.
+/// a single-element array into a bare string or explicitly send as `null`.
 pub fn deserialize_string_list<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -20,7 +20,14 @@ where
         type Value = Vec<String>;
 
         fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-            f.write_str("a string or an array of strings")
+            f.write_str("null, a string, or an array of strings")
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(Vec::new())
         }
 
         fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
