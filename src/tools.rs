@@ -13,7 +13,7 @@ mod git;
 mod github_issues;
 mod github_repo;
 mod image_gen;
-mod knowledge;
+pub mod knowledge;
 pub mod loop_guard;
 mod lua;
 mod manual;
@@ -2062,6 +2062,190 @@ mod tests {
             &[],
         );
         assert_eq!(sys3, sys1);
+    }
+
+    #[test]
+    fn knowledge_collections_catalog_respects_gating_stability_and_cap() {
+        use crate::tools::knowledge::KnowledgeCollectionEntry;
+
+        let mut cfg = Config::default();
+        cfg.app.enabled_tools = vec!["read_file".into(), "git".into(), "knowledge".into()];
+        cfg.app.core_tools = vec!["read_file".into()];
+        cfg.skills.push(
+            crate::skills::parse_skill_markdown(
+                "+++\nname = \"git-only\"\ntools = [\"git\"]\n+++\nUse git.",
+                Path::new("/tmp/git-only"),
+            )
+            .unwrap(),
+        );
+        cfg.skills.push(
+            crate::skills::parse_skill_markdown(
+                "+++\nname = \"kb-skill\"\ntools = [\"knowledge\"]\n+++\nUse kb.",
+                Path::new("/tmp/kb-skill"),
+            )
+            .unwrap(),
+        );
+
+        let mut st = SessionToolState::default();
+        let empty = std::collections::BTreeMap::new();
+
+        // Empty collections -> no `<knowledge>` block.
+        let sys_empty = crate::skills::compose_system_prompt_for_turn(
+            "Base.",
+            None,
+            None,
+            None,
+            &empty,
+            &cfg,
+            true,
+            &st,
+            &[],
+        );
+        assert!(!sys_empty.contains("<knowledge>"));
+
+        cfg.knowledge_collections = vec![
+            KnowledgeCollectionEntry {
+                name: "archon-implementation".into(),
+                has_global: false,
+                has_workspace: true,
+            },
+            KnowledgeCollectionEntry {
+                name: "coder".into(),
+                has_global: true,
+                has_workspace: true,
+            },
+            KnowledgeCollectionEntry {
+                name: "image-gen".into(),
+                has_global: true,
+                has_workspace: false,
+            },
+        ];
+
+        // Enabled (even when deferred) -> `<knowledge>` catalog is injected.
+        let sys_enabled = crate::skills::compose_system_prompt_for_turn(
+            "Base.",
+            None,
+            None,
+            None,
+            &empty,
+            &cfg,
+            true,
+            &st,
+            &[],
+        );
+        assert!(sys_enabled.contains("<knowledge>"));
+        assert!(sys_enabled.contains("- archon-implementation (workspace)"));
+        assert!(sys_enabled.contains("- coder (global, workspace)"));
+        assert!(sys_enabled.contains("- image-gen (global)"));
+
+        // Loading `knowledge` via `load_tools` keeps the system prompt byte-identical.
+        st.apply_loaded(&["knowledge".into()], 1, cfg.app.max_loaded_tools);
+        let sys_loaded = crate::skills::compose_system_prompt_for_turn(
+            "Base.",
+            None,
+            None,
+            None,
+            &empty,
+            &cfg,
+            true,
+            &st,
+            &[],
+        );
+        assert_eq!(sys_loaded, sys_enabled);
+
+        // `enable_tools = false` -> omitted.
+        let sys_no_tools = crate::skills::compose_system_prompt_for_turn(
+            "Base.",
+            None,
+            None,
+            None,
+            &empty,
+            &cfg,
+            false,
+            &st,
+            &[],
+        );
+        assert!(!sys_no_tools.contains("<knowledge>"));
+
+        // Active skill excluding `knowledge` -> omitted; skill allowing it -> included.
+        let sys_restricted = crate::skills::compose_system_prompt_for_turn(
+            "Base.",
+            Some("git-only"),
+            None,
+            None,
+            &empty,
+            &cfg,
+            true,
+            &st,
+            &[],
+        );
+        assert!(!sys_restricted.contains("<knowledge>"));
+
+        let sys_kb_skill = crate::skills::compose_system_prompt_for_turn(
+            "Base.",
+            Some("kb-skill"),
+            None,
+            None,
+            &empty,
+            &cfg,
+            true,
+            &st,
+            &[],
+        );
+        assert!(sys_kb_skill.contains("<knowledge>"));
+
+        // `prompt_collections = false` -> omitted.
+        let mut cfg_opt_out = cfg.clone();
+        cfg_opt_out.knowledge.prompt_collections = false;
+        let sys_opt_out = crate::skills::compose_system_prompt_for_turn(
+            "Base.",
+            None,
+            None,
+            None,
+            &empty,
+            &cfg_opt_out,
+            true,
+            &st,
+            &[],
+        );
+        assert!(!sys_opt_out.contains("<knowledge>"));
+
+        // `knowledge` removed from `enabled_tools` -> omitted.
+        let mut cfg_disabled = cfg.clone();
+        cfg_disabled.app.enabled_tools = vec!["read_file".into(), "git".into()];
+        let sys_disabled = crate::skills::compose_system_prompt_for_turn(
+            "Base.",
+            None,
+            None,
+            None,
+            &empty,
+            &cfg_disabled,
+            true,
+            &st,
+            &[],
+        );
+        assert!(!sys_disabled.contains("<knowledge>"));
+
+        // Large catalogs cap at `MAX_PROMPT_KNOWLEDGE_COLLECTIONS` with an overflow hint.
+        let many: Vec<KnowledgeCollectionEntry> = (0
+            ..crate::skills::MAX_PROMPT_KNOWLEDGE_COLLECTIONS + 3)
+            .map(|i| KnowledgeCollectionEntry {
+                name: format!("topic-{i:02}"),
+                has_global: true,
+                has_workspace: false,
+            })
+            .collect();
+        let capped = crate::skills::format_knowledge_collections_for_prompt(&many).unwrap();
+        assert!(capped.contains("- topic-00 (global)"));
+        assert!(capped.contains(&format!(
+            "- topic-{:02} (global)",
+            crate::skills::MAX_PROMPT_KNOWLEDGE_COLLECTIONS - 1
+        )));
+        assert!(!capped.contains(&format!(
+            "- topic-{:02} (global)",
+            crate::skills::MAX_PROMPT_KNOWLEDGE_COLLECTIONS
+        )));
+        assert!(capped.contains("... and 3 more"));
     }
 
     #[tokio::test]

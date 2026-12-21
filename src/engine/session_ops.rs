@@ -170,15 +170,38 @@ impl CoreEngine {
                     .into_iter()
                     .map(PlanTaskItem::from)
                     .collect();
-            Ok((data, pinned_pages, restored_paths, attachments, plan_tasks))
+            let knowledge_collections = if cfg.knowledge.prompt_collections {
+                crate::tools::knowledge::load_collection_catalog(
+                    &cfg.knowledge,
+                    &cfg.workspace_key(),
+                )
+            } else {
+                Vec::new()
+            };
+            Ok((
+                data,
+                pinned_pages,
+                restored_paths,
+                attachments,
+                plan_tasks,
+                knowledge_collections,
+            ))
         })
         .await;
 
         match res {
-            Ok((data, pinned_pages, restored_staging_paths, attachments, plan_tasks)) => {
+            Ok((
+                data,
+                pinned_pages,
+                restored_staging_paths,
+                attachments,
+                plan_tasks,
+                knowledge_collections,
+            )) => {
                 self.abort_active_state();
                 self.session.reset_transient_state();
                 self.session.tools.reset();
+                self.config.knowledge_collections = knowledge_collections;
                 self.session.pinned_pages = pinned_pages;
                 let _ = self
                     .tx
@@ -387,6 +410,22 @@ impl CoreEngine {
         self.emit_sessions(Some(session_id)).await;
     }
 
+    pub(super) async fn refresh_knowledge_collections(&mut self) {
+        if !self.config.knowledge.prompt_collections {
+            self.config.knowledge_collections.clear();
+            return;
+        }
+        let settings = self.config.knowledge.clone();
+        let ws_key = self.config.workspace_key();
+        if let Ok(collections) = tokio::task::spawn_blocking(move || {
+            crate::tools::knowledge::load_collection_catalog(&settings, &ws_key)
+        })
+        .await
+        {
+            self.config.knowledge_collections = collections;
+        }
+    }
+
     pub(super) async fn handle_reset_chat(&mut self) {
         info!("Resetting chat session");
         self.flush_save_task().await;
@@ -395,11 +434,81 @@ impl CoreEngine {
 
         self.session = ActiveSessionState::new();
         self.reset_skill_and_sync_model_limits();
+        self.refresh_knowledge_collections().await;
         let _ = self
             .tx
             .send(EngineEvent::SessionToolsUpdated(self.session.tools.clone()));
         let _ = self.tx.send(EngineEvent::PinnedPagesUpdated(Vec::new()));
         self.emit_chat();
         self.emit_estimated_token_usage();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+    use crate::config::Config;
+    use crate::tools::{AsyncTool, SessionToolState, ToolContext, knowledge};
+    use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn handle_reset_chat_refreshes_knowledge_collections() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.app.history_dir = tmp.path().join("sessions").to_string_lossy().into_owned();
+        cfg.knowledge.db_path = tmp
+            .path()
+            .join("knowledge.db")
+            .to_string_lossy()
+            .into_owned();
+        cfg.workspace = Some(tmp.path().to_string_lossy().into_owned());
+
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let mut engine = CoreEngine::new(cfg.startup_model(), cfg.clone(), ev_tx).unwrap();
+        engine.set_save_session(false);
+        assert!(engine.config.knowledge_collections.is_empty());
+
+        // Add a collection to knowledge.db while the first session is active.
+        let ctx = ToolContext {
+            root: tmp.path().to_path_buf(),
+            max_output_size: 4096,
+            active_skill: None,
+            session_id: Some(engine.session.id.clone()),
+            session_tools: SessionToolState::default(),
+            config: cfg,
+            attachments: None,
+            bg_tasks: None,
+        };
+        <knowledge::Tool as AsyncTool>::execute(
+            knowledge::KnowledgeArgs {
+                action: knowledge::KnowledgeAction::Add,
+                query: None,
+                collection: Some("image-gen".into()),
+                scope: Some(knowledge::KnowledgeScope::Global),
+                content: Some("Krea2 Turbo defaults.".into()),
+                title: Some("Defaults".into()),
+                target: None,
+                id: None,
+                limit: None,
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+        // Mid-session snapshot stays unchanged until session reset.
+        assert!(engine.config.knowledge_collections.is_empty());
+
+        // Starting a fresh chat refreshes the catalog snapshot.
+        engine.handle_reset_chat().await;
+        assert_eq!(
+            engine.config.knowledge_collections,
+            vec![knowledge::KnowledgeCollectionEntry {
+                name: "image-gen".into(),
+                has_global: true,
+                has_workspace: false,
+            }]
+        );
     }
 }

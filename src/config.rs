@@ -112,6 +112,8 @@ pub struct Config {
     pub workspace_memory: Memory,
     pub browser: BrowserSettings,
     pub knowledge: KnowledgeSettings,
+    #[serde(skip)]
+    pub knowledge_collections: Vec<crate::tools::knowledge::KnowledgeCollectionEntry>,
     pub process_runner: ProcessRunnerSettings,
     pub ipc: IpcSettings,
     pub ollama: EndpointSettings,
@@ -187,6 +189,10 @@ pub struct KnowledgeSettings {
     pub db_path: String,
     pub chunk_chars: usize,
     pub chunk_overlap: usize,
+    /// When `true` (default), inject a compact `<knowledge>` catalog of indexed
+    /// collection names into the system prompt whenever the `knowledge` tool is
+    /// available for the turn.
+    pub prompt_collections: bool,
 }
 
 impl Default for KnowledgeSettings {
@@ -195,6 +201,7 @@ impl Default for KnowledgeSettings {
             db_path: DEFAULT_KNOWLEDGE_DB_PATH.into(),
             chunk_chars: 1500,
             chunk_overlap: 200,
+            prompt_collections: true,
         }
     }
 }
@@ -680,6 +687,7 @@ impl Default for Config {
             workspace_memory: Memory::empty(),
             browser: BrowserSettings::default(),
             knowledge: KnowledgeSettings::default(),
+            knowledge_collections: Vec::new(),
             process_runner: ProcessRunnerSettings::default(),
             ipc: IpcSettings::default(),
             ollama: EndpointSettings {
@@ -1419,6 +1427,16 @@ impl Config {
             })
     }
 
+    pub fn reload_knowledge_collections(&mut self) {
+        if !self.knowledge.prompt_collections {
+            self.knowledge_collections.clear();
+            return;
+        }
+        let ws_key = self.workspace_key();
+        self.knowledge_collections =
+            crate::tools::knowledge::load_collection_catalog(&self.knowledge, &ws_key);
+    }
+
     pub fn find_model(&self, model: &str) -> Option<&ModelPreset> {
         self.models.iter().find(|m| m.name == model)
     }
@@ -1651,6 +1669,10 @@ impl Config {
         let (global_memory, workspace_memory) = load_memories(&cfg.app.history_dir, &ws_key);
         cfg.global_memory = global_memory;
         cfg.workspace_memory = workspace_memory;
+        if cfg.knowledge.prompt_collections {
+            cfg.knowledge_collections =
+                crate::tools::knowledge::load_collection_catalog(&cfg.knowledge, &ws_key);
+        }
         cfg.has_workspace_config = ws_table.is_some();
         cfg.default_model_from_workspace = ws_table
             .as_ref()
@@ -1679,6 +1701,19 @@ mod tests {
         let deserialized: BrowserSettings = toml::from_str(toml_str).unwrap();
         assert_eq!(deserialized.cdp_port, 9223);
         assert_eq!(deserialized.cdp_user_data_dir, "~/.config/chrome-cdp");
+    }
+
+    #[test]
+    fn knowledge_settings_prompt_collections_defaults_true() {
+        let settings = KnowledgeSettings::default();
+        assert!(settings.prompt_collections);
+
+        let from_partial: KnowledgeSettings = toml::from_str("chunk_chars = 1000\n").unwrap();
+        assert!(from_partial.prompt_collections);
+        assert_eq!(from_partial.chunk_chars, 1000);
+
+        let disabled: KnowledgeSettings = toml::from_str("prompt_collections = false\n").unwrap();
+        assert!(!disabled.prompt_collections);
     }
 
     #[test]

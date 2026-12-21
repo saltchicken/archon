@@ -35,7 +35,11 @@ pub use types::{
     SkillDefinition, SkillHook,
 };
 
-use crate::{config::Config, session::PinnedPage, tools::SessionToolState};
+use crate::{
+    config::Config,
+    session::PinnedPage,
+    tools::{SessionToolState, ToolMeta as _, knowledge::KnowledgeCollectionEntry},
+};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -99,9 +103,42 @@ pub fn format_pinned_pages_for_prompt(pages: &[PinnedPage]) -> Option<String> {
     Some(out)
 }
 
+/// Maximum number of knowledge collections rendered into the `<knowledge>`
+/// system-prompt catalog before summarizing the remainder.
+pub const MAX_PROMPT_KNOWLEDGE_COLLECTIONS: usize = 30;
+
+/// Formats the indexed knowledge collection names as a compact `<knowledge>`
+/// system-prompt catalog. Intentionally omits source/chunk counts so routine
+/// writes to existing collections do not invalidate the KV-cache prefix.
+pub fn format_knowledge_collections_for_prompt(
+    collections: &[KnowledgeCollectionEntry],
+) -> Option<String> {
+    if collections.is_empty() {
+        return None;
+    }
+
+    let mut out = String::from(
+        "<knowledge>\nAvailable knowledge collections (search with `knowledge(action: \"query\", collection: \"...\")`; omit `collection` to search all):\n",
+    );
+    for entry in collections.iter().take(MAX_PROMPT_KNOWLEDGE_COLLECTIONS) {
+        let _ = writeln!(out, "- {} ({})", entry.name, entry.scope_label());
+    }
+    let omitted = collections
+        .len()
+        .saturating_sub(MAX_PROMPT_KNOWLEDGE_COLLECTIONS);
+    if omitted > 0 {
+        let _ = writeln!(
+            out,
+            "... and {omitted} more (use `knowledge(action: \"list\")` to view all)"
+        );
+    }
+    out.push_str("</knowledge>");
+    Some(out)
+}
+
 /// Composes the full system prompt for a turn, incorporating the base prompt,
 /// memory blocks, pinned pages, active skill prompt, and (when applicable) the
-/// compact `<deferred_tools>` catalog.
+/// compact `<deferred_tools>` and `<knowledge>` catalogs.
 ///
 /// The active `<plan>` is intentionally excluded here and appended ephemerally
 /// to the tail of the message list in `Provider::build_turn_payload` so plan
@@ -185,6 +222,19 @@ pub fn compose_system_prompt_for_turn(
         if let Some(deferred_block) = format_deferred_tools_catalog(&deferred, &config.tool_groups)
         {
             sections.push(deferred_block);
+        }
+
+        if config.knowledge.prompt_collections
+            && crate::tools::is_tool_enabled_for_turn(
+                crate::tools::knowledge::Tool::NAME,
+                config,
+                session_tools,
+                active_skill,
+            )
+            && let Some(knowledge_block) =
+                format_knowledge_collections_for_prompt(&config.knowledge_collections)
+        {
+            sections.push(knowledge_block);
         }
     }
 

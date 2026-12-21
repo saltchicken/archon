@@ -1382,6 +1382,91 @@ mod tests {
         assert_prefix_stable("tool loaded (Gemini)", &g_base, &g_mut);
     }
 
+    /// Writing to `knowledge.db` mid-session (adding notes to existing or new
+    /// collections) and loading the deferred `knowledge` tool must NOT touch the
+    /// cached prefix: the `<knowledge>` catalog is snapshotted onto `Config` at
+    /// startup/workspace/session boundaries and omits source counts.
+    #[tokio::test]
+    async fn kv_prefix_is_stable_across_knowledge_writes_and_tool_load() {
+        let mut fx = prefix_fixture();
+        fx.cfg.knowledge.db_path = fx
+            .tmp
+            .path()
+            .join("knowledge.db")
+            .to_string_lossy()
+            .into_owned();
+        fx.cfg.knowledge_collections = vec![tools::knowledge::KnowledgeCollectionEntry {
+            name: "image-gen".into(),
+            has_global: true,
+            has_workspace: false,
+        }];
+        let st_base = tools::SessionToolState::default();
+
+        let (o_base, g_base) = build_both(
+            &fx.cfg,
+            &fx.turn,
+            &fx.history,
+            Some(&fx.session_id),
+            &st_base,
+        );
+        assert!(
+            o_base["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("<knowledge>"),
+            "expected <knowledge> block in Ollama system prompt"
+        );
+        assert!(
+            g_base["systemInstruction"]["parts"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("<knowledge>"),
+            "expected <knowledge> block in Gemini system prompt"
+        );
+
+        // Mutate the SQLite knowledge DB mid-session (new note + brand-new collection).
+        let ctx = tools::ToolContext {
+            root: fx.tmp.path().to_path_buf(),
+            max_output_size: 4096,
+            active_skill: None,
+            session_id: Some(fx.session_id.clone()),
+            session_tools: st_base.clone(),
+            config: fx.cfg.clone(),
+            attachments: None,
+            bg_tasks: None,
+        };
+        <tools::knowledge::Tool as tools::AsyncTool>::execute(
+            tools::knowledge::KnowledgeArgs {
+                action: tools::knowledge::KnowledgeAction::Add,
+                query: None,
+                collection: Some("brand-new-topic".into()),
+                scope: Some(tools::knowledge::KnowledgeScope::Global),
+                content: Some("Fresh note added mid-session.".into()),
+                title: Some("Mid-session".into()),
+                target: None,
+                id: None,
+                limit: None,
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+        let mut st_loaded = st_base.clone();
+        st_loaded.loaded.push("knowledge".to_string());
+
+        let (o_mut, g_mut) = build_both(
+            &fx.cfg,
+            &fx.turn,
+            &fx.history,
+            Some(&fx.session_id),
+            &st_loaded,
+        );
+
+        assert_prefix_stable("knowledge write + load (Ollama)", &o_base, &o_mut);
+        assert_prefix_stable("knowledge write + load (Gemini)", &g_base, &g_mut);
+    }
+
     /// Documents a *known, accepted* cache-buster: editing memory rewrites the system
     /// prompt, so the prefix legitimately changes. This is rare and user-initiated,
     /// so it is not treated as a bug — but pinning it here means any future change

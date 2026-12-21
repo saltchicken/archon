@@ -8,10 +8,14 @@ use super::{
 use crate::config::{KnowledgeSettings, format_tilde_path};
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use schemars::JsonSchema;
 use serde::Deserialize;
-use std::{collections::HashSet, fmt::Write as _, path::Path};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fmt::Write as _,
+    path::Path,
+};
 
 const DEFAULT_QUERY_LIMIT: usize = 6;
 const MAX_QUERY_LIMIT: usize = 20;
@@ -117,6 +121,28 @@ struct CollectionSummary {
     scope: String,
     source_count: i64,
     chunk_count: i64,
+}
+
+/// Compact, scope-merged entry representing an indexed knowledge collection
+/// for system-prompt catalog injection. Intentionally omits source/chunk counts
+/// so routine writes to an existing collection never alter the prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KnowledgeCollectionEntry {
+    pub name: String,
+    pub has_global: bool,
+    pub has_workspace: bool,
+}
+
+impl KnowledgeCollectionEntry {
+    #[must_use]
+    pub fn scope_label(&self) -> &'static str {
+        match (self.has_global, self.has_workspace) {
+            (true, true) => "global, workspace",
+            (true, false) => "global",
+            (false, true) => "workspace",
+            (false, false) => "unknown",
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -585,6 +611,87 @@ fn list_collections(
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
     Ok(rows)
+}
+
+/// Loads the sorted, scope-merged list of knowledge collections visible to the
+/// given `workspace_key` (global + workspace) without creating or mutating the
+/// database file on disk. Returns an empty `Vec` if the database does not exist,
+/// has not been initialized, or cannot be opened read-only.
+#[must_use]
+pub fn load_collection_catalog(
+    settings: &KnowledgeSettings,
+    workspace_key: &str,
+) -> Vec<KnowledgeCollectionEntry> {
+    let db_path = settings.resolved_db_path();
+    if !db_path.is_file() {
+        return Vec::new();
+    }
+
+    match load_collection_catalog_from_path(&db_path, workspace_key) {
+        Ok(entries) => entries,
+        Err(err) => {
+            tracing::debug!(
+                "Skipping knowledge collection catalog read from {}: {err}",
+                db_path.display()
+            );
+            Vec::new()
+        }
+    }
+}
+
+fn load_collection_catalog_from_path(
+    db_path: &Path,
+    workspace_key: &str,
+) -> Result<Vec<KnowledgeCollectionEntry>> {
+    let conn = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .with_context(|| {
+        format!(
+            "Failed to open knowledge database read-only at {}",
+            db_path.display()
+        )
+    })?;
+    let _ = conn.execute_batch("PRAGMA busy_timeout = 1000;");
+
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT collection, scope
+         FROM knowledge_sources
+         WHERE scope IN ('', ?1)
+         ORDER BY collection ASC, scope ASC",
+    )?;
+
+    let mut merged: BTreeMap<String, (bool, bool)> = BTreeMap::new();
+    let rows = stmt.query_map(params![workspace_key], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+
+    for row in rows {
+        let (collection, scope) = row?;
+        let trimmed = collection.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let flags = merged.entry(trimmed.to_string()).or_insert((false, false));
+        if scope.is_empty() {
+            flags.0 = true;
+        } else if !workspace_key.is_empty() && scope == workspace_key {
+            flags.1 = true;
+        }
+    }
+
+    Ok(merged
+        .into_iter()
+        .filter(|(_, (has_global, has_workspace))| *has_global || *has_workspace)
+        .map(
+            |(name, (has_global, has_workspace))| KnowledgeCollectionEntry {
+                name,
+                has_global,
+                has_workspace,
+            },
+        )
+        .collect())
 }
 
 fn delete_by_id(
@@ -2089,5 +2196,177 @@ SSRF checks run before requests.
 
         let (call, _) = crate::tools::parse_manual_tool_call("knowledge").unwrap();
         assert_eq!(call.function.arguments["action"], "list");
+    }
+
+    #[tokio::test]
+    async fn load_collection_catalog_is_readonly_and_merges_scopes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let nested_db = tmp.path().join("nonexistent_dir").join("knowledge.db");
+        let settings = KnowledgeSettings {
+            db_path: nested_db.to_string_lossy().into_owned(),
+            ..KnowledgeSettings::default()
+        };
+
+        // Missing DB must return empty without creating directories or files.
+        assert!(load_collection_catalog(&settings, "/ws/a").is_empty());
+        assert!(!nested_db.exists());
+        assert!(!nested_db.parent().unwrap().exists());
+
+        // An uninitialized SQLite file without the schema must gracefully return empty.
+        let empty_db = tmp.path().join("empty.db");
+        drop(Connection::open(&empty_db).unwrap());
+        let empty_settings = KnowledgeSettings {
+            db_path: empty_db.to_string_lossy().into_owned(),
+            ..KnowledgeSettings::default()
+        };
+        assert!(load_collection_catalog(&empty_settings, "/ws/a").is_empty());
+
+        // Populate a real WAL-mode knowledge.db via the tool across scopes and workspaces.
+        let mut ctx_a = test_ctx(&tmp);
+        let ws_a = ctx_a.config.workspace_key();
+        let db_path = ctx_a.config.knowledge.db_path.clone();
+
+        Tool::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Add,
+                query: None,
+                collection: Some("image-gen".into()),
+                scope: Some(KnowledgeScope::Global),
+                content: Some("Krea2 Turbo defaults.".into()),
+                title: Some("Krea2".into()),
+                target: None,
+                id: None,
+                limit: None,
+            },
+            &ctx_a,
+        )
+        .await
+        .unwrap();
+
+        Tool::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Add,
+                query: None,
+                collection: Some("coder".into()),
+                scope: Some(KnowledgeScope::Global),
+                content: Some("Global Rust tip.".into()),
+                title: Some("Global Tip".into()),
+                target: None,
+                id: None,
+                limit: None,
+            },
+            &ctx_a,
+        )
+        .await
+        .unwrap();
+
+        Tool::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Add,
+                query: None,
+                collection: Some("coder".into()),
+                scope: Some(KnowledgeScope::Workspace),
+                content: Some("Workspace-specific tip.".into()),
+                title: Some("Workspace Tip".into()),
+                target: None,
+                id: None,
+                limit: None,
+            },
+            &ctx_a,
+        )
+        .await
+        .unwrap();
+
+        Tool::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Add,
+                query: None,
+                collection: Some("archon-implementation".into()),
+                scope: Some(KnowledgeScope::Workspace),
+                content: Some("KV cache invariant.".into()),
+                title: Some("KV Cache".into()),
+                target: None,
+                id: None,
+                limit: None,
+            },
+            &ctx_a,
+        )
+        .await
+        .unwrap();
+
+        // Add a workspace-scoped collection belonging to a different workspace.
+        let mut ctx_b = test_ctx(&tmp);
+        ctx_b.config.knowledge.db_path = db_path;
+        ctx_b.config.workspace = Some("/other/workspace".into());
+        Tool::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Add,
+                query: None,
+                collection: Some("other-proj".into()),
+                scope: Some(KnowledgeScope::Workspace),
+                content: Some("Private to workspace B.".into()),
+                title: Some("Other".into()),
+                target: None,
+                id: None,
+                limit: None,
+            },
+            &ctx_b,
+        )
+        .await
+        .unwrap();
+
+        let catalog = load_collection_catalog(&ctx_a.config.knowledge, &ws_a);
+        assert_eq!(
+            catalog,
+            vec![
+                KnowledgeCollectionEntry {
+                    name: "archon-implementation".into(),
+                    has_global: false,
+                    has_workspace: true,
+                },
+                KnowledgeCollectionEntry {
+                    name: "coder".into(),
+                    has_global: true,
+                    has_workspace: true,
+                },
+                KnowledgeCollectionEntry {
+                    name: "image-gen".into(),
+                    has_global: true,
+                    has_workspace: false,
+                },
+            ]
+        );
+        assert_eq!(catalog[0].scope_label(), "workspace");
+        assert_eq!(catalog[1].scope_label(), "global, workspace");
+        assert_eq!(catalog[2].scope_label(), "global");
+
+        // Adding another source to an existing collection produces an identical catalog.
+        Tool::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Add,
+                query: None,
+                collection: Some("image-gen".into()),
+                scope: Some(KnowledgeScope::Global),
+                content: Some("Second note on LoRA strengths.".into()),
+                title: Some("LoRA".into()),
+                target: None,
+                id: None,
+                limit: None,
+            },
+            &ctx_a,
+        )
+        .await
+        .unwrap();
+        let catalog_after = load_collection_catalog(&ctx_a.config.knowledge, &ws_a);
+        assert_eq!(catalog_after, catalog);
+
+        // `reload_knowledge_collections` respects `prompt_collections = false`.
+        ctx_a.config.knowledge.prompt_collections = true;
+        ctx_a.config.reload_knowledge_collections();
+        assert_eq!(ctx_a.config.knowledge_collections, catalog);
+
+        ctx_a.config.knowledge.prompt_collections = false;
+        ctx_a.config.reload_knowledge_collections();
+        assert!(ctx_a.config.knowledge_collections.is_empty());
     }
 }
