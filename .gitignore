@@ -3,3 +3,5 @@ target/
 __pycache__
 .env
 ctx.md
+
+TODO.txt
