@@ -28,7 +28,7 @@ impl TuiApp {
             }
             EngineEvent::QueuedInterjectionsUpdated(queued) => {
                 self.queued_messages = queued;
-                self.scroll_to_bottom();
+                self.auto_scroll_if_at_bottom();
             }
             EngineEvent::StreamStarted => {
                 self.on_stream_started();
@@ -80,7 +80,7 @@ impl TuiApp {
                     .map(|l| format!(" {l}"))
                     .unwrap_or_default();
                 self.active_tool_status = Some(format!("⚙ {summary}{label_suffix} ..."));
-                self.scroll_to_bottom();
+                self.auto_scroll_if_at_bottom();
             }
             EngineEvent::ToolCompleted
             | EngineEvent::ToolExecFinished(..)
@@ -292,8 +292,12 @@ impl TuiApp {
                 self.msg_states[i].collapsed = true;
             }
         }
-        if is_reset_or_reload || self.messages.last().is_some_and(|m| m.role == "error") {
+        if session_changed {
+            // Loading a different session is an explicit context switch — show its tail.
             self.scroll_to_bottom();
+        } else if is_reset_or_reload || self.messages.last().is_some_and(|m| m.role == "error") {
+            // In-place content updates: only follow the tail if we're already at the bottom.
+            self.auto_scroll_if_at_bottom();
         }
     }
 
@@ -305,7 +309,7 @@ impl TuiApp {
         self.stream_cache.clear();
         self.stream_dirty = true;
         self.spinner_started_at = Some(std::time::Instant::now());
-        self.scroll_to_bottom();
+        self.auto_scroll_if_at_bottom();
     }
 
     fn on_stream_error(&mut self, err: String) {
@@ -371,7 +375,7 @@ impl TuiApp {
         self.messages.push(ChatMessage::new("error", err));
         let total_slots = self.messages.len() + 1 + self.queued_messages.len();
         self.msg_states.resize(total_slots, MsgUiState::default());
-        self.scroll_to_bottom();
+        self.auto_scroll_if_at_bottom();
     }
 
     pub(super) fn push_local_message(&mut self, tool_name: &str, content: String) {
@@ -382,7 +386,7 @@ impl TuiApp {
         });
         let total_slots = self.messages.len() + 1 + self.queued_messages.len();
         self.msg_states.resize(total_slots, MsgUiState::default());
-        self.scroll_to_bottom();
+        self.auto_scroll_if_at_bottom();
     }
 
     fn on_workspace_switched(
@@ -638,5 +642,47 @@ mod tests {
         assert!(app.background_tasks.is_empty());
         assert!(app.is_streaming);
         assert_eq!(app.streaming_text, "Hello ");
+    }
+
+    #[test]
+    fn passive_events_do_not_yank_scrolled_up_user_back_to_bottom() {
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let mut app = TuiApp::new("test-model".into(), Config::default(), cmd_tx);
+
+        // Establish a scrollable conversation (content taller than the viewport).
+        app.chat_area = ratatui::layout::Rect::new(0, 0, 80, 30);
+        app.total_chat_lines = 100;
+        let max_scroll = app.max_chat_scroll();
+        assert!(max_scroll > 0, "test needs a scrollable conversation");
+
+        // Case 1: user is at the bottom (following the tail) → passive event keeps following.
+        app.follow_tail = true;
+        app.chat_scroll = max_scroll;
+        app.handle_engine_event(EngineEvent::ToolStarted {
+            summary: "read_file".into(),
+            label: None,
+            index: 0,
+            total: 1,
+        });
+        assert!(app.follow_tail, "should keep following the tail when already at the bottom");
+
+        // Case 2: user scrolled up to read earlier content → passive event must NOT yank them back.
+        app.follow_tail = false;
+        app.chat_scroll = 5; // reading early in the conversation
+        let scroll_before = app.chat_scroll;
+        app.handle_engine_event(EngineEvent::ToolStarted {
+            summary: "read_file".into(),
+            label: None,
+            index: 0,
+            total: 1,
+        });
+        assert!(
+            !app.follow_tail,
+            "must not re-enable tail-following after the user scrolled up"
+        );
+        assert_eq!(
+            app.chat_scroll, scroll_before,
+            "scroll position must be preserved while reading earlier content"
+        );
     }
 }

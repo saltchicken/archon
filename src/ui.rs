@@ -507,6 +507,17 @@ impl TuiApp {
         self.chat_scroll = usize::MAX;
     }
 
+    /// Follow the tail of the conversation, but ONLY if the user is currently at
+    /// the bottom. If they have scrolled up to read earlier content, leave their
+    /// scroll position untouched so incoming updates (streaming chunks, tool
+    /// activity, new messages) do not yank them back down to the latest message.
+    pub(super) fn auto_scroll_if_at_bottom(&mut self) {
+        if self.follow_tail || self.chat_scroll >= self.max_chat_scroll() {
+            self.follow_tail = true;
+            self.chat_scroll = usize::MAX;
+        }
+    }
+
     pub(super) fn fork_from_message(&mut self, msg_idx: usize) {
         if !self
             .messages
