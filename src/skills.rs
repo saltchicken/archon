@@ -279,33 +279,48 @@ pub fn compose_system_prompt_for_turn(
             sections.push(deferred_block);
         }
 
-        if config.knowledge.prompt_collections
-            && crate::tools::is_tool_enabled_for_turn(
-                crate::tools::knowledge::Tool::NAME,
-                config,
-                session_tools,
-                active_skill,
-            )
-            && let Some(knowledge_block) = format_knowledge_collections_for_prompt_with_tools(
-                &config.knowledge_collections,
-                |collection| {
-                    config
-                        .knowledge
-                        .tools_bound_to_collection(collection)
-                        .into_iter()
-                        .filter(|tool| {
-                            crate::tools::is_tool_enabled_for_turn(
-                                tool,
-                                config,
-                                session_tools,
-                                active_skill,
-                            )
-                        })
-                        .collect()
-                },
-            )
-        {
-            sections.push(knowledge_block);
+        if crate::tools::is_tool_enabled_for_turn(
+            crate::tools::knowledge::Tool::NAME,
+            config,
+            session_tools,
+            active_skill,
+        ) {
+            if config.knowledge.prompt_collections
+                && let Some(knowledge_block) = format_knowledge_collections_for_prompt_with_tools(
+                    &config.knowledge_collections,
+                    |collection| {
+                        config
+                            .knowledge
+                            .tools_bound_to_collection(collection)
+                            .into_iter()
+                            .filter(|tool| {
+                                crate::tools::is_tool_enabled_for_turn(
+                                    tool,
+                                    config,
+                                    session_tools,
+                                    active_skill,
+                                )
+                            })
+                            .collect()
+                    },
+                )
+            {
+                sections.push(knowledge_block);
+            }
+
+            let core_tools =
+                crate::tools::TurnToolSet::new(config, session_tools, active_skill).core();
+            let playbook_budget = config
+                .active_tool_playbook_budget
+                .unwrap_or(config.knowledge.max_pinned_brief_bytes);
+            if let Some(playbooks_block) = crate::tools::knowledge::format_tool_playbooks_for_prompt(
+                &config.knowledge,
+                &config.tool_playbooks,
+                &core_tools,
+                playbook_budget,
+            ) {
+                sections.push(playbooks_block);
+            }
         }
     }
 

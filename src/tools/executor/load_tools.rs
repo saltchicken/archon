@@ -295,7 +295,9 @@ impl BlockingTool for Tool {
         };
 
         // Surface read-only working-knowledge briefs once per newly activated
-        // tool when the `knowledge` tool is enabled for this turn.
+        // tool when the `knowledge` tool is enabled for this turn, sharing a
+        // single `max_output_size`-aware budget across all loaded tools so
+        // `load_tools` never trips the truncation modal.
         let mut briefs = Vec::new();
         if !res.newly_loaded.is_empty()
             && crate::tools::is_tool_enabled_for_turn(
@@ -306,13 +308,42 @@ impl BlockingTool for Tool {
             )
         {
             let ws_key = ctx.config.workspace_key();
+            let mut remaining_output = ctx.max_output_size.saturating_sub(summary.len() + 64);
+            let mut remaining_pinned = crate::tools::knowledge::effective_pinned_brief_budget(
+                ctx.config.knowledge.max_pinned_brief_bytes,
+                Some(ctx.max_output_size),
+            );
             for tool_name in &res.newly_loaded {
-                if let Some(brief) = crate::tools::knowledge::format_tool_load_brief(
+                // Keep enough output headroom for brief headers/footers and
+                // indentation overhead so the rendered text fits cleanly.
+                let output_pinned_cap = remaining_output.saturating_sub(256);
+                let tool_pinned_budget = remaining_pinned.min(output_pinned_cap);
+                if let Some(brief) = crate::tools::knowledge::format_tool_load_brief_with_budget(
                     &ctx.config.knowledge,
                     &ws_key,
                     tool_name,
+                    tool_pinned_budget,
                 ) {
-                    briefs.push(brief);
+                    let needed = brief.text.len().saturating_add(2);
+                    if needed <= remaining_output {
+                        remaining_output = remaining_output.saturating_sub(needed);
+                        remaining_pinned = remaining_pinned.saturating_sub(brief.inlined_bytes);
+                        briefs.push(brief.text);
+                    } else if tool_pinned_budget > 0
+                        && let Some(titles_brief) =
+                            crate::tools::knowledge::format_tool_load_brief_with_budget(
+                                &ctx.config.knowledge,
+                                &ws_key,
+                                tool_name,
+                                0,
+                            )
+                        && titles_brief.text.len().saturating_add(2) <= remaining_output
+                    {
+                        remaining_output =
+                            remaining_output.saturating_sub(titles_brief.text.len() + 2);
+                        remaining_pinned = 0;
+                        briefs.push(titles_brief.text);
+                    }
                 }
             }
         }

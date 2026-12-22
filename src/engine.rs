@@ -310,7 +310,7 @@ pub struct CoreEngine {
 impl CoreEngine {
     pub fn new(
         model: String,
-        config: Config,
+        mut config: Config,
         tx: UnboundedSender<EngineEvent>,
     ) -> anyhow::Result<Self> {
         let provider = config.provider_for(&model);
@@ -322,6 +322,11 @@ impl CoreEngine {
         let client = provider.build_client(&config)?;
         let num_ctx = config.context_for_model(&model);
         let active_max_tool_output_size = config.max_tool_output_for_model(&model);
+        config.active_tool_playbook_budget =
+            Some(crate::tools::knowledge::effective_pinned_brief_budget(
+                config.knowledge.max_pinned_brief_bytes,
+                Some(active_max_tool_output_size),
+            ));
         let default_knowledge = config.knowledge.clone();
         let config_path = crate::config::archon_config_root().join("config.toml");
         let workspaces_path = crate::config::workspaces_config_path();
@@ -472,10 +477,19 @@ impl CoreEngine {
         }
     }
 
+    pub(super) fn sync_active_tool_playbook_budget(&mut self) {
+        self.config.active_tool_playbook_budget =
+            Some(crate::tools::knowledge::effective_pinned_brief_budget(
+                self.config.knowledge.max_pinned_brief_bytes,
+                Some(self.active_max_tool_output_size),
+            ));
+    }
+
     fn reset_skill_and_sync_model_limits(&mut self) {
         self.turn.skill.clear();
         self.turn.num_ctx = self.config.context_for_model(&self.model);
         self.active_max_tool_output_size = self.config.max_tool_output_for_model(&self.model);
+        self.sync_active_tool_playbook_budget();
         self.emit_model_config();
     }
 

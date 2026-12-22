@@ -1600,12 +1600,12 @@ async fn execute_with_filter(
     let name = &call.function.name;
     let args = &call.function.arguments;
     let capture_limit = env.full_cap.max(env.max_size);
-    // Structured inspection tools (`read_file`, `search`, `repo_map`, `session`)
-    // paginate cleanly on line/symbol/message boundaries within `max_size` so they
-    // never get sliced mid-line or summarized into prose that breaks callers.
+    // Structured inspection and budgeting tools (`read_file`, `search`, `repo_map`,
+    // `session`, `knowledge`, `load_tools`) paginate or budget cleanly within
+    // `max_size` so they never get sliced mid-line or trigger truncation modals.
     let tool_output_budget = if matches!(
         name.as_str(),
-        "read_file" | "search" | "repo_map" | "session"
+        "read_file" | "search" | "repo_map" | "session" | "knowledge" | "load_tools"
     ) {
         env.max_size
     } else {
@@ -2939,5 +2939,84 @@ mod tests {
                 .truncated_output
                 .contains("skill_fixture_missing fix")
         );
+    }
+
+    #[tokio::test]
+    async fn load_tools_shares_pinned_brief_budget_and_stays_under_max_output_size() {
+        use super::{AsyncTool, LOAD_TOOLS_NAME, ToolCall, ToolFunction, knowledge};
+        use crate::config::ToolKnowledgeConfig;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        let mut cfg = Config {
+            workspace: Some(root.to_string_lossy().into_owned()),
+            ..Config::default()
+        };
+        cfg.knowledge.db_path = root.join("knowledge.db").to_string_lossy().into_owned();
+        cfg.app.enabled_tools = vec![
+            "read_file".into(),
+            "knowledge".into(),
+            "cargo".into(),
+            "git".into(),
+        ];
+        cfg.app.core_tools = vec!["read_file".into(), "knowledge".into()];
+        cfg.knowledge.tools.insert(
+            "cargo".into(),
+            ToolKnowledgeConfig {
+                collections: vec!["cargo".into()],
+                ..ToolKnowledgeConfig::default()
+            },
+        );
+        cfg.knowledge.tools.insert(
+            "git".into(),
+            ToolKnowledgeConfig {
+                collections: vec!["git".into()],
+                ..ToolKnowledgeConfig::default()
+            },
+        );
+
+        let kb_ctx = test_tool_ctx(&cfg);
+        for (col, title) in [("cargo", "Cargo Playbook"), ("git", "Git Playbook")] {
+            let body = format!(
+                "# {title}\n\n## Rules\n\n{}\n\n## Pitfalls\n\n{}",
+                format!("Rule guidance for {col}. ").repeat(55),
+                format!("Pitfall guidance for {col}. ").repeat(55),
+            );
+            <knowledge::Tool as AsyncTool>::execute(
+                knowledge::KnowledgeArgs {
+                    action: knowledge::KnowledgeAction::Add,
+                    collection: Some(col.into()),
+                    scope: Some(knowledge::KnowledgeScope::Global),
+                    title: Some(title.into()),
+                    content: Some(body),
+                    pinned: Some(true),
+                    ..Default::default()
+                },
+                &kb_ctx,
+            )
+            .await
+            .unwrap();
+        }
+
+        let call = ToolCall {
+            function: ToolFunction {
+                name: LOAD_TOOLS_NAME.into(),
+                arguments: serde_json::json!({ "names": ["cargo", "git"] }),
+            },
+            thought_signature: None,
+        };
+        let res = super::execute(&call, super::ToolExecEnv::new(&cfg, 4096, 16_384)).await;
+        assert!(!res.is_error, "load_tools failed: {}", res.truncated_output);
+        assert!(
+            !res.truncated,
+            "load_tools must stay within max_output_size=4096 (got {} bytes):\n{}",
+            res.raw_bytes, res.truncated_output
+        );
+        assert!(res.raw_bytes <= 4096);
+        assert!(
+            res.truncated_output
+                .contains("Working knowledge for `cargo`")
+        );
+        assert!(res.truncated_output.contains("Working knowledge for `git`"));
     }
 }

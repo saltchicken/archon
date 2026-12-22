@@ -170,14 +170,14 @@ impl CoreEngine {
                     .into_iter()
                     .map(PlanTaskItem::from)
                     .collect();
+            let ws_key = cfg.workspace_key();
             let knowledge_collections = if cfg.knowledge.prompt_collections {
-                crate::tools::knowledge::load_collection_catalog(
-                    &cfg.knowledge,
-                    &cfg.workspace_key(),
-                )
+                crate::tools::knowledge::load_collection_catalog(&cfg.knowledge, &ws_key)
             } else {
                 Vec::new()
             };
+            let tool_playbooks =
+                crate::tools::knowledge::load_tool_playbooks_snapshot(&cfg.knowledge, &ws_key);
             Ok((
                 data,
                 pinned_pages,
@@ -185,6 +185,7 @@ impl CoreEngine {
                 attachments,
                 plan_tasks,
                 knowledge_collections,
+                tool_playbooks,
             ))
         })
         .await;
@@ -197,11 +198,13 @@ impl CoreEngine {
                 attachments,
                 plan_tasks,
                 knowledge_collections,
+                tool_playbooks,
             )) => {
                 self.abort_active_state();
                 self.session.reset_transient_state();
                 self.session.tools.reset();
                 self.config.knowledge_collections = knowledge_collections;
+                self.config.tool_playbooks = tool_playbooks;
                 self.session.pinned_pages = pinned_pages;
                 let _ = self
                     .tx
@@ -411,18 +414,23 @@ impl CoreEngine {
     }
 
     pub(super) async fn refresh_knowledge_collections(&mut self) {
-        if !self.config.knowledge.prompt_collections {
-            self.config.knowledge_collections.clear();
-            return;
-        }
         let settings = self.config.knowledge.clone();
         let ws_key = self.config.workspace_key();
-        if let Ok(collections) = tokio::task::spawn_blocking(move || {
-            crate::tools::knowledge::load_collection_catalog(&settings, &ws_key)
+        let prompt_collections = settings.prompt_collections;
+        if let Ok((collections, playbooks)) = tokio::task::spawn_blocking(move || {
+            let collections = if prompt_collections {
+                crate::tools::knowledge::load_collection_catalog(&settings, &ws_key)
+            } else {
+                Vec::new()
+            };
+            let playbooks =
+                crate::tools::knowledge::load_tool_playbooks_snapshot(&settings, &ws_key);
+            (collections, playbooks)
         })
         .await
         {
             self.config.knowledge_collections = collections;
+            self.config.tool_playbooks = playbooks;
         }
     }
 

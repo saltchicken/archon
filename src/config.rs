@@ -115,6 +115,14 @@ pub struct Config {
     pub knowledge: KnowledgeSettings,
     #[serde(skip)]
     pub knowledge_collections: Vec<crate::tools::knowledge::KnowledgeCollectionEntry>,
+    /// Session-snapshotted pinned tool playbooks keyed by tool name for
+    /// KV-cache-stable `<tool_playbooks>` system-prompt injection.
+    #[serde(skip)]
+    pub tool_playbooks: BTreeMap<String, Vec<crate::tools::knowledge::PinnedPlaybookDoc>>,
+    /// Active model-aware byte budget cap for `<tool_playbooks>` prompt
+    /// rendering (`None` falls back to `knowledge.max_pinned_brief_bytes`).
+    #[serde(skip)]
+    pub active_tool_playbook_budget: Option<usize>,
     pub process_runner: ProcessRunnerSettings,
     pub ipc: IpcSettings,
     pub ollama: EndpointSettings,
@@ -402,14 +410,15 @@ pub struct ToolKnowledgeConfig {
     /// Surface a compact working-knowledge brief in `load_tools` output when
     /// this deferred tool is newly activated for a session. Default: `true`.
     pub brief_on_load: bool,
-    /// Surface a compact working-knowledge brief on the first model invocation
-    /// of this tool in a session if it has not already been briefed (e.g. for
-    /// always-loaded core tools or skill-activated tools). Deduplicated per
-    /// session with `brief_on_load`. Default: `true`.
+    /// Surface a working-knowledge brief on the first model invocation
+    /// of this tool in a session if it has not already been surfaced via
+    /// `<tool_playbooks>` or `brief_on_load` (e.g. tools enabled mid-session).
+    /// Default: `true`.
     pub brief_on_use: bool,
-    /// Inline compact excerpts of `pinned` playbook sources directly inside
-    /// load/use briefs (within a tight character budget) instead of listing
-    /// titles only. Default: `true`.
+    /// Inline full `pinned` playbook bodies directly inside `<tool_playbooks>`
+    /// and load/use briefs (degrading cleanly to a Markdown heading outline
+    /// with a `knowledge(action: "get")` pointer when exceeding the model-aware
+    /// byte budget) instead of listing titles only. Default: `true`.
     pub inline_pinned: bool,
     /// Run a high-precision FTS5 lookup against bound collections when this
     /// tool fails and attach strong matches to the error output. Default: `true`.
@@ -512,6 +521,11 @@ pub struct KnowledgeSettings {
     /// Individual tools remain opt-in via `[knowledge.tools.<name>]`.
     /// Default: `true`.
     pub tool_knowledge: bool,
+    /// Maximum combined byte budget for pinned playbooks inlined into
+    /// `<tool_playbooks>` or a `load_tools` / first-use brief. Dynamically
+    /// scaled down to at most `max_tool_output_size / 2` on smaller-context
+    /// models. Default: `32768` (32 KiB).
+    pub max_pinned_brief_bytes: usize,
     /// Opt-in per-tool working knowledge bindings keyed by tool name
     /// (e.g. `[knowledge.tools.image_gen]`).
     pub tools: BTreeMap<String, ToolKnowledgeConfig>,
@@ -525,6 +539,7 @@ impl Default for KnowledgeSettings {
             chunk_overlap: 200,
             prompt_collections: true,
             tool_knowledge: true,
+            max_pinned_brief_bytes: crate::tools::knowledge::DEFAULT_MAX_PINNED_BRIEF_BYTES,
             tools: BTreeMap::new(),
         }
     }
@@ -1095,6 +1110,8 @@ impl Default for Config {
             comfyui: ComfyUiSettings::default(),
             knowledge: KnowledgeSettings::default(),
             knowledge_collections: Vec::new(),
+            tool_playbooks: BTreeMap::new(),
+            active_tool_playbook_budget: None,
             process_runner: ProcessRunnerSettings::default(),
             ipc: IpcSettings::default(),
             ollama: EndpointSettings {
@@ -1855,13 +1872,15 @@ impl Config {
     }
 
     pub fn reload_knowledge_collections(&mut self) {
-        if !self.knowledge.prompt_collections {
-            self.knowledge_collections.clear();
-            return;
-        }
         let ws_key = self.workspace_key();
-        self.knowledge_collections =
-            crate::tools::knowledge::load_collection_catalog(&self.knowledge, &ws_key);
+        if self.knowledge.prompt_collections {
+            self.knowledge_collections =
+                crate::tools::knowledge::load_collection_catalog(&self.knowledge, &ws_key);
+        } else {
+            self.knowledge_collections.clear();
+        }
+        self.tool_playbooks =
+            crate::tools::knowledge::load_tool_playbooks_snapshot(&self.knowledge, &ws_key);
     }
 
     pub fn find_model(&self, model: &str) -> Option<&ModelPreset> {
@@ -2150,6 +2169,8 @@ impl Config {
             cfg.knowledge_collections =
                 crate::tools::knowledge::load_collection_catalog(&cfg.knowledge, &ws_key);
         }
+        cfg.tool_playbooks =
+            crate::tools::knowledge::load_tool_playbooks_snapshot(&cfg.knowledge, &ws_key);
         cfg.has_workspace_config = ws_table.is_some();
         cfg.default_model_from_workspace = ws_table
             .as_ref()
@@ -2185,12 +2206,15 @@ mod tests {
         let settings = KnowledgeSettings::default();
         assert!(settings.prompt_collections);
         assert!(settings.tool_knowledge);
+        assert_eq!(settings.max_pinned_brief_bytes, 32_768);
         assert!(settings.tools.is_empty());
 
-        let from_partial: KnowledgeSettings = toml::from_str("chunk_chars = 1000\n").unwrap();
+        let from_partial: KnowledgeSettings =
+            toml::from_str("chunk_chars = 1000\nmax_pinned_brief_bytes = 16384\n").unwrap();
         assert!(from_partial.prompt_collections);
         assert!(from_partial.tool_knowledge);
         assert_eq!(from_partial.chunk_chars, 1000);
+        assert_eq!(from_partial.max_pinned_brief_bytes, 16_384);
 
         let disabled: KnowledgeSettings = toml::from_str("prompt_collections = false\n").unwrap();
         assert!(!disabled.prompt_collections);

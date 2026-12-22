@@ -360,6 +360,7 @@ impl CoreEngine {
                 if !enabled {
                     self.session.clear_tool_knowledge_state();
                 }
+                self.refresh_knowledge_collections().await;
                 affects_prompt = true;
                 let state = if enabled { "ENABLED" } else { "DISABLED" };
                 format!(
@@ -455,6 +456,7 @@ impl CoreEngine {
                     notes.push(format!("Disabled working knowledge for `{tool_name}`"));
                 }
 
+                self.refresh_knowledge_collections().await;
                 affects_prompt = true;
                 format!(
                     "{}\n\n{}",
@@ -481,6 +483,8 @@ impl CoreEngine {
             SessionKnowledgeAction::Reset => {
                 self.config.knowledge = self.default_knowledge.clone();
                 self.session.clear_tool_knowledge_state();
+                self.sync_active_tool_playbook_budget();
+                self.refresh_knowledge_collections().await;
                 affects_prompt = true;
                 format!(
                     "Reset session working-knowledge overrides to config defaults.\n\n{}",

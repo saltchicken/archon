@@ -485,6 +485,7 @@ impl CoreEngine {
         self.client = new_client;
         self.turn.num_ctx = num_ctx.max(512);
         self.active_max_tool_output_size = max_tool_output_size.max(1024);
+        self.sync_active_tool_playbook_budget();
         self.token_calibration.reset();
 
         self.save_session_bg(Vec::new()).await;
@@ -519,6 +520,7 @@ impl CoreEngine {
         self.client = new_client;
         self.turn.num_ctx = num_ctx.max(512);
         self.active_max_tool_output_size = max_tool_output_size.max(1024);
+        self.sync_active_tool_playbook_budget();
         self.token_calibration.reset();
         self.emit_model_config();
         Ok(())

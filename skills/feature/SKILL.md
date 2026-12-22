@@ -7,7 +7,7 @@ name = "feature"
 [[steps]]
 args = "Ensure work is on a feature branch (branch setup only — do not implement changes; use any task description solely to derive the branch name). {{task}}"
 label = "branch"
-model = "qwen3.8:27b"
+model = "qwen3.8:27b-remote"
 skill = "git-branch"
 
 [[steps]]
@@ -19,7 +19,7 @@ skill = "coder"
 [[steps]]
 args = "Review all working-tree changes (`git status` / `git diff`) against the plan and task requirements. {{task}}"
 gate = "verdict"
-gate_model = "qwen3.8:27b"
+gate_model = "qwen3.8:27b-remote"
 label = "review"
 loop_to = "implement"
 skill = "review"
@@ -27,6 +27,6 @@ skill = "review"
 [[steps]]
 context = "isolated"
 label = "commit"
-model = "qwen3.8:27b"
+model = "qwen3.8:27b-remote"
 skill = "git-commit"
 +++

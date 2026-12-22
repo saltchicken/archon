@@ -228,6 +228,7 @@ impl CoreEngine {
         self.turn.skill.clear();
         self.turn.num_ctx = self.config.context_for_model(&self.model);
         self.active_max_tool_output_size = self.config.max_tool_output_for_model(&self.model);
+        self.sync_active_tool_playbook_budget();
 
         let status = build_switch_status(
             &target_dir,

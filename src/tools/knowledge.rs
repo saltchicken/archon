@@ -24,14 +24,22 @@ const MAX_QUERY_LIMIT: usize = 20;
 const MAX_FILE_BYTES: u64 = 1_048_576; // 1 MiB
 const MAX_DIR_FILES: usize = 200;
 const MAX_AUTO_TITLE_CHARS: usize = 80;
+/// Maximum size (bytes) of non-pinned ingested `doc` sources whose full raw
+/// content is stored verbatim in `knowledge_sources.raw_content`. All `note`,
+/// `lesson`, and `pinned` sources always store verbatim `raw_content`.
+const MAX_RAW_CONTENT_BYTES: usize = 262_144; // 256 KiB
+/// Default combined byte budget for pinned playbooks inlined in briefs/prompts.
+pub const DEFAULT_MAX_PINNED_BRIEF_BYTES: usize = 32_768;
 /// Maximum number of recent source titles shown in a working-knowledge brief.
 const MAX_TOOL_BRIEF_SOURCES: usize = 8;
-/// Maximum number of pinned playbook sources whose body excerpts are inlined in a brief.
-const MAX_TOOL_BRIEF_PINNED_SOURCES: usize = 3;
-/// Maximum byte budget for an individual pinned playbook excerpt inlined in a brief.
-const MAX_TOOL_BRIEF_PINNED_BYTES_PER_SOURCE: usize = 450;
-/// Maximum combined byte budget across all pinned excerpts inlined in a single brief.
-const MAX_TOOL_BRIEF_PINNED_TOTAL_BYTES: usize = 1000;
+/// Maximum number of pinned playbook sources whose bodies are inlined in a brief.
+const MAX_TOOL_BRIEF_PINNED_SOURCES: usize = 8;
+/// Maximum bytes spent on a single outline fallback when a pinned playbook
+/// exceeds the available brief budget.
+const MAX_OUTLINE_FALLBACK_BYTES: usize = 2048;
+/// Floor (in bytes) when scaling the pinned brief budget against small model
+/// `max_tool_output_size` limits.
+const MIN_PINNED_BRIEF_BYTES_FLOOR: usize = 1024;
 /// Maximum number of FTS5 hits attached to a failing tool output.
 const MAX_ERROR_HINT_HITS: usize = 2;
 /// Candidate pool fetched from FTS5 before applying the error precision gate.
@@ -182,7 +190,9 @@ pub struct Tool;
 pub enum KnowledgeAction {
     /// Full-text search indexed knowledge via SQLite FTS5 BM25 ranking. Use directly for lookups — do not call `list` before or alongside `query`.
     Query,
-    /// Store a note or lesson directly into a collection.
+    /// Read a knowledge source verbatim by `id` (or `collection` + `title`), optionally filtered to a Markdown `section` heading or 1-based line range (`start_line`/`end_line`).
+    Get,
+    /// Store a note, lesson, or pinned playbook directly into a collection.
     Add,
     /// Index a local file, directory, or HTTP(S) URL into a collection.
     Ingest,
@@ -239,35 +249,44 @@ impl KnowledgeKind {
 
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct KnowledgeArgs {
-    /// Operation to perform: `query`, `add`, `ingest`, `list`, or `remove`. Use `query` directly for lookups; reserve `list` for explicit inventory, curation, or finding IDs to `remove`.
+    /// Operation to perform: `query`, `get`, `add`, `ingest`, `list`, or `remove`. Use `query` directly for lookups and `get` to read a specific source verbatim; reserve `list` for explicit inventory, curation, or finding IDs to `remove`.
     pub action: KnowledgeAction,
     /// Search query string (required for `query`).
     #[serde(default)]
     pub query: Option<String>,
-    /// Collection name (required for `add` and `ingest`; optional filter for `query` and `remove`; for `list`, omit for a compact collection summary or specify to list individual sources in that collection).
+    /// Collection name (required for `add` and `ingest`; optional filter for `query`, `get`, and `remove`; for `list`, omit for a compact collection summary or specify to list individual sources in that collection).
     #[serde(default)]
     pub collection: Option<String>,
-    /// Scope: `global` or `workspace`. For `query`, `list`, and `remove`, omitting targets both global and the current workspace. For `add` and `ingest`, defaults to `global`.
+    /// Scope: `global` or `workspace`. For `query`, `get`, `list`, and `remove`, omitting targets both global and the current workspace. For `add` and `ingest`, defaults to `global`.
     #[serde(default)]
     pub scope: Option<KnowledgeScope>,
     /// Source kind: `note` (default for `add`), `lesson` (prioritized gotcha/fix), or `doc` (default for `ingest`). Also accepted as an optional filter for `query` and `list`.
     #[serde(default)]
     pub kind: Option<KnowledgeKind>,
-    /// Pin this source so it always surfaces first in tool working-knowledge load briefs and receives a ranking boost in error hints (for `add` or `ingest`; default `false`).
+    /// Pin this source so it always surfaces in tool working-knowledge playbooks/briefs and receives a ranking boost in error hints (for `add` or `ingest`; default `false`).
     #[serde(default)]
     pub pinned: Option<bool>,
-    /// Note or lesson body text (required for `add`).
+    /// Note, lesson, or playbook body text (required for `add`).
     #[serde(default)]
     pub content: Option<String>,
-    /// Optional title for `add` or `ingest` (defaults to heading, page title, filename, or first line).
+    /// Optional title for `add` or `ingest` (defaults to heading, page title, filename, or first line), or exact title lookup for `get`.
     #[serde(default)]
     pub title: Option<String>,
     /// Local file path, directory path, or HTTP(S) URL to index (required for `ingest`).
     #[serde(default, alias = "path", alias = "url", alias = "source")]
     pub target: Option<String>,
-    /// Source ID to delete (for `remove`).
+    /// Source ID to read (`get`) or delete (`remove`).
     #[serde(default)]
     pub id: Option<String>,
+    /// Optional Markdown heading filter for `get` (e.g. `"Prompting"` or `"## Prompting"`). Returns that section through the next equal-or-higher heading.
+    #[serde(default)]
+    pub section: Option<String>,
+    /// Optional 1-based inclusive starting line number for `get` pagination.
+    #[serde(default)]
+    pub start_line: Option<usize>,
+    /// Optional 1-based inclusive ending line number for `get` pagination.
+    #[serde(default)]
+    pub end_line: Option<usize>,
     /// Maximum number of chunks to return for `query` (default: 6, max: 20).
     #[serde(default)]
     pub limit: Option<usize>,
@@ -306,12 +325,26 @@ struct QueryHit {
     pinned: bool,
 }
 
+/// Session-snapshotted pinned playbook source for KV-cache-stable
+/// `<tool_playbooks>` system-prompt injection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedPlaybookDoc {
+    pub id: String,
+    pub collection: String,
+    pub scope_label: String,
+    pub title: String,
+    pub kind: KnowledgeKind,
+    pub body: String,
+}
+
 /// Rendered working-knowledge brief for a tool plus the source IDs whose
 /// bodies were inlined (so subsequent per-session lookups skip duplicating them).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolBriefOutput {
     pub text: String,
     pub inlined_source_ids: Vec<String>,
+    /// Total pinned-body/outline bytes spent while rendering this brief.
+    pub inlined_bytes: usize,
 }
 
 /// Rendered argument-matched working-knowledge hints for a tool invocation
@@ -548,6 +581,10 @@ fn source_table_has_kind_and_pinned(conn: &Connection) -> bool {
     cols.contains("kind") && cols.contains("pinned")
 }
 
+fn source_table_has_raw_content(conn: &Connection) -> bool {
+    source_table_columns(conn).contains("raw_content")
+}
+
 fn init_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS knowledge_sources (
@@ -559,7 +596,8 @@ fn init_schema(conn: &Connection) -> Result<()> {
              content_hash TEXT NOT NULL,
              updated_at TEXT NOT NULL,
              kind TEXT NOT NULL DEFAULT 'note',
-             pinned INTEGER NOT NULL DEFAULT 0
+             pinned INTEGER NOT NULL DEFAULT 0,
+             raw_content TEXT
          );
 
          CREATE INDEX IF NOT EXISTS idx_knowledge_sources_collection_scope
@@ -613,6 +651,13 @@ fn init_schema(conn: &Connection) -> Result<()> {
         )
         .context("Failed to migrate knowledge_sources.pinned column")?;
     }
+    if !existing_cols.contains("raw_content") {
+        conn.execute(
+            "ALTER TABLE knowledge_sources ADD COLUMN raw_content TEXT",
+            [],
+        )
+        .context("Failed to migrate knowledge_sources.raw_content column")?;
+    }
 
     Ok(())
 }
@@ -634,36 +679,58 @@ fn upsert_source(
 ) -> Result<UpsertOutcome> {
     let content_hash = sha256_hex(content.as_bytes());
 
-    let existing: Option<(String, String, i64, String)> = conn
+    let existing: Option<(String, String, i64, String, bool)> = conn
         .query_row(
-            "SELECT content_hash, kind, pinned, title FROM knowledge_sources WHERE id = ?1",
+            "SELECT content_hash, kind, pinned, title, raw_content IS NOT NULL
+             FROM knowledge_sources
+             WHERE id = ?1",
             params![id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get::<_, i64>(4)? != 0,
+                ))
+            },
         )
         .optional()?;
 
     let effective_kind = kind.unwrap_or_else(|| {
         existing
             .as_ref()
-            .map_or(default_kind, |(_, k, _, _)| KnowledgeKind::from_db(k))
+            .map_or(default_kind, |(_, k, _, _, _)| KnowledgeKind::from_db(k))
     });
     let effective_pinned =
-        pinned.unwrap_or_else(|| existing.as_ref().is_some_and(|(_, _, p, _)| *p != 0));
+        pinned.unwrap_or_else(|| existing.as_ref().is_some_and(|(_, _, p, _, _)| *p != 0));
     let kind_str = effective_kind.as_str();
     let pinned_int = i64::from(effective_pinned);
+    let stored_raw: Option<&str> = if effective_pinned
+        || !matches!(effective_kind, KnowledgeKind::Doc)
+        || content.len() <= MAX_RAW_CONTENT_BYTES
+    {
+        Some(content)
+    } else {
+        None
+    };
 
-    if let Some((existing_hash, existing_kind, existing_pinned, existing_title)) = existing
+    if let Some((existing_hash, existing_kind, existing_pinned, existing_title, has_raw)) = existing
         && existing_hash == content_hash
     {
-        if existing_kind == kind_str && existing_pinned == pinned_int && existing_title == title {
+        if existing_kind == kind_str
+            && existing_pinned == pinned_int
+            && existing_title == title
+            && has_raw == stored_raw.is_some()
+        {
             return Ok(UpsertOutcome::Unchanged);
         }
         let now = Utc::now().to_rfc3339();
         conn.execute(
             "UPDATE knowledge_sources
-             SET title = ?1, kind = ?2, pinned = ?3, updated_at = ?4
-             WHERE id = ?5",
-            params![title, kind_str, pinned_int, now, id],
+             SET title = ?1, kind = ?2, pinned = ?3, raw_content = ?4, updated_at = ?5
+             WHERE id = ?6",
+            params![title, kind_str, pinned_int, stored_raw, now, id],
         )?;
         return Ok(UpsertOutcome::MetadataUpdated {
             kind: effective_kind,
@@ -681,8 +748,8 @@ fn upsert_source(
     )?;
 
     tx.execute(
-        "INSERT INTO knowledge_sources (id, collection, scope, title, locator, content_hash, updated_at, kind, pinned)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+        "INSERT INTO knowledge_sources (id, collection, scope, title, locator, content_hash, updated_at, kind, pinned, raw_content)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
          ON CONFLICT(id) DO UPDATE SET
              collection = excluded.collection,
              scope = excluded.scope,
@@ -691,7 +758,8 @@ fn upsert_source(
              content_hash = excluded.content_hash,
              updated_at = excluded.updated_at,
              kind = excluded.kind,
-             pinned = excluded.pinned",
+             pinned = excluded.pinned,
+             raw_content = excluded.raw_content",
         params![
             id,
             collection,
@@ -701,7 +769,8 @@ fn upsert_source(
             content_hash,
             now,
             kind_str,
-            pinned_int
+            pinned_int,
+            stored_raw
         ],
     )?;
 
@@ -1551,51 +1620,306 @@ fn load_tool_brief_sources(
     Ok((total, rows))
 }
 
-fn load_source_excerpt(
-    conn: &Connection,
-    source_id: &str,
-    max_bytes: usize,
-) -> Result<Option<String>> {
-    if max_bytes == 0 {
-        return Ok(None);
+/// Strips a word-aligned overlapping tail from `prev` if it matches the start
+/// of `next` (produced by `chunk_overlap` when splitting a single section).
+/// Returns `(deduplicated_remainder, separator_to_join_with)`.
+fn strip_chunk_overlap<'a>(prev: &str, next: &'a str) -> (&'a str, &'static str) {
+    const MIN_OVERLAP_BYTES: usize = 8;
+    const MAX_OVERLAP_SCAN_BYTES: usize = 4096;
+
+    let max_scan = prev.len().min(next.len()).min(MAX_OVERLAP_SCAN_BYTES);
+    if max_scan < MIN_OVERLAP_BYTES {
+        return (next, "\n\n");
     }
+
+    let scan_start = prev.ceil_char_boundary(prev.len().saturating_sub(max_scan));
+    let tail = &prev[scan_start..];
+    let mut prev_was_ws = scan_start == 0
+        || prev[..scan_start]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_whitespace);
+
+    let mut idx = 0;
+    while idx < tail.len() {
+        let Some(ch) = tail[idx..].chars().next() else {
+            break;
+        };
+        let ch_len = ch.len_utf8();
+        if !ch.is_whitespace() && prev_was_ws {
+            let candidate = &tail[idx..];
+            if candidate.len() >= MIN_OVERLAP_BYTES
+                && let Some(rest) = next.strip_prefix(candidate)
+            {
+                let boundary_ok =
+                    rest.is_empty() || rest.chars().next().is_some_and(char::is_whitespace);
+                if boundary_ok {
+                    if rest.is_empty() {
+                        return ("", "");
+                    }
+                    let sep = if rest.starts_with('\n') { "\n\n" } else { " " };
+                    return (rest.trim_start(), sep);
+                }
+            }
+        }
+        prev_was_ws = ch.is_whitespace();
+        idx += ch_len;
+    }
+
+    (next, "\n\n")
+}
+
+/// Reconstructs a readable Markdown document from `knowledge_chunks` for legacy
+/// rows that lack `raw_content`, re-emitting heading transitions and removing
+/// intra-section chunk overlap.
+fn reconstruct_source_from_chunks(conn: &Connection, source_id: &str) -> Result<Option<String>> {
     let mut stmt = conn.prepare(
-        "SELECT content
+        "SELECT heading, content
          FROM knowledge_chunks
          WHERE source_id = ?1
-         ORDER BY chunk_index ASC
-         LIMIT 4",
+         ORDER BY chunk_index ASC",
     )?;
     let chunks = stmt
-        .query_map(params![source_id], |row| row.get::<_, String>(0))?
+        .query_map(params![source_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
     let mut combined = String::new();
-    for chunk in chunks {
-        let trimmed = chunk.trim();
+    let mut prev_heading: Option<String> = None;
+    let mut prev_chunk_content = String::new();
+
+    for (heading, content) in chunks {
+        let trimmed = content.trim();
         if trimmed.is_empty() {
             continue;
         }
-        if !combined.is_empty() {
-            combined.push('\n');
-        }
-        combined.push_str(trimmed);
-        if combined.len() > max_bytes.saturating_add(64) {
-            break;
+
+        let heading_changed = prev_heading.as_deref() != Some(heading.as_str());
+        if heading_changed {
+            if !heading.is_empty() {
+                if !combined.is_empty() {
+                    combined.push_str("\n\n");
+                }
+                let depth = heading.split(" > ").count().clamp(1, 6);
+                let leaf = heading.rsplit(" > ").next().unwrap_or(&heading).trim();
+                if !leaf.is_empty() {
+                    let _ = writeln!(combined, "{} {leaf}", "#".repeat(depth));
+                    combined.push('\n');
+                }
+            } else if !combined.is_empty() {
+                combined.push_str("\n\n");
+            }
+            combined.push_str(trimmed);
+            prev_heading = Some(heading);
+            prev_chunk_content = trimmed.to_string();
+        } else {
+            let (remainder, sep) = strip_chunk_overlap(&prev_chunk_content, trimmed);
+            if !remainder.is_empty() {
+                if !combined.is_empty() {
+                    combined.push_str(sep);
+                }
+                combined.push_str(remainder);
+            }
+            prev_chunk_content = trimmed.to_string();
         }
     }
+
     if combined.is_empty() {
-        return Ok(None);
+        Ok(None)
+    } else {
+        Ok(Some(combined))
     }
-    Ok(Some(truncate_snippet_bytes(&combined, max_bytes)))
+}
+
+/// Loads the canonical body of a source: reads `knowledge_sources.raw_content`
+/// directly when available (lossless Markdown) and falls back to clean
+/// chunk reconstruction for legacy rows without `raw_content`.
+fn load_source_body(conn: &Connection, source_id: &str) -> Result<Option<String>> {
+    if source_table_has_raw_content(conn) {
+        let raw: Option<Option<String>> = conn
+            .query_row(
+                "SELECT raw_content FROM knowledge_sources WHERE id = ?1",
+                params![source_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(Some(body)) = raw {
+            let normalized = body.replace("\r\n", "\n");
+            if !normalized.trim().is_empty() {
+                return Ok(Some(normalized));
+            }
+        }
+    }
+    reconstruct_source_from_chunks(conn, source_id)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RenderedPinnedBody {
+    /// Complete verbatim Markdown body fit inside the remaining budget.
+    Full(String),
+    /// Body exceeded the remaining budget; degraded to a Markdown outline + intro
+    /// (or truncated prefix if headingless) with a `knowledge(action: "get")` pointer.
+    Outline(String),
+}
+
+impl RenderedPinnedBody {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Full(s) | Self::Outline(s) => s,
+        }
+    }
+
+    fn is_full(&self) -> bool {
+        matches!(self, Self::Full(_))
+    }
+}
+
+/// Extracts ATX Markdown headings (level, title) and an optional intro snippet
+/// before the first heading, ignoring headings inside fenced code blocks.
+fn extract_markdown_outline_and_intro(body: &str) -> (String, Vec<(usize, String)>) {
+    let mut fence: Option<(char, usize)> = None;
+    let mut headings = Vec::new();
+    let mut intro_lines = Vec::new();
+    let mut seen_heading = false;
+
+    for line in body.lines() {
+        if let Some((fch, flen)) = fence {
+            if is_closing_fence(line, fch, flen) {
+                fence = None;
+            }
+            if !seen_heading && intro_lines.len() < 8 {
+                intro_lines.push(line.trim_end());
+            }
+            continue;
+        }
+        if let Some(opened) = parse_opening_fence(line) {
+            fence = Some(opened);
+            if !seen_heading && intro_lines.len() < 8 {
+                intro_lines.push(line.trim_end());
+            }
+            continue;
+        }
+        if let Some((level, title)) = parse_atx_heading(line) {
+            seen_heading = true;
+            headings.push((level, title));
+            continue;
+        }
+        if !seen_heading {
+            let trimmed = line.trim_end();
+            if !trimmed.is_empty() || !intro_lines.is_empty() {
+                intro_lines.push(trimmed);
+            }
+        }
+    }
+
+    let intro = intro_lines.join("\n").trim().to_string();
+    (intro, headings)
+}
+
+/// Renders a pinned playbook verbatim if it fits in `budget_bytes`, otherwise
+/// degrades gracefully to a Markdown heading outline + intro pointing at
+/// `knowledge(action: "get", id: ...)`.
+fn render_pinned_body_or_outline(
+    source_id: &str,
+    body: &str,
+    budget_bytes: usize,
+) -> Option<RenderedPinnedBody> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() || budget_bytes == 0 {
+        return None;
+    }
+    if trimmed.len() <= budget_bytes {
+        return Some(RenderedPinnedBody::Full(trimmed.to_string()));
+    }
+
+    let total_bytes = trimmed.len();
+    let outline_cap = budget_bytes.min(MAX_OUTLINE_FALLBACK_BYTES);
+    let (intro, headings) = extract_markdown_outline_and_intro(trimmed);
+
+    if !headings.is_empty() {
+        let pointer = format!(
+            "[Playbook is {total_bytes} bytes (exceeds {budget_bytes}-byte brief budget). Read sections with `knowledge(action: \"get\", id: \"{source_id}\", section: \"...\")`.]"
+        );
+        if pointer.len() >= outline_cap {
+            return Some(RenderedPinnedBody::Outline(pointer));
+        }
+
+        let content_cap = outline_cap.saturating_sub(pointer.len() + 2);
+        let mut out = String::new();
+        if !intro.is_empty() && content_cap >= 80 {
+            let intro_cap = (content_cap / 3).clamp(60, 320);
+            let intro_snip = truncate_snippet_bytes(&intro, intro_cap);
+            out.push_str(&intro_snip);
+            out.push('\n');
+        }
+        out.push_str("Outline:");
+        let mut shown = 0usize;
+        for (level, title) in &headings {
+            let entry = format!("\n- {} {title}", "#".repeat((*level).clamp(1, 6)));
+            if out.len() + entry.len() > content_cap {
+                break;
+            }
+            out.push_str(&entry);
+            shown += 1;
+        }
+        let omitted = headings.len().saturating_sub(shown);
+        if omitted > 0 {
+            let _ = write!(out, "\n- ... and {omitted} more section(s)");
+        }
+        out.push('\n');
+        out.push_str(&pointer);
+        return Some(RenderedPinnedBody::Outline(out));
+    }
+
+    let pointer = format!(
+        "[Truncated from {total_bytes} bytes. Read in full with `knowledge(action: \"get\", id: \"{source_id}\")`.]"
+    );
+    if pointer.len() + 40 >= outline_cap {
+        return Some(RenderedPinnedBody::Outline(pointer));
+    }
+    let prefix_cap = outline_cap.saturating_sub(pointer.len() + 1);
+    let snippet = truncate_snippet_bytes(trimmed, prefix_cap);
+    Some(RenderedPinnedBody::Outline(format!("{snippet}\n{pointer}")))
 }
 
 fn append_indented_excerpt(out: &mut String, excerpt: &str) {
-    for raw_line in excerpt.lines() {
+    let mut prev_blank = true;
+    for raw_line in excerpt.trim_end().lines() {
         let line = raw_line.trim_end();
-        if !line.trim().is_empty() {
+        if line.trim().is_empty() {
+            if !prev_blank {
+                out.push('\n');
+                prev_blank = true;
+            }
+        } else {
             let _ = writeln!(out, "  {line}");
+            prev_blank = false;
         }
+    }
+}
+
+/// Computes the effective byte budget for pinned playbooks given the configured
+/// ceiling (`configured_cap`) and an optional active model `max_tool_output_size`.
+#[must_use]
+pub fn effective_pinned_brief_budget(
+    configured_cap: usize,
+    max_tool_output_size: Option<usize>,
+) -> usize {
+    if configured_cap == 0 {
+        return 0;
+    }
+    match max_tool_output_size {
+        Some(max_out) => {
+            let half = max_out / 2;
+            let scaled = if max_out < MIN_PINNED_BRIEF_BYTES_FLOOR {
+                half
+            } else {
+                half.max(MIN_PINNED_BRIEF_BYTES_FLOOR.min(max_out))
+            };
+            configured_cap.min(scaled)
+        }
+        None => configured_cap,
     }
 }
 
@@ -1604,6 +1928,7 @@ fn format_tool_brief_inner(
     workspace_key: &str,
     tool_name: &str,
     inline_pinned: bool,
+    max_pinned_bytes: usize,
 ) -> Option<ToolBriefOutput> {
     let collections = settings.resolved_tool_collections(tool_name);
     if collections.is_empty() {
@@ -1643,23 +1968,25 @@ fn format_tool_brief_inner(
         let meta_tag = format_source_meta_tag(row.kind, row.pinned);
         let _ = writeln!(
             out,
-            "- [{} | {}{meta_tag}] \"{}\"",
-            row.collection, scope_label, row.title
+            "- [{} | {}{meta_tag}] \"{}\" (id: {})",
+            row.collection, scope_label, row.title, row.id
         );
         if inline_pinned
             && row.pinned
             && inlined_count < MAX_TOOL_BRIEF_PINNED_SOURCES
-            && inlined_bytes < MAX_TOOL_BRIEF_PINNED_TOTAL_BYTES
+            && inlined_bytes < max_pinned_bytes
         {
-            let remaining = (MAX_TOOL_BRIEF_PINNED_TOTAL_BYTES - inlined_bytes)
-                .min(MAX_TOOL_BRIEF_PINNED_BYTES_PER_SOURCE);
+            let remaining = max_pinned_bytes - inlined_bytes;
             if remaining >= 40
-                && let Ok(Some(excerpt)) = load_source_excerpt(&conn, &row.id, remaining)
+                && let Ok(Some(body)) = load_source_body(&conn, &row.id)
+                && let Some(rendered) = render_pinned_body_or_outline(&row.id, &body, remaining)
             {
-                append_indented_excerpt(&mut out, &excerpt);
-                inlined_bytes = inlined_bytes.saturating_add(excerpt.len());
+                append_indented_excerpt(&mut out, rendered.as_str());
+                inlined_bytes = inlined_bytes.saturating_add(rendered.as_str().len());
                 inlined_count += 1;
-                inlined_source_ids.push(row.id.clone());
+                if rendered.is_full() {
+                    inlined_source_ids.push(row.id.clone());
+                }
             }
         }
     }
@@ -1670,44 +1997,278 @@ fn format_tool_brief_inner(
     if collections.len() == 1 {
         let _ = write!(
             out,
-            "Query with `knowledge(action: \"query\", collection: \"{}\", query: \"...\")` if relevant.",
+            "Query with `knowledge(action: \"query\", collection: \"{}\", query: \"...\")` or read a full entry with `knowledge(action: \"get\", id: \"...\")`.",
             collections[0]
         );
     } else {
         out.push_str(
-            "Query with `knowledge(action: \"query\", collection: \"...\", query: \"...\")` if relevant.",
+            "Query with `knowledge(action: \"query\", collection: \"...\", query: \"...\")` or read a full entry with `knowledge(action: \"get\", id: \"...\")`.",
         );
     }
     Some(ToolBriefOutput {
         text: out,
         inlined_source_ids,
+        inlined_bytes,
     })
 }
 
-/// Formats a compact read-only working-knowledge brief for `tool_name` when it
+/// Loads a read-only snapshot of pinned playbook sources for every enabled
+/// configured tool (for KV-cache-stable `<tool_playbooks>` system-prompt
+/// injection at session start, reset, or `/knowledge reload`).
+#[must_use]
+pub fn load_tool_playbooks_snapshot(
+    settings: &KnowledgeSettings,
+    workspace_key: &str,
+) -> BTreeMap<String, Vec<PinnedPlaybookDoc>> {
+    let mut out = BTreeMap::new();
+    if !settings.tool_knowledge || settings.tools.is_empty() {
+        return out;
+    }
+    let Some(conn) = open_readonly_knowledge_db(settings) else {
+        return out;
+    };
+
+    for (tool_name, cfg) in &settings.tools {
+        if !cfg.enabled || !cfg.inline_pinned || (!cfg.brief_on_load && !cfg.brief_on_use) {
+            continue;
+        }
+        let collections = cfg.resolved_collections(tool_name);
+        if collections.is_empty() {
+            continue;
+        }
+        let Ok((_, rows)) =
+            load_tool_brief_sources(&conn, &collections, workspace_key, MAX_TOOL_BRIEF_SOURCES)
+        else {
+            continue;
+        };
+        let mut docs = Vec::new();
+        for row in rows
+            .into_iter()
+            .filter(|r| r.pinned)
+            .take(MAX_TOOL_BRIEF_PINNED_SOURCES)
+        {
+            if let Ok(Some(body)) = load_source_body(&conn, &row.id) {
+                let trimmed = body.trim();
+                if !trimmed.is_empty() {
+                    docs.push(PinnedPlaybookDoc {
+                        id: row.id,
+                        collection: row.collection,
+                        scope_label: format_scope_label(&row.scope, workspace_key),
+                        title: row.title,
+                        kind: row.kind,
+                        body: trimmed.to_string(),
+                    });
+                }
+            }
+        }
+        if !docs.is_empty() {
+            out.insert(tool_name.clone(), docs);
+        }
+    }
+    out
+}
+
+/// Computes which core/skill tools are covered by `<tool_playbooks>` and which
+/// pinned source IDs have their full bodies inlined within `max_pinned_bytes`,
+/// without allocating or formatting the `<tool_playbooks>` XML string.
+#[must_use]
+pub fn prompt_tool_playbook_coverage(
+    settings: &KnowledgeSettings,
+    playbooks: &BTreeMap<String, Vec<PinnedPlaybookDoc>>,
+    core_tools: &[String],
+    max_pinned_bytes: usize,
+) -> (Vec<String>, Vec<String>) {
+    if !settings.tool_knowledge
+        || playbooks.is_empty()
+        || core_tools.is_empty()
+        || max_pinned_bytes == 0
+    {
+        return (Vec::new(), Vec::new());
+    }
+
+    let mut covered_tools = Vec::new();
+    let mut inlined_source_ids = Vec::new();
+    let mut seen_source_ids = HashSet::new();
+    let mut used_bytes = 0usize;
+    let mut total_docs = 0usize;
+
+    for tool_name in core_tools {
+        let Some(cfg) = settings.tool_config(tool_name) else {
+            continue;
+        };
+        if !cfg.inline_pinned || (!cfg.brief_on_load && !cfg.brief_on_use) {
+            continue;
+        }
+        let Some(docs) = playbooks.get(tool_name).or_else(|| {
+            playbooks
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(tool_name))
+                .map(|(_, v)| v)
+        }) else {
+            continue;
+        };
+        let mut tool_emitted = false;
+        for doc in docs {
+            if !seen_source_ids.insert(doc.id.as_str()) {
+                tool_emitted = true;
+                continue;
+            }
+            if total_docs >= MAX_TOOL_BRIEF_PINNED_SOURCES || used_bytes >= max_pinned_bytes {
+                break;
+            }
+            let remaining = max_pinned_bytes - used_bytes;
+            if remaining < 40 {
+                break;
+            }
+            let trimmed_len = doc.body.trim().len();
+            if trimmed_len == 0 {
+                continue;
+            }
+            if trimmed_len <= remaining {
+                used_bytes = used_bytes.saturating_add(trimmed_len);
+                total_docs += 1;
+                tool_emitted = true;
+                inlined_source_ids.push(doc.id.clone());
+            } else if let Some(rendered) =
+                render_pinned_body_or_outline(&doc.id, &doc.body, remaining)
+            {
+                used_bytes = used_bytes.saturating_add(rendered.as_str().len());
+                total_docs += 1;
+                tool_emitted = true;
+                if rendered.is_full() {
+                    inlined_source_ids.push(doc.id.clone());
+                }
+            }
+        }
+        if tool_emitted {
+            covered_tools.push(tool_name.clone());
+        }
+    }
+
+    (covered_tools, inlined_source_ids)
+}
+
+/// Renders a `<tool_playbooks>` system-prompt block for the active core/skill
+/// tools whose pinned playbooks were snapshotted onto `Config`.
+#[must_use]
+pub fn format_tool_playbooks_for_prompt(
+    settings: &KnowledgeSettings,
+    playbooks: &BTreeMap<String, Vec<PinnedPlaybookDoc>>,
+    core_tools: &[String],
+    max_pinned_bytes: usize,
+) -> Option<String> {
+    if !settings.tool_knowledge || playbooks.is_empty() || core_tools.is_empty() {
+        return None;
+    }
+    if max_pinned_bytes == 0 {
+        return None;
+    }
+
+    let mut out = String::from(
+        "<tool_playbooks>\nPinned working-knowledge playbooks for active tools (read before invoking; use `knowledge(action: \"get\", id: \"...\")` to read full sections or `knowledge(action: \"query\", ...)` for additional lessons):\n",
+    );
+    let mut seen_source_ids = HashSet::new();
+    let mut used_bytes = 0usize;
+    let mut total_docs = 0usize;
+
+    for tool_name in core_tools {
+        let Some(cfg) = settings.tool_config(tool_name) else {
+            continue;
+        };
+        if !cfg.inline_pinned || (!cfg.brief_on_load && !cfg.brief_on_use) {
+            continue;
+        }
+        let Some(docs) = playbooks.get(tool_name).or_else(|| {
+            playbooks
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(tool_name))
+                .map(|(_, v)| v)
+        }) else {
+            continue;
+        };
+        for doc in docs {
+            if !seen_source_ids.insert(doc.id.as_str()) {
+                continue;
+            }
+            if total_docs >= MAX_TOOL_BRIEF_PINNED_SOURCES || used_bytes >= max_pinned_bytes {
+                break;
+            }
+            let remaining = max_pinned_bytes - used_bytes;
+            if remaining < 40 {
+                break;
+            }
+            let Some(rendered) = render_pinned_body_or_outline(&doc.id, &doc.body, remaining)
+            else {
+                continue;
+            };
+            let meta_tag = format_source_meta_tag(doc.kind, true);
+            let _ = writeln!(
+                out,
+                "\n### `{tool_name}` — [{} | {}{meta_tag}] \"{}\" (id: {})",
+                doc.collection, doc.scope_label, doc.title, doc.id
+            );
+            append_indented_excerpt(&mut out, rendered.as_str());
+            used_bytes = used_bytes.saturating_add(rendered.as_str().len());
+            total_docs += 1;
+        }
+    }
+
+    if total_docs == 0 {
+        return None;
+    }
+    out.push_str("</tool_playbooks>");
+    Some(out)
+}
+
+/// Formats a read-only working-knowledge brief for `tool_name` when it is newly
+/// activated via `load_tools`, bounded by `max_pinned_bytes`, returning both
+/// the rendered text and any pinned source IDs whose full bodies were inlined.
+#[must_use]
+pub fn format_tool_load_brief_with_budget(
+    settings: &KnowledgeSettings,
+    workspace_key: &str,
+    tool_name: &str,
+    max_pinned_bytes: usize,
+) -> Option<ToolBriefOutput> {
+    let cfg = settings.tool_config(tool_name)?;
+    if !cfg.brief_on_load {
+        return None;
+    }
+    format_tool_brief_inner(
+        settings,
+        workspace_key,
+        tool_name,
+        cfg.inline_pinned,
+        max_pinned_bytes,
+    )
+}
+
+/// Formats a read-only working-knowledge brief for `tool_name` when it
 /// is newly activated via `load_tools`, returning both the rendered text and
-/// any pinned source IDs whose bodies were inlined.
+/// any pinned source IDs whose full bodies were inlined.
 #[must_use]
 pub fn format_tool_load_brief_with_ids(
     settings: &KnowledgeSettings,
     workspace_key: &str,
     tool_name: &str,
 ) -> Option<ToolBriefOutput> {
-    let cfg = settings.tool_config(tool_name)?;
-    if !cfg.brief_on_load {
-        return None;
-    }
-    format_tool_brief_inner(settings, workspace_key, tool_name, cfg.inline_pinned)
+    format_tool_load_brief_with_budget(
+        settings,
+        workspace_key,
+        tool_name,
+        settings.max_pinned_brief_bytes,
+    )
 }
 
-/// Formats a compact read-only working-knowledge brief for `tool_name` when it
+/// Formats a read-only working-knowledge brief for `tool_name` when it
 /// is newly activated via `load_tools`.
 ///
-/// Pinned playbooks (with compact excerpts when `inline_pinned` is enabled) and
-/// `lesson` entries always sort ahead of general notes and bulk ingested docs.
-/// Returns `None` if tool working knowledge or `brief_on_load` is disabled for
-/// `tool_name`, the database does not exist, or the bound collections have no
-/// sources visible to `workspace_key`.
+/// Pinned playbooks (inlined verbatim within the configured byte budget when
+/// `inline_pinned` is enabled, degrading cleanly to an outline + `get` pointer
+/// when oversized) and `lesson` entries always sort ahead of general notes and
+/// bulk ingested docs. Returns `None` if tool working knowledge or
+/// `brief_on_load` is disabled for `tool_name`, the database does not exist, or
+/// the bound collections have no sources visible to `workspace_key`.
 #[must_use]
 pub fn format_tool_load_brief(
     settings: &KnowledgeSettings,
@@ -1717,20 +2278,141 @@ pub fn format_tool_load_brief(
     format_tool_load_brief_with_ids(settings, workspace_key, tool_name).map(|b| b.text)
 }
 
-/// Formats a compact read-only working-knowledge brief for `tool_name` on its
-/// first model invocation in a session (e.g. for always-loaded core tools or
-/// skill-activated tools that never pass through `load_tools`).
+/// Lightweight ID-only counterpart to [`format_tool_load_brief_with_budget`]
+/// for recording session dedup state in `CoreEngine` without re-reading and
+/// formatting multi-kilobyte playbook bodies from SQLite.
+#[must_use]
+pub fn pinned_brief_inlined_source_ids_for_load(
+    settings: &KnowledgeSettings,
+    workspace_key: &str,
+    tool_names: &[String],
+    total_pinned_budget: usize,
+) -> Vec<String> {
+    if !settings.tool_knowledge || tool_names.is_empty() || total_pinned_budget == 0 {
+        return Vec::new();
+    }
+    let Some(conn) = open_readonly_knowledge_db(settings) else {
+        return Vec::new();
+    };
+    let has_raw = source_table_has_raw_content(&conn);
+    let mut remaining_shared = total_pinned_budget;
+    let mut out = Vec::new();
+
+    for tool_name in tool_names {
+        let Some(cfg) = settings.tool_config(tool_name) else {
+            continue;
+        };
+        if !cfg.brief_on_load || !cfg.inline_pinned {
+            continue;
+        }
+        let collections = settings.resolved_tool_collections(tool_name);
+        if collections.is_empty() {
+            continue;
+        }
+        let Ok((_, rows)) =
+            load_tool_brief_sources(&conn, &collections, workspace_key, MAX_TOOL_BRIEF_SOURCES)
+        else {
+            continue;
+        };
+        let mut inlined_count = 0usize;
+        let mut tool_used = 0usize;
+        for row in rows {
+            if !row.pinned
+                || inlined_count >= MAX_TOOL_BRIEF_PINNED_SOURCES
+                || tool_used >= remaining_shared
+            {
+                break;
+            }
+            let remaining = remaining_shared - tool_used;
+            if remaining < 40 {
+                break;
+            }
+            // Fast path: inspect trimmed byte length in SQLite without transferring
+            // the full playbook string when `raw_content` is populated.
+            let raw_len: Option<usize> = if has_raw {
+                conn.query_row(
+                    "SELECT LENGTH(CAST(TRIM(raw_content, char(9, 10, 13, 32)) AS BLOB))
+                     FROM knowledge_sources
+                     WHERE id = ?1 AND raw_content IS NOT NULL",
+                    params![&row.id],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .and_then(|n| usize::try_from(n).ok())
+            } else {
+                None
+            };
+
+            if let Some(len) = raw_len
+                && len > 0
+                && len <= remaining
+            {
+                tool_used = tool_used.saturating_add(len);
+                inlined_count += 1;
+                out.push(row.id);
+                continue;
+            }
+
+            // Fallback (legacy NULL raw_content or oversized outline): mirror
+            // `render_pinned_body_or_outline` byte accounting accurately.
+            if let Ok(Some(body)) = load_source_body(&conn, &row.id)
+                && let Some(rendered) = render_pinned_body_or_outline(&row.id, &body, remaining)
+            {
+                tool_used = tool_used.saturating_add(rendered.as_str().len());
+                inlined_count += 1;
+                if rendered.is_full() {
+                    out.push(row.id);
+                }
+            }
+        }
+        remaining_shared = remaining_shared.saturating_sub(tool_used);
+        if remaining_shared < 40 {
+            break;
+        }
+    }
+
+    out
+}
+
+/// Formats a read-only working-knowledge brief for `tool_name` on its first
+/// model invocation in a session (fallback when not already surfaced via
+/// `<tool_playbooks>` or `load_tools`), bounded by `max_pinned_bytes`.
+#[must_use]
+pub fn format_tool_use_brief_with_budget(
+    settings: &KnowledgeSettings,
+    workspace_key: &str,
+    tool_name: &str,
+    max_pinned_bytes: usize,
+) -> Option<ToolBriefOutput> {
+    let cfg = settings.tool_config(tool_name)?;
+    if !cfg.brief_on_use {
+        return None;
+    }
+    format_tool_brief_inner(
+        settings,
+        workspace_key,
+        tool_name,
+        cfg.inline_pinned,
+        max_pinned_bytes,
+    )
+}
+
+/// Formats a read-only working-knowledge brief for `tool_name` on its first
+/// model invocation in a session using `settings.max_pinned_brief_bytes`.
 #[must_use]
 pub fn format_tool_use_brief(
     settings: &KnowledgeSettings,
     workspace_key: &str,
     tool_name: &str,
 ) -> Option<ToolBriefOutput> {
-    let cfg = settings.tool_config(tool_name)?;
-    if !cfg.brief_on_use {
-        return None;
-    }
-    format_tool_brief_inner(settings, workspace_key, tool_name, cfg.inline_pinned)
+    format_tool_use_brief_with_budget(
+        settings,
+        workspace_key,
+        tool_name,
+        settings.max_pinned_brief_bytes,
+    )
 }
 
 /// Runs a high-precision, read-only FTS5 lookup against `tool_name`'s bound
@@ -1871,7 +2553,7 @@ pub fn format_tool_use_nudge(settings: &KnowledgeSettings, tool_name: &str) -> O
     }
     let write_col = settings.resolved_tool_write_collection(tool_name)?;
     Some(format!(
-        "[Working knowledge: if using `{tool_name}` uncovered a reusable preference, recipe, workflow pattern, or gotcha, record a concise entry or update a pinned playbook via `knowledge(action: \"add\", collection: \"{write_col}\", ...)` (skip routine calls).]"
+        "[Working knowledge: if using `{tool_name}` uncovered a reusable preference, recipe, workflow pattern, or gotcha, record a concise entry via `knowledge(action: \"add\", collection: \"{write_col}\", ...)` — or `get` and update a pinned playbook first (skip routine calls).]"
     ))
 }
 
@@ -2427,9 +3109,10 @@ fn format_query_results(hits: &[QueryHit]) -> String {
         let meta_tag = format_source_meta_tag(hit.kind, hit.pinned);
         let _ = writeln!(
             out,
-            "\n{}. {} (bm25: {:.2} | {}{meta_tag})\n{}",
+            "\n{}. {} (id: {} | bm25: {:.2} | {}{meta_tag})\n{}",
             idx + 1,
             header,
+            hit.source_id,
             hit.score,
             hit.locator,
             hit.content
@@ -2697,14 +3380,329 @@ async fn run_ingest(args: KnowledgeArgs, ctx: &ToolContext) -> Result<String> {
     bail!("Target path '{target}' is neither a regular file nor a directory.")
 }
 
+#[derive(Debug, Clone)]
+struct SourceRecord {
+    id: String,
+    collection: String,
+    scope: String,
+    title: String,
+    locator: String,
+    kind: KnowledgeKind,
+    pinned: bool,
+}
+
+fn find_source_for_get(
+    conn: &Connection,
+    id: Option<&str>,
+    collection: Option<&str>,
+    title: Option<&str>,
+    scope: Option<KnowledgeScope>,
+    workspace_key: &str,
+) -> Result<Option<SourceRecord>> {
+    let has_meta = source_table_has_kind_and_pinned(conn);
+    let cols = if has_meta {
+        "id, collection, scope, title, locator, kind, pinned"
+    } else {
+        "id, collection, scope, title, locator"
+    };
+
+    let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<SourceRecord> {
+        let (kind, pinned) = if has_meta {
+            let kind_raw: String = row.get(5)?;
+            let pinned_int: i64 = row.get(6)?;
+            (KnowledgeKind::from_db(&kind_raw), pinned_int != 0)
+        } else {
+            (KnowledgeKind::Note, false)
+        };
+        Ok(SourceRecord {
+            id: row.get(0)?,
+            collection: row.get(1)?,
+            scope: row.get(2)?,
+            title: row.get(3)?,
+            locator: row.get(4)?,
+            kind,
+            pinned,
+        })
+    };
+
+    let mut clauses = Vec::new();
+    let mut bind_params: Vec<SqlValue> = Vec::new();
+
+    match scope {
+        None => {
+            bind_params.push(SqlValue::from(workspace_key.to_string()));
+            clauses.push(format!("scope IN ('', ?{})", bind_params.len()));
+        }
+        Some(KnowledgeScope::Global) => {
+            clauses.push("scope = ''".to_string());
+        }
+        Some(KnowledgeScope::Workspace) => {
+            bind_params.push(SqlValue::from(workspace_key.to_string()));
+            clauses.push(format!("scope = ?{}", bind_params.len()));
+        }
+    }
+
+    if let Some(id) = id {
+        bind_params.push(SqlValue::from(id.to_string()));
+        clauses.push(format!("id = ?{}", bind_params.len()));
+        let sql = format!(
+            "SELECT {cols} FROM knowledge_sources WHERE {} LIMIT 1",
+            clauses.join(" AND ")
+        );
+        return Ok(conn
+            .query_row(&sql, params_from_iter(bind_params), map_row)
+            .optional()?);
+    }
+
+    if let Some(col) = collection {
+        bind_params.push(SqlValue::from(col.to_string()));
+        clauses.push(format!("collection = ?{}", bind_params.len()));
+    }
+    if let Some(t) = title {
+        bind_params.push(SqlValue::from(t.to_string()));
+        clauses.push(format!("LOWER(title) = LOWER(?{})", bind_params.len()));
+    }
+
+    let sql = format!(
+        "SELECT {cols}
+         FROM knowledge_sources
+         WHERE {}
+         ORDER BY (scope != '') DESC, updated_at DESC
+         LIMIT 1",
+        clauses.join(" AND ")
+    );
+    Ok(conn
+        .query_row(&sql, params_from_iter(bind_params), map_row)
+        .optional()?)
+}
+
+/// Extracts a single Markdown section matching `section_query` (case-insensitive
+/// exact match on heading text or breadcrumb first, then substring match),
+/// spanning from the matched heading line through the line before the next
+/// heading of equal or higher level.
+fn extract_markdown_section<'a>(
+    lines: &'a [&'a str],
+    section_query: &str,
+) -> Result<(String, &'a [&'a str])> {
+    let needle = section_query
+        .trim()
+        .trim_start_matches('#')
+        .trim()
+        .to_ascii_lowercase();
+    if needle.is_empty() {
+        bail!("'section' filter cannot be empty.");
+    }
+
+    let mut fence: Option<(char, usize)> = None;
+    let mut heading_stack: Vec<(usize, String)> = Vec::new();
+    let mut occurrences: Vec<(usize, usize, String, String)> = Vec::new();
+
+    for (idx, line) in lines.iter().enumerate() {
+        if let Some((fch, flen)) = fence {
+            if is_closing_fence(line, fch, flen) {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(opened) = parse_opening_fence(line) {
+            fence = Some(opened);
+            continue;
+        }
+        if let Some((level, title)) = parse_atx_heading(line) {
+            while heading_stack.last().is_some_and(|(lvl, _)| *lvl >= level) {
+                heading_stack.pop();
+            }
+            heading_stack.push((level, title.clone()));
+            let breadcrumb = heading_stack
+                .iter()
+                .map(|(_, t)| t.as_str())
+                .collect::<Vec<_>>()
+                .join(" > ");
+            occurrences.push((idx, level, title, breadcrumb));
+        }
+    }
+
+    let matched_pos = occurrences
+        .iter()
+        .position(|(_, _, title, bc)| {
+            title.eq_ignore_ascii_case(&needle) || bc.eq_ignore_ascii_case(&needle)
+        })
+        .or_else(|| {
+            occurrences.iter().position(|(_, _, title, bc)| {
+                title.to_ascii_lowercase().contains(&needle)
+                    || bc.to_ascii_lowercase().contains(&needle)
+            })
+        });
+
+    let Some(pos) = matched_pos else {
+        if occurrences.is_empty() {
+            bail!(
+                "Section '{section_query}' not found (this knowledge source has no Markdown headings)."
+            );
+        }
+        let available = occurrences
+            .iter()
+            .take(20)
+            .map(|(_, lvl, title, _)| format!("{} {title}", "#".repeat(*lvl)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        bail!("Section '{section_query}' not found. Available headings: {available}.");
+    };
+
+    let (start_idx, matched_level, ref matched_title, _) = occurrences[pos];
+    let end_idx = occurrences[pos + 1..]
+        .iter()
+        .find(|(_, lvl, _, _)| *lvl <= matched_level)
+        .map_or(lines.len(), |(idx, _, _, _)| *idx);
+
+    Ok((matched_title.clone(), &lines[start_idx..end_idx]))
+}
+
+fn run_get(args: KnowledgeArgs, ctx: &ToolContext, workspace_key: &str) -> Result<String> {
+    let id = args.id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let collection = args
+        .collection
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let title = args
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if id.is_none() && title.is_none() {
+        bail!("Either 'id' or 'title' (with optional 'collection') is required for knowledge:get.");
+    }
+
+    let conn = open_knowledge_db(&ctx.config.knowledge)?;
+    let Some(src) = find_source_for_get(&conn, id, collection, title, args.scope, workspace_key)?
+    else {
+        if let Some(id) = id {
+            bail!("No knowledge source found with id '{id}'.");
+        }
+        let t = title.unwrap_or_default();
+        if let Some(col) = collection {
+            bail!("No knowledge source found in collection '{col}' with title \"{t}\".");
+        }
+        bail!("No knowledge source found with title \"{t}\".");
+    };
+
+    let body = load_source_body(&conn, &src.id)?
+        .ok_or_else(|| anyhow::anyhow!("Knowledge source '{}' has no stored content.", src.id))?;
+    let all_lines: Vec<&str> = body.lines().collect();
+
+    let (matched_section, target_lines): (Option<String>, &[&str]) = if let Some(sec) = args
+        .section
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let (sec_title, slice) = extract_markdown_section(&all_lines, sec)?;
+        (Some(sec_title), slice)
+    } else {
+        (None, &all_lines)
+    };
+
+    let total_lines = target_lines.len();
+    let req_start = args.start_line.unwrap_or(1).max(1);
+    if total_lines > 0 && req_start > total_lines {
+        bail!(
+            "start_line ({req_start}) exceeds available line count ({total_lines}) for source '{}'.",
+            src.id
+        );
+    }
+    let req_end = args.end_line.unwrap_or(total_lines).min(total_lines);
+    if total_lines > 0 && req_end < req_start {
+        bail!("Invalid line range: end_line ({req_end}) < start_line ({req_start}).");
+    }
+
+    let scope_label = format_scope_label(&src.scope, workspace_key);
+    let meta_tag = format_source_meta_tag(src.kind, src.pinned);
+    let section_note = matched_section
+        .as_deref()
+        .map(|s| format!(" | section: \"{s}\""))
+        .unwrap_or_default();
+    let header = format!(
+        "[{} | {}{meta_tag}] \"{}\" (id: {} | locator: {}{section_note})\n\n",
+        src.collection, scope_label, src.title, src.id, src.locator
+    );
+
+    let footer_reserve = 220usize;
+    let body_budget = ctx
+        .max_output_size
+        .saturating_sub(header.len() + footer_reserve)
+        .max(128);
+
+    let mut content_out = String::new();
+    let mut emitted_end = req_start.saturating_sub(1);
+    let mut budget_truncated = false;
+
+    if total_lines > 0 {
+        for (offset, line) in target_lines[req_start - 1..req_end].iter().enumerate() {
+            let line_no = req_start + offset;
+            let sep_len = usize::from(!content_out.is_empty());
+            if !content_out.is_empty() && content_out.len() + sep_len + line.len() > body_budget {
+                budget_truncated = true;
+                break;
+            }
+            if !content_out.is_empty() {
+                content_out.push('\n');
+            }
+            if content_out.is_empty() && line.len() > body_budget {
+                let cut = line.floor_char_boundary(body_budget.saturating_sub(3).max(1));
+                content_out.push_str(&line[..cut]);
+                content_out.push_str("...");
+                emitted_end = line_no;
+                budget_truncated = true;
+                break;
+            }
+            content_out.push_str(line);
+            emitted_end = line_no;
+        }
+    }
+
+    let mut out = header;
+    out.push_str(&content_out);
+
+    let has_more_lines = emitted_end < total_lines;
+    let is_partial = has_more_lines || budget_truncated || req_start > 1;
+    if is_partial && total_lines > 0 {
+        let section_arg = matched_section
+            .as_deref()
+            .map(|s| format!(", section: \"{s}\""))
+            .unwrap_or_default();
+        if has_more_lines {
+            let next_start = emitted_end + 1;
+            let _ = write!(
+                out,
+                "\n\n[Showing lines {req_start}..{emitted_end} of {total_lines}. Call `knowledge(action: \"get\", id: \"{}\"{section_arg}, start_line: {next_start})` to read more.]",
+                src.id
+            );
+        } else if budget_truncated {
+            let _ = write!(
+                out,
+                "\n\n[Showing lines {req_start}..{emitted_end} of {total_lines}; line {emitted_end} was truncated to fit max_output_size.]"
+            );
+        } else {
+            let _ = write!(
+                out,
+                "\n\n[Showing lines {req_start}..{emitted_end} of {total_lines}.]"
+            );
+        }
+    }
+
+    Ok(out)
+}
+
 impl ToolMeta for Tool {
     const NAME: &'static str = "knowledge";
-    const DESCRIPTION: &'static str = "Search, store, ingest, list, or remove local knowledge chunks in a dedicated SQLite FTS5 BM25 database (`knowledge.db`, configurable via `knowledge.db_path`). For lookups, call `query` directly — do NOT call `list` before or alongside `query`. Use `list` only for explicit inventory, curation, or finding IDs to `remove` (without `collection`, it returns a compact collection summary; pass `collection` to list individual sources). Supports collections, global or workspace scoping, direct note storage (`add`), and Markdown-aware indexing of local files, directories, or HTTP(S) URLs (`ingest`).";
-    const SUBACTIONS: &'static [&'static str] = &["query", "add", "ingest", "list", "remove"];
+    const DESCRIPTION: &'static str = "Search, read, store, ingest, list, or remove local knowledge in a dedicated SQLite FTS5 BM25 database (`knowledge.db`, configurable via `knowledge.db_path`). For lookups, call `query` directly — do NOT call `list` before or alongside `query`. Use `get` to read a specific source (or Markdown `section` / line range) verbatim by `id` or `collection` + `title`. Use `list` only for explicit inventory, curation, or finding IDs to `remove` (without `collection`, it returns a compact collection summary; pass `collection` to list individual sources). Supports collections, global or workspace scoping, direct note/playbook storage (`add`), and Markdown-aware indexing of local files, directories, or HTTP(S) URLs (`ingest`).";
+    const SUBACTIONS: &'static [&'static str] =
+        &["query", "get", "add", "ingest", "list", "remove"];
     const DEFAULT_ACTION: Option<&'static str> = Some("list");
     const PARAM_HINT: &'static str =
-        "<query|add|ingest|list|remove> [args...] [collection=...] [scope=global|workspace]";
-    const SHORT_SUMMARY: &'static str = "Search, add, ingest, list, or remove local knowledge chunks via SQLite FTS5 BM25 (use `query` directly for lookups).";
+        "<query|get|add|ingest|list|remove> [args...] [collection=...] [scope=global|workspace]";
+    const SHORT_SUMMARY: &'static str = "Search, read (`get`), add, ingest, list, or remove local knowledge via SQLite FTS5 BM25 (use `query` directly for lookups).";
     type Args = KnowledgeArgs;
 
     fn positional_keys(
@@ -2720,6 +3718,7 @@ impl ToolMeta for Tool {
                 .unwrap_or("")
             {
                 "query" => &["query", "collection"],
+                "get" => &["id", "section"],
                 "add" => &["collection", "content", "title"],
                 "ingest" => &["collection", "target", "title"],
                 "list" => &["collection"],
@@ -2767,6 +3766,8 @@ impl AsyncTool for Tool {
                 )?;
                 Ok(format_query_results(&hits))
             }
+
+            KnowledgeAction::Get => run_get(args, ctx, &workspace_key),
 
             KnowledgeAction::Add => {
                 let collection = args
@@ -4452,5 +5453,463 @@ SSRF checks run before requests.
         .expect("SQL-level exclusion must prevent multi-chunk pinned source from starving lesson");
         assert!(kontext_hints.text.contains("Flux Kontext Pro Lesson"));
         assert!(!kontext_hints.text.contains("Huge Pinned Kontext Playbook"));
+    }
+
+    #[tokio::test]
+    async fn pinned_playbook_round_trips_losslessly_with_headings_fences_blank_lines_and_overlap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut ctx = test_ctx(&tmp);
+        ctx.config.knowledge.tools.insert(
+            "image_gen".into(),
+            crate::config::ToolKnowledgeConfig {
+                collections: vec!["image_gen".into()],
+                ..crate::config::ToolKnowledgeConfig::default()
+            },
+        );
+        // Default chunk_chars = 1500, chunk_overlap = 200; build a >3.5 KiB Markdown
+        // playbook with headings, fenced code blocks (containing `#` comments), blank
+        // lines, and an oversized section that spans multiple overlapping chunks.
+        let oversized_section = (0..25)
+            .map(|i| {
+                format!(
+                    "Rule {i:02}: Use distinct natural lighting cues and concrete lens descriptors so unique_marker_{i:02} stays crisp."
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let playbook = format!(
+            "# Image Gen Operating Manual\n\n\
+             Intro paragraph explaining defaults.\n\n\
+             ## Prompt Structure\n\n\
+             {oversized_section}\n\n\
+             ## Code Fence Example\n\n\
+             ```json\n\
+             # not a heading inside fence\n\
+             {{\"cfg\": 1.0, \"steps\": 6}}\n\
+             ```\n\n\
+             ### Negative Prompts\n\n\
+             Avoid plastic skin and over-saturated bloom."
+        );
+        assert!(
+            playbook.len() > 2500,
+            "playbook should span multiple chunks"
+        );
+
+        <Tool as AsyncTool>::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Add,
+                collection: Some("image_gen".into()),
+                scope: Some(KnowledgeScope::Global),
+                title: Some("Image Gen Operating Manual".into()),
+                content: Some(playbook.clone()),
+                pinned: Some(true),
+                ..Default::default()
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+        let ws_key = ctx.config.workspace_key();
+        let brief = format_tool_load_brief_with_ids(&ctx.config.knowledge, &ws_key, "image_gen")
+            .expect("brief should be generated");
+
+        // All Markdown headings, code fences, and blank lines must survive intact.
+        assert!(brief.text.contains("  # Image Gen Operating Manual"));
+        assert!(brief.text.contains("  ## Prompt Structure"));
+        assert!(brief.text.contains("  ## Code Fence Example"));
+        assert!(brief.text.contains("  # not a heading inside fence"));
+        assert!(brief.text.contains("  ### Negative Prompts"));
+        assert!(
+            brief
+                .text
+                .contains("  Intro paragraph explaining defaults.\n\n  ## Prompt Structure"),
+            "expected paragraph blank lines to be preserved:\n{}",
+            brief.text
+        );
+        // Zero chunk-overlap duplication: every unique marker must appear exactly once.
+        for i in 0..25 {
+            let marker = format!("unique_marker_{i:02}");
+            assert_eq!(
+                brief.text.matches(&marker).count(),
+                1,
+                "expected '{marker}' to appear once (no overlap duplication)"
+            );
+        }
+        assert_eq!(brief.inlined_source_ids.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn legacy_null_raw_content_reconstructs_headings_and_dedups_chunk_overlap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut ctx = test_ctx(&tmp);
+        ctx.config.knowledge.chunk_chars = 220;
+        ctx.config.knowledge.chunk_overlap = 50;
+        ctx.config.knowledge.tools.insert(
+            "cargo".into(),
+            crate::config::ToolKnowledgeConfig {
+                collections: vec!["cargo".into()],
+                ..crate::config::ToolKnowledgeConfig::default()
+            },
+        );
+
+        let body = "\
+## Verification Flow
+
+First paragraph explains formatting and linting steps before testing alpha_marker_01.
+
+Second paragraph explains running cargo clippy with all targets enabled beta_marker_02.
+
+Third paragraph explains running the full test suite and verifying builds gamma_marker_03.
+
+## Workspace Quirks
+
+Always inspect external crate signatures before calling unfamiliar APIs delta_marker_04.";
+
+        <Tool as AsyncTool>::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Add,
+                collection: Some("cargo".into()),
+                scope: Some(KnowledgeScope::Global),
+                title: Some("Cargo Legacy Playbook".into()),
+                content: Some(body.into()),
+                pinned: Some(true),
+                ..Default::default()
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+        // Simulate a pre-migration database row by clearing `raw_content`.
+        let conn = open_knowledge_db(&ctx.config.knowledge).unwrap();
+        let chunk_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM knowledge_chunks", [], |r| r.get(0))
+            .unwrap();
+        assert!(
+            chunk_count >= 3,
+            "expected >=3 chunks to exercise overlap dedup, got {chunk_count}"
+        );
+        conn.execute("UPDATE knowledge_sources SET raw_content = NULL", [])
+            .unwrap();
+        drop(conn);
+
+        let ws_key = ctx.config.workspace_key();
+        let brief = format_tool_use_brief(&ctx.config.knowledge, &ws_key, "cargo")
+            .expect("legacy brief should render");
+        assert!(
+            brief.text.contains("Verification Flow"),
+            "expected heading re-emitted in legacy fallback:\n{}",
+            brief.text
+        );
+        assert!(
+            brief.text.contains("Workspace Quirks"),
+            "expected second heading re-emitted in legacy fallback:\n{}",
+            brief.text
+        );
+        for marker in [
+            "alpha_marker_01",
+            "beta_marker_02",
+            "gamma_marker_03",
+            "delta_marker_04",
+        ] {
+            assert_eq!(
+                brief.text.matches(marker).count(),
+                1,
+                "expected '{marker}' once after overlap dedup, got:\n{}",
+                brief.text
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn knowledge_get_reads_by_id_or_title_filters_sections_and_paginates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = test_ctx(&tmp);
+
+        let doc = "\
+# Playbook Title
+
+Top intro line.
+
+## Prompting
+
+Prompt line one.
+```sh
+## Not A Real Heading
+echo hi
+```
+Prompt line two.
+
+### Sub Guidance
+
+Sub detail line.
+
+## Troubleshooting
+
+Fix line A.
+Fix line B.
+Fix line C.";
+
+        let add_out = <Tool as AsyncTool>::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Add,
+                collection: Some("image_gen".into()),
+                scope: Some(KnowledgeScope::Global),
+                title: Some("Image Playbook".into()),
+                content: Some(doc.into()),
+                pinned: Some(true),
+                ..Default::default()
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+        let id = add_out
+            .split("note '")
+            .nth(1)
+            .and_then(|s| s.split('\'').next())
+            .expect("add output should include source id")
+            .to_string();
+
+        // 1. Get by exact ID returns verbatim Markdown.
+        let by_id = <Tool as AsyncTool>::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Get,
+                id: Some(id.clone()),
+                ..Default::default()
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(by_id.contains("# Playbook Title"));
+        assert!(by_id.contains("## Not A Real Heading"));
+        assert!(by_id.contains("Fix line C."));
+
+        // 2. Get by collection + case-insensitive title with section filter.
+        let sec = <Tool as AsyncTool>::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Get,
+                collection: Some("image_gen".into()),
+                title: Some("image playbook".into()),
+                section: Some("## Prompting".into()),
+                ..Default::default()
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(sec.contains("## Prompting"));
+        assert!(sec.contains("## Not A Real Heading"));
+        assert!(sec.contains("### Sub Guidance"));
+        assert!(
+            !sec.contains("## Troubleshooting"),
+            "section filter must stop before next equal-level heading:\n{sec}"
+        );
+
+        // 3. Missing section lists available headings.
+        let missing = <Tool as AsyncTool>::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Get,
+                id: Some(id.clone()),
+                section: Some("Nonexistent".into()),
+                ..Default::default()
+            },
+            &ctx,
+        )
+        .await
+        .unwrap_err();
+        let msg = format!("{missing:#}");
+        assert!(msg.contains("Available headings"));
+        assert!(msg.contains("## Troubleshooting"));
+
+        // 4. Pagination respects tight `max_output_size` cleanly on line boundaries.
+        let mut tight_ctx = ctx.clone();
+        tight_ctx.max_output_size = 420;
+        let long_doc = (1..=30)
+            .map(|i| format!("Line {i:02}: deterministic payload text for pagination check."))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let add_long = <Tool as AsyncTool>::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Add,
+                collection: Some("docs".into()),
+                scope: Some(KnowledgeScope::Global),
+                title: Some("Long Doc".into()),
+                content: Some(long_doc),
+                ..Default::default()
+            },
+            &tight_ctx,
+        )
+        .await
+        .unwrap();
+        let long_id = add_long
+            .split("note '")
+            .nth(1)
+            .and_then(|s| s.split('\'').next())
+            .unwrap()
+            .to_string();
+
+        let page1 = <Tool as AsyncTool>::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Get,
+                id: Some(long_id.clone()),
+                ..Default::default()
+            },
+            &tight_ctx,
+        )
+        .await
+        .unwrap();
+        assert!(page1.contains("Line 01:"));
+        assert!(page1.contains("[Showing lines 1.."));
+        assert!(page1.contains("start_line:"));
+        assert!(!page1.contains("Line 30:"));
+
+        let page_end = <Tool as AsyncTool>::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Get,
+                id: Some(long_id),
+                start_line: Some(29),
+                end_line: Some(30),
+                ..Default::default()
+            },
+            &tight_ctx,
+        )
+        .await
+        .unwrap();
+        assert!(page_end.contains("Line 29:"));
+        assert!(page_end.contains("Line 30:"));
+        assert!(page_end.contains("[Showing lines 29..30 of 30.]"));
+    }
+
+    #[tokio::test]
+    async fn oversized_pinned_playbook_degrades_to_outline_and_excludes_from_inlined_ids() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut ctx = test_ctx(&tmp);
+        ctx.config.knowledge.tools.insert(
+            "image_gen".into(),
+            crate::config::ToolKnowledgeConfig {
+                collections: vec!["image_gen".into()],
+                ..crate::config::ToolKnowledgeConfig::default()
+            },
+        );
+
+        let huge_sections = (1..=8)
+            .map(|i| {
+                format!(
+                    "## Section {i}\n\n{}\n",
+                    format!("Detailed guidance paragraph for section {i}. ").repeat(18)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let body = format!("Opening overview for image_gen.\n\n{huge_sections}");
+        assert!(body.len() > 5000);
+
+        <Tool as AsyncTool>::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Add,
+                collection: Some("image_gen".into()),
+                scope: Some(KnowledgeScope::Global),
+                title: Some("Giant Playbook".into()),
+                content: Some(body),
+                pinned: Some(true),
+                ..Default::default()
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+        let ws_key = ctx.config.workspace_key();
+        let brief =
+            format_tool_load_brief_with_budget(&ctx.config.knowledge, &ws_key, "image_gen", 1024)
+                .expect("oversized brief should still render outline");
+        assert!(
+            brief.text.contains("Outline:"),
+            "expected Markdown outline fallback:\n{}",
+            brief.text
+        );
+        assert!(brief.text.contains("- ## Section 1"));
+        assert!(brief.text.contains("knowledge(action: \"get\""));
+        assert!(
+            brief.inlined_source_ids.is_empty(),
+            "outlined playbook must NOT be marked fully inlined for lookup_on_use dedup"
+        );
+
+        // Lightweight ID-only helper agrees with outline exclusion.
+        let ids = pinned_brief_inlined_source_ids_for_load(
+            &ctx.config.knowledge,
+            &ws_key,
+            &["image_gen".to_string()],
+            1024,
+        );
+        assert!(ids.is_empty());
+
+        // With generous budget, both report the source ID as fully inlined.
+        let ids_full = pinned_brief_inlined_source_ids_for_load(
+            &ctx.config.knowledge,
+            &ws_key,
+            &["image_gen".to_string()],
+            32_768,
+        );
+        assert_eq!(ids_full.len(), 1);
+    }
+
+    #[test]
+    fn effective_pinned_brief_budget_scales_with_model_max_tool_output_size() {
+        assert_eq!(effective_pinned_brief_budget(32_768, Some(16_384)), 8_192);
+        assert_eq!(effective_pinned_brief_budget(32_768, Some(131_072)), 32_768);
+        assert_eq!(effective_pinned_brief_budget(32_768, Some(4096)), 2048);
+        assert_eq!(effective_pinned_brief_budget(32_768, None), 32_768);
+        assert_eq!(effective_pinned_brief_budget(0, Some(131_072)), 0);
+    }
+
+    #[tokio::test]
+    async fn knowledge_get_single_oversized_line_does_not_suggest_duplicate_start_line() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut ctx = test_ctx(&tmp);
+        ctx.max_output_size = 512;
+
+        let single_line = "x".repeat(2000);
+        let add_out = <Tool as AsyncTool>::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Add,
+                collection: Some("docs".into()),
+                scope: Some(KnowledgeScope::Global),
+                title: Some("Single Giant Line".into()),
+                content: Some(single_line),
+                ..Default::default()
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+        let id = add_out
+            .split("note '")
+            .nth(1)
+            .and_then(|s| s.split('\'').next())
+            .unwrap()
+            .to_string();
+
+        let out = <Tool as AsyncTool>::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Get,
+                id: Some(id),
+                ..Default::default()
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(
+            out.contains("line 1 was truncated to fit max_output_size"),
+            "expected explicit single-line truncation notice:\n{out}"
+        );
+        assert!(
+            !out.contains("start_line: 1"),
+            "must not suggest re-requesting the same start_line:\n{out}"
+        );
     }
 }
