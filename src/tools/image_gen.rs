@@ -1470,7 +1470,7 @@ fn is_explicit_local_path(s: &str) -> bool {
         || Path::new(s).is_absolute()
 }
 
-fn canonical_if_under_root(path: &Path, root: &Path) -> Option<PathBuf> {
+pub(super) fn canonical_if_under_root(path: &Path, root: &Path) -> Option<PathBuf> {
     if !path.is_file() {
         return None;
     }
@@ -1482,7 +1482,7 @@ fn canonical_if_under_root(path: &Path, root: &Path) -> Option<PathBuf> {
 /// Check whether `path` is an existing file under either the configured image
 /// output directory or the system temp dir (for backward compatibility with
 /// images generated before the `output_dir` config was introduced).
-fn canonical_if_under_image_dirs(path: &Path, output_dir: &Path) -> Option<PathBuf> {
+pub(super) fn canonical_if_under_image_dirs(path: &Path, output_dir: &Path) -> Option<PathBuf> {
     if let Some(canon) = canonical_if_under_root(path, output_dir) {
         return Some(canon);
     }

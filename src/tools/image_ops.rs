@@ -8,12 +8,13 @@
 //! the `image` crate.
 //!
 //! The output is written to a **new** file by default (non-destructive) in the
-//! system temp dir, or to an explicit `output` path / `in_place`. The result
-//! string prints the output path as a clean `image: <path>` token so the TUI
-//! auto-detects it and renders it inline in the conversation window (see
-//! [`crate::ui::images`] / [`crate::ui::markdown::extract_image_refs`]).
+//! configured image output directory (shared with `image_gen`), or to an
+//! explicit `output` path / `in_place`. The result string prints the output
+//! path as a clean `image: <path>` token so the TUI auto-detects it and renders
+//! it inline in the conversation window (see [`crate::ui::images`] /
+//! [`crate::ui::markdown::extract_image_refs`]).
 
-use super::{BlockingTool, ToolContext, ToolMeta};
+use super::{BlockingTool, ToolContext, ToolMeta, image_gen};
 use anyhow::{Context, Result, bail};
 use image::{
     DynamicImage, GenericImageView, ImageFormat, Rgba,
@@ -59,8 +60,8 @@ enum ImageAction {
 pub struct ImageArgs {
     /// The image operation to perform.
     action: ImageAction,
-    /// Input image: a local path (workspace, system temp dir, or configured
-    /// `read_roots`), a bare filename in the temp dir, or an attachment selector
+    /// Input image: a local path (workspace, configured image output directory,
+    /// system temp dir, or configured `read_roots`), or an attachment selector
     /// (`"attachment"` for the latest, `"attachment:N"` 1-based oldest-first).
     /// Defaults to the most recent TUI attachment when omitted. Ignored for
     /// `overlay`'s base? No — this is always the base/canvas image.
@@ -68,7 +69,7 @@ pub struct ImageArgs {
     image: String,
     /// Output file path, relative to the active workspace (absolute paths and
     /// `..` traversal are rejected). Defaults to a new non-destructive file in
-    /// the system temp dir. Ignored for `info`.
+    /// the configured image output directory. Ignored for `info`.
     #[serde(default)]
     output: String,
     /// Overwrite the input file in place instead of writing a new one.
@@ -195,15 +196,25 @@ fn resolve_input_image(raw: &str, ctx: &ToolContext) -> Result<PathBuf> {
     resolve_local_image(trimmed, ctx)
 }
 
-/// Resolve a local image path, allowing the system temp dir (where `image_gen`
-/// saves outputs) in addition to the workspace and configured `read_roots`.
+/// Resolve a local image path, allowing the configured image output directory
+/// (shared with `image_gen`) and the system temp dir (for backward
+/// compatibility) in addition to the workspace and configured `read_roots`.
 fn resolve_local_image(raw: &str, ctx: &ToolContext) -> Result<PathBuf> {
+    let output_dir = image_gen::resolve_image_output_dir(&ctx.config.comfyui, &ctx.root);
     let expanded = shellexpand::tilde(raw);
     let candidate = Path::new(expanded.as_ref());
 
-    if candidate.is_absolute()
-        && let Some(canon) = canonical_if_under_temp_dir(candidate)
-    {
+    // Accept files inside the configured image output directory (absolute or
+    // workspace-relative), plus absolute paths inside the system temp dir for
+    // backward compatibility with pre-`output_dir` images. Relative paths never
+    // match the temp-dir fallback so workspace exclusion rules still apply when
+    // `ctx.root` itself lives under `/tmp`.
+    let allowed_image_dir_path = if candidate.is_absolute() {
+        image_gen::canonical_if_under_image_dirs(candidate, &output_dir)
+    } else {
+        image_gen::canonical_if_under_root(&ctx.root.join(candidate), &output_dir)
+    };
+    if let Some(canon) = allowed_image_dir_path {
         ensure_image_file(&canon)?;
         return Ok(canon);
     }
@@ -211,21 +222,6 @@ fn resolve_local_image(raw: &str, ctx: &ToolContext) -> Result<PathBuf> {
     let p = ctx.resolve_readable_path(expanded.as_ref())?;
     ensure_image_file(&p)?;
     Ok(p)
-}
-
-/// Canonicalize `path` if it is a file under the system temp dir.
-///
-/// NOTE(post-merge): on `main`, `image_gen` saves to a configurable,
-/// workspace-anchored output dir (`resolve_image_output_dir`). Once that lands
-/// here, this input whitelist should also accept that directory so `image_ops`
-/// can read images produced by `image_gen`.
-fn canonical_if_under_temp_dir(path: &Path) -> Option<PathBuf> {
-    if !path.is_file() {
-        return None;
-    }
-    let canon_tmp = dunce::canonicalize(std::env::temp_dir()).ok()?;
-    let canon_path = dunce::canonicalize(path).ok()?;
-    canon_path.starts_with(&canon_tmp).then_some(canon_path)
 }
 
 fn ensure_image_file(p: &Path) -> Result<()> {
@@ -300,8 +296,9 @@ fn target_format(args: &ImageArgs, input: &Path) -> Result<ImageFormat> {
 
 /// Resolve the output path: `in_place` → input; explicit `output` → that
 /// workspace-relative path (validated for containment and exclusions); otherwise
-/// a fresh temp-dir file. Absolute paths and `..` traversal are rejected so the
-/// tool cannot write outside the active workspace.
+/// a fresh file in the configured image output directory (shared with
+/// `image_gen`). Absolute paths and `..` traversal are rejected so the tool
+/// cannot write outside the active workspace.
 fn resolve_output(args: &ImageArgs, input: &Path, fmt: ImageFormat, ctx: &ToolContext) -> Result<PathBuf> {
     if args.in_place {
         return Ok(input.to_path_buf());
@@ -322,14 +319,14 @@ fn resolve_output(args: &ImageArgs, input: &Path, fmt: ImageFormat, ctx: &ToolCo
         return Ok(p);
     }
 
-    // NOTE(post-merge): default to the system temp dir for now. On `main`,
-    // `image_gen` uses a configurable, workspace-anchored output dir; align this
-    // default with it once that lands so both tools share one output location.
+    let out_dir = image_gen::resolve_image_output_dir(&ctx.config.comfyui, &ctx.root);
+    fs::create_dir_all(&out_dir)
+        .with_context(|| format!("Cannot create image output directory {}", out_dir.display()))?;
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_micros())
         .unwrap_or(0);
-    Ok(std::env::temp_dir().join(format!("image_op_{ts}.{}", fmt_ext(fmt))))
+    Ok(out_dir.join(format!("image_op_{ts}.{}", fmt_ext(fmt))))
 }
 
 /// Encode an RGBA buffer to `path` in `fmt`, applying `quality` for JPEG.
@@ -952,5 +949,70 @@ mod tests {
         let a = args(ImageAction::Info);
         let out = perform(&a, &src, None, &ctx).unwrap();
         assert!(out.contains("dimensions: 64x32"), "got: {out}");
+    }
+
+    #[test]
+    fn resolve_local_image_accepts_output_dir_and_temp_dir() {
+        let ws = tempfile::tempdir().unwrap();
+        let custom_out = tempfile::tempdir().unwrap();
+        let out_png = make_png(custom_out.path(), "from_gen.png", 8, 8);
+        let tmp_png = make_png(
+            &std::env::temp_dir(),
+            &format!("archon_image_ops_test_{}.png", std::process::id()),
+            8,
+            8,
+        );
+
+        let mut ctx = ctx_for(ws.path());
+        ctx.config.comfyui.output_dir = custom_out.path().to_string_lossy().into_owned();
+
+        // Absolute path under custom output_dir resolves.
+        assert_eq!(
+            resolve_local_image(&out_png.to_string_lossy(), &ctx).unwrap(),
+            dunce::canonicalize(&out_png).unwrap()
+        );
+
+        // Absolute path under system temp dir remains accepted for backward compat.
+        assert_eq!(
+            resolve_local_image(&tmp_png.to_string_lossy(), &ctx).unwrap(),
+            dunce::canonicalize(&tmp_png).unwrap()
+        );
+
+        // Relative path under a workspace-relative output_dir resolves.
+        let rel_dir = ws.path().join(".generated");
+        fs::create_dir_all(&rel_dir).unwrap();
+        let rel_png = make_png(&rel_dir, "rel.png", 8, 8);
+        let mut rel_ctx = ctx_for(ws.path());
+        rel_ctx.config.comfyui.output_dir = ".generated".into();
+        assert_eq!(
+            resolve_local_image(".generated/rel.png", &rel_ctx).unwrap(),
+            dunce::canonicalize(&rel_png).unwrap()
+        );
+
+        // Relative traversal outside workspace is rejected (does not fall back to temp dir).
+        assert!(resolve_local_image("../outside.png", &rel_ctx).is_err());
+
+        let _ = fs::remove_file(&tmp_png);
+    }
+
+    #[test]
+    fn default_output_uses_and_creates_configured_output_dir() {
+        let ws = tempfile::tempdir().unwrap();
+        let out_parent = tempfile::tempdir().unwrap();
+        let missing_out_dir = out_parent.path().join("nested").join("images");
+        assert!(!missing_out_dir.exists());
+
+        let src = make_png(ws.path(), "in.png", 16, 16);
+        let mut ctx = ctx_for(ws.path());
+        ctx.config.comfyui.output_dir = missing_out_dir.to_string_lossy().into_owned();
+
+        let mut a = args(ImageAction::Resize);
+        a.width = Some(8);
+        let out = perform(&a, &src, None, &ctx).unwrap();
+        let saved = output_path_from(&out);
+
+        assert!(missing_out_dir.is_dir());
+        assert_eq!(saved.parent(), Some(missing_out_dir.as_path()));
+        assert_eq!(image::image_dimensions(&saved).unwrap(), (8, 8));
     }
 }
