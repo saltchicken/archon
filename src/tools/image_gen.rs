@@ -3,9 +3,9 @@
 //! This tool encapsulates ComfyUI image workflows — Qwen Image 2.1 image
 //! editing (`edit`) and Krea2 Turbo text-to-image (`krea2`) — (upload attached
 //! image when needed, submit a node graph to `/prompt`, poll `/history/{id}`
-//! until it finishes, download the output to the system temp dir, and report
-//! the saved image path or `/view` URL) so callers no longer need the manual
-//! `curl`-based ComfyUI skill.
+//! until it finishes, download the output to the configured image output
+//! directory, and report the saved image path or `/view` URL) so callers no
+//! longer need the manual `curl`-based ComfyUI skill.
 
 use super::{
     AsyncTool, ToolContext, ToolMeta,
@@ -62,24 +62,27 @@ const KREA2_IMG2IMG_DEFAULT_DENOISE: f64 = 0.75;
 
 /// Resolve the image output directory from ComfyUI settings.
 ///
-/// If `output_dir` is set and non-empty, tilde-expand and use it. Otherwise,
-/// fall back to `$XDG_CACHE_HOME/archon/images` or `~/.cache/archon/images`
-/// (or `std::env::temp_dir()/archon/images` as a last resort when `$HOME`
-/// is unavailable).
-pub(crate) fn resolve_image_output_dir(settings: &ComfyUiSettings) -> PathBuf {
-    if !settings.output_dir.trim().is_empty() {
-        let expanded = shellexpand::tilde(settings.output_dir.trim());
-        return PathBuf::from(expanded.into_owned());
+/// If `output_dir` is set and non-empty, expand `~/...` and `$VAR` references;
+/// relative paths are anchored against `workspace_root` so output paths remain
+/// consistent across `/cd` workspace switches and inline TUI image rendering.
+/// Otherwise, fall back to `$XDG_CACHE_HOME/archon/images` (via
+/// `dirs::cache_dir()`), `~/.cache/archon/images`, or
+/// `std::env::temp_dir()/archon/images` as a last resort.
+pub(crate) fn resolve_image_output_dir(
+    settings: &ComfyUiSettings,
+    workspace_root: &Path,
+) -> PathBuf {
+    let raw = settings.output_dir.trim();
+    if !raw.is_empty() {
+        let expanded = crate::config::expand_tilde(raw);
+        return if expanded.is_absolute() {
+            expanded
+        } else {
+            workspace_root.join(expanded)
+        };
     }
-    let base = std::env::var("XDG_CACHE_HOME")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var("HOME")
-                .ok()
-                .map(|h| PathBuf::from(h).join(".cache"))
-        })
+    let base = dirs::cache_dir()
+        .or_else(|| dirs::home_dir().map(|h| h.join(".cache")))
         .unwrap_or_else(std::env::temp_dir);
     base.join("archon").join("images")
 }
@@ -182,7 +185,7 @@ pub struct ImageGenArgs {
     timeout_secs: Option<u64>,
     // ── Edit-specific fields ────────────────────────────────────────────────
     /// Input image for `edit` or `krea2_img2img`: a local image path (e.g. a
-    /// `/tmp/...` file from a prior `image_gen` run or a workspace image —
+    /// downloaded file from a prior `image_gen` run or a workspace image —
     /// uploaded automatically to ComfyUI), a filename already in ComfyUI's
     /// input folder, or a session selector (`"attachment"` / `"attachment:N"`
     /// for staged TUI/Web attachments 1-based oldest-first, or `"last_generated"`
@@ -253,7 +256,7 @@ struct SavedImage {
     filename: String,
     subfolder: String,
     typ: String,
-    /// Absolute path in the system temp dir if the bytes were downloaded and
+    /// Path in the configured image output directory if the bytes were downloaded and
     /// written; `None` when the download failed (fall back to the ComfyUI `/view` URL).
     local_path: Option<PathBuf>,
     /// Human-readable reason the local download failed (set only when
@@ -1351,7 +1354,7 @@ where
     F: FnOnce(&Url, &[SavedImage]) -> String + Send + 'static,
 {
     let run_in_background = !wait.unwrap_or(false);
-    let output_dir = resolve_image_output_dir(&ctx.config.comfyui);
+    let output_dir = resolve_image_output_dir(&ctx.config.comfyui, &ctx.root);
     if run_in_background
         && let Some(spawner) = ctx.bg_tasks.as_ref()
         && let Some(session_id) = ctx.session_id.clone()
@@ -1573,7 +1576,7 @@ async fn resolve_input_image(raw_image: &str, ctx: &ToolContext) -> Result<Input
         return resolved;
     }
 
-    let output_dir = resolve_image_output_dir(&ctx.config.comfyui);
+    let output_dir = resolve_image_output_dir(&ctx.config.comfyui, &ctx.root);
 
     if is_single_normal_filename(trimmed) {
         // Check configured output dir first.
@@ -1603,9 +1606,17 @@ async fn resolve_input_image(raw_image: &str, ctx: &ToolContext) -> Result<Input
     let candidate = Path::new(expanded.as_ref());
     let is_explicit = is_explicit_local_path(trimmed) || candidate.is_absolute();
 
-    if candidate.is_absolute()
-        && let Some(canon) = canonical_if_under_image_dirs(candidate, &output_dir)
-    {
+    // Accept files inside the configured image output directory (absolute or
+    // workspace-relative), plus absolute paths inside the system temp dir for
+    // backward compatibility with pre-`output_dir` images. Relative paths never
+    // match the temp-dir fallback so workspace exclusion rules still apply when
+    // `ctx.root` itself lives under `/tmp`.
+    let allowed_image_dir_path = if candidate.is_absolute() {
+        canonical_if_under_image_dirs(candidate, &output_dir)
+    } else {
+        canonical_if_under_root(&ctx.root.join(candidate), &output_dir)
+    };
+    if let Some(canon) = allowed_image_dir_path {
         if !has_image_extension(&canon) {
             bail!("Refusing to upload non-image file: {}", canon.display());
         }
@@ -1636,7 +1647,7 @@ async fn resolve_input_image(raw_image: &str, ctx: &ToolContext) -> Result<Input
             }
             return Err(err).with_context(|| {
                 format!(
-                    "Local image path '{trimmed}' is not readable (must be inside the workspace, temp directory, or configured read_roots)"
+                    "Local image path '{trimmed}' is not readable (must be inside the workspace, configured image output directory, temp directory, or configured read_roots)"
                 )
             });
         }
@@ -1928,8 +1939,9 @@ fn format_krea2_queued(p: &ResolvedKrea2) -> String {
 fn format_saved_images(out: &mut String, base: &Url, images: &[SavedImage]) {
     for img in images {
         if let Some(local) = &img.local_path {
-            // Saved to the system temp dir — the TUI detects the image path and
-            // embeds the image inline in the conversation window (see ui/images.rs).
+            // Saved to the configured image output directory — the TUI detects
+            // the image path and embeds the image inline in the conversation
+            // window (see ui/images.rs).
             let _ = writeln!(out, "  image: {}", local.display());
         } else {
             let url = view_url(base, &img.filename, &img.subfolder, &img.typ);
@@ -2093,10 +2105,10 @@ fn dest_path(root: &Path, filename: &str) -> Result<PathBuf> {
 }
 
 /// Download a generated image from ComfyUI's `/view` endpoint and write it into
-/// the system temp dir so the TUI can embed it directly in the conversation
-/// window instead of relying on a browser. Returns a specific, human-readable
-/// error on any failure so callers can report *why* the download failed rather
-/// than silently falling back to the remote `/view` URL.
+/// the configured output directory (`root`) so the TUI can embed it directly in
+/// the conversation window instead of relying on a browser. Returns a specific,
+/// human-readable error on any failure so callers can report *why* the download
+/// failed rather than silently falling back to the remote `/view` URL.
 async fn download_and_save(
     client: &Client,
     base: &Url,
@@ -2236,14 +2248,21 @@ mod tests {
 
     #[test]
     fn resolve_image_output_dir_defaults_to_xdg_cache() {
+        let ws = Path::new("/workspace");
         let settings = ComfyUiSettings::default();
-        let dir = resolve_image_output_dir(&settings);
+        let dir = resolve_image_output_dir(&settings, ws);
         // Should end with archon/images
         assert!(
             dir.ends_with("archon/images"),
             "expected path ending in archon/images, got: {}",
             dir.display()
         );
+        // Whitespace-only output_dir falls back to the same default.
+        let blank = ComfyUiSettings {
+            output_dir: "   \t  ".into(),
+            ..Default::default()
+        };
+        assert_eq!(resolve_image_output_dir(&blank, ws), dir);
     }
 
     #[test]
@@ -2252,7 +2271,7 @@ mod tests {
             output_dir: "/custom/output/dir".into(),
             ..Default::default()
         };
-        let dir = resolve_image_output_dir(&settings);
+        let dir = resolve_image_output_dir(&settings, Path::new("/workspace"));
         assert_eq!(dir, PathBuf::from("/custom/output/dir"));
     }
 
@@ -2262,10 +2281,20 @@ mod tests {
             output_dir: "~/Pictures/generated".into(),
             ..Default::default()
         };
-        let dir = resolve_image_output_dir(&settings);
+        let dir = resolve_image_output_dir(&settings, Path::new("/workspace"));
         // Should not contain ~ after expansion
-        assert!(!dir.to_string_lossy().contains("~"));
+        assert!(!dir.to_string_lossy().contains('~'));
         assert!(dir.ends_with("Pictures/generated"));
+    }
+
+    #[test]
+    fn resolve_image_output_dir_anchors_relative_path_to_workspace() {
+        let settings = ComfyUiSettings {
+            output_dir: "renders/comfy".into(),
+            ..Default::default()
+        };
+        let dir = resolve_image_output_dir(&settings, Path::new("/my/workspace"));
+        assert_eq!(dir, PathBuf::from("/my/workspace/renders/comfy"));
     }
 
     #[test]
@@ -2278,11 +2307,10 @@ mod tests {
         assert!(canonical_if_under_root(&child, dir.path()).is_some());
 
         // File outside root is rejected.
-        let outside = std::env::temp_dir().join("outside_test_file.png");
+        let other = tempfile::tempdir().unwrap();
+        let outside = other.path().join("outside_test_file.png");
         std::fs::write(&outside, b"fake").unwrap();
         assert!(canonical_if_under_root(&outside, dir.path()).is_none());
-
-        let _ = std::fs::remove_file(&outside);
     }
 
     #[test]
@@ -2294,10 +2322,107 @@ mod tests {
         // Use a different output dir that does NOT contain the file.
         let other_dir = tempfile::tempdir().unwrap();
 
-        // Should still find it via the temp-dir backward-compat fallback.
+        // File inside output_dir is accepted.
+        let in_output = other_dir.path().join("in_output.png");
+        std::fs::write(&in_output, b"fake-png").unwrap();
+        assert!(canonical_if_under_image_dirs(&in_output, other_dir.path()).is_some());
+
+        // File in system temp dir is still accepted via backward-compat fallback.
         assert!(canonical_if_under_image_dirs(&tmp_file, other_dir.path()).is_some());
 
         let _ = std::fs::remove_file(&tmp_file);
+    }
+
+    #[tokio::test]
+    async fn resolve_input_image_resolves_custom_and_relative_output_dir() {
+        use crate::config::Config;
+        use crate::tools::SessionToolState;
+
+        let ws = tempfile::tempdir().unwrap();
+        let ws_root = dunce::canonicalize(ws.path()).unwrap();
+
+        // 1. Custom absolute output_dir (distinct from workspace and temp_dir root).
+        let custom_out = tempfile::tempdir().unwrap();
+        let custom_png = custom_out.path().join("custom_bare_00001_.png");
+        std::fs::write(&custom_png, b"\x89PNG\r\n\x1a\n").unwrap();
+        let custom_txt = custom_out.path().join("not_an_image.txt");
+        std::fs::write(&custom_txt, b"plain text").unwrap();
+
+        let mut cfg = Config::default();
+        cfg.comfyui.output_dir = custom_out.path().to_string_lossy().into_owned();
+        let ctx = ToolContext {
+            root: ws_root.clone(),
+            max_output_size: 4096,
+            active_skill: None,
+            session_id: None,
+            session_tools: SessionToolState::default(),
+            config: cfg,
+            attachments: None,
+            bg_tasks: None,
+        };
+
+        // Bare filename resolves from custom output_dir.
+        let got_bare = resolve_input_image("custom_bare_00001_.png", &ctx)
+            .await
+            .unwrap();
+        assert_eq!(
+            got_bare,
+            InputImageSource::LocalUpload(dunce::canonicalize(&custom_png).unwrap())
+        );
+
+        // Absolute path inside custom output_dir resolves.
+        let got_abs = resolve_input_image(&custom_png.to_string_lossy(), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(
+            got_abs,
+            InputImageSource::LocalUpload(dunce::canonicalize(&custom_png).unwrap())
+        );
+
+        // Non-image file inside custom output_dir is refused.
+        let err_txt = resolve_input_image(&custom_txt.to_string_lossy(), &ctx)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_txt.contains("Refusing to upload non-image"),
+            "{err_txt}"
+        );
+
+        // 2. Relative output_dir (even a hidden workspace subdirectory) anchors to ctx.root.
+        let rel_dir = ws_root.join(".generated");
+        std::fs::create_dir_all(&rel_dir).unwrap();
+        let rel_png = rel_dir.join("rel_render_00001_.png");
+        std::fs::write(&rel_png, b"\x89PNG\r\n\x1a\n").unwrap();
+
+        let mut rel_cfg = Config::default();
+        rel_cfg.comfyui.output_dir = ".generated".into();
+        let rel_ctx = ToolContext {
+            root: ws_root.clone(),
+            max_output_size: 4096,
+            active_skill: None,
+            session_id: None,
+            session_tools: SessionToolState::default(),
+            config: rel_cfg,
+            attachments: None,
+            bg_tasks: None,
+        };
+
+        let got_rel_bare = resolve_input_image("rel_render_00001_.png", &rel_ctx)
+            .await
+            .unwrap();
+        assert_eq!(
+            got_rel_bare,
+            InputImageSource::LocalUpload(dunce::canonicalize(&rel_png).unwrap())
+        );
+
+        let got_rel_path = resolve_input_image(".generated/rel_render_00001_.png", &rel_ctx)
+            .await
+            .unwrap();
+        assert_eq!(
+            got_rel_path,
+            InputImageSource::LocalUpload(dunce::canonicalize(&rel_png).unwrap())
+        );
     }
     #[test]
     fn view_url_includes_filename_type_and_subfolder() {
@@ -3811,8 +3936,10 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
+        let out_dir = tempfile::tempdir().unwrap();
         let (spawner, mut bg_rx) = BackgroundTaskSpawner::new();
-        let ctx = test_krea2_ctx(Some("sess-krea2"), Some(spawner.clone()));
+        let mut ctx = test_krea2_ctx(Some("sess-krea2"), Some(spawner.clone()));
+        ctx.config.comfyui.output_dir = out_dir.path().to_string_lossy().into_owned();
         let args: ImageGenArgs = serde_json::from_value(json!({
             "action": "krea2",
             "prompt": "a neon fox in rain",
@@ -3838,7 +3965,7 @@ mod tests {
                 break;
             }
         }
-        let expected_path = resolve_image_output_dir(&crate::config::Config::default().comfyui).join(&unique_png);
+        let expected_path = out_dir.path().join(&unique_png);
         match finished.expect("expected Finished event") {
             BackgroundTaskEvent::Finished {
                 id,
@@ -3916,10 +4043,12 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        let expected_path = resolve_image_output_dir(&crate::config::Config::default().comfyui).join(&unique_png);
+        let out_dir = tempfile::tempdir().unwrap();
+        let expected_path = out_dir.path().join(&unique_png);
 
         // 1. Headless / no spawner → synchronous fallback.
-        let ctx_no_bg = test_krea2_ctx(Some("sess-sync"), None);
+        let mut ctx_no_bg = test_krea2_ctx(Some("sess-sync"), None);
+        ctx_no_bg.config.comfyui.output_dir = out_dir.path().to_string_lossy().into_owned();
         let args_default: ImageGenArgs = serde_json::from_value(json!({
             "action": "krea2",
             "prompt": "a mossy stone",
@@ -3936,7 +4065,8 @@ mod tests {
 
         // 2. Spawner present, but `wait: true` → synchronous, spawns 0 bg tasks.
         let (spawner, mut bg_rx) = BackgroundTaskSpawner::new();
-        let ctx_with_bg = test_krea2_ctx(Some("sess-sync"), Some(spawner.clone()));
+        let mut ctx_with_bg = test_krea2_ctx(Some("sess-sync"), Some(spawner.clone()));
+        ctx_with_bg.config.comfyui.output_dir = out_dir.path().to_string_lossy().into_owned();
         let args_wait: ImageGenArgs = serde_json::from_value(json!({
             "action": "krea2",
             "prompt": "a mossy stone",
@@ -4508,8 +4638,10 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
+        let out_dir = tempfile::tempdir().unwrap();
         let mut cfg = Config::default();
         cfg.app.http_allow_private = true;
+        cfg.comfyui.output_dir = out_dir.path().to_string_lossy().into_owned();
         let ctx = ToolContext {
             root: std::env::temp_dir(),
             max_output_size: 4096,
@@ -4539,10 +4671,14 @@ mod tests {
             submitted_image.lock().unwrap().as_str(),
             "uploaded_krea2.png"
         );
-        assert!(out.contains("edited_out.png"), "{out}");
+        let expected_out = out_dir.path().join("edited_out.png");
+        assert!(
+            expected_out.exists(),
+            "expected output in custom output_dir"
+        );
+        assert!(out.contains(&expected_out.display().to_string()), "{out}");
 
         let _ = std::fs::remove_file(&tmp_img);
-        let _ = std::fs::remove_file(std::env::temp_dir().join("edited_out.png"));
     }
 
     #[tokio::test]
@@ -4769,8 +4905,10 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
+        let out_dir = tempfile::tempdir().unwrap();
         let mut cfg = Config::default();
         cfg.app.http_allow_private = true;
+        cfg.comfyui.output_dir = out_dir.path().to_string_lossy().into_owned();
         let ctx = ToolContext {
             root: src_dir.path().to_path_buf(),
             max_output_size: 4096,
@@ -4809,10 +4947,14 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("- <image2>: uploaded_2.png"), "{out}");
-        assert!(out.contains("multi_edited_out.png"), "{out}");
+        let expected_out = out_dir.path().join("multi_edited_out.png");
+        assert!(
+            expected_out.exists(),
+            "expected output in custom output_dir"
+        );
+        assert!(out.contains(&expected_out.display().to_string()), "{out}");
 
         server.abort();
-        let _ = std::fs::remove_file(std::env::temp_dir().join("multi_edited_out.png"));
     }
 
     #[test]

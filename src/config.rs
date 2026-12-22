@@ -221,6 +221,11 @@ pub struct ComfyUiSettings {
     /// falls back to [`DEFAULT_COMFYUI_POLL_INTERVAL_MS`]; non-zero values are
     /// clamped to at least 50 ms. Default is `1000`.
     pub poll_interval_ms: u64,
+    /// Directory where generated images are saved. Blank (default) resolves to
+    /// `$XDG_CACHE_HOME/archon/images` or `~/.cache/archon/images`. Supports
+    /// `~/...` and `$VAR` expansion; relative paths are resolved against the
+    /// active workspace root.
+    pub output_dir: String,
     /// Optional extra HTTP headers sent on every ComfyUI request (e.g. reverse
     /// proxy headers such as `CF-Access-Client-Id`, `X-API-Key`, or a custom
     /// `Authorization` scheme). Blank header values are ignored. Kept last so
@@ -228,12 +233,6 @@ pub struct ComfyUiSettings {
     /// subtable.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub headers: BTreeMap<String, String>,
-    /// Directory where generated images are saved. Blank (default) resolves to
-    /// `$XDG_CACHE_HOME/archon/images` or `~/.cache/archon/images`. Supports
-    /// `~/...` expansion. Kept after `headers` so TOML serialization emits all
-    /// scalar keys before the `[comfyui.headers]` subtable.
-    #[serde(default)]
-    pub output_dir: String,
 }
 
 impl std::fmt::Debug for ComfyUiSettings {
@@ -255,8 +254,8 @@ impl std::fmt::Debug for ComfyUiSettings {
             .field("request_timeout_secs", &self.request_timeout_secs)
             .field("poll_timeout_secs", &self.poll_timeout_secs)
             .field("poll_interval_ms", &self.poll_interval_ms)
-            .field("headers", &redacted_headers)
             .field("output_dir", &self.output_dir)
+            .field("headers", &redacted_headers)
             .finish()
     }
 }
@@ -2438,6 +2437,7 @@ collections = ["coder"]
         );
         assert_eq!(def.poll_timeout_secs, DEFAULT_COMFYUI_POLL_TIMEOUT_SECS);
         assert_eq!(def.poll_interval_ms, DEFAULT_COMFYUI_POLL_INTERVAL_MS);
+        assert!(def.output_dir.is_empty());
         assert_eq!(def.resolve_api_key_with(|_| None), None);
         assert_eq!(
             def.resolve_api_key_with(|k| (k == "COMFYUI_PASSWORD").then(|| "  from-pw  ".into())),
@@ -2463,6 +2463,7 @@ collections = ["coder"]
 server_url = "https://comfy.example.com/app/"
 allow_private = true
 poll_interval_ms = 10
+output_dir = "~/Pictures/comfy"
 
 [comfyui.headers]
 CF-Access-Client-Id = "abc"
@@ -2478,6 +2479,7 @@ CF-Access-Client-Id = "abc"
         assert_eq!(partial.comfyui.poll_timeout_secs, 180);
         // Non-zero poll_interval_ms is clamped to at least 50 ms.
         assert_eq!(partial.comfyui.resolved_poll_interval_ms(), 50);
+        assert_eq!(partial.comfyui.output_dir, "~/Pictures/comfy");
         assert_eq!(
             partial.comfyui.headers.get("CF-Access-Client-Id"),
             Some(&"abc".to_string())
@@ -2525,6 +2527,7 @@ CF-Access-Client-Id = "abc"
             Some(&"abc".to_string())
         );
         assert!(round_tripped.comfyui.allow_private);
+        assert_eq!(round_tripped.comfyui.output_dir, "~/Pictures/comfy");
 
         // Debug impl redacts api_key and header values.
         let mut secret_cfg = partial.comfyui;
