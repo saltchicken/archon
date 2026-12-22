@@ -1477,34 +1477,34 @@ mod tests {
         let t1 = BackgroundTaskSnapshot {
             id: "bg-1".into(),
             session_id: "sess-1".into(),
-            tool_name: "image_gen:krea2".into(),
-            label: "krea2 [a fox]".into(),
+            tool_name: "image_gen:txt2img".into(),
+            label: "txt2img [a fox]".into(),
             status: "running".into(),
             elapsed_secs: 1,
         };
         assert_eq!(
             format_bg_tasks_badge(std::slice::from_ref(&t1)).as_deref(),
-            Some(" [⏳ krea2 [a fox]]")
+            Some(" [⏳ txt2img [a fox]]")
         );
 
         let mut t1_sampling = t1.clone();
         t1_sampling.status = "sampling... 10s elapsed".into();
         assert_eq!(
             format_bg_tasks_badge(std::slice::from_ref(&t1_sampling)).as_deref(),
-            Some(" [⏳ krea2 [a fox] · sampling... 10s elapsed]")
+            Some(" [⏳ txt2img [a fox] · sampling... 10s elapsed]")
         );
 
         let t2 = BackgroundTaskSnapshot {
             id: "bg-2".into(),
             session_id: "sess-1".into(),
-            tool_name: "image_gen:krea2".into(),
-            label: "krea2 [a cabin]".into(),
+            tool_name: "image_gen:txt2img".into(),
+            label: "txt2img [a cabin]".into(),
             status: "submitted".into(),
             elapsed_secs: 0,
         };
         assert_eq!(
             format_bg_tasks_badge(&[t1_sampling, t2]).as_deref(),
-            Some(" [⏳ 2 bg: krea2 [a fox] (+1)]")
+            Some(" [⏳ 2 bg: txt2img [a fox] (+1)]")
         );
     }
 
@@ -1530,8 +1530,8 @@ mod tests {
         app.background_tasks.push(BackgroundTaskSnapshot {
             id: "bg-1".into(),
             session_id: "sess-1".into(),
-            tool_name: "image_gen:krea2".into(),
-            label: "krea2 [a fox]".into(),
+            tool_name: "image_gen:txt2img".into(),
+            label: "txt2img [a fox]".into(),
             status: "sampling... 5s elapsed".into(),
             elapsed_secs: 5,
         });
@@ -1549,7 +1549,7 @@ mod tests {
         assert!(active_text.contains("BgJobs:"), "{active_text}");
         assert!(active_text.contains("1 running"), "{active_text}");
         assert!(active_text.contains("bg-1"), "{active_text}");
-        assert!(active_text.contains("krea2 [a fox]"), "{active_text}");
+        assert!(active_text.contains("txt2img [a fox]"), "{active_text}");
         assert!(
             active_text.contains("sampling... 5s elapsed"),
             "{active_text}"

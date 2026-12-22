@@ -1856,8 +1856,8 @@ mod tests {
         let ev = EngineEvent::BackgroundTasksUpdated(vec![BackgroundTaskSnapshot {
             id: "bg-1".into(),
             session_id: "sess-1".into(),
-            tool_name: "image_gen:krea2".into(),
-            label: "krea2 [a neon fox]".into(),
+            tool_name: "image_gen:txt2img".into(),
+            label: "txt2img [a neon fox]".into(),
             status: "sampling... 5s elapsed".into(),
             elapsed_secs: 5,
         }]);
@@ -1872,8 +1872,8 @@ mod tests {
             WireEvent::BackgroundTasksUpdated { tasks } => {
                 assert_eq!(tasks.len(), 1);
                 assert_eq!(tasks[0].id, "bg-1");
-                assert_eq!(tasks[0].tool_name, "image_gen:krea2");
-                assert_eq!(tasks[0].label, "krea2 [a neon fox]");
+                assert_eq!(tasks[0].tool_name, "image_gen:txt2img");
+                assert_eq!(tasks[0].label, "txt2img [a neon fox]");
                 assert_eq!(tasks[0].status, "sampling... 5s elapsed");
                 assert_eq!(tasks[0].elapsed_secs, 5);
             }

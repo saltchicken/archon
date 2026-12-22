@@ -1,7 +1,7 @@
 //! `image_gen` — generate and edit images via a local or remote ComfyUI server.
 //!
 //! This tool encapsulates ComfyUI image workflows — Qwen Image 2.1 image
-//! editing (`edit`) and Krea2 Turbo text-to-image (`krea2`) — (upload attached
+//! editing (`edit`) and text-to-image (`txt2img`) — (upload attached
 //! image when needed, submit a node graph to `/prompt`, poll `/history/{id}`
 //! until it finishes, download the output to the configured image output
 //! directory, and report the saved image path or `/view` URL) so callers no
@@ -55,7 +55,7 @@ const KREA2_DEFAULT_SAMPLER: &str = "euler";
 const KREA2_DEFAULT_SCHEDULER: &str = "simple";
 const KREA2_DEFAULT_DENOISE: f64 = 1.0;
 const KREA2_DEFAULT_FILENAME_PREFIX: &str = "Krea2_turbo";
-/// Default denoise for the `krea2_img2img` action (image-to-image). Lower than
+/// Default denoise for the `img2img` action (image-to-image). Lower than
 /// the t2i default so the input image's structure is preserved rather than fully
 /// re-generated; override with `denoise=` (1.0 = full re-generation, 0.0 = no change).
 const KREA2_IMG2IMG_DEFAULT_DENOISE: f64 = 0.75;
@@ -94,11 +94,12 @@ pub(crate) fn resolve_image_output_dir(
 enum ImageGenAction {
     /// Edit an existing image (the one attached in the TUI) using Qwen Image 2.1.
     Edit,
-    /// Generate an image using the Krea2 Turbo workflow (with optional LoRA).
-    Krea2,
-    /// Re-render an input image with the Krea2 Turbo workflow (image-to-image).
-    #[serde(rename = "krea2_img2img")]
-    Krea2Img2Img,
+    /// Generate an image from a text prompt (text-to-image, with optional LoRA).
+    #[serde(rename = "txt2img")]
+    Txt2Img,
+    /// Re-render an input image with a text prompt (image-to-image).
+    #[serde(rename = "img2img")]
+    Img2Img,
     /// List active background `image_gen` jobs (or inspect a specific `job_id`).
     Status,
     /// Cancel a running background `image_gen` job (`job_id` or `"all"`).
@@ -107,7 +108,7 @@ enum ImageGenAction {
 
 // ── Args ─────────────────────────────────────────────────────────────────────
 
-/// A single LoRA to stack in the `krea2` action (multi-LoRA support).
+/// A single LoRA to stack in the `txt2img` / `img2img` action (multi-LoRA support).
 ///
 /// Multiple entries are chained in order (`LoraLoaderModelOnly` → next), and
 /// each entry's optional `trigger` phrase is appended to the prompt.
@@ -127,15 +128,15 @@ pub struct LoraSpec {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ImageGenArgs {
-    /// The image_gen action to run (`edit` or `krea2`).
+    /// The image_gen action to run (`edit`, `txt2img`, or `img2img`).
     action: ImageGenAction,
     /// Text prompt describing the edit instruction to apply (required for
-    /// `edit` and `krea2`).
+    /// `edit`, `txt2img`, and `img2img`).
     #[serde(default)]
     prompt: String,
     /// Negative prompt — things to avoid (passed directly to
-    /// `TextEncodeQwenImage21` in `edit`; unused in `krea2`, which uses
-    /// `ConditioningZeroOut`).
+    /// `TextEncodeQwenImage21` in `edit`; used with `negative_mode="encode"`
+    /// in `txt2img`/`img2img`, ignored when `negative_mode="zero_out"`).
     #[serde(default)]
     negative_prompt: String,
     /// Output image width in pixels (default 1024).
@@ -149,8 +150,8 @@ pub struct ImageGenArgs {
     /// `width`/`height` are given, both dimensions are derived from a ~1 MP base
     /// area (so detail is preserved across ratios — e.g. 16:9 → 1368×768) and
     /// snapped to a multiple of 8 for VAE-friendliness. Explicit `width`/`height`
-    /// always take precedence. Applies to `krea2` (text-to-image) and `edit`;
-    /// ignored by `krea2_img2img`, which matches the input image's size.
+    /// always take precedence. Applies to `txt2img` and `edit`;
+    /// ignored by `img2img`, which matches the input image's size.
     #[serde(default)]
     aspect_ratio: String,
     /// Random seed. Omit to use a fresh random seed on every run.
@@ -184,7 +185,7 @@ pub struct ImageGenArgs {
     #[serde(default)]
     timeout_secs: Option<u64>,
     // ── Edit-specific fields ────────────────────────────────────────────────
-    /// Input image for `edit` or `krea2_img2img`: a local image path (e.g. a
+    /// Input image for `edit` or `img2img`: a local image path (e.g. a
     /// downloaded file from a prior `image_gen` run or a workspace image —
     /// uploaded automatically to ComfyUI), a filename already in ComfyUI's
     /// input folder, or a session selector (`"attachment"` / `"attachment:N"`
@@ -209,31 +210,44 @@ pub struct ImageGenArgs {
     /// Accepts a single string or an array of strings.
     #[serde(default)]
     reference_images: Vec<String>,
-    /// UNET model filename for `edit` or `krea2` (defaults from the action's workflow).
+    /// UNET model filename for `edit` or `txt2img` / `img2img` (defaults from the action's workflow).
     #[serde(default)]
     unet_name: String,
-    /// CLIP model filename for `edit` or `krea2` (defaults from the action's workflow).
+    /// CLIP model filename for `edit` or `txt2img` / `img2img` (defaults from the action's workflow).
     #[serde(default)]
     clip_name: String,
-    /// VAE model filename for `edit` or `krea2` (defaults from the action's workflow).
+    /// VAE model filename for `edit` or `txt2img` / `img2img` (defaults from the action's workflow).
     #[serde(default)]
     vae_name: String,
-    // ── Krea2-specific fields ───────────────────────────────────────────────
-    /// Enable the LoRA (`LoraLoaderModelOnly`) in `krea2`. Defaults to `false`
+    /// CLIP architecture type for `txt2img` / `img2img` (e.g. `"krea2"`,
+    /// `"sdxl"`, `"sd"`). Defaults to `"krea2"` when omitted.
+    #[serde(default)]
+    clip_type: String,
+    /// Negative conditioning strategy for `txt2img` / `img2img`:
+    /// - `"zero_out"` (default): uses `ConditioningZeroOut` (Flux/Krea2 pattern —
+    ///   no separate negative encoder, negative prompt is ignored).
+    /// - `"encode"`: uses a second `CLIPTextEncode` node for the negative prompt
+    ///   (SDXL / SD1.5 pattern).
+    ///
+    /// Ignored by `edit` (which always uses `TextEncodeQwenImage21`).
+    #[serde(default)]
+    negative_mode: String,
+    // ── LoRA fields (txt2img / img2img) ─────────────────────────────────────
+    /// Enable the LoRA (`LoraLoaderModelOnly`) in `txt2img` / `img2img`. Defaults to `false`
     /// unless `lora_name` is explicitly set.
     #[serde(default)]
     lora: Option<bool>,
-    /// LoRA filename for `krea2` (default `krea2/krea2_darkbrush.safetensors` when `lora=true`).
+    /// LoRA filename for `txt2img` / `img2img` (default `krea2/krea2_darkbrush.safetensors` when `lora=true`).
     #[serde(default)]
     lora_name: String,
-    /// LoRA model strength for `krea2` (default `0.8`).
+    /// LoRA model strength for `txt2img` / `img2img` (default `0.8`).
     #[serde(default)]
     lora_strength: Option<f64>,
-    /// Trigger phrase appended to the prompt when LoRA is enabled in `krea2`
+    /// Trigger phrase appended to the prompt when LoRA is enabled in `txt2img`
     /// (defaults to `"muted minimalist sketch style"` for the default LoRA).
     #[serde(default)]
     lora_trigger: String,
-    /// Multiple LoRAs to stack in `krea2`. When non-empty this takes
+    /// Multiple LoRAs to stack in `txt2img` / `img2img`. When non-empty this takes
     /// precedence over the single `lora`/`lora_name`/`lora_strength`/
     /// `lora_trigger` fields. Entries are chained in order and each entry's
     /// optional `trigger` is appended to the prompt.
@@ -431,9 +445,9 @@ fn resolve_edit_params(args: &ImageGenArgs) -> Result<ResolvedEdit> {
     })
 }
 
-// ── Krea2 Turbo action ───────────────────────────────────────────────────────
+// ── txt2img / img2img action ───────────────────────────────────────────────
 
-/// A fully-resolved LoRA entry for the Krea2 Turbo generation action.
+/// A fully-resolved LoRA entry for the text-to-image generation action.
 #[derive(Debug)]
 struct ResolvedLora {
     name: String,
@@ -441,13 +455,19 @@ struct ResolvedLora {
     trigger: String,
 }
 
-/// Fully-resolved parameters for the Krea2 Turbo generation action.
+/// Fully-resolved parameters for the txt2img / img2img generation action.
 #[derive(Debug)]
-struct ResolvedKrea2 {
+struct ResolvedTxt2Img {
     unet_name: String,
     clip_name: String,
+    /// CLIP architecture type (e.g. `"krea2"`, `"sdxl"`).
+    clip_type: String,
     vae_name: String,
     prompt: String,
+    /// Negative prompt encoded when `negative_mode == "encode"`.
+    negative_prompt: String,
+    /// Negative conditioning strategy: `"zero_out"` or `"encode"`.
+    negative_mode: String,
     /// Ordered list of LoRAs to chain (empty = no LoRA). Multi-LoRA support.
     loras: Vec<ResolvedLora>,
     /// When set (img2img), the ComfyUI server-side filename of the input image;
@@ -465,7 +485,7 @@ struct ResolvedKrea2 {
     filename_prefix: String,
 }
 
-/// Resolve the ordered LoRA list for `krea2` from args.
+/// Resolve the ordered LoRA list for `txt2img` / `img2img` from args.
 ///
 /// The multi-LoRA `loras` array takes precedence when non-empty; otherwise the
 /// legacy single-LoRA fields (`lora`/`lora_name`/`lora_strength`/
@@ -513,14 +533,21 @@ fn resolve_loras(args: &ImageGenArgs) -> Vec<ResolvedLora> {
     }]
 }
 
-/// Resolve Krea2 Turbo parameters from args, applying defaults from `krea2.json`.
-fn resolve_krea2_params(args: &ImageGenArgs) -> Result<ResolvedKrea2> {
+/// Resolve txt2img parameters from args, applying defaults.
+fn resolve_txt2img_params(args: &ImageGenArgs) -> Result<ResolvedTxt2Img> {
     if args.prompt.trim().is_empty() {
-        bail!("A non-empty `prompt` is required for image_gen krea2.");
+        bail!("A non-empty `prompt` is required for image_gen (txt2img or img2img).");
     }
 
     let (width, height) = resolve_dimensions(args.width, args.height, &args.aspect_ratio)?;
-    Ok(ResolvedKrea2 {
+    let negative_mode = match args.negative_mode.trim().to_ascii_lowercase().as_str() {
+        "" | "zero_out" => "zero_out".to_string(),
+        "encode" => "encode".to_string(),
+        other => {
+            bail!("Invalid `negative_mode` '{other}'. Expected \"zero_out\" or \"encode\".");
+        }
+    };
+    Ok(ResolvedTxt2Img {
         unet_name: if args.unet_name.trim().is_empty() {
             KREA2_DEFAULT_UNET.to_string()
         } else {
@@ -531,12 +558,19 @@ fn resolve_krea2_params(args: &ImageGenArgs) -> Result<ResolvedKrea2> {
         } else {
             args.clip_name.trim().to_string()
         },
+        clip_type: if args.clip_type.trim().is_empty() {
+            "krea2".to_string()
+        } else {
+            args.clip_type.trim().to_string()
+        },
         vae_name: if args.vae_name.trim().is_empty() {
             KREA2_DEFAULT_VAE.to_string()
         } else {
             args.vae_name.trim().to_string()
         },
         prompt: args.prompt.trim().to_string(),
+        negative_prompt: args.negative_prompt.trim().to_string(),
+        negative_mode,
         loras: resolve_loras(args),
         input_image: None,
         width,
@@ -563,15 +597,15 @@ fn resolve_krea2_params(args: &ImageGenArgs) -> Result<ResolvedKrea2> {
     })
 }
 
-/// Resolve Krea2 Turbo image-to-image parameters from args.
+/// Resolve img2img parameters from args.
 ///
-/// Reuses [`resolve_krea2_params`] (same model / LoRA / prompt / sampler handling)
+/// Reuses [`resolve_txt2img_params`] (same model / LoRA / prompt / sampler handling)
 /// but applies the img2img denoise default when `denoise` is not specified, so the
 /// input image's structure is preserved rather than fully re-generated. The input
-/// image itself is resolved and uploaded at runtime in [`run_krea2_img2img`] (the
+/// image itself is resolved and uploaded at runtime in [`run_img2img`] (the
 /// same way `edit` handles its attachment).
-fn resolve_krea2_img2img_params(args: &ImageGenArgs) -> Result<ResolvedKrea2> {
-    let mut p = resolve_krea2_params(args)?;
+fn resolve_img2img_params(args: &ImageGenArgs) -> Result<ResolvedTxt2Img> {
+    let mut p = resolve_txt2img_params(args)?;
     if args.denoise.is_none() {
         p.denoise = KREA2_IMG2IMG_DEFAULT_DENOISE;
     }
@@ -729,13 +763,13 @@ fn build_edit_graph(p: &ResolvedEdit) -> Result<Value> {
     Ok(Value::Object(graph))
 }
 
-/// Build a Krea2 Turbo text-to-image ComfyUI node graph (matching `krea2.json`).
+/// Build a text-to-image ComfyUI node graph.
 ///
 /// Zero or more `LoraLoaderModelOnly` nodes are chained in order between the
 /// `UNETLoader` and the `KSampler`. Node IDs are assigned dynamically so any
 /// number of LoRAs can be stacked without colliding with the fixed tail nodes.
 /// Each LoRA's optional trigger phrase is appended to the prompt (comma-separated).
-fn build_krea2_graph(p: &ResolvedKrea2) -> Value {
+fn build_txt2img_graph(p: &ResolvedTxt2Img) -> Value {
     let mut graph = serde_json::Map::new();
     let mut next_id = 1usize;
     let mut new_id = || {
@@ -758,7 +792,7 @@ fn build_krea2_graph(p: &ResolvedKrea2) -> Value {
         clip_id.clone(),
         json!({
             "class_type": "CLIPLoader",
-            "inputs": { "clip_name": p.clip_name, "type": "krea2", "device": "default" }
+            "inputs": { "clip_name": p.clip_name, "type": p.clip_type, "device": "default" }
         }),
     );
     let vae_id = new_id();
@@ -805,14 +839,29 @@ fn build_krea2_graph(p: &ResolvedKrea2) -> Value {
             "inputs": { "text": prompt_text, "clip": [clip_id, 0] }
         }),
     );
-    let zero_id = new_id();
-    graph.insert(
-        zero_id.clone(),
-        json!({
-            "class_type": "ConditioningZeroOut",
-            "inputs": { "conditioning": [text_id, 0] }
-        }),
-    );
+    // Negative conditioning: either zero-out (Flux/Krea2) or a separate
+    // CLIPTextEncode for the negative prompt (SDXL/SD1.5).
+    let neg_out = if p.negative_mode == "encode" {
+        let neg_id = new_id();
+        graph.insert(
+            neg_id.clone(),
+            json!({
+                "class_type": "CLIPTextEncode",
+                "inputs": { "text": p.negative_prompt, "clip": [clip_id, 0] }
+            }),
+        );
+        json!([neg_id, 0])
+    } else {
+        let zero_id = new_id();
+        graph.insert(
+            zero_id.clone(),
+            json!({
+                "class_type": "ConditioningZeroOut",
+                "inputs": { "conditioning": [text_id, 0] }
+            }),
+        );
+        json!([zero_id, 0])
+    };
     // Latent source: image-to-image (LoadImage → VAEEncode) when an input image
     // is present, otherwise a fresh EmptyLatentImage (text-to-image).
     let latent_out = match &p.input_image {
@@ -862,7 +911,7 @@ fn build_krea2_graph(p: &ResolvedKrea2) -> Value {
                 "denoise": p.denoise,
                 "model": model_out,
                 "positive": [text_id, 0],
-                "negative": [zero_id, 0],
+                "negative": neg_out,
                 "latent_image": latent_out
             }
         }),
@@ -1330,7 +1379,7 @@ fn comfy_queue_contains_running(queue_json: &Value, prompt_id: &str) -> bool {
         })
 }
 
-/// Shared execution pipeline for ComfyUI workflows (`edit`, `krea2`, `krea2_img2img`).
+/// Shared execution pipeline for ComfyUI workflows (`edit`, `txt2img`, `img2img`).
 ///
 /// Submits to `/prompt` synchronously so validation/connectivity errors fail
 /// fast; when an engine [`crate::engine::BackgroundTaskSpawner`] is available
@@ -1406,7 +1455,7 @@ where
 // ── Input image resolution & session generated-image tracking ────────────────
 
 /// Process-local map of `session_id -> most recently downloaded image path`,
-/// so `edit` / `krea2_img2img` can operate directly on an image generated
+/// so `edit` / `img2img` can operate directly on an image generated
 /// earlier in the same session even when no TUI attachment is staged.
 static LAST_GENERATED_IMAGES: OnceLock<Mutex<HashMap<String, PathBuf>>> = OnceLock::new();
 const MAX_TRACKED_SESSIONS: usize = 64;
@@ -1542,7 +1591,7 @@ async fn resolve_special_image_token(
     None
 }
 
-/// Resolve the input image for `edit` or `krea2_img2img`.
+/// Resolve the input image for `edit` or `img2img`.
 ///
 /// - When `raw_image` is empty: uses the most recent TUI attachment, falling
 ///   back to the most recently generated image in the current session.
@@ -1657,7 +1706,7 @@ async fn resolve_input_image(raw_image: &str, ctx: &ToolContext) -> Result<Input
     Ok(InputImageSource::ServerFilename(trimmed.to_string()))
 }
 
-// ── Actions: edit / krea2 / krea2_img2img / status / cancel ─────────────────
+// ── Actions: edit / txt2img / img2img / status / cancel ────────────────────
 
 /// Run the Qwen Image 2.1 image-editing action.
 ///
@@ -1715,21 +1764,21 @@ async fn run_edit(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
     .await
 }
 
-/// Run the Krea2 Turbo text-to-image action.
+/// Run the text-to-image action.
 ///
 /// When an engine [`crate::engine::BackgroundTaskSpawner`] is available in
 /// `ctx.bg_tasks` (interactive TUI / Web sessions) and `args.wait` is not
 /// `Some(true)`, this submits the workflow to ComfyUI synchronously and hands
 /// off polling + download to a background Tokio task so the conversation turn
 /// finishes immediately. Otherwise it falls back to synchronous execution.
-async fn run_krea2(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
-    let params = resolve_krea2_params(args)?;
-    let graph = build_krea2_graph(&params);
+async fn run_txt2img(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
+    let params = resolve_txt2img_params(args)?;
+    let graph = build_txt2img_graph(&params);
 
     let timeouts = ComfyTimeouts::from_config(args, &ctx.config.comfyui);
     let (client, base) = build_client(&args.server_url, ctx).await?;
-    let label = format_prompt_label_str("krea2", &params.prompt);
-    let queued_summary = format_krea2_queued(&params);
+    let label = format_prompt_label_str("txt2img", &params.prompt);
+    let queued_summary = format_txt2img_queued(&params);
     submit_with_bg_support(
         client,
         base,
@@ -1737,24 +1786,24 @@ async fn run_krea2(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
         timeouts,
         args.wait,
         ctx,
-        "image_gen:krea2",
+        "image_gen:txt2img",
         label,
-        "Krea2 Turbo generation",
+        "Text-to-image generation",
         queued_summary,
-        move |base, saved| format_krea2_result(base, &params, saved),
+        move |base, saved| format_txt2img_result(base, &params, saved),
     )
     .await
 }
 
-/// Run the Krea2 Turbo image-to-image action.
+/// Run the image-to-image action.
 ///
 /// Resolves the input image (explicit local path, ComfyUI filename, TUI
 /// attachment, or most recently generated image), uploads it to ComfyUI if
 /// local, builds the img2img graph (input fed through `LoadImage → VAEEncode`),
 /// and runs the shared submit/poll/download pipeline. Background execution
-/// follows the same rules as [`run_krea2`].
-async fn run_krea2_img2img(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
-    let mut params = resolve_krea2_img2img_params(args)?;
+/// follows the same rules as [`run_txt2img`].
+async fn run_img2img(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
+    let mut params = resolve_img2img_params(args)?;
 
     // Resolve the input image before connecting to ComfyUI so a missing
     // attachment or invalid local path fails fast with an actionable error
@@ -1770,9 +1819,9 @@ async fn run_krea2_img2img(args: &ImageGenArgs, ctx: &ToolContext) -> Result<Str
         InputImageSource::ServerFilename(name) => name,
     });
 
-    let graph = build_krea2_graph(&params);
-    let label = format_prompt_label_str("krea2_img2img", &params.prompt);
-    let queued_summary = format_krea2_queued(&params);
+    let graph = build_txt2img_graph(&params);
+    let label = format_prompt_label_str("img2img", &params.prompt);
+    let queued_summary = format_txt2img_queued(&params);
     submit_with_bg_support(
         client,
         base,
@@ -1780,11 +1829,11 @@ async fn run_krea2_img2img(args: &ImageGenArgs, ctx: &ToolContext) -> Result<Str
         timeouts,
         args.wait,
         ctx,
-        "image_gen:krea2_img2img",
+        "image_gen:img2img",
         label,
-        "Krea2 Turbo image-to-image",
+        "Image-to-image generation",
         queued_summary,
-        move |base, saved| format_krea2_result(base, &params, saved),
+        move |base, saved| format_txt2img_result(base, &params, saved),
     )
     .await
 }
@@ -1917,7 +1966,7 @@ fn format_edit_queued(p: &ResolvedEdit) -> String {
     out.trim_end().to_string()
 }
 
-fn format_krea2_queued(p: &ResolvedKrea2) -> String {
+fn format_txt2img_queued(p: &ResolvedTxt2Img) -> String {
     let mut out = String::new();
     if let Some(input) = &p.input_image {
         let _ = writeln!(out, "  input_image: {input}");
@@ -1958,17 +2007,13 @@ fn format_saved_images(out: &mut String, base: &Url, images: &[SavedImage]) {
     }
 }
 
-/// Format the result of a Krea2 Turbo generation for display.
-fn format_krea2_result(base: &Url, p: &ResolvedKrea2, images: &[SavedImage]) -> String {
+/// Format the result of a txt2img / img2img generation for display.
+fn format_txt2img_result(base: &Url, p: &ResolvedTxt2Img, images: &[SavedImage]) -> String {
     let mut out = String::new();
     if p.input_image.is_some() {
-        let _ = writeln!(
-            out,
-            "Re-rendered {} image(s) via Krea2 Turbo (img2img).",
-            images.len()
-        );
+        let _ = writeln!(out, "Re-rendered {} image(s) (img2img).", images.len());
     } else {
-        let _ = writeln!(out, "Generated {} image(s) via Krea2 Turbo.", images.len());
+        let _ = writeln!(out, "Generated {} image(s).", images.len());
     }
     if let Some(input) = &p.input_image {
         let _ = writeln!(out, "  input_image: {input}");
@@ -2001,6 +2046,9 @@ fn format_krea2_result(base: &Url, p: &ResolvedKrea2, images: &[SavedImage]) -> 
         p.steps, p.cfg, p.sampler_name, p.scheduler, p.denoise
     );
     let _ = writeln!(out, "  prompt: {}", p.prompt);
+    if p.negative_mode == "encode" && !p.negative_prompt.is_empty() {
+        let _ = writeln!(out, "  negative: {}", p.negative_prompt);
+    }
     let _ = writeln!(out, "  filename_prefix: {}", p.filename_prefix);
     out.push('\n');
     format_saved_images(&mut out, base, images);
@@ -2177,13 +2225,12 @@ pub struct Tool;
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "image_gen";
-    const DESCRIPTION: &'static str = "Generate or edit images via a local or remote ComfyUI server (configured under `[comfyui]` in config). Actions: `edit` (apply an edit instruction using Qwen Image 2.1; pass `image=` as the canvas `<image1>` and optional `reference_images=[...]` for reference images `<image2>`, `<image3>`, ... — accepts local paths, ComfyUI filenames, or session selectors `attachment`, `attachment:1`, `last_generated`; in multi-image prompts refer to images as `<image1>`, `<image2>`, ...), `krea2` (generate an image using the Krea2 Turbo workflow with optional LoRA — one or more, stacked via the `loras` array), `krea2_img2img` (re-render an input image with the Krea2 Turbo workflow — image-to-image; pass `image=` or attach in the TUI, and set `denoise` < 1.0 to preserve the input's structure), `status` (list active background image_gen jobs), `cancel` (cancel a running background job by `job_id` or `\"all\"`, also signalling ComfyUI to stop). In interactive sessions, generation/editing actions submit immediately and poll/download asynchronously in the background so the image appears in chat automatically when finished (pass `wait=true` to block until completion).";
-    const SUBACTIONS: &'static [&'static str] =
-        &["edit", "krea2", "krea2_img2img", "status", "cancel"];
+    const DESCRIPTION: &'static str = "Generate or edit images via a local or remote ComfyUI server (configured under `[comfyui]` in config). Actions: `edit` (apply an edit instruction using Qwen Image 2.1; pass `image=` as the canvas `<image1>` and optional `reference_images=[...]` for reference images `<image2>`, `<image3>`, ... — accepts local paths, ComfyUI filenames, or session selectors `attachment`, `attachment:1`, `last_generated`; in multi-image prompts refer to images as `<image1>`, `<image2>`, ...), `txt2img` (generate an image from a text prompt with optional LoRA — one or more, stacked via the `loras` array; supports `clip_type` to select the CLIP architecture, defaulting to `\"krea2\"`, and `negative_mode` to choose between `\"zero_out\"` (Flux/Krea2, default) or `\"encode\"` (SDXL/SD1.5, encodes `negative_prompt`)), `img2img` (re-render an input image with a text prompt — image-to-image; pass `image=` or attach in the TUI, and set `denoise` < 1.0 to preserve the input's structure; shares `clip_type`, `negative_mode`, `negative_prompt`, and LoRA support with `txt2img`), `status` (list active background image_gen jobs), `cancel` (cancel a running background job by `job_id` or `\"all\"`, also signalling ComfyUI to stop). In interactive sessions, generation/editing actions submit immediately and poll/download asynchronously in the background so the image appears in chat automatically when finished (pass `wait=true` to block until completion).";
+    const SUBACTIONS: &'static [&'static str] = &["edit", "txt2img", "img2img", "status", "cancel"];
     const DEFAULT_ACTION: Option<&'static str> = None;
-    const PARAM_HINT: &'static str = "<edit|krea2|krea2_img2img|status|cancel> [prompt=...|job_id=...] [image=...] [reference_images=[...]] [width=..] [height=..] [aspect_ratio=16:9] [seed=..] [denoise=..] [lora=.. | loras=[{name,strength,trigger},...]]";
+    const PARAM_HINT: &'static str = "<edit|txt2img|img2img|status|cancel> [prompt=...|job_id=...] [image=...] [reference_images=[...]] [width=..] [height=..] [aspect_ratio=16:9] [seed=..] [denoise=..] [clip_type=..] [negative_mode=zero_out|encode] [negative_prompt=..] [lora=.. | loras=[{name,strength,trigger},...]]";
     const SHORT_SUMMARY: &'static str =
-        "Generate or edit images via ComfyUI (edit, krea2, krea2_img2img, status, cancel).";
+        "Generate or edit images via ComfyUI (edit, txt2img, img2img, status, cancel).";
     type Args = ImageGenArgs;
 
     fn positional_keys(
@@ -2195,8 +2242,8 @@ impl ToolMeta for Tool {
         }
         match map.get("action").and_then(Value::as_str).unwrap_or("") {
             "edit" => &["prompt", "image"],
-            "krea2" => &["prompt"],
-            "krea2_img2img" => &["prompt", "image"],
+            "txt2img" => &["prompt"],
+            "img2img" => &["prompt", "image"],
             "status" | "cancel" => &["job_id"],
             _ => &["prompt"],
         }
@@ -2206,8 +2253,8 @@ impl ToolMeta for Tool {
         let action = args.get("action").and_then(Value::as_str).unwrap_or("");
         match action {
             "edit" => Some(format_prompt_label("edit", args)),
-            "krea2" => Some(format_prompt_label("krea2", args)),
-            "krea2_img2img" => Some(format_prompt_label("krea2_img2img", args)),
+            "txt2img" => Some(format_prompt_label("txt2img", args)),
+            "img2img" => Some(format_prompt_label("img2img", args)),
             "status" | "cancel" => {
                 let id = args
                     .get("job_id")
@@ -2233,8 +2280,8 @@ impl AsyncTool for Tool {
     async fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {
         match args.action {
             ImageGenAction::Edit => run_edit(&args, ctx).await,
-            ImageGenAction::Krea2 => run_krea2(&args, ctx).await,
-            ImageGenAction::Krea2Img2Img => run_krea2_img2img(&args, ctx).await,
+            ImageGenAction::Txt2Img => run_txt2img(&args, ctx).await,
+            ImageGenAction::Img2Img => run_img2img(&args, ctx).await,
             ImageGenAction::Status => run_status(&args, ctx),
             ImageGenAction::Cancel => run_cancel(&args, ctx),
         }
@@ -2578,7 +2625,7 @@ mod tests {
         // accept both the string and numeric forms.
         let args: ImageGenArgs = crate::tools::parse_args(
             &json!({
-                "action": "krea2",
+                "action": "txt2img",
                 "prompt": "x",
                 "cfg": "1",
                 "denoise": "0.75",
@@ -2601,7 +2648,7 @@ mod tests {
 
         // Numeric (non-string) floats must keep working too.
         let args2: ImageGenArgs = serde_json::from_value(json!({
-            "action": "krea2",
+            "action": "txt2img",
             "prompt": "x",
             "cfg": 7.5,
             "denoise": 1
@@ -2616,7 +2663,7 @@ mod tests {
         let mut settings = ComfyUiSettings::default();
         // Omitted → default 180s from settings.
         let args: ImageGenArgs = serde_json::from_value(json!({
-            "action": "krea2",
+            "action": "txt2img",
             "prompt": "x"
         }))
         .unwrap();
@@ -2631,7 +2678,7 @@ mod tests {
 
         // Explicit per-call override wins over config.
         let args2: ImageGenArgs = serde_json::from_value(json!({
-            "action": "krea2",
+            "action": "txt2img",
             "prompt": "x",
             "timeout_secs": 300
         }))
@@ -2640,7 +2687,7 @@ mod tests {
 
         // Zero per-call override falls back to config instead of timing out immediately.
         let args3: ImageGenArgs = serde_json::from_value(json!({
-            "action": "krea2",
+            "action": "txt2img",
             "prompt": "x",
             "timeout_secs": 0
         }))
@@ -3094,14 +3141,14 @@ mod tests {
     }
 
     #[test]
-    fn resolve_krea2_params_applies_aspect_ratio() {
+    fn resolve_txt2img_params_applies_aspect_ratio() {
         let args: ImageGenArgs = serde_json::from_value(json!({
-            "action": "krea2",
+            "action": "txt2img",
             "prompt": "a quiet alley",
             "aspect_ratio": "16:9"
         }))
         .unwrap();
-        let p = resolve_krea2_params(&args).unwrap();
+        let p = resolve_txt2img_params(&args).unwrap();
         assert!(
             p.width > p.height,
             "expected landscape: {}x{}",
@@ -3113,24 +3160,24 @@ mod tests {
 
         // Explicit width/height take precedence over aspect_ratio.
         let args2: ImageGenArgs = serde_json::from_value(json!({
-            "action": "krea2",
+            "action": "txt2img",
             "prompt": "a quiet alley",
             "width": 512,
             "height": 512,
             "aspect_ratio": "16:9"
         }))
         .unwrap();
-        let p2 = resolve_krea2_params(&args2).unwrap();
+        let p2 = resolve_txt2img_params(&args2).unwrap();
         assert_eq!((p2.width, p2.height), (512, 512));
 
         // Invalid aspect_ratio fails loudly.
         let args3: ImageGenArgs = serde_json::from_value(json!({
-            "action": "krea2",
+            "action": "txt2img",
             "prompt": "a quiet alley",
             "aspect_ratio": "wide"
         }))
         .unwrap();
-        let err = resolve_krea2_params(&args3).unwrap_err().to_string();
+        let err = resolve_txt2img_params(&args3).unwrap_err().to_string();
         assert!(err.contains("aspect_ratio"), "unexpected: {err}");
     }
 
@@ -3375,14 +3422,17 @@ mod tests {
         server.abort();
     }
 
-    // ── Krea2 Turbo action tests ─────────────────────────────────────────────
+    // ── txt2img / img2img action tests ─────────────────────────────────────
 
-    fn resolved_krea2(prompt: &str) -> ResolvedKrea2 {
-        ResolvedKrea2 {
+    fn resolved_txt2img(prompt: &str) -> ResolvedTxt2Img {
+        ResolvedTxt2Img {
             unet_name: KREA2_DEFAULT_UNET.to_string(),
             clip_name: KREA2_DEFAULT_CLIP.to_string(),
+            clip_type: "krea2".to_string(),
             vae_name: KREA2_DEFAULT_VAE.to_string(),
             prompt: prompt.into(),
+            negative_prompt: String::new(),
+            negative_mode: "zero_out".to_string(),
             loras: Vec::new(),
             input_image: None,
             width: DEFAULT_WIDTH,
@@ -3398,9 +3448,9 @@ mod tests {
     }
 
     #[test]
-    fn build_krea2_graph_default_uses_raw_prompt_without_lora() {
-        let p = resolved_krea2("a martini glass with ink doodles");
-        let g = build_krea2_graph(&p);
+    fn build_txt2img_graph_default_uses_raw_prompt_without_lora() {
+        let p = resolved_txt2img("a martini glass with ink doodles");
+        let g = build_txt2img_graph(&p);
         let obj = g.as_object().unwrap();
 
         // No LoRA → exactly 9 nodes (loaders + text/zero/latent/sampler/decode/save).
@@ -3445,15 +3495,15 @@ mod tests {
     }
 
     #[test]
-    fn build_krea2_graph_with_lora_appends_trigger_to_prompt() {
-        let mut p = resolved_krea2("a forest cabin");
+    fn build_txt2img_graph_with_lora_appends_trigger_to_prompt() {
+        let mut p = resolved_txt2img("a forest cabin");
         p.loras = vec![ResolvedLora {
             name: KREA2_DEFAULT_LORA.to_string(),
             strength: 0.75,
             trigger: KREA2_DEFAULT_LORA_TRIGGER.to_string(),
         }];
 
-        let g = build_krea2_graph(&p);
+        let g = build_txt2img_graph(&p);
         let obj = g.as_object().unwrap();
 
         // One LoRA → 10 nodes; the LoRA sits at id "4" between UNET and CLIPTextEncode.
@@ -3474,8 +3524,8 @@ mod tests {
     }
 
     #[test]
-    fn build_krea2_graph_chains_multiple_loras_in_order() {
-        let mut p = resolved_krea2("a woman with green eyes");
+    fn build_txt2img_graph_chains_multiple_loras_in_order() {
+        let mut p = resolved_txt2img("a woman with green eyes");
         p.loras = vec![
             ResolvedLora {
                 name: "krea2/Krea2_jackOpose9.safetensors".to_string(),
@@ -3489,7 +3539,7 @@ mod tests {
             },
         ];
 
-        let g = build_krea2_graph(&p);
+        let g = build_txt2img_graph(&p);
         let obj = g.as_object().unwrap();
 
         // Two LoRAs → 11 nodes; ids "4" and "5" are the chained LoRA loaders.
@@ -3523,14 +3573,14 @@ mod tests {
     }
 
     #[test]
-    fn resolve_krea2_params_applies_defaults_and_lora_rules() {
+    fn resolve_txt2img_params_applies_defaults_and_lora_rules() {
         let args: ImageGenArgs = serde_json::from_value(json!({
-            "action": "krea2",
+            "action": "txt2img",
             "prompt": "a quiet alley"
         }))
         .unwrap();
-        assert_eq!(args.action, ImageGenAction::Krea2);
-        let p = resolve_krea2_params(&args).unwrap();
+        assert_eq!(args.action, ImageGenAction::Txt2Img);
+        let p = resolve_txt2img_params(&args).unwrap();
         assert_eq!(p.unet_name, KREA2_DEFAULT_UNET);
         assert_eq!(p.clip_name, KREA2_DEFAULT_CLIP);
         assert_eq!(p.vae_name, KREA2_DEFAULT_VAE);
@@ -3543,12 +3593,12 @@ mod tests {
 
         // `lora: true` uses default LoRA + default trigger.
         let lora_default: ImageGenArgs = serde_json::from_value(json!({
-            "action": "krea2",
+            "action": "txt2img",
             "prompt": "a quiet alley",
             "lora": true
         }))
         .unwrap();
-        let p_def = resolve_krea2_params(&lora_default).unwrap();
+        let p_def = resolve_txt2img_params(&lora_default).unwrap();
         assert_eq!(p_def.loras.len(), 1);
         assert_eq!(p_def.loras[0].name, KREA2_DEFAULT_LORA);
         assert_eq!(p_def.loras[0].trigger, KREA2_DEFAULT_LORA_TRIGGER);
@@ -3556,13 +3606,13 @@ mod tests {
 
         // Passing a custom `lora_name` auto-enables LoRA without default trigger pollution.
         let lora_custom: ImageGenArgs = serde_json::from_value(json!({
-            "action": "krea2",
+            "action": "txt2img",
             "prompt": "a quiet alley",
             "lora_name": "custom/my_style.safetensors",
             "lora_strength": 0.6
         }))
         .unwrap();
-        let p_custom = resolve_krea2_params(&lora_custom).unwrap();
+        let p_custom = resolve_txt2img_params(&lora_custom).unwrap();
         assert_eq!(p_custom.loras.len(), 1);
         assert_eq!(p_custom.loras[0].name, "custom/my_style.safetensors");
         assert_eq!(p_custom.loras[0].strength, 0.6);
@@ -3570,20 +3620,20 @@ mod tests {
 
         // `lora: false` explicitly disables even when `lora_name` is set.
         let lora_off: ImageGenArgs = serde_json::from_value(json!({
-            "action": "krea2",
+            "action": "txt2img",
             "prompt": "a quiet alley",
             "lora": false,
             "lora_name": "custom/my_style.safetensors"
         }))
         .unwrap();
-        assert!(resolve_krea2_params(&lora_off).unwrap().loras.is_empty());
+        assert!(resolve_txt2img_params(&lora_off).unwrap().loras.is_empty());
     }
 
     #[test]
-    fn resolve_krea2_params_multi_lora_array_takes_precedence() {
+    fn resolve_txt2img_params_multi_lora_array_takes_precedence() {
         // The `loras` array wins over the single-LoRA fields when non-empty.
         let args: ImageGenArgs = serde_json::from_value(json!({
-            "action": "krea2",
+            "action": "txt2img",
             "prompt": "a woman with green eyes",
             "lora_name": "should_be_ignored.safetensors",
             "loras": [
@@ -3592,7 +3642,7 @@ mod tests {
             ]
         }))
         .unwrap();
-        let p = resolve_krea2_params(&args).unwrap();
+        let p = resolve_txt2img_params(&args).unwrap();
         assert_eq!(p.loras.len(), 2);
         assert_eq!(p.loras[0].name, "krea2/Krea2_jackOpose9.safetensors");
         assert_eq!(p.loras[0].strength, 0.76);
@@ -3603,41 +3653,172 @@ mod tests {
 
         // Omitted strength falls back to the default.
         let args2: ImageGenArgs = serde_json::from_value(json!({
-            "action": "krea2",
+            "action": "txt2img",
             "prompt": "a woman with green eyes",
             "loras": [ { "name": "krea2/characters/char_meriel.safetensors" } ]
         }))
         .unwrap();
-        let p2 = resolve_krea2_params(&args2).unwrap();
+        let p2 = resolve_txt2img_params(&args2).unwrap();
         assert_eq!(p2.loras.len(), 1);
         assert_eq!(p2.loras[0].strength, KREA2_DEFAULT_LORA_STRENGTH);
 
         // Blank names are filtered out.
         let args3: ImageGenArgs = serde_json::from_value(json!({
-            "action": "krea2",
+            "action": "txt2img",
             "prompt": "a woman with green eyes",
             "loras": [ { "name": "   " }, { "name": "real.safetensors" } ]
         }))
         .unwrap();
-        let p3 = resolve_krea2_params(&args3).unwrap();
+        let p3 = resolve_txt2img_params(&args3).unwrap();
         assert_eq!(p3.loras.len(), 1);
         assert_eq!(p3.loras[0].name, "real.safetensors");
     }
 
     #[test]
-    fn resolve_krea2_params_requires_prompt() {
-        let args: ImageGenArgs = serde_json::from_value(json!({ "action": "krea2" })).unwrap();
-        let err = resolve_krea2_params(&args).unwrap_err().to_string();
+    fn resolve_txt2img_params_requires_prompt() {
+        let args: ImageGenArgs = serde_json::from_value(json!({ "action": "txt2img" })).unwrap();
+        let err = resolve_txt2img_params(&args).unwrap_err().to_string();
         assert!(err.contains("prompt"), "unexpected: {err}");
     }
 
-    // ── Krea2 Turbo image-to-image (krea2_img2img) tests ─────────────────────
+    #[test]
+    fn resolve_txt2img_params_supports_clip_type_and_negative_mode() {
+        // Defaults to clip_type="krea2" and negative_mode="zero_out".
+        let defaults: ImageGenArgs = serde_json::from_value(json!({
+            "action": "txt2img",
+            "prompt": "a lantern"
+        }))
+        .unwrap();
+        let p_def = resolve_txt2img_params(&defaults).unwrap();
+        assert_eq!(p_def.clip_type, "krea2");
+        assert_eq!(p_def.negative_mode, "zero_out");
+        assert_eq!(p_def.negative_prompt, "");
+
+        // Explicit overrides are trimmed and normalized.
+        let custom: ImageGenArgs = serde_json::from_value(json!({
+            "action": "txt2img",
+            "prompt": "a lantern",
+            "clip_type": "  sdxl  ",
+            "negative_mode": "  ENCODE  ",
+            "negative_prompt": "  blurry, watermark  "
+        }))
+        .unwrap();
+        let p_custom = resolve_txt2img_params(&custom).unwrap();
+        assert_eq!(p_custom.clip_type, "sdxl");
+        assert_eq!(p_custom.negative_mode, "encode");
+        assert_eq!(p_custom.negative_prompt, "blurry, watermark");
+
+        // Invalid negative_mode fails loudly with an actionable error.
+        let bad: ImageGenArgs = serde_json::from_value(json!({
+            "action": "txt2img",
+            "prompt": "a lantern",
+            "negative_mode": "drop"
+        }))
+        .unwrap();
+        let err = resolve_txt2img_params(&bad).unwrap_err().to_string();
+        assert!(err.contains("negative_mode"), "unexpected: {err}");
+        assert!(err.contains("zero_out"), "unexpected: {err}");
+        assert!(err.contains("encode"), "unexpected: {err}");
+    }
 
     #[test]
-    fn build_krea2_graph_img2img_uses_loadimage_and_vaeencode() {
-        let mut p = resolved_krea2("a woman with green eyes");
+    fn build_txt2img_graph_supports_clip_type_and_negative_encode() {
+        let mut p = resolved_txt2img("a studio portrait");
+        p.clip_type = "sdxl".to_string();
+        p.negative_mode = "encode".to_string();
+        p.negative_prompt = "blurry, extra fingers".to_string();
+        let g = build_txt2img_graph(&p);
+        let obj = g.as_object().unwrap();
+
+        assert_eq!(obj["2"]["class_type"], "CLIPLoader");
+        assert_eq!(obj["2"]["inputs"]["type"], "sdxl");
+
+        // Negative node (id "5") is a second CLIPTextEncode wired to the CLIP loader.
+        assert_eq!(obj["5"]["class_type"], "CLIPTextEncode");
+        assert_eq!(obj["5"]["inputs"]["text"], "blurry, extra fingers");
+        assert_eq!(obj["5"]["inputs"]["clip"], json!(["2", 0]));
+
+        // KSampler (id "7") uses node "5" as its negative conditioning.
+        assert_eq!(obj["7"]["class_type"], "KSampler");
+        assert_eq!(obj["7"]["inputs"]["negative"], json!(["5", 0]));
+
+        // No ConditioningZeroOut node when negative_mode == "encode".
+        for node in obj.values() {
+            assert_ne!(node["class_type"], "ConditioningZeroOut");
+        }
+    }
+
+    #[test]
+    fn build_txt2img_graph_zero_out_ignores_negative_prompt() {
+        let mut p = resolved_txt2img("a studio portrait");
+        p.negative_mode = "zero_out".to_string();
+        p.negative_prompt = "should be ignored".to_string();
+        let g = build_txt2img_graph(&p);
+        let obj = g.as_object().unwrap();
+
+        assert_eq!(obj["5"]["class_type"], "ConditioningZeroOut");
+        assert_eq!(obj["5"]["inputs"]["conditioning"], json!(["4", 0]));
+        assert_eq!(obj["7"]["inputs"]["negative"], json!(["5", 0]));
+    }
+
+    #[test]
+    fn format_txt2img_result_shows_negative_prompt_only_in_encode_mode() {
+        let base = Url::parse("http://localhost:8188").unwrap();
+        let img = SavedImage {
+            filename: "out.png".to_string(),
+            subfolder: String::new(),
+            typ: "output".to_string(),
+            local_path: Some(PathBuf::from("/tmp/out.png")),
+            download_error: None,
+        };
+
+        let mut p_zero = resolved_txt2img("a lantern");
+        p_zero.negative_mode = "zero_out".to_string();
+        p_zero.negative_prompt = "ignored".to_string();
+        let out_zero = format_txt2img_result(&base, &p_zero, std::slice::from_ref(&img));
+        assert!(!out_zero.contains("  negative:"), "unexpected: {out_zero}");
+
+        let mut p_enc = resolved_txt2img("a lantern");
+        p_enc.negative_mode = "encode".to_string();
+        p_enc.negative_prompt = "blurry, lowres".to_string();
+        let out_enc = format_txt2img_result(&base, &p_enc, &[img]);
+        assert!(
+            out_enc.contains("  negative: blurry, lowres"),
+            "unexpected: {out_enc}"
+        );
+    }
+
+    #[test]
+    fn tool_meta_advertises_txt2img_and_img2img_actions() {
+        assert!(Tool::SUBACTIONS.contains(&"txt2img"));
+        assert!(Tool::SUBACTIONS.contains(&"img2img"));
+        assert!(!Tool::SUBACTIONS.contains(&"krea2"));
+        assert!(!Tool::SUBACTIONS.contains(&"krea2_img2img"));
+
+        assert!(Tool::DESCRIPTION.contains("`txt2img`"));
+        assert!(Tool::DESCRIPTION.contains("`img2img`"));
+        assert!(Tool::DESCRIPTION.contains("clip_type"));
+        assert!(Tool::DESCRIPTION.contains("negative_mode"));
+        assert!(!Tool::DESCRIPTION.contains("`krea2`"));
+        assert!(!Tool::DESCRIPTION.contains("krea2_img2img"));
+
+        assert!(Tool::PARAM_HINT.contains("txt2img"));
+        assert!(Tool::PARAM_HINT.contains("img2img"));
+        assert!(!Tool::PARAM_HINT.contains("krea2"));
+        assert!(!Tool::PARAM_HINT.contains("krea2_img2img"));
+
+        assert!(Tool::SHORT_SUMMARY.contains("txt2img"));
+        assert!(Tool::SHORT_SUMMARY.contains("img2img"));
+        assert!(!Tool::SHORT_SUMMARY.contains("krea2"));
+    }
+
+    // ── image-to-image (img2img) tests ───────────────────────────────────────
+
+    #[test]
+    fn build_txt2img_graph_img2img_uses_loadimage_and_vaeencode() {
+        let mut p = resolved_txt2img("a woman with green eyes");
         p.input_image = Some("input.png".to_string());
-        let g = build_krea2_graph(&p);
+        let g = build_txt2img_graph(&p);
         let obj = g.as_object().unwrap();
 
         // No LoRA → 10 nodes (loaders + text/zero + LoadImage/VAEEncode + sampler/decode/save).
@@ -3663,15 +3844,15 @@ mod tests {
     }
 
     #[test]
-    fn build_krea2_graph_img2img_with_lora_still_chains_lora() {
-        let mut p = resolved_krea2("a woman with green eyes");
+    fn build_txt2img_graph_img2img_with_lora_still_chains_lora() {
+        let mut p = resolved_txt2img("a woman with green eyes");
         p.input_image = Some("input.png".to_string());
         p.loras = vec![ResolvedLora {
             name: "krea2/characters/char_meriel.safetensors".to_string(),
             strength: 1.0,
             trigger: "char_meriel".to_string(),
         }];
-        let g = build_krea2_graph(&p);
+        let g = build_txt2img_graph(&p);
         let obj = g.as_object().unwrap();
 
         // One LoRA → 11 nodes; the LoRA sits at id "4" between UNET and CLIPTextEncode.
@@ -3691,69 +3872,69 @@ mod tests {
     }
 
     #[test]
-    fn resolve_krea2_img2img_params_defaults_denoise_below_one() {
+    fn resolve_img2img_params_defaults_denoise_below_one() {
         // Omitted denoise → img2img default 0.75 (not the t2i 1.0).
         let args: ImageGenArgs = serde_json::from_value(json!({
-            "action": "krea2_img2img",
+            "action": "img2img",
             "prompt": "a woman with green eyes"
         }))
         .unwrap();
-        assert_eq!(args.action, ImageGenAction::Krea2Img2Img);
-        let p = resolve_krea2_img2img_params(&args).unwrap();
+        assert_eq!(args.action, ImageGenAction::Img2Img);
+        let p = resolve_img2img_params(&args).unwrap();
         assert_eq!(p.denoise, KREA2_IMG2IMG_DEFAULT_DENOISE);
         assert!(
             p.input_image.is_none(),
             "input image is resolved at runtime"
         );
-        // Other krea2 defaults still apply.
+        // Other txt2img defaults still apply.
         assert_eq!(p.steps, KREA2_DEFAULT_STEPS);
         assert_eq!(p.unet_name, KREA2_DEFAULT_UNET);
 
         // Explicit denoise is honored (e.g. a more aggressive 0.4).
         let args2: ImageGenArgs = serde_json::from_value(json!({
-            "action": "krea2_img2img",
+            "action": "img2img",
             "prompt": "a woman with green eyes",
             "denoise": 0.4
         }))
         .unwrap();
-        assert_eq!(resolve_krea2_img2img_params(&args2).unwrap().denoise, 0.4);
+        assert_eq!(resolve_img2img_params(&args2).unwrap().denoise, 0.4);
     }
 
     #[test]
-    fn krea2_img2img_action_deserializes_correctly() {
+    fn img2img_action_deserializes_correctly() {
         let args: ImageGenArgs = serde_json::from_value(json!({
-            "action": "krea2_img2img",
+            "action": "img2img",
             "prompt": "make her smile",
             "image": "my_photo.png"
         }))
         .unwrap();
-        assert_eq!(args.action, ImageGenAction::Krea2Img2Img);
+        assert_eq!(args.action, ImageGenAction::Img2Img);
         assert_eq!(args.image, "my_photo.png");
     }
 
     #[test]
-    fn header_label_and_positional_keys_support_krea2_img2img() {
+    fn header_label_and_positional_keys_support_img2img() {
         let mut empty = serde_json::Map::new();
-        assert_eq!(Tool::positional_keys("krea2_img2img", &empty), &["action"]);
-        empty.insert("action".into(), json!("krea2_img2img"));
+        assert_eq!(Tool::positional_keys("img2img", &empty), &["action"]);
+        empty.insert("action".into(), json!("img2img"));
         assert_eq!(
             Tool::positional_keys("make her smile", &empty),
             &["prompt", "image"]
         );
 
         assert_eq!(
-            Tool::header_label(&json!({ "action": "krea2_img2img" })).as_deref(),
-            Some("krea2_img2img")
+            Tool::header_label(&json!({ "action": "img2img" })).as_deref(),
+            Some("img2img")
         );
         assert_eq!(
-            Tool::header_label(&json!({ "action": "krea2_img2img", "prompt": "make her smile" }))
+            Tool::header_label(&json!({ "action": "img2img", "prompt": "make her smile" }))
                 .as_deref(),
-            Some("krea2_img2img [make her smile]")
+            Some("img2img [make her smile]")
         );
     }
 
     #[tokio::test]
-    async fn run_krea2_img2img_fails_fast_when_no_attachment() {
+    async fn run_img2img_fails_fast_when_no_attachment() {
         use crate::config::Config;
         let cfg = Config::default();
         let ctx = ToolContext {
@@ -3768,12 +3949,12 @@ mod tests {
         };
 
         let args: ImageGenArgs = serde_json::from_value(json!({
-            "action": "krea2_img2img",
+            "action": "img2img",
             "prompt": "make her smile"
         }))
         .unwrap();
 
-        let result = run_krea2_img2img(&args, &ctx).await;
+        let result = run_img2img(&args, &ctx).await;
         assert!(
             result.is_err(),
             "expected an error when no attachment is available"
@@ -3786,9 +3967,9 @@ mod tests {
     }
 
     #[test]
-    fn format_krea2_result_includes_details_and_lora_when_enabled() {
+    fn format_txt2img_result_includes_details_and_lora_when_enabled() {
         let base = Url::parse("http://localhost:8188").unwrap();
-        let mut p = resolved_krea2("a quiet alley");
+        let mut p = resolved_txt2img("a quiet alley");
         p.loras = vec![ResolvedLora {
             name: KREA2_DEFAULT_LORA.to_string(),
             strength: 0.8,
@@ -3801,8 +3982,8 @@ mod tests {
             local_path: Some(PathBuf::from("/tmp/Krea2_turbo_00001_.png")),
             download_error: None,
         };
-        let out = format_krea2_result(&base, &p, &[img]);
-        assert!(out.contains("Krea2 Turbo"), "unexpected: {out}");
+        let out = format_txt2img_result(&base, &p, &[img]);
+        assert!(out.contains("Generated"), "unexpected: {out}");
         assert!(out.contains(KREA2_DEFAULT_LORA), "unexpected: {out}");
         assert!(
             out.contains(KREA2_DEFAULT_LORA_TRIGGER),
@@ -3815,9 +3996,9 @@ mod tests {
     }
 
     #[test]
-    fn format_krea2_result_lists_multiple_loras() {
+    fn format_txt2img_result_lists_multiple_loras() {
         let base = Url::parse("http://localhost:8188").unwrap();
-        let mut p = resolved_krea2("a woman with green eyes");
+        let mut p = resolved_txt2img("a woman with green eyes");
         p.loras = vec![
             ResolvedLora {
                 name: "krea2/Krea2_jackOpose9.safetensors".to_string(),
@@ -3837,7 +4018,7 @@ mod tests {
             local_path: Some(PathBuf::from("/tmp/Krea2_turbo_00001_.png")),
             download_error: None,
         };
-        let out = format_krea2_result(&base, &p, &[img]);
+        let out = format_txt2img_result(&base, &p, &[img]);
         assert!(out.contains("loras (2):"), "unexpected: {out}");
         assert!(
             out.contains("krea2/Krea2_jackOpose9.safetensors (strength=0.76)"),
@@ -3852,19 +4033,20 @@ mod tests {
     }
 
     #[test]
-    fn header_label_and_positional_keys_support_krea2() {
+    fn header_label_and_positional_keys_support_txt2img() {
         let mut empty = serde_json::Map::new();
-        assert_eq!(Tool::positional_keys("krea2", &empty), &["action"]);
-        empty.insert("action".into(), json!("krea2"));
+        assert_eq!(Tool::positional_keys("txt2img", &empty), &["action"]);
+        empty.insert("action".into(), json!("txt2img"));
         assert_eq!(Tool::positional_keys("a cabin", &empty), &["prompt"]);
 
         assert_eq!(
-            Tool::header_label(&json!({ "action": "krea2" })).as_deref(),
-            Some("krea2")
+            Tool::header_label(&json!({ "action": "txt2img" })).as_deref(),
+            Some("txt2img")
         );
         assert_eq!(
-            Tool::header_label(&json!({ "action": "krea2", "prompt": "a quiet alley" })).as_deref(),
-            Some("krea2 [a quiet alley]")
+            Tool::header_label(&json!({ "action": "txt2img", "prompt": "a quiet alley" }))
+                .as_deref(),
+            Some("txt2img [a quiet alley]")
         );
     }
 
@@ -3887,7 +4069,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_krea2_async_submits_immediately_and_delivers_image_in_background() {
+    async fn run_txt2img_async_submits_immediately_and_delivers_image_in_background() {
         use crate::engine::{BackgroundTaskEvent, BackgroundTaskSpawner};
         use axum::{
             Router,
@@ -3941,7 +4123,7 @@ mod tests {
         let mut ctx = test_krea2_ctx(Some("sess-krea2"), Some(spawner.clone()));
         ctx.config.comfyui.output_dir = out_dir.path().to_string_lossy().into_owned();
         let args: ImageGenArgs = serde_json::from_value(json!({
-            "action": "krea2",
+            "action": "txt2img",
             "prompt": "a neon fox in rain",
             "seed": 42,
             "server_url": format!("http://{addr}")
@@ -3949,8 +4131,8 @@ mod tests {
         .unwrap();
 
         // Must return immediately while /history is still blocked on `release_tx`.
-        let ack = run_krea2(&args, &ctx).await.unwrap();
-        assert!(ack.contains("Queued Krea2 Turbo"), "unexpected: {ack}");
+        let ack = run_txt2img(&args, &ctx).await.unwrap();
+        assert!(ack.contains("Queued"), "unexpected: {ack}");
         assert!(ack.contains("bg-1"), "unexpected: {ack}");
         assert!(ack.contains("krea2-prompt-1"), "unexpected: {ack}");
         assert!(ack.contains("seed: 42"), "unexpected: {ack}");
@@ -3977,14 +4159,11 @@ mod tests {
             } => {
                 assert_eq!(id, "bg-1");
                 assert_eq!(session_id, "sess-krea2");
-                assert_eq!(tool_name, "image_gen:krea2");
-                assert_eq!(label, "krea2 [a neon fox in rain]");
+                assert_eq!(tool_name, "image_gen:txt2img");
+                assert_eq!(label, "txt2img [a neon fox in rain]");
                 assert!(include_in_context);
                 let body = output.expect("expected Ok output");
-                assert!(
-                    body.contains("Generated 1 image(s) via Krea2 Turbo"),
-                    "{body}"
-                );
+                assert!(body.contains("Generated 1 image(s)"), "{body}");
                 assert!(
                     body.contains(&expected_path.display().to_string()),
                     "expected saved path in output: {body}"
@@ -3998,7 +4177,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_krea2_runs_synchronously_when_wait_true_or_spawner_absent() {
+    async fn run_txt2img_runs_synchronously_when_wait_true_or_spawner_absent() {
         use crate::engine::BackgroundTaskSpawner;
         use axum::{
             Router,
@@ -4050,16 +4229,13 @@ mod tests {
         let mut ctx_no_bg = test_krea2_ctx(Some("sess-sync"), None);
         ctx_no_bg.config.comfyui.output_dir = out_dir.path().to_string_lossy().into_owned();
         let args_default: ImageGenArgs = serde_json::from_value(json!({
-            "action": "krea2",
+            "action": "txt2img",
             "prompt": "a mossy stone",
             "server_url": format!("http://{addr}")
         }))
         .unwrap();
-        let out1 = run_krea2(&args_default, &ctx_no_bg).await.unwrap();
-        assert!(
-            out1.contains("Generated 1 image(s) via Krea2 Turbo"),
-            "{out1}"
-        );
+        let out1 = run_txt2img(&args_default, &ctx_no_bg).await.unwrap();
+        assert!(out1.contains("Generated 1 image(s)"), "{out1}");
         assert!(expected_path.exists());
         let _ = std::fs::remove_file(&expected_path);
 
@@ -4068,17 +4244,14 @@ mod tests {
         let mut ctx_with_bg = test_krea2_ctx(Some("sess-sync"), Some(spawner.clone()));
         ctx_with_bg.config.comfyui.output_dir = out_dir.path().to_string_lossy().into_owned();
         let args_wait: ImageGenArgs = serde_json::from_value(json!({
-            "action": "krea2",
+            "action": "txt2img",
             "prompt": "a mossy stone",
             "wait": true,
             "server_url": format!("http://{addr}")
         }))
         .unwrap();
-        let out2 = run_krea2(&args_wait, &ctx_with_bg).await.unwrap();
-        assert!(
-            out2.contains("Generated 1 image(s) via Krea2 Turbo"),
-            "{out2}"
-        );
+        let out2 = run_txt2img(&args_wait, &ctx_with_bg).await.unwrap();
+        assert!(out2.contains("Generated 1 image(s)"), "{out2}");
         assert_eq!(spawner.active_count(), 0);
         assert!(bg_rx.try_recv().is_err());
 
@@ -4087,7 +4260,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_krea2_async_fails_fast_on_prompt_error_and_surfaces_bg_execution_error() {
+    async fn run_txt2img_async_fails_fast_on_prompt_error_and_surfaces_bg_execution_error() {
         use crate::engine::{BackgroundTaskEvent, BackgroundTaskSpawner};
         use axum::{
             Router,
@@ -4109,12 +4282,12 @@ mod tests {
         let (spawner1, mut bg_rx1) = BackgroundTaskSpawner::new();
         let ctx1 = test_krea2_ctx(Some("sess-err"), Some(spawner1.clone()));
         let args1: ImageGenArgs = serde_json::from_value(json!({
-            "action": "krea2",
+            "action": "txt2img",
             "prompt": "broken",
             "server_url": format!("http://{addr1}")
         }))
         .unwrap();
-        let err = run_krea2(&args1, &ctx1).await.unwrap_err().to_string();
+        let err = run_txt2img(&args1, &ctx1).await.unwrap_err().to_string();
         assert!(err.contains("HTTP 400"), "{err}");
         assert_eq!(spawner1.active_count(), 0);
         assert!(bg_rx1.try_recv().is_err());
@@ -4152,13 +4325,13 @@ mod tests {
         let (spawner2, mut bg_rx2) = BackgroundTaskSpawner::new();
         let ctx2 = test_krea2_ctx(Some("sess-err"), Some(spawner2));
         let args2: ImageGenArgs = serde_json::from_value(json!({
-            "action": "krea2",
+            "action": "txt2img",
             "prompt": "missing model",
             "server_url": format!("http://{addr2}")
         }))
         .unwrap();
-        let ack = run_krea2(&args2, &ctx2).await.unwrap();
-        assert!(ack.contains("Queued Krea2 Turbo"), "{ack}");
+        let ack = run_txt2img(&args2, &ctx2).await.unwrap();
+        assert!(ack.contains("Queued"), "{ack}");
 
         let mut finished_err = None;
         while let Some(ev) = bg_rx2.recv().await {
@@ -4377,7 +4550,7 @@ mod tests {
                 |_p| async move { std::future::pending::<anyhow::Result<String>>().await },
             )
         };
-        let _img1 = spawn_pending("image_gen:krea2", "krea2 [one]");
+        let _img1 = spawn_pending("image_gen:txt2img", "txt2img [one]");
         let _img2 = spawn_pending("image_gen:edit", "edit [two]");
         let other = spawn_pending("other_tool:work", "work");
 
@@ -5227,7 +5400,7 @@ mod tests {
     fn loras_accepts_native_array() {
         let args: ImageGenArgs = crate::tools::parse_args(
             &serde_json::json!({
-                "action": "krea2",
+                "action": "txt2img",
                 "prompt": "test",
                 "loras": [
                     {"name": "a.safetensors", "strength": 1.0, "trigger": "char_a"},
@@ -5249,7 +5422,7 @@ mod tests {
         // LLM sometimes double-serializes the entire array as a JSON string.
         let args: ImageGenArgs = crate::tools::parse_args(
             &serde_json::json!({
-                "action": "krea2",
+                "action": "txt2img",
                 "prompt": "test",
                 "loras": "[{\"name\": \"a.safetensors\", \"strength\": \"1.0\", \"trigger\": \"char_a\"}, {\"name\": \"b.safetensors\"}]"
             }),
@@ -5267,7 +5440,7 @@ mod tests {
         // LLM sometimes omits the surrounding array for a single LoRA.
         let args: ImageGenArgs = crate::tools::parse_args(
             &serde_json::json!({
-                "action": "krea2",
+                "action": "txt2img",
                 "prompt": "test",
                 "loras": {"name": "solo.safetensors", "strength": 0.9, "trigger": "char_solo"}
             }),
@@ -5284,7 +5457,7 @@ mod tests {
         // LLM sometimes emits numeric values as strings.
         let args: ImageGenArgs = crate::tools::parse_args(
             &serde_json::json!({
-                "action": "krea2",
+                "action": "txt2img",
                 "prompt": "test",
                 "loras": [{"name": "a.safetensors", "strength": "1.0"}]
             }),

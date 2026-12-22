@@ -627,8 +627,8 @@ mod tests {
         let snap = BackgroundTaskSnapshot {
             id: "bg-1".into(),
             session_id: "sess-1".into(),
-            tool_name: "image_gen:krea2".into(),
-            label: "krea2 [a cabin]".into(),
+            tool_name: "image_gen:txt2img".into(),
+            label: "txt2img [a cabin]".into(),
             status: "sampling... 5s elapsed".into(),
             elapsed_secs: 5,
         };

@@ -701,7 +701,7 @@ mod tests {
         // whole-float width, stringified bool, and null reference_images.
         let img_args: ImageGenArgs = parse_args(
             &json!({
-                "action": "krea2",
+                "action": "txt2img",
                 "prompt": "a forest",
                 "width": 1024.0,
                 "seed": "9.876543210987654e+15",

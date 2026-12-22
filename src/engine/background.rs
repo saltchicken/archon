@@ -2,7 +2,7 @@
 //!
 //! Unlike [`crate::processes::ProcessRegistry`] (which owns OS child processes
 //! with stdout/stderr pipes and process groups), this module manages pure async
-//! Tokio tasks such as long-running HTTP polls (e.g. ComfyUI `image_gen krea2`).
+//! Tokio tasks such as long-running HTTP polls (e.g. ComfyUI `image_gen txt2img`).
 //!
 //! A tool receives an optional [`BackgroundTaskSpawner`] via `ToolContext`:
 //! - In interactive sessions (TUI / Web), the spawner is present so tools can
@@ -68,7 +68,7 @@ pub struct BackgroundTaskSpec {
     /// or session switches.
     pub session_id: String,
     /// Tool identifier displayed on the delivered `local` message (e.g.
-    /// `"image_gen:krea2"`).
+    /// `"image_gen:txt2img"`).
     pub tool_name: String,
     /// Short human-readable label for status / error messages.
     pub label: String,
@@ -729,8 +729,8 @@ mod tests {
     fn sample_spec(session_id: &str) -> BackgroundTaskSpec {
         BackgroundTaskSpec {
             session_id: session_id.to_string(),
-            tool_name: "image_gen:krea2".to_string(),
-            label: "krea2 [a cat]".to_string(),
+            tool_name: "image_gen:txt2img".to_string(),
+            label: "txt2img [a cat]".to_string(),
             include_in_context: true,
         }
     }
@@ -781,8 +781,8 @@ mod tests {
             } => {
                 assert_eq!(ev_id, "bg-1");
                 assert_eq!(session_id, "sess-1");
-                assert_eq!(tool_name, "image_gen:krea2");
-                assert_eq!(label, "krea2 [a cat]");
+                assert_eq!(tool_name, "image_gen:txt2img");
+                assert_eq!(label, "txt2img [a cat]");
                 assert_eq!(output, Ok("Generated 1 image(s)".to_string()));
                 assert!(include_in_context);
             }
@@ -897,8 +897,8 @@ mod tests {
             .handle_background_event(BackgroundTaskEvent::Finished {
                 id: "bg-1".into(),
                 session_id: sid,
-                tool_name: "image_gen:krea2".into(),
-                label: "krea2 [a cabin]".into(),
+                tool_name: "image_gen:txt2img".into(),
+                label: "txt2img [a cabin]".into(),
                 output: Ok("Generated 1 image(s) via Krea2 Turbo.".into()),
                 include_in_context: true,
             })
@@ -909,7 +909,7 @@ mod tests {
         assert_eq!(msg.role, "local");
         assert!(msg.include_in_context);
         assert!(!msg.is_error);
-        assert_eq!(msg.tool_name.as_deref(), Some("image_gen:krea2"));
+        assert_eq!(msg.tool_name.as_deref(), Some("image_gen:txt2img"));
         assert!(msg.content.contains("Krea2 Turbo"));
 
         let mut saw_chat = false;
@@ -962,8 +962,8 @@ mod tests {
             .handle_background_event(BackgroundTaskEvent::Finished {
                 id: "bg-1".into(),
                 session_id: sid,
-                tool_name: "image_gen:krea2".into(),
-                label: "krea2 [a cabin]".into(),
+                tool_name: "image_gen:txt2img".into(),
+                label: "txt2img [a cabin]".into(),
                 output: Ok("Generated 1 image(s)".into()),
                 include_in_context: true,
             })
@@ -998,7 +998,7 @@ mod tests {
         assert_eq!(engine.session.messages.len(), 3);
         let last = engine.session.messages.last().unwrap();
         assert_eq!(last.role, "local");
-        assert_eq!(last.tool_name.as_deref(), Some("image_gen:krea2"));
+        assert_eq!(last.tool_name.as_deref(), Some("image_gen:txt2img"));
     }
 
     #[tokio::test]
@@ -1017,8 +1017,8 @@ mod tests {
             .handle_background_event(BackgroundTaskEvent::Finished {
                 id: "bg-1".into(),
                 session_id: "some-other-session".into(),
-                tool_name: "image_gen:krea2".into(),
-                label: "krea2 [stale]".into(),
+                tool_name: "image_gen:txt2img".into(),
+                label: "txt2img [stale]".into(),
                 output: Ok("Stale result".into()),
                 include_in_context: true,
             })
@@ -1050,8 +1050,8 @@ mod tests {
             .handle_background_event(BackgroundTaskEvent::Finished {
                 id: "bg-2".into(),
                 session_id: sid,
-                tool_name: "image_gen:krea2".into(),
-                label: "krea2 [broken]".into(),
+                tool_name: "image_gen:txt2img".into(),
+                label: "txt2img [broken]".into(),
                 output: Err("ComfyUI timed out".into()),
                 include_in_context: true,
             })
@@ -1062,7 +1062,7 @@ mod tests {
         assert_eq!(msg.role, "local");
         assert!(msg.is_error);
         assert!(msg.include_in_context);
-        assert!(msg.content.contains("krea2 [broken]"));
+        assert!(msg.content.contains("txt2img [broken]"));
         assert!(msg.content.contains("bg-2"));
         assert!(msg.content.contains("ComfyUI timed out"));
     }
@@ -1250,8 +1250,8 @@ mod tests {
             .handle_background_event(BackgroundTaskEvent::Finished {
                 id: "bg-1".into(),
                 session_id: sid,
-                tool_name: "image_gen:krea2".into(),
-                label: "krea2 [a fox]".into(),
+                tool_name: "image_gen:txt2img".into(),
+                label: "txt2img [a fox]".into(),
                 output: Ok("Generated 1 image(s) at /tmp/fox.png".into()),
                 include_in_context: true,
             })
@@ -1520,8 +1520,8 @@ mod tests {
             .handle_background_event(BackgroundTaskEvent::Finished {
                 id: "bg-1".into(),
                 session_id: sid.clone(),
-                tool_name: "image_gen:krea2".into(),
-                label: "krea2 [sunset]".into(),
+                tool_name: "image_gen:txt2img".into(),
+                label: "txt2img [sunset]".into(),
                 output: Err("ComfyUI rejected flux-krea2 workflow due to bad cfg".into()),
                 include_in_context: true,
             })
@@ -1540,8 +1540,8 @@ mod tests {
         let _bg_id = spawner.spawn(
             BackgroundTaskSpec {
                 session_id: sid.clone(),
-                tool_name: "image_gen:krea2".into(),
-                label: "krea2 [retry]".into(),
+                tool_name: "image_gen:txt2img".into(),
+                label: "txt2img [retry]".into(),
                 include_in_context: true,
             },
             move |_| async move {
@@ -1557,8 +1557,8 @@ mod tests {
             .handle_background_event(BackgroundTaskEvent::Finished {
                 id: "bg-2".into(),
                 session_id: sid.clone(),
-                tool_name: "image_gen:krea2".into(),
-                label: "krea2 [retry]".into(),
+                tool_name: "image_gen:txt2img".into(),
+                label: "txt2img [retry]".into(),
                 output: Ok("Generated 1 image(s)".into()),
                 include_in_context: true,
             })
@@ -1576,8 +1576,8 @@ mod tests {
             .handle_background_event(BackgroundTaskEvent::Finished {
                 id: "bg-3".into(),
                 session_id: sid.clone(),
-                tool_name: "image_gen:krea2".into(),
-                label: "krea2 [third]".into(),
+                tool_name: "image_gen:txt2img".into(),
+                label: "txt2img [third]".into(),
                 output: Ok("Generated 1 image(s)".into()),
                 include_in_context: true,
             })
@@ -1597,8 +1597,8 @@ mod tests {
             .handle_background_event(BackgroundTaskEvent::Finished {
                 id: "bg-4".into(),
                 session_id: sid,
-                tool_name: "image_gen:krea2".into(),
-                label: "krea2 [manual]".into(),
+                tool_name: "image_gen:txt2img".into(),
+                label: "txt2img [manual]".into(),
                 output: Err("ComfyUI rejected flux-krea2 workflow due to bad cfg".into()),
                 include_in_context: false,
             })
@@ -1639,8 +1639,8 @@ mod tests {
             .handle_background_event(BackgroundTaskEvent::Finished {
                 id: "bg-local".into(),
                 session_id: sid.clone(),
-                tool_name: "image_gen:krea2".into(),
-                label: "krea2 [manual]".into(),
+                tool_name: "image_gen:txt2img".into(),
+                label: "txt2img [manual]".into(),
                 output: Ok("Generated 1 image(s)".into()),
                 include_in_context: false,
             })
@@ -1652,8 +1652,8 @@ mod tests {
             .handle_background_event(BackgroundTaskEvent::Finished {
                 id: "bg-1".into(),
                 session_id: sid.clone(),
-                tool_name: "image_gen:krea2".into(),
-                label: "krea2 [first]".into(),
+                tool_name: "image_gen:txt2img".into(),
+                label: "txt2img [first]".into(),
                 output: Ok("Generated 1 image(s)".into()),
                 include_in_context: true,
             })
@@ -1677,8 +1677,8 @@ mod tests {
             .handle_background_event(BackgroundTaskEvent::Finished {
                 id: "bg-2".into(),
                 session_id: sid.clone(),
-                tool_name: "image_gen:krea2".into(),
-                label: "krea2 [second]".into(),
+                tool_name: "image_gen:txt2img".into(),
+                label: "txt2img [second]".into(),
                 output: Ok("Generated 1 image(s)".into()),
                 include_in_context: true,
             })
@@ -1695,8 +1695,8 @@ mod tests {
             .handle_background_event(BackgroundTaskEvent::Finished {
                 id: "bg-3".into(),
                 session_id: sid,
-                tool_name: "image_gen:krea2".into(),
-                label: "krea2 [third]".into(),
+                tool_name: "image_gen:txt2img".into(),
+                label: "txt2img [third]".into(),
                 output: Ok("Generated 1 image(s)".into()),
                 include_in_context: true,
             })

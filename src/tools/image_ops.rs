@@ -160,14 +160,11 @@ fn attachments(ctx: &ToolContext) -> Vec<PathBuf> {
 fn resolve_input_image(raw: &str, ctx: &ToolContext) -> Result<PathBuf> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return attachments(ctx)
-            .into_iter()
-            .last()
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "No input image. Pass `image=<path>` or attach an image in the TUI first."
-                )
-            });
+        return attachments(ctx).into_iter().last().ok_or_else(|| {
+            anyhow::anyhow!(
+                "No input image. Pass `image=<path>` or attach an image in the TUI first."
+            )
+        });
     }
 
     let token = trimmed.strip_prefix('@').unwrap_or(trimmed);
@@ -175,7 +172,9 @@ fn resolve_input_image(raw: &str, ctx: &ToolContext) -> Result<PathBuf> {
 
     if lower == "attachment" || lower == "attachment:last" {
         return attachments(ctx).into_iter().last().ok_or_else(|| {
-            anyhow::anyhow!("No attached image found for `{trimmed}`. Attach an image in the TUI first.")
+            anyhow::anyhow!(
+                "No attached image found for `{trimmed}`. Attach an image in the TUI first."
+            )
         });
     }
 
@@ -255,9 +254,7 @@ fn parse_format(s: &str) -> Result<ImageFormat> {
         "bmp" => Ok(ImageFormat::Bmp),
         "tif" | "tiff" => Ok(ImageFormat::Tiff),
         "gif" => Ok(ImageFormat::Gif),
-        other => bail!(
-            "Unknown format '{other}'. Use: png, jpeg, webp, bmp, tiff, gif."
-        ),
+        other => bail!("Unknown format '{other}'. Use: png, jpeg, webp, bmp, tiff, gif."),
     }
 }
 
@@ -299,7 +296,12 @@ fn target_format(args: &ImageArgs, input: &Path) -> Result<ImageFormat> {
 /// a fresh file in the configured image output directory (shared with
 /// `image_gen`). Absolute paths and `..` traversal are rejected so the tool
 /// cannot write outside the active workspace.
-fn resolve_output(args: &ImageArgs, input: &Path, fmt: ImageFormat, ctx: &ToolContext) -> Result<PathBuf> {
+fn resolve_output(
+    args: &ImageArgs,
+    input: &Path,
+    fmt: ImageFormat,
+    ctx: &ToolContext,
+) -> Result<PathBuf> {
     if args.in_place {
         return Ok(input.to_path_buf());
     }
@@ -342,7 +344,8 @@ fn save_buffer(
             let file = fs::File::create(path)
                 .with_context(|| format!("Cannot create output file: {}", path.display()))?;
             let mut enc = JpegEncoder::new_with_quality(file, q);
-            enc.encode_image(buf).with_context(|| "Failed to encode JPEG")?;
+            enc.encode_image(buf)
+                .with_context(|| "Failed to encode JPEG")?;
         }
         _ => buf
             .save_with_format(path, fmt)
@@ -382,11 +385,15 @@ fn resolve_resize_target(img: &DynamicImage, args: &ImageArgs) -> Result<(u32, u
     match (args.width, args.height) {
         (Some(w), Some(h)) => Ok((w.max(1), h.max(1))),
         (Some(w), None) => {
-            let h = ((oh as f64) * (f64::from(w.max(1)) / f64::from(ow))).round().max(1.0) as u32;
+            let h = ((oh as f64) * (f64::from(w.max(1)) / f64::from(ow)))
+                .round()
+                .max(1.0) as u32;
             Ok((w.max(1), h))
         }
         (None, Some(h)) => {
-            let w = ((ow as f64) * (f64::from(h.max(1)) / f64::from(oh))).round().max(1.0) as u32;
+            let w = ((ow as f64) * (f64::from(h.max(1)) / f64::from(oh)))
+                .round()
+                .max(1.0) as u32;
             Ok((w, h.max(1)))
         }
         (None, None) => bail!("`resize` requires at least one of `width` or `height`."),
@@ -398,8 +405,12 @@ fn resolve_crop(img: &DynamicImage, args: &ImageArgs) -> Result<(u32, u32, u32, 
     let (iw, ih) = img.dimensions();
     let x = args.x.unwrap_or(0);
     let y = args.y.unwrap_or(0);
-    let w = args.width.ok_or_else(|| anyhow::anyhow!("`crop` requires `width`."))?;
-    let h = args.height.ok_or_else(|| anyhow::anyhow!("`crop` requires `height`."))?;
+    let w = args
+        .width
+        .ok_or_else(|| anyhow::anyhow!("`crop` requires `width`."))?;
+    let h = args
+        .height
+        .ok_or_else(|| anyhow::anyhow!("`crop` requires `height`."))?;
     if x.saturating_add(w) > iw {
         bail!("Crop region exceeds image width: x={x} + width={w} > {iw}.");
     }
@@ -445,7 +456,11 @@ fn rotate_image(src: &DynamicImage, degrees: u32, background: &str) -> Result<Dy
         270 => Ok(DynamicImage::ImageRgba8(imageops::rotate270(&buf))),
         _ => {
             let bg = parse_background(background)?;
-            Ok(DynamicImage::ImageRgba8(rotate_arbitrary(&buf, f64::from(degrees), bg)))
+            Ok(DynamicImage::ImageRgba8(rotate_arbitrary(
+                &buf,
+                f64::from(degrees),
+                bg,
+            )))
         }
     }
 }
@@ -678,11 +693,16 @@ fn perform(
             let out = match dir.as_str() {
                 "horizontal" | "h" => imageops::flip_horizontal(&buf),
                 "vertical" | "v" => imageops::flip_vertical(&buf),
-                other => bail!(
-                    "Unknown flip direction '{other}'. Use `horizontal` or `vertical`."
-                ),
+                other => bail!("Unknown flip direction '{other}'. Use `horizontal` or `vertical`."),
             };
-            finish(args, input, DynamicImage::ImageRgba8(out), "Flipped", dir, ctx)
+            finish(
+                args,
+                input,
+                DynamicImage::ImageRgba8(out),
+                "Flipped",
+                dir,
+                ctx,
+            )
         }
 
         ImageAction::Convert => {
@@ -727,10 +747,14 @@ fn perform(
 impl ToolMeta for Tool {
     const NAME: &'static str = "image_ops";
     const DESCRIPTION: &'static str = "Deterministic local image manipulation: resize, crop, rotate, flip, convert format, or overlay/composite one image onto another. Works offline with no GPU; the result is written to a new file (or in place) and rendered inline in the TUI.";
-    const SUBACTIONS: &'static [&'static str] = &["info", "resize", "crop", "rotate", "flip", "convert", "overlay"];
+    const SUBACTIONS: &'static [&'static str] = &[
+        "info", "resize", "crop", "rotate", "flip", "convert", "overlay",
+    ];
     const DEFAULT_ACTION: Option<&'static str> = Some("info");
-    const PARAM_HINT: &'static str = "<info|resize|crop|rotate|flip|convert|overlay> [image] [key=value ...]";
-    const SHORT_SUMMARY: &'static str = "Resize, crop, rotate, flip, convert, or overlay local images (deterministic, offline).";
+    const PARAM_HINT: &'static str =
+        "<info|resize|crop|rotate|flip|convert|overlay> [image] [key=value ...]";
+    const SHORT_SUMMARY: &'static str =
+        "Resize, crop, rotate, flip, convert, or overlay local images (deterministic, offline).";
     type Args = ImageArgs;
 
     fn positional_keys(
@@ -744,10 +768,9 @@ impl ToolMeta for Tool {
 impl BlockingTool for Tool {
     fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {
         let input = resolve_input_image(&args.image, ctx)?;
-        let overlay = (args.action == ImageAction::Overlay).then(|| {
-            resolve_input_image(&args.overlay_image, ctx)
-        })
-        .transpose()?;
+        let overlay = (args.action == ImageAction::Overlay)
+            .then(|| resolve_input_image(&args.overlay_image, ctx))
+            .transpose()?;
         perform(&args, &input, overlay.as_deref(), ctx)
     }
 }
@@ -841,7 +864,10 @@ mod tests {
         a.keep_aspect = Some(false);
         a.output = "out.png".into();
         let out = perform(&a, &src, None, &ctx).unwrap();
-        assert_eq!(image::image_dimensions(output_path_from(&out)).unwrap(), (50, 50));
+        assert_eq!(
+            image::image_dimensions(output_path_from(&out)).unwrap(),
+            (50, 50)
+        );
     }
 
     #[test]
@@ -856,7 +882,10 @@ mod tests {
         a.height = Some(40);
         a.output = "out.png".into();
         let out = perform(&a, &src, None, &ctx).unwrap();
-        assert_eq!(image::image_dimensions(output_path_from(&out)).unwrap(), (30, 40));
+        assert_eq!(
+            image::image_dimensions(output_path_from(&out)).unwrap(),
+            (30, 40)
+        );
     }
 
     #[test]
@@ -879,7 +908,10 @@ mod tests {
         a.degrees = Some(90);
         a.output = "out.png".into();
         let out = perform(&a, &src, None, &ctx).unwrap();
-        assert_eq!(image::image_dimensions(output_path_from(&out)).unwrap(), (40, 60));
+        assert_eq!(
+            image::image_dimensions(output_path_from(&out)).unwrap(),
+            (40, 60)
+        );
     }
 
     #[test]
@@ -938,7 +970,10 @@ mod tests {
         a.overlay_y = Some(10);
         a.output = "out.png".into();
         let out = perform(&a, &base, Some(&top), &ctx).unwrap();
-        assert_eq!(image::image_dimensions(output_path_from(&out)).unwrap(), (50, 50));
+        assert_eq!(
+            image::image_dimensions(output_path_from(&out)).unwrap(),
+            (50, 50)
+        );
     }
 
     #[test]
