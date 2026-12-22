@@ -24,10 +24,6 @@ const MAX_QUERY_LIMIT: usize = 20;
 const MAX_FILE_BYTES: u64 = 1_048_576; // 1 MiB
 const MAX_DIR_FILES: usize = 200;
 const MAX_AUTO_TITLE_CHARS: usize = 80;
-/// Maximum size (bytes) of non-pinned ingested `doc` sources whose full raw
-/// content is stored verbatim in `knowledge_sources.raw_content`. All `note`,
-/// `lesson`, and `pinned` sources always store verbatim `raw_content`.
-const MAX_RAW_CONTENT_BYTES: usize = 262_144; // 256 KiB
 /// Default combined byte budget for pinned playbooks inlined in briefs/prompts.
 pub const DEFAULT_MAX_PINNED_BRIEF_BYTES: usize = 32_768;
 /// Maximum number of recent source titles shown in a working-knowledge brief.
@@ -564,27 +560,6 @@ fn open_knowledge_db(settings: &KnowledgeSettings) -> Result<Connection> {
     Ok(conn)
 }
 
-fn source_table_columns(conn: &Connection) -> HashSet<String> {
-    let mut cols = HashSet::new();
-    if let Ok(mut stmt) = conn.prepare("PRAGMA table_info(knowledge_sources)")
-        && let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(1))
-    {
-        for col in rows.flatten() {
-            cols.insert(col.to_ascii_lowercase());
-        }
-    }
-    cols
-}
-
-fn source_table_has_kind_and_pinned(conn: &Connection) -> bool {
-    let cols = source_table_columns(conn);
-    cols.contains("kind") && cols.contains("pinned")
-}
-
-fn source_table_has_raw_content(conn: &Connection) -> bool {
-    source_table_columns(conn).contains("raw_content")
-}
-
 fn init_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS knowledge_sources (
@@ -597,7 +572,7 @@ fn init_schema(conn: &Connection) -> Result<()> {
              updated_at TEXT NOT NULL,
              kind TEXT NOT NULL DEFAULT 'note',
              pinned INTEGER NOT NULL DEFAULT 0,
-             raw_content TEXT
+             raw_content TEXT NOT NULL
          );
 
          CREATE INDEX IF NOT EXISTS idx_knowledge_sources_collection_scope
@@ -634,31 +609,6 @@ fn init_schema(conn: &Connection) -> Result<()> {
     )
     .context("Failed to initialize knowledge FTS5 schema")?;
 
-    // Additive, backward-compatible migration for existing databases created
-    // before `kind` and `pinned` columns were added.
-    let existing_cols = source_table_columns(conn);
-    if !existing_cols.contains("kind") {
-        conn.execute(
-            "ALTER TABLE knowledge_sources ADD COLUMN kind TEXT NOT NULL DEFAULT 'note'",
-            [],
-        )
-        .context("Failed to migrate knowledge_sources.kind column")?;
-    }
-    if !existing_cols.contains("pinned") {
-        conn.execute(
-            "ALTER TABLE knowledge_sources ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
-            [],
-        )
-        .context("Failed to migrate knowledge_sources.pinned column")?;
-    }
-    if !existing_cols.contains("raw_content") {
-        conn.execute(
-            "ALTER TABLE knowledge_sources ADD COLUMN raw_content TEXT",
-            [],
-        )
-        .context("Failed to migrate knowledge_sources.raw_content column")?;
-    }
-
     Ok(())
 }
 
@@ -679,58 +629,38 @@ fn upsert_source(
 ) -> Result<UpsertOutcome> {
     let content_hash = sha256_hex(content.as_bytes());
 
-    let existing: Option<(String, String, i64, String, bool)> = conn
+    let existing: Option<(String, String, i64, String)> = conn
         .query_row(
-            "SELECT content_hash, kind, pinned, title, raw_content IS NOT NULL
+            "SELECT content_hash, kind, pinned, title
              FROM knowledge_sources
              WHERE id = ?1",
             params![id],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get::<_, i64>(4)? != 0,
-                ))
-            },
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?;
 
     let effective_kind = kind.unwrap_or_else(|| {
         existing
             .as_ref()
-            .map_or(default_kind, |(_, k, _, _, _)| KnowledgeKind::from_db(k))
+            .map_or(default_kind, |(_, k, _, _)| KnowledgeKind::from_db(k))
     });
     let effective_pinned =
-        pinned.unwrap_or_else(|| existing.as_ref().is_some_and(|(_, _, p, _, _)| *p != 0));
+        pinned.unwrap_or_else(|| existing.as_ref().is_some_and(|(_, _, p, _)| *p != 0));
     let kind_str = effective_kind.as_str();
     let pinned_int = i64::from(effective_pinned);
-    let stored_raw: Option<&str> = if effective_pinned
-        || !matches!(effective_kind, KnowledgeKind::Doc)
-        || content.len() <= MAX_RAW_CONTENT_BYTES
-    {
-        Some(content)
-    } else {
-        None
-    };
 
-    if let Some((existing_hash, existing_kind, existing_pinned, existing_title, has_raw)) = existing
+    if let Some((existing_hash, existing_kind, existing_pinned, existing_title)) = existing
         && existing_hash == content_hash
     {
-        if existing_kind == kind_str
-            && existing_pinned == pinned_int
-            && existing_title == title
-            && has_raw == stored_raw.is_some()
-        {
+        if existing_kind == kind_str && existing_pinned == pinned_int && existing_title == title {
             return Ok(UpsertOutcome::Unchanged);
         }
         let now = Utc::now().to_rfc3339();
         conn.execute(
             "UPDATE knowledge_sources
-             SET title = ?1, kind = ?2, pinned = ?3, raw_content = ?4, updated_at = ?5
-             WHERE id = ?6",
-            params![title, kind_str, pinned_int, stored_raw, now, id],
+             SET title = ?1, kind = ?2, pinned = ?3, updated_at = ?4
+             WHERE id = ?5",
+            params![title, kind_str, pinned_int, now, id],
         )?;
         return Ok(UpsertOutcome::MetadataUpdated {
             kind: effective_kind,
@@ -770,7 +700,7 @@ fn upsert_source(
             now,
             kind_str,
             pinned_int,
-            stored_raw
+            content
         ],
     )?;
 
@@ -1421,7 +1351,6 @@ fn query_chunks_in_collections(
     if collections.is_empty() {
         return Ok(Vec::new());
     }
-    let has_meta = source_table_has_kind_and_pinned(conn);
     let placeholders = (0..collections.len())
         .map(|i| format!("?{}", i + 2))
         .collect::<Vec<_>>()
@@ -1443,51 +1372,30 @@ fn query_chunks_in_collections(
     };
     let limit_idx = ws_idx + 1 + excluded.len();
 
-    let sql = if has_meta {
-        format!(
-            "SELECT
-                 s.id,
-                 s.collection,
-                 s.title,
-                 c.heading,
-                 s.locator,
-                 c.content,
-                 bm25(knowledge_fts, 2.0, 1.0) AS score,
-                 s.kind,
-                 s.pinned
-             FROM knowledge_fts
-             JOIN knowledge_chunks c ON c.id = knowledge_fts.rowid
-             JOIN knowledge_sources s ON s.id = c.source_id
-             WHERE knowledge_fts MATCH ?1
-               AND s.collection IN ({placeholders})
-               AND s.scope IN ('', ?{ws_idx}){exclude_clause}
-             ORDER BY
-                 (score
-                  - CASE WHEN s.pinned != 0 THEN 1.5 ELSE 0.0 END
-                  - CASE WHEN s.kind = 'lesson' THEN 0.75 ELSE 0.0 END) ASC,
-                 c.id ASC
-             LIMIT ?{limit_idx}"
-        )
-    } else {
-        format!(
-            "SELECT
-                 s.id,
-                 s.collection,
-                 s.title,
-                 c.heading,
-                 s.locator,
-                 c.content,
-                 bm25(knowledge_fts, 2.0, 1.0) AS score
-             FROM knowledge_fts
-             JOIN knowledge_chunks c ON c.id = knowledge_fts.rowid
-             JOIN knowledge_sources s ON s.id = c.source_id
-             WHERE knowledge_fts MATCH ?1
-               AND s.collection IN ({placeholders})
-               AND s.scope IN ('', ?{ws_idx}){exclude_clause}
-             ORDER BY score ASC, c.id ASC
-             LIMIT ?{limit_idx}"
-        )
-    };
+    let sql = format!(
+        "SELECT
+             s.id,
+             s.collection,
+             s.title,
+             c.heading,
+             s.locator,
+             c.content,
+             bm25(knowledge_fts, 2.0, 1.0) AS score,
+             s.kind,
+             s.pinned
+         FROM knowledge_fts
+         JOIN knowledge_chunks c ON c.id = knowledge_fts.rowid
+         JOIN knowledge_sources s ON s.id = c.source_id
+         WHERE knowledge_fts MATCH ?1
+           AND s.collection IN ({placeholders})
+           AND s.scope IN ('', ?{ws_idx}){exclude_clause}
+         ORDER BY
+             (score
+              - CASE WHEN s.pinned != 0 THEN 1.5 ELSE 0.0 END
+              - CASE WHEN s.kind = 'lesson' THEN 0.75 ELSE 0.0 END) ASC,
+             c.id ASC
+         LIMIT ?{limit_idx}"
+    );
 
     let mut bound: Vec<SqlValue> = Vec::with_capacity(collections.len() + excluded.len() + 3);
     bound.push(SqlValue::from(fts_expr.to_string()));
@@ -1503,13 +1411,8 @@ fn query_chunks_in_collections(
     let mut stmt = conn.prepare(&sql)?;
     let hits = stmt
         .query_map(params_from_iter(bound), |row| {
-            let (kind, pinned) = if has_meta {
-                let kind_raw: String = row.get(7)?;
-                let pinned_int: i64 = row.get(8)?;
-                (KnowledgeKind::from_db(&kind_raw), pinned_int != 0)
-            } else {
-                (KnowledgeKind::Note, false)
-            };
+            let kind_raw: String = row.get(7)?;
+            let pinned_int: i64 = row.get(8)?;
             Ok(QueryHit {
                 source_id: row.get(0)?,
                 collection: row.get(1)?,
@@ -1518,8 +1421,8 @@ fn query_chunks_in_collections(
                 locator: row.get(4)?,
                 content: row.get(5)?,
                 score: row.get(6)?,
-                kind,
-                pinned,
+                kind: KnowledgeKind::from_db(&kind_raw),
+                pinned: pinned_int != 0,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1545,7 +1448,6 @@ fn load_tool_brief_sources(
     if collections.is_empty() {
         return Ok((0, Vec::new()));
     }
-    let has_meta = source_table_has_kind_and_pinned(conn);
     let placeholders = (0..collections.len())
         .map(|i| format!("?{}", i + 1))
         .collect::<Vec<_>>()
@@ -1575,44 +1477,28 @@ fn load_tool_brief_sources(
         return Ok((0, Vec::new()));
     }
 
-    let list_sql = if has_meta {
-        format!(
-            "SELECT id, collection, scope, title, kind, pinned
-             FROM knowledge_sources
-             WHERE collection IN ({placeholders})
-               AND scope IN ('', ?{ws_idx})
-             ORDER BY pinned DESC, (kind = 'lesson') DESC, updated_at DESC, collection ASC, title ASC
-             LIMIT ?{limit_idx}"
-        )
-    } else {
-        format!(
-            "SELECT id, collection, scope, title
-             FROM knowledge_sources
-             WHERE collection IN ({placeholders})
-               AND scope IN ('', ?{ws_idx})
-             ORDER BY updated_at DESC, collection ASC, title ASC
-             LIMIT ?{limit_idx}"
-        )
-    };
+    let list_sql = format!(
+        "SELECT id, collection, scope, title, kind, pinned
+         FROM knowledge_sources
+         WHERE collection IN ({placeholders})
+           AND scope IN ('', ?{ws_idx})
+         ORDER BY pinned DESC, (kind = 'lesson') DESC, updated_at DESC, collection ASC, title ASC
+         LIMIT ?{limit_idx}"
+    );
     base_params.push(SqlValue::from(limit as i64));
 
     let mut stmt = conn.prepare(&list_sql)?;
     let rows = stmt
         .query_map(params_from_iter(base_params), |row| {
-            let (kind, pinned) = if has_meta {
-                let kind_raw: String = row.get(4)?;
-                let pinned_int: i64 = row.get(5)?;
-                (KnowledgeKind::from_db(&kind_raw), pinned_int != 0)
-            } else {
-                (KnowledgeKind::Note, false)
-            };
+            let kind_raw: String = row.get(4)?;
+            let pinned_int: i64 = row.get(5)?;
             Ok(BriefSourceRow {
                 id: row.get(0)?,
                 collection: row.get(1)?,
                 scope: row.get(2)?,
                 title: row.get(3)?,
-                kind,
-                pinned,
+                kind: KnowledgeKind::from_db(&kind_raw),
+                pinned: pinned_int != 0,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1620,138 +1506,20 @@ fn load_tool_brief_sources(
     Ok((total, rows))
 }
 
-/// Strips a word-aligned overlapping tail from `prev` if it matches the start
-/// of `next` (produced by `chunk_overlap` when splitting a single section).
-/// Returns `(deduplicated_remainder, separator_to_join_with)`.
-fn strip_chunk_overlap<'a>(prev: &str, next: &'a str) -> (&'a str, &'static str) {
-    const MIN_OVERLAP_BYTES: usize = 8;
-    const MAX_OVERLAP_SCAN_BYTES: usize = 4096;
-
-    let max_scan = prev.len().min(next.len()).min(MAX_OVERLAP_SCAN_BYTES);
-    if max_scan < MIN_OVERLAP_BYTES {
-        return (next, "\n\n");
-    }
-
-    let scan_start = prev.ceil_char_boundary(prev.len().saturating_sub(max_scan));
-    let tail = &prev[scan_start..];
-    let mut prev_was_ws = scan_start == 0
-        || prev[..scan_start]
-            .chars()
-            .next_back()
-            .is_some_and(char::is_whitespace);
-
-    let mut idx = 0;
-    while idx < tail.len() {
-        let Some(ch) = tail[idx..].chars().next() else {
-            break;
-        };
-        let ch_len = ch.len_utf8();
-        if !ch.is_whitespace() && prev_was_ws {
-            let candidate = &tail[idx..];
-            if candidate.len() >= MIN_OVERLAP_BYTES
-                && let Some(rest) = next.strip_prefix(candidate)
-            {
-                let boundary_ok =
-                    rest.is_empty() || rest.chars().next().is_some_and(char::is_whitespace);
-                if boundary_ok {
-                    if rest.is_empty() {
-                        return ("", "");
-                    }
-                    let sep = if rest.starts_with('\n') { "\n\n" } else { " " };
-                    return (rest.trim_start(), sep);
-                }
-            }
-        }
-        prev_was_ws = ch.is_whitespace();
-        idx += ch_len;
-    }
-
-    (next, "\n\n")
-}
-
-/// Reconstructs a readable Markdown document from `knowledge_chunks` for legacy
-/// rows that lack `raw_content`, re-emitting heading transitions and removing
-/// intra-section chunk overlap.
-fn reconstruct_source_from_chunks(conn: &Connection, source_id: &str) -> Result<Option<String>> {
-    let mut stmt = conn.prepare(
-        "SELECT heading, content
-         FROM knowledge_chunks
-         WHERE source_id = ?1
-         ORDER BY chunk_index ASC",
-    )?;
-    let chunks = stmt
-        .query_map(params![source_id], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-
-    let mut combined = String::new();
-    let mut prev_heading: Option<String> = None;
-    let mut prev_chunk_content = String::new();
-
-    for (heading, content) in chunks {
-        let trimmed = content.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        let heading_changed = prev_heading.as_deref() != Some(heading.as_str());
-        if heading_changed {
-            if !heading.is_empty() {
-                if !combined.is_empty() {
-                    combined.push_str("\n\n");
-                }
-                let depth = heading.split(" > ").count().clamp(1, 6);
-                let leaf = heading.rsplit(" > ").next().unwrap_or(&heading).trim();
-                if !leaf.is_empty() {
-                    let _ = writeln!(combined, "{} {leaf}", "#".repeat(depth));
-                    combined.push('\n');
-                }
-            } else if !combined.is_empty() {
-                combined.push_str("\n\n");
-            }
-            combined.push_str(trimmed);
-            prev_heading = Some(heading);
-            prev_chunk_content = trimmed.to_string();
-        } else {
-            let (remainder, sep) = strip_chunk_overlap(&prev_chunk_content, trimmed);
-            if !remainder.is_empty() {
-                if !combined.is_empty() {
-                    combined.push_str(sep);
-                }
-                combined.push_str(remainder);
-            }
-            prev_chunk_content = trimmed.to_string();
-        }
-    }
-
-    if combined.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(combined))
-    }
-}
-
-/// Loads the canonical body of a source: reads `knowledge_sources.raw_content`
-/// directly when available (lossless Markdown) and falls back to clean
-/// chunk reconstruction for legacy rows without `raw_content`.
+/// Loads the canonical verbatim Markdown body of a source from
+/// `knowledge_sources.raw_content`.
 fn load_source_body(conn: &Connection, source_id: &str) -> Result<Option<String>> {
-    if source_table_has_raw_content(conn) {
-        let raw: Option<Option<String>> = conn
-            .query_row(
-                "SELECT raw_content FROM knowledge_sources WHERE id = ?1",
-                params![source_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if let Some(Some(body)) = raw {
-            let normalized = body.replace("\r\n", "\n");
-            if !normalized.trim().is_empty() {
-                return Ok(Some(normalized));
-            }
-        }
-    }
-    reconstruct_source_from_chunks(conn, source_id)
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT raw_content FROM knowledge_sources WHERE id = ?1",
+            params![source_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(raw.and_then(|body| {
+        let normalized = body.replace("\r\n", "\n");
+        (!normalized.trim().is_empty()).then_some(normalized)
+    }))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2109,7 +1877,7 @@ pub fn prompt_tool_playbook_coverage(
         };
         let mut tool_emitted = false;
         for doc in docs {
-            if !seen_source_ids.insert(doc.id.as_str()) {
+            if seen_source_ids.contains(doc.id.as_str()) {
                 tool_emitted = true;
                 continue;
             }
@@ -2125,6 +1893,7 @@ pub fn prompt_tool_playbook_coverage(
                 continue;
             }
             if trimmed_len <= remaining {
+                seen_source_ids.insert(doc.id.as_str());
                 used_bytes = used_bytes.saturating_add(trimmed_len);
                 total_docs += 1;
                 tool_emitted = true;
@@ -2132,6 +1901,7 @@ pub fn prompt_tool_playbook_coverage(
             } else if let Some(rendered) =
                 render_pinned_body_or_outline(&doc.id, &doc.body, remaining)
             {
+                seen_source_ids.insert(doc.id.as_str());
                 used_bytes = used_bytes.saturating_add(rendered.as_str().len());
                 total_docs += 1;
                 tool_emitted = true;
@@ -2187,7 +1957,7 @@ pub fn format_tool_playbooks_for_prompt(
             continue;
         };
         for doc in docs {
-            if !seen_source_ids.insert(doc.id.as_str()) {
+            if seen_source_ids.contains(doc.id.as_str()) {
                 continue;
             }
             if total_docs >= MAX_TOOL_BRIEF_PINNED_SOURCES || used_bytes >= max_pinned_bytes {
@@ -2201,6 +1971,7 @@ pub fn format_tool_playbooks_for_prompt(
             else {
                 continue;
             };
+            seen_source_ids.insert(doc.id.as_str());
             let meta_tag = format_source_meta_tag(doc.kind, true);
             let _ = writeln!(
                 out,
@@ -2294,7 +2065,6 @@ pub fn pinned_brief_inlined_source_ids_for_load(
     let Some(conn) = open_readonly_knowledge_db(settings) else {
         return Vec::new();
     };
-    let has_raw = source_table_has_raw_content(&conn);
     let mut remaining_shared = total_pinned_budget;
     let mut out = Vec::new();
 
@@ -2328,22 +2098,19 @@ pub fn pinned_brief_inlined_source_ids_for_load(
                 break;
             }
             // Fast path: inspect trimmed byte length in SQLite without transferring
-            // the full playbook string when `raw_content` is populated.
-            let raw_len: Option<usize> = if has_raw {
-                conn.query_row(
+            // the full playbook body when it fits inside the remaining budget.
+            let raw_len: Option<usize> = conn
+                .query_row(
                     "SELECT LENGTH(CAST(TRIM(raw_content, char(9, 10, 13, 32)) AS BLOB))
                      FROM knowledge_sources
-                     WHERE id = ?1 AND raw_content IS NOT NULL",
+                     WHERE id = ?1",
                     params![&row.id],
                     |r| r.get::<_, i64>(0),
                 )
                 .optional()
                 .ok()
                 .flatten()
-                .and_then(|n| usize::try_from(n).ok())
-            } else {
-                None
-            };
+                .and_then(|n| usize::try_from(n).ok());
 
             if let Some(len) = raw_len
                 && len > 0
@@ -2355,8 +2122,7 @@ pub fn pinned_brief_inlined_source_ids_for_load(
                 continue;
             }
 
-            // Fallback (legacy NULL raw_content or oversized outline): mirror
-            // `render_pinned_body_or_outline` byte accounting accurately.
+            // Oversized playbook: compute exact outline length for shared budget accounting.
             if let Ok(Some(body)) = load_source_body(&conn, &row.id)
                 && let Some(rendered) = render_pinned_body_or_outline(&row.id, &body, remaining)
             {
@@ -3399,29 +3165,19 @@ fn find_source_for_get(
     scope: Option<KnowledgeScope>,
     workspace_key: &str,
 ) -> Result<Option<SourceRecord>> {
-    let has_meta = source_table_has_kind_and_pinned(conn);
-    let cols = if has_meta {
-        "id, collection, scope, title, locator, kind, pinned"
-    } else {
-        "id, collection, scope, title, locator"
-    };
+    let cols = "id, collection, scope, title, locator, kind, pinned";
 
     let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<SourceRecord> {
-        let (kind, pinned) = if has_meta {
-            let kind_raw: String = row.get(5)?;
-            let pinned_int: i64 = row.get(6)?;
-            (KnowledgeKind::from_db(&kind_raw), pinned_int != 0)
-        } else {
-            (KnowledgeKind::Note, false)
-        };
+        let kind_raw: String = row.get(5)?;
+        let pinned_int: i64 = row.get(6)?;
         Ok(SourceRecord {
             id: row.get(0)?,
             collection: row.get(1)?,
             scope: row.get(2)?,
             title: row.get(3)?,
             locator: row.get(4)?,
-            kind,
-            pinned,
+            kind: KnowledgeKind::from_db(&kind_raw),
+            pinned: pinned_int != 0,
         })
     };
 
@@ -4906,7 +4662,7 @@ SSRF checks run before requests.
     }
 
     #[tokio::test]
-    async fn kind_and_pinned_prioritize_playbooks_lessons_filter_and_migrate_legacy_db() {
+    async fn kind_and_pinned_prioritize_playbooks_lessons_and_filter() {
         use crate::config::ToolKnowledgeConfig;
 
         let tmp = tempfile::tempdir().unwrap();
@@ -5138,76 +4894,6 @@ SSRF checks run before requests.
         .unwrap();
         assert!(doc_query.contains("Reference Doc"));
         assert!(!doc_query.contains("Lesson: draw_text E0308"));
-
-        // 3. Legacy DB without `kind` / `pinned` columns: read-only helpers work gracefully,
-        //    and opening via `open_knowledge_db` migrates additively.
-        let legacy_path = tmp.path().join("legacy.db");
-        let legacy_conn = Connection::open(&legacy_path).unwrap();
-        legacy_conn
-            .execute_batch(
-                "CREATE TABLE knowledge_sources (
-                     id TEXT PRIMARY KEY,
-                     collection TEXT NOT NULL,
-                     scope TEXT NOT NULL DEFAULT '',
-                     title TEXT NOT NULL,
-                     locator TEXT NOT NULL,
-                     content_hash TEXT NOT NULL,
-                     updated_at TEXT NOT NULL
-                 );
-                 CREATE TABLE knowledge_chunks (
-                     id INTEGER PRIMARY KEY AUTOINCREMENT,
-                     source_id TEXT NOT NULL,
-                     chunk_index INTEGER NOT NULL,
-                     heading TEXT NOT NULL DEFAULT '',
-                     content TEXT NOT NULL
-                 );
-                 CREATE VIRTUAL TABLE knowledge_fts USING fts5(
-                     heading, content, content='knowledge_chunks', content_rowid='id'
-                 );
-                 INSERT INTO knowledge_sources VALUES ('id1', 'rust', '', 'Legacy Tip', 'note:legacy', 'h1', '2026-01-01T00:00:00Z');
-                 INSERT INTO knowledge_chunks(id, source_id, chunk_index, heading, content)
-                 VALUES (1, 'id1', 0, 'Legacy Tip', 'Fix legacy_e0308_trap by casting to f32.');
-                 INSERT INTO knowledge_fts(rowid, heading, content)
-                 VALUES (1, 'Legacy Tip', 'Fix legacy_e0308_trap by casting to f32.');",
-            )
-            .unwrap();
-        drop(legacy_conn);
-
-        let mut legacy_settings = KnowledgeSettings {
-            db_path: legacy_path.to_string_lossy().into_owned(),
-            ..KnowledgeSettings::default()
-        };
-        legacy_settings.tools.insert(
-            "cargo".into(),
-            ToolKnowledgeConfig {
-                collections: vec!["rust".into()],
-                ..ToolKnowledgeConfig::default()
-            },
-        );
-
-        let legacy_brief = format_tool_load_brief(&legacy_settings, &ws_key, "cargo").unwrap();
-        assert!(legacy_brief.contains("Legacy Tip"));
-        let legacy_hint = format_tool_error_hints(
-            &legacy_settings,
-            &ws_key,
-            "cargo",
-            "error: hit legacy_e0308_trap",
-        )
-        .unwrap();
-        assert!(legacy_hint.contains("Legacy Tip"));
-
-        // Migrating via `open_knowledge_db` adds `kind` and `pinned` cleanly without losing rows.
-        let migrated = open_knowledge_db(&legacy_settings).unwrap();
-        assert!(source_table_has_kind_and_pinned(&migrated));
-        let (k, p): (String, i64) = migrated
-            .query_row(
-                "SELECT kind, pinned FROM knowledge_sources WHERE id = 'id1'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!(k, "note");
-        assert_eq!(p, 0);
     }
 
     #[tokio::test]
@@ -5537,89 +5223,6 @@ SSRF checks run before requests.
             );
         }
         assert_eq!(brief.inlined_source_ids.len(), 1);
-    }
-
-    #[tokio::test]
-    async fn legacy_null_raw_content_reconstructs_headings_and_dedups_chunk_overlap() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut ctx = test_ctx(&tmp);
-        ctx.config.knowledge.chunk_chars = 220;
-        ctx.config.knowledge.chunk_overlap = 50;
-        ctx.config.knowledge.tools.insert(
-            "cargo".into(),
-            crate::config::ToolKnowledgeConfig {
-                collections: vec!["cargo".into()],
-                ..crate::config::ToolKnowledgeConfig::default()
-            },
-        );
-
-        let body = "\
-## Verification Flow
-
-First paragraph explains formatting and linting steps before testing alpha_marker_01.
-
-Second paragraph explains running cargo clippy with all targets enabled beta_marker_02.
-
-Third paragraph explains running the full test suite and verifying builds gamma_marker_03.
-
-## Workspace Quirks
-
-Always inspect external crate signatures before calling unfamiliar APIs delta_marker_04.";
-
-        <Tool as AsyncTool>::execute(
-            KnowledgeArgs {
-                action: KnowledgeAction::Add,
-                collection: Some("cargo".into()),
-                scope: Some(KnowledgeScope::Global),
-                title: Some("Cargo Legacy Playbook".into()),
-                content: Some(body.into()),
-                pinned: Some(true),
-                ..Default::default()
-            },
-            &ctx,
-        )
-        .await
-        .unwrap();
-
-        // Simulate a pre-migration database row by clearing `raw_content`.
-        let conn = open_knowledge_db(&ctx.config.knowledge).unwrap();
-        let chunk_count: i64 = conn
-            .query_row("SELECT COUNT(*) FROM knowledge_chunks", [], |r| r.get(0))
-            .unwrap();
-        assert!(
-            chunk_count >= 3,
-            "expected >=3 chunks to exercise overlap dedup, got {chunk_count}"
-        );
-        conn.execute("UPDATE knowledge_sources SET raw_content = NULL", [])
-            .unwrap();
-        drop(conn);
-
-        let ws_key = ctx.config.workspace_key();
-        let brief = format_tool_use_brief(&ctx.config.knowledge, &ws_key, "cargo")
-            .expect("legacy brief should render");
-        assert!(
-            brief.text.contains("Verification Flow"),
-            "expected heading re-emitted in legacy fallback:\n{}",
-            brief.text
-        );
-        assert!(
-            brief.text.contains("Workspace Quirks"),
-            "expected second heading re-emitted in legacy fallback:\n{}",
-            brief.text
-        );
-        for marker in [
-            "alpha_marker_01",
-            "beta_marker_02",
-            "gamma_marker_03",
-            "delta_marker_04",
-        ] {
-            assert_eq!(
-                brief.text.matches(marker).count(),
-                1,
-                "expected '{marker}' once after overlap dedup, got:\n{}",
-                brief.text
-            );
-        }
     }
 
     #[tokio::test]
