@@ -228,6 +228,12 @@ pub struct ComfyUiSettings {
     /// subtable.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub headers: BTreeMap<String, String>,
+    /// Directory where generated images are saved. Blank (default) resolves to
+    /// `$XDG_CACHE_HOME/archon/images` or `~/.cache/archon/images`. Supports
+    /// `~/...` expansion. Kept after `headers` so TOML serialization emits all
+    /// scalar keys before the `[comfyui.headers]` subtable.
+    #[serde(default)]
+    pub output_dir: String,
 }
 
 impl std::fmt::Debug for ComfyUiSettings {
@@ -250,6 +256,7 @@ impl std::fmt::Debug for ComfyUiSettings {
             .field("poll_timeout_secs", &self.poll_timeout_secs)
             .field("poll_interval_ms", &self.poll_interval_ms)
             .field("headers", &redacted_headers)
+            .field("output_dir", &self.output_dir)
             .finish()
     }
 }
@@ -306,6 +313,7 @@ impl Default for ComfyUiSettings {
             request_timeout_secs: DEFAULT_COMFYUI_REQUEST_TIMEOUT_SECS,
             poll_timeout_secs: DEFAULT_COMFYUI_POLL_TIMEOUT_SECS,
             poll_interval_ms: DEFAULT_COMFYUI_POLL_INTERVAL_MS,
+            output_dir: String::new(),
         }
     }
 }
@@ -2484,6 +2492,7 @@ CF-Access-Client-Id = "abc"
             request_timeout_secs: 0,
             poll_timeout_secs: 0,
             poll_interval_ms: 0,
+            output_dir: String::new(),
         };
         assert_eq!(blank.resolved_server_url(), DEFAULT_COMFYUI_URL);
         assert_eq!(blank.resolve_api_key_with(|_| None), None);

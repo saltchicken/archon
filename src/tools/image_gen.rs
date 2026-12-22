@@ -60,6 +60,30 @@ const KREA2_DEFAULT_FILENAME_PREFIX: &str = "Krea2_turbo";
 /// re-generated; override with `denoise=` (1.0 = full re-generation, 0.0 = no change).
 const KREA2_IMG2IMG_DEFAULT_DENOISE: f64 = 0.75;
 
+/// Resolve the image output directory from ComfyUI settings.
+///
+/// If `output_dir` is set and non-empty, tilde-expand and use it. Otherwise,
+/// fall back to `$XDG_CACHE_HOME/archon/images` or `~/.cache/archon/images`
+/// (or `std::env::temp_dir()/archon/images` as a last resort when `$HOME`
+/// is unavailable).
+pub(crate) fn resolve_image_output_dir(settings: &ComfyUiSettings) -> PathBuf {
+    if !settings.output_dir.trim().is_empty() {
+        let expanded = shellexpand::tilde(settings.output_dir.trim());
+        return PathBuf::from(expanded.into_owned());
+    }
+    let base = std::env::var("XDG_CACHE_HOME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .map(|h| PathBuf::from(h).join(".cache"))
+        })
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("archon").join("images")
+}
+
 // ── Actions ──────────────────────────────────────────────────────────────────
 
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, JsonSchema)]
@@ -1117,7 +1141,7 @@ async fn submit_prompt(
 }
 
 /// Poll ComfyUI `/history/{prompt_id}` until the generation finishes (or times
-/// out), then download all output images to the system temp dir.
+/// out), then download all output images to the configured output directory.
 ///
 /// `on_progress` receives periodic human-readable status updates (routed either
 /// to `TOOL_PROGRESS_TX` for synchronous calls or `BackgroundProgress` for
@@ -1127,6 +1151,7 @@ async fn poll_and_download<F>(
     base: &Url,
     prompt_id: &str,
     timeouts: ComfyTimeouts,
+    output_dir: &Path,
     mut on_progress: F,
 ) -> Result<Vec<SavedImage>>
 where
@@ -1179,7 +1204,7 @@ where
                             &filename,
                             &subfolder,
                             &typ,
-                            std::env::temp_dir().as_path(),
+                            output_dir,
                             timeouts.request_secs,
                         )
                         .await
@@ -1230,10 +1255,19 @@ async fn submit_and_collect(
     base: &Url,
     graph: Value,
     timeouts: ComfyTimeouts,
+    output_dir: &Path,
 ) -> Result<Vec<SavedImage>> {
     let prompt_id = submit_prompt(client, base, graph, timeouts.request_secs).await?;
     emit_progress(format!("submitted (prompt_id={prompt_id})"));
-    poll_and_download(client, base, &prompt_id, timeouts, emit_progress).await
+    poll_and_download(
+        client,
+        base,
+        &prompt_id,
+        timeouts,
+        output_dir,
+        emit_progress,
+    )
+    .await
 }
 
 /// Best-effort ComfyUI cancellation for a backgrounded prompt.
@@ -1317,6 +1351,7 @@ where
     F: FnOnce(&Url, &[SavedImage]) -> String + Send + 'static,
 {
     let run_in_background = !wait.unwrap_or(false);
+    let output_dir = resolve_image_output_dir(&ctx.config.comfyui);
     if run_in_background
         && let Some(spawner) = ctx.bg_tasks.as_ref()
         && let Some(session_id) = ctx.session_id.clone()
@@ -1326,6 +1361,7 @@ where
         let cancel_client = client.clone();
         let cancel_base = base.clone();
         let cancel_prompt_id = prompt_id.clone();
+        let output_dir_bg = output_dir.clone();
 
         let session_id_bg = session_id.clone();
         let job_id = spawner.spawn_with_cancel(
@@ -1340,9 +1376,14 @@ where
             })),
             move |progress| async move {
                 progress.report(format!("submitted (prompt_id={prompt_id_bg})"));
-                let saved = poll_and_download(&client, &base, &prompt_id_bg, timeouts, |status| {
-                    progress.report(status)
-                })
+                let saved = poll_and_download(
+                    &client,
+                    &base,
+                    &prompt_id_bg,
+                    timeouts,
+                    &output_dir_bg,
+                    |status| progress.report(status),
+                )
                 .await?;
                 record_generated_images(Some(&session_id_bg), &saved);
                 Ok(format_result(&base, &saved))
@@ -1354,7 +1395,7 @@ where
         ));
     }
 
-    let saved = submit_and_collect(&client, &base, graph, timeouts).await?;
+    let saved = submit_and_collect(&client, &base, graph, timeouts, &output_dir).await?;
     record_generated_images(ctx.session_id.as_deref(), &saved);
     Ok(format_result(&base, &saved))
 }
@@ -1426,13 +1467,24 @@ fn is_explicit_local_path(s: &str) -> bool {
         || Path::new(s).is_absolute()
 }
 
-fn canonical_if_under_temp_dir(path: &Path) -> Option<PathBuf> {
+fn canonical_if_under_root(path: &Path, root: &Path) -> Option<PathBuf> {
     if !path.is_file() {
         return None;
     }
-    let canon_tmp = dunce::canonicalize(std::env::temp_dir()).ok()?;
+    let canon_root = dunce::canonicalize(root).ok()?;
     let canon_path = dunce::canonicalize(path).ok()?;
-    canon_path.starts_with(&canon_tmp).then_some(canon_path)
+    canon_path.starts_with(&canon_root).then_some(canon_path)
+}
+
+/// Check whether `path` is an existing file under either the configured image
+/// output directory or the system temp dir (for backward compatibility with
+/// images generated before the `output_dir` config was introduced).
+fn canonical_if_under_image_dirs(path: &Path, output_dir: &Path) -> Option<PathBuf> {
+    if let Some(canon) = canonical_if_under_root(path, output_dir) {
+        return Some(canon);
+    }
+    // Backward compat: also accept images in the system temp dir.
+    canonical_if_under_root(path, &std::env::temp_dir())
 }
 
 /// Resolve special session image selectors (`"attachment"`, `"attachment:N"`,
@@ -1495,12 +1547,12 @@ async fn resolve_special_image_token(
 ///   `"attachment:last"`, or `"last_generated"`, with optional leading `@`):
 ///   resolves directly from staged attachments or the session's last generated
 ///   image (failing fast if absent).
-/// - When `raw_image` is a bare filename: checks the system temp dir (where
-///   `image_gen` saves downloaded outputs) and the workspace first so bare
-///   names like `Krea2_turbo_00151_.png` auto-upload seamlessly; otherwise
-///   passes the filename through as a ComfyUI server-side input filename.
-/// - When `raw_image` is a local path under the temp dir, workspace, or
-///   configured `read_roots`: validates it is an image file and auto-uploads.
+/// - When `raw_image` is a bare filename: checks the configured image output
+///   directory (or system temp dir for backward compatibility) and the workspace
+///   first so bare names like `Krea2_turbo_00151_.png` auto-upload seamlessly;
+///   otherwise passes the filename through as a ComfyUI server-side input filename.
+/// - When `raw_image` is a local path under the output dir, temp dir, workspace,
+///   or configured `read_roots`: validates it is an image file and auto-uploads.
 async fn resolve_input_image(raw_image: &str, ctx: &ToolContext) -> Result<InputImageSource> {
     let trimmed = raw_image.trim();
     if trimmed.is_empty() {
@@ -1521,8 +1573,19 @@ async fn resolve_input_image(raw_image: &str, ctx: &ToolContext) -> Result<Input
         return resolved;
     }
 
+    let output_dir = resolve_image_output_dir(&ctx.config.comfyui);
+
     if is_single_normal_filename(trimmed) {
-        if let Some(canon) = canonical_if_under_temp_dir(&std::env::temp_dir().join(trimmed))
+        // Check configured output dir first.
+        let out_candidate = output_dir.join(trimmed);
+        if let Some(canon) = canonical_if_under_root(&out_candidate, &output_dir)
+            && has_image_extension(&canon)
+        {
+            return Ok(InputImageSource::LocalUpload(canon));
+        }
+        // Backward compat: check system temp dir (images from before output_dir config).
+        let tmp_candidate = std::env::temp_dir().join(trimmed);
+        if let Some(canon) = canonical_if_under_root(&tmp_candidate, &std::env::temp_dir())
             && has_image_extension(&canon)
         {
             return Ok(InputImageSource::LocalUpload(canon));
@@ -1541,7 +1604,7 @@ async fn resolve_input_image(raw_image: &str, ctx: &ToolContext) -> Result<Input
     let is_explicit = is_explicit_local_path(trimmed) || candidate.is_absolute();
 
     if candidate.is_absolute()
-        && let Some(canon) = canonical_if_under_temp_dir(candidate)
+        && let Some(canon) = canonical_if_under_image_dirs(candidate, &output_dir)
     {
         if !has_image_extension(&canon) {
             bail!("Refusing to upload non-image file: {}", canon.display());
@@ -2171,6 +2234,71 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
 
+    #[test]
+    fn resolve_image_output_dir_defaults_to_xdg_cache() {
+        let settings = ComfyUiSettings::default();
+        let dir = resolve_image_output_dir(&settings);
+        // Should end with archon/images
+        assert!(
+            dir.ends_with("archon/images"),
+            "expected path ending in archon/images, got: {}",
+            dir.display()
+        );
+    }
+
+    #[test]
+    fn resolve_image_output_dir_respects_custom_path() {
+        let settings = ComfyUiSettings {
+            output_dir: "/custom/output/dir".into(),
+            ..Default::default()
+        };
+        let dir = resolve_image_output_dir(&settings);
+        assert_eq!(dir, PathBuf::from("/custom/output/dir"));
+    }
+
+    #[test]
+    fn resolve_image_output_dir_expands_tilde() {
+        let settings = ComfyUiSettings {
+            output_dir: "~/Pictures/generated".into(),
+            ..Default::default()
+        };
+        let dir = resolve_image_output_dir(&settings);
+        // Should not contain ~ after expansion
+        assert!(!dir.to_string_lossy().contains("~"));
+        assert!(dir.ends_with("Pictures/generated"));
+    }
+
+    #[test]
+    fn canonical_if_under_root_accepts_child_and_rejects_outside() {
+        let dir = tempfile::tempdir().unwrap();
+        let child = dir.path().join("child.png");
+        std::fs::write(&child, b"fake").unwrap();
+
+        // File under root is accepted.
+        assert!(canonical_if_under_root(&child, dir.path()).is_some());
+
+        // File outside root is rejected.
+        let outside = std::env::temp_dir().join("outside_test_file.png");
+        std::fs::write(&outside, b"fake").unwrap();
+        assert!(canonical_if_under_root(&outside, dir.path()).is_none());
+
+        let _ = std::fs::remove_file(&outside);
+    }
+
+    #[test]
+    fn canonical_if_under_image_dirs_falls_back_to_temp_dir() {
+        // Place a file in the system temp dir.
+        let tmp_file = std::env::temp_dir().join(format!("archon_test_{}.png", std::process::id()));
+        std::fs::write(&tmp_file, b"fake-png").unwrap();
+
+        // Use a different output dir that does NOT contain the file.
+        let other_dir = tempfile::tempdir().unwrap();
+
+        // Should still find it via the temp-dir backward-compat fallback.
+        assert!(canonical_if_under_image_dirs(&tmp_file, other_dir.path()).is_some());
+
+        let _ = std::fs::remove_file(&tmp_file);
+    }
     #[test]
     fn view_url_includes_filename_type_and_subfolder() {
         let base = Url::parse("http://localhost:8188").unwrap();
@@ -3710,7 +3838,7 @@ mod tests {
                 break;
             }
         }
-        let expected_path = std::env::temp_dir().join(&unique_png);
+        let expected_path = resolve_image_output_dir(&crate::config::Config::default().comfyui).join(&unique_png);
         match finished.expect("expected Finished event") {
             BackgroundTaskEvent::Finished {
                 id,
@@ -3788,7 +3916,7 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        let expected_path = std::env::temp_dir().join(&unique_png);
+        let expected_path = resolve_image_output_dir(&crate::config::Config::default().comfyui).join(&unique_png);
 
         // 1. Headless / no spawner → synchronous fallback.
         let ctx_no_bg = test_krea2_ctx(Some("sess-sync"), None);
