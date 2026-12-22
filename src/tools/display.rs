@@ -94,18 +94,45 @@ pub fn format_edit_hunks_diff(edits: &[EditHunk]) -> String {
     let mut sections = Vec::with_capacity(edits.len());
     for (idx, hunk) in edits.iter().enumerate() {
         let mut hunk_lines = Vec::new();
-        if edits.len() > 1 {
-            hunk_lines.push(format!("@@ edit {}/{} @@", idx + 1, edits.len()));
+        match (edits.len() > 1, hunk.replace_all) {
+            (true, true) => {
+                hunk_lines.push(format!(
+                    "@@ edit {}/{} (replace_all) @@",
+                    idx + 1,
+                    edits.len()
+                ));
+            }
+            (true, false) => {
+                hunk_lines.push(format!("@@ edit {}/{} @@", idx + 1, edits.len()));
+            }
+            (false, true) => {
+                hunk_lines.push("@@ replace_all @@".to_string());
+            }
+            (false, false) => {}
         }
-        let diff = TextDiff::from_lines(&hunk.search_string, &hunk.replace_string);
-        for change in diff.iter_all_changes() {
-            let prefix = match change.tag() {
-                ChangeTag::Delete => "-",
-                ChangeTag::Insert => "+",
-                ChangeTag::Equal => " ",
-            };
-            let line = change.value().trim_end_matches(['\r', '\n']);
-            hunk_lines.push(format!("{prefix}{line}"));
+
+        if let Some(end_anchor) = hunk.end_search_string.as_deref() {
+            for line in hunk.search_string.lines() {
+                hunk_lines.push(format!("-{}", line.trim_end_matches('\r')));
+            }
+            hunk_lines.push("- ... (through end_search_string) ...".to_string());
+            for line in end_anchor.lines() {
+                hunk_lines.push(format!("-{}", line.trim_end_matches('\r')));
+            }
+            for line in hunk.replace_string.lines() {
+                hunk_lines.push(format!("+{}", line.trim_end_matches('\r')));
+            }
+        } else {
+            let diff = TextDiff::from_lines(&hunk.search_string, &hunk.replace_string);
+            for change in diff.iter_all_changes() {
+                let prefix = match change.tag() {
+                    ChangeTag::Delete => "-",
+                    ChangeTag::Insert => "+",
+                    ChangeTag::Equal => " ",
+                };
+                let line = change.value().trim_end_matches(['\r', '\n']);
+                hunk_lines.push(format!("{prefix}{line}"));
+            }
         }
         sections.push(hunk_lines.join("\n"));
     }

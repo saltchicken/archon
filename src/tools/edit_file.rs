@@ -2,7 +2,7 @@ use super::{
     BlockingTool, SessionToolState, ToolContext, ToolMeta, display,
     executor::approval,
     executor::utils::{
-        edit::{EditHunk, apply_hunks_to_str},
+        edit::{ApplyEditsResult, EditHunk, apply_hunks_detailed},
         fs::atomic_write_file,
     },
     parse_args,
@@ -49,9 +49,13 @@ struct RawEditFileArgs {
     #[serde(default)]
     search_string: Option<String>,
     #[serde(default)]
+    end_search_string: Option<String>,
+    #[serde(default)]
     replace_string: Option<String>,
     #[serde(default, deserialize_with = "deserialize_flat_start_line")]
     start_line: Option<usize>,
+    #[serde(default)]
+    replace_all: bool,
 }
 
 impl From<RawEditFileArgs> for EditFileArgs {
@@ -61,8 +65,10 @@ impl From<RawEditFileArgs> for EditFileArgs {
         {
             raw.edits.push(EditHunk {
                 search_string,
+                end_search_string: raw.end_search_string,
                 replace_string: raw.replace_string.unwrap_or_default(),
                 start_line: raw.start_line,
+                replace_all: raw.replace_all,
             });
         }
         Self {
@@ -92,16 +98,16 @@ impl<'de> Deserialize<'de> for EditFileArgs {
 fn preview_edits(
     args: &EditFileArgs,
     ctx: &ToolContext,
-) -> Result<(PathBuf, String, String, usize)> {
+) -> Result<(PathBuf, String, ApplyEditsResult)> {
     if args.edits.is_empty() {
         bail!("'edits' array cannot be empty");
     }
 
     let target_path = ctx.resolve_existing_path(&args.file_path)?;
     let original = fs::read_to_string(&target_path).context("Error reading file")?;
-    let updated = apply_hunks_to_str(&original, args.file_path.trim(), &args.edits)?;
+    let applied = apply_hunks_detailed(&original, args.file_path.trim(), &args.edits)?;
 
-    Ok((target_path, original, updated, args.edits.len()))
+    Ok((target_path, original, applied))
 }
 
 fn fallback_hunk_preview(args: &EditFileArgs) -> (String, String) {
@@ -120,7 +126,7 @@ fn fallback_hunk_preview(args: &EditFileArgs) -> (String, String) {
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "edit_file";
-    const DESCRIPTION: &'static str = "Modify an existing file in the workspace by applying one or more disjoint search/replace hunks atomically. Prefer focused, unique hunks (or pass `start_line` on a hunk to disambiguate duplicates); for rewriting an entire file from scratch, use `create_file` with `overwrite: true`.";
+    const DESCRIPTION: &'static str = "Modify an existing file in the workspace by applying one or more disjoint search/replace hunks atomically. Prefer focused, unique hunks (or pass `start_line` on a hunk to disambiguate duplicates); use `end_search_string` to replace a large block using only its opening and closing anchor lines, or `replace_all: true` to replace every occurrence of a pattern in the file. For rewriting an entire file from scratch, use `create_file` with `overwrite: true`.";
     const PARAM_HINT: &'static str = "{\"file_path\": \"...\", \"edits\": [...]}";
     const SHORT_SUMMARY: &'static str =
         "Apply exact search/replace edits to an existing workspace file.";
@@ -145,8 +151,10 @@ impl ToolMeta for Tool {
                 "file_path",
                 "edits",
                 "search_string",
+                "end_search_string",
                 "replace_string",
                 "start_line",
+                "replace_all",
             ],
         );
 
@@ -158,9 +166,9 @@ impl ToolMeta for Tool {
         });
 
         match preview {
-            Ok((_, original, updated, hunk_count)) => {
-                let _ = writeln!(out, "  hunks: {hunk_count}");
-                approval::append_unified_diff(out, file_path, &original, &updated);
+            Ok((_, original, applied)) => {
+                let _ = writeln!(out, "  hunks: {}", applied.hunk_count);
+                approval::append_unified_diff(out, file_path, &original, &applied.updated);
             }
             Err(e) => {
                 approval::append_warning(out, &e);
@@ -190,21 +198,16 @@ impl ToolMeta for Tool {
         }
         let diff_body = display::format_edit_hunks_diff(&parsed.edits);
         let fence = display::fence_for_content(&diff_body);
-        format!("{fence}diff\n{diff_body}\n{fence}")
+        format!("{result}\n{fence}diff\n{diff_body}\n{fence}")
     }
 }
 
 impl BlockingTool for Tool {
     fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {
-        let (target_path, _, updated, hunk_count) = preview_edits(&args, ctx)?;
-        atomic_write_file(&target_path, updated).context("Error writing file")?;
+        let (target_path, _, applied) = preview_edits(&args, ctx)?;
+        atomic_write_file(&target_path, &applied.updated).context("Error writing file")?;
 
-        let path = args.file_path.trim();
-        if hunk_count == 1 {
-            Ok(format!("Successfully edited {path}"))
-        } else {
-            Ok(format!("Successfully applied {hunk_count} edits to {path}"))
-        }
+        Ok(applied.format_summary(args.file_path.trim()))
     }
 }
 
@@ -253,8 +256,61 @@ mod tests {
         let err_out = Tool::format_result(&args, "Error: search_string not found", true);
         assert_eq!(err_out, "Error: search_string not found");
 
-        let ok_out = Tool::format_result(&args, "Successfully edited src/a.rs", false);
+        let ok_out = Tool::format_result(
+            &args,
+            "Successfully edited src/a.rs (L1 -> L1; 1 lines total)",
+            false,
+        );
+        assert!(
+            ok_out.starts_with("Successfully edited src/a.rs (L1 -> L1; 1 lines total)\n"),
+            "{ok_out}"
+        );
         assert!(ok_out.contains("-let a = 1;"), "{ok_out}");
         assert!(ok_out.contains("+let a = 2;"), "{ok_out}");
+    }
+
+    #[test]
+    fn deserializes_end_search_string_and_replace_all_and_formats_diff() {
+        let args_val = json!({
+            "file_path": "src/a.rs",
+            "edits": [
+                {
+                    "search_string": "fn start() {",
+                    "end_search_string": "} // end",
+                    "replace_string": "fn start() {}"
+                },
+                {
+                    "search_string": "old_tok",
+                    "replace_string": "new_tok",
+                    "replace_all": true
+                }
+            ]
+        });
+        let parsed: EditFileArgs = parse_args(&args_val, Tool::NAME).unwrap();
+        assert_eq!(parsed.edits.len(), 2);
+        assert_eq!(
+            parsed.edits[0].end_search_string.as_deref(),
+            Some("} // end")
+        );
+        assert!(!parsed.edits[0].replace_all);
+        assert!(parsed.edits[1].replace_all);
+
+        let rendered = Tool::format_result(
+            &args_val,
+            "Successfully applied 2 edits to src/a.rs (hunk 1: L1..5 -> L1; hunk 2: 2 replacements at lines 6, 8; 8 lines total)",
+            false,
+        );
+        assert!(
+            rendered.contains("Successfully applied 2 edits to src/a.rs"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("- ... (through end_search_string) ..."),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("@@ edit 2/2 (replace_all) @@"),
+            "{rendered}"
+        );
     }
 }

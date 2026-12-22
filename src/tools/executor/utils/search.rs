@@ -119,26 +119,24 @@ pub fn search_candidate_files(
         return Ok(out);
     }
 
+    let total_candidates = candidate_files.len();
     let mut out = String::new();
     let mut overall_matches = 0usize;
     let mut overall_files = 0usize;
     let mut shown_matches = 0usize;
     let mut shown_files = 0usize;
     let mut hit_limit = false;
+    let mut unscanned_files = 0usize;
 
-    for (abs_path, display_path) in candidate_files {
+    for (file_idx, (abs_path, display_path)) in candidate_files.into_iter().enumerate() {
+        if hit_limit {
+            unscanned_files = total_candidates - file_idx;
+            break;
+        }
+
         let Some(content) = read_utf8_capped(&abs_path, max_file_size) else {
             continue;
         };
-
-        if hit_limit {
-            let file_count = content.lines().filter(|l| matcher.is_match(l)).count();
-            if file_count > 0 {
-                overall_matches += file_count;
-                overall_files += 1;
-            }
-            continue;
-        }
 
         let lines: Vec<&str> = content.lines().collect();
         let mut all_file_matches = Vec::new();
@@ -190,7 +188,7 @@ pub fn search_candidate_files(
         for (r_idx, (start, end)) in ranges.into_iter().enumerate() {
             let mut range_block = String::new();
             if context_radius > 0 && r_idx > 0 {
-                let _ = writeln!(range_block, "  --");
+                let _ = writeln!(range_block, "--");
             }
             let mut range_matches = 0usize;
             for (idx, &line) in lines.iter().enumerate().take(end + 1).skip(start) {
@@ -201,7 +199,7 @@ pub fn search_candidate_files(
                 let sep = if is_hit { ':' } else { '-' };
                 let _ = writeln!(
                     range_block,
-                    "{:>4}{sep} {}",
+                    "{}{sep} {}",
                     idx + 1,
                     truncate_long_line(line, 300)
                 );
@@ -251,15 +249,22 @@ pub fn search_candidate_files(
         ));
     }
 
-    let suffix = if shown_matches < overall_matches || shown_files < overall_files {
-        format!(" — showing {shown_matches} match(es) across {shown_files} file(s)")
+    if unscanned_files > 0 {
+        let _ = write!(
+            out,
+            "\n[Showing {shown_matches} match(es) across {shown_files} file(s) — limit reached ({unscanned_files} file(s) not scanned); refine path/include or use files_with_matches=true]"
+        );
     } else {
-        String::new()
-    };
-    let _ = write!(
-        out,
-        "\n[Found {overall_matches} match(es) across {overall_files} file(s){suffix}]"
-    );
+        let suffix = if shown_matches < overall_matches || shown_files < overall_files {
+            format!(" — showing {shown_matches} match(es) across {shown_files} file(s)")
+        } else {
+            String::new()
+        };
+        let _ = write!(
+            out,
+            "\n[Found {overall_matches} match(es) across {overall_files} file(s){suffix}]"
+        );
+    }
     Ok(out)
 }
 
@@ -306,10 +311,54 @@ mod tests {
             "second file must not be starved: {out}"
         );
         assert!(
+            out.contains("1: let hit = 999;"),
+            "expected compact unpadded line number prefix: {out}"
+        );
+        assert!(
             out.contains(
                 "[Found 61 match(es) across 2 file(s) — showing 6 match(es) across 2 file(s)]"
             ),
             "{out}"
+        );
+    }
+
+    #[test]
+    fn stops_scanning_remaining_files_after_hitting_limit() {
+        let dir = TempDir::new().unwrap();
+        let f1 = dir.path().join("a.rs");
+        let f2 = dir.path().join("b.rs");
+        let f3 = dir.path().join("c.rs");
+
+        fs::write(&f1, "let hit = 1;\nlet hit = 2;\n").unwrap();
+        fs::write(&f2, "let hit = 3;\n").unwrap();
+        fs::write(&f3, "let hit = 4;\n").unwrap();
+
+        let out = search_candidate_files(
+            vec![
+                (f1, "a.rs".into()),
+                (f2, "b.rs".into()),
+                (f3, "c.rs".into()),
+            ],
+            &SearchExecutionParams {
+                pattern: "let hit",
+                fixed_strings: true,
+                files_with_matches: false,
+                case_sensitive: None,
+                context_lines: Some(0),
+                max_results: Some(2),
+                max_matches_per_file: Some(5),
+                max_file_size: 1024 * 1024,
+                max_output_size: 16_384,
+            },
+        )
+        .unwrap();
+
+        assert!(out.contains("1: let hit = 1;"), "{out}");
+        assert!(out.contains("2: let hit = 2;"), "{out}");
+        assert!(!out.contains("=== b.rs ==="), "{out}");
+        assert!(
+            out.contains("limit reached (2 file(s) not scanned)"),
+            "should report early stop without scanning remaining files: {out}"
         );
     }
 }

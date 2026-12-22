@@ -6,14 +6,99 @@ use std::fmt::Write as _;
 
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct EditHunk {
-    /// The exact, unique block of text to search for.
+    /// The exact, unique block of text to search for (or the opening anchor lines when `end_search_string` is set).
     pub search_string: String,
-    /// The replacement text to substitute in place of `search_string`.
+    /// Optional closing anchor text for range replacements: matches from the start of `search_string` through the end of the unique `end_search_string` after it, replacing the entire span with `replace_string`. Cannot be combined with `replace_all: true`.
+    #[serde(default)]
+    pub end_search_string: Option<String>,
+    /// The replacement text to substitute in place of the matched span.
     pub replace_string: String,
     /// Optional 1-based starting line hint to disambiguate when `search_string`
     /// appears multiple times in the file.
     #[serde(default)]
     pub start_line: Option<usize>,
+    /// When `true`, replaces every occurrence of `search_string` in the file instead of requiring a unique match. Cannot be combined with `end_search_string` or `start_line`.
+    #[serde(default)]
+    pub replace_all: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppliedEditSpan {
+    pub hunk_idx: usize,
+    pub old_start_line: usize,
+    pub old_end_line: usize,
+    pub new_start_line: usize,
+    pub new_end_line: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApplyEditsResult {
+    pub updated: String,
+    pub spans: Vec<AppliedEditSpan>,
+    pub hunk_count: usize,
+    pub total_lines: usize,
+}
+
+fn format_line_range(start: usize, end: usize) -> String {
+    if start == end {
+        format!("L{start}")
+    } else {
+        format!("L{start}..{end}")
+    }
+}
+
+fn format_span_change(span: &AppliedEditSpan) -> String {
+    let old_range = format_line_range(span.old_start_line, span.old_end_line);
+    match span.new_end_line {
+        Some(new_end) => {
+            let new_range = format_line_range(span.new_start_line, new_end);
+            format!("{old_range} -> {new_range}")
+        }
+        None => format!("{old_range} -> deleted"),
+    }
+}
+
+impl ApplyEditsResult {
+    /// Formats a compact confirmation string including updated line ranges and
+    /// total line count so subsequent edits stay synchronized without re-reading.
+    pub fn format_summary(&self, path: &str) -> String {
+        let mut hunk_parts = Vec::with_capacity(self.hunk_count);
+        for hunk_idx in 0..self.hunk_count {
+            let hunk_spans: Vec<&AppliedEditSpan> = self
+                .spans
+                .iter()
+                .filter(|s| s.hunk_idx == hunk_idx)
+                .collect();
+            let desc = match hunk_spans.as_slice() {
+                [single] => format_span_change(single),
+                many => {
+                    let lines: Vec<usize> = many.iter().map(|s| s.new_start_line).collect();
+                    format!(
+                        "{} replacements at lines {}",
+                        many.len(),
+                        format_line_list(&lines)
+                    )
+                }
+            };
+            if self.hunk_count == 1 {
+                hunk_parts.push(desc);
+            } else {
+                hunk_parts.push(format!("hunk {}: {desc}", hunk_idx + 1));
+            }
+        }
+        let detail = hunk_parts.join("; ");
+        if self.hunk_count == 1 {
+            format!(
+                "Successfully edited {path} ({detail}; {} lines total)",
+                self.total_lines
+            )
+        } else {
+            format!(
+                "Successfully applied {} edits to {path} ({detail}; {} lines total)",
+                self.hunk_count, self.total_lines
+            )
+        }
+    }
 }
 
 fn normalize_eol(s: &str, use_crlf: bool) -> String {
@@ -227,12 +312,283 @@ enum CanonicalSearchOutcome {
     NotFound,
 }
 
-fn locate_hunk_span(
+struct AnchorMatch {
+    start: usize,
+    end: usize,
+    used_canonical: bool,
+    effective_search: String,
+    stripped_prefix: bool,
+}
+
+fn try_locate_anchor_span(
+    slice: &str,
+    file_path: &str,
+    search: &str,
+    start_line: Option<usize>,
+    hunk_label: &str,
+    field_name: &str,
+    line_offset: usize,
+) -> Result<Option<(usize, usize, bool)>> {
+    let mut matches: Vec<usize> = slice.match_indices(search).map(|(i, _)| i).collect();
+    let mut effective_len = search.len();
+
+    if matches.is_empty() && search.contains('\n') {
+        let target_crlf = slice.contains("\r\n");
+        let alt_search = normalize_eol(search, target_crlf);
+        let alt_matches: Vec<usize> = slice.match_indices(&alt_search).map(|(i, _)| i).collect();
+        if !alt_matches.is_empty() {
+            matches = alt_matches;
+            effective_len = alt_search.len();
+        }
+    }
+
+    match matches.as_slice() {
+        [] => {}
+        &[start] => {
+            return Ok(Some((start, start + effective_len, false)));
+        }
+        many => {
+            let match_lines: Vec<usize> = byte_offsets_to_lines(slice, many)
+                .into_iter()
+                .map(|l| l + line_offset)
+                .collect();
+            if let Some(chosen_idx) = disambiguate_by_start_line(&match_lines, start_line) {
+                let start = many[chosen_idx];
+                return Ok(Some((start, start + effective_len, false)));
+            }
+            let disambig_hint = if field_name == "search_string" {
+                "Include 1-2 surrounding lines to make it unique, or pass `start_line`."
+            } else {
+                "Include 1-2 surrounding lines in `end_search_string` to make the closing anchor unique."
+            };
+            bail!(
+                "{hunk_label}: {field_name} matched {} times in {file_path} (at lines {}). {disambig_hint}",
+                many.len(),
+                format_line_list(&match_lines)
+            );
+        }
+    }
+
+    // Tier 3: whitespace-insensitive line matching under `canonical_line`.
+    let local_start_line = start_line.and_then(|l| l.checked_sub(line_offset));
+    match find_canonical_match(slice, search, local_start_line) {
+        CanonicalSearchOutcome::Unique(start, end) => {
+            return Ok(Some((start, end, true)));
+        }
+        CanonicalSearchOutcome::Ambiguous(cand_lines) => {
+            let adjusted: Vec<usize> = cand_lines.into_iter().map(|l| l + line_offset).collect();
+            bail!(
+                "{hunk_label}: {field_name} matched {} times (under whitespace normalization) in {file_path} (at lines {}). Include more surrounding context.",
+                adjusted.len(),
+                format_line_list(&adjusted)
+            );
+        }
+        CanonicalSearchOutcome::NotFound => {}
+    }
+
+    // Tier 4: non-blank canonical line sequence matching (tolerates added/omitted
+    // blank lines inside multi-line hunks while preserving strict token matching).
+    match find_nonblank_canonical_match(slice, search, local_start_line) {
+        CanonicalSearchOutcome::Unique(start, end) => {
+            return Ok(Some((start, end, true)));
+        }
+        CanonicalSearchOutcome::Ambiguous(cand_lines) => {
+            let adjusted: Vec<usize> = cand_lines.into_iter().map(|l| l + line_offset).collect();
+            bail!(
+                "{hunk_label}: {field_name} matched {} times (ignoring blank-line differences) in {file_path} (at lines {}). Include more surrounding context.",
+                adjusted.len(),
+                format_line_list(&adjusted)
+            );
+        }
+        CanonicalSearchOutcome::NotFound => {}
+    }
+
+    Ok(None)
+}
+
+fn locate_anchor(
+    slice: &str,
+    file_path: &str,
+    raw_search: &str,
+    start_line: Option<usize>,
+    hunk_label: &str,
+    field_name: &str,
+    line_offset: usize,
+) -> Result<AnchorMatch> {
+    if raw_search.is_empty() {
+        bail!("{hunk_label}: {field_name} cannot be empty");
+    }
+
+    if let Some((start, end, used_canonical)) = try_locate_anchor_span(
+        slice,
+        file_path,
+        raw_search,
+        start_line,
+        hunk_label,
+        field_name,
+        line_offset,
+    )? {
+        return Ok(AnchorMatch {
+            start,
+            end,
+            used_canonical,
+            effective_search: raw_search.to_string(),
+            stripped_prefix: false,
+        });
+    }
+
+    if let Some((stripped_search, inferred_line)) = strip_numbered_block(raw_search)
+        && !stripped_search.is_empty()
+    {
+        let effective_line = start_line.or(Some(inferred_line));
+        if let Some((start, end, used_canonical)) = try_locate_anchor_span(
+            slice,
+            file_path,
+            &stripped_search,
+            effective_line,
+            hunk_label,
+            field_name,
+            line_offset,
+        )? {
+            return Ok(AnchorMatch {
+                start,
+                end,
+                used_canonical,
+                effective_search: stripped_search,
+                stripped_prefix: true,
+            });
+        }
+    }
+
+    let hint = nearest_match_hint_with_offset(slice, raw_search, line_offset);
+    bail!("{hunk_label}: {field_name} not found in {file_path}.{hint}")
+}
+
+fn locate_replace_all_spans(
     content: &str,
     file_path: &str,
     hunk: &EditHunk,
     hunk_label: &str,
-) -> Result<(usize, usize, String)> {
+) -> Result<Vec<(usize, usize, String)>> {
+    let raw_search = hunk.search_string.as_str();
+    let raw_replace = hunk.replace_string.as_str();
+    if raw_search.is_empty() {
+        bail!("{hunk_label}: search_string cannot be empty");
+    }
+
+    let find_all = |search: &str, replace: &str| -> Vec<(usize, usize, String)> {
+        let exact: Vec<usize> = content.match_indices(search).map(|(i, _)| i).collect();
+        if !exact.is_empty() {
+            return exact
+                .into_iter()
+                .map(|start| (start, start + search.len(), replace.to_string()))
+                .collect();
+        }
+        if search.contains('\n') {
+            let target_crlf = content.contains("\r\n");
+            let alt_search = normalize_eol(search, target_crlf);
+            let alt_matches: Vec<usize> =
+                content.match_indices(&alt_search).map(|(i, _)| i).collect();
+            if !alt_matches.is_empty() {
+                let alt_replace = normalize_eol(replace, target_crlf);
+                return alt_matches
+                    .into_iter()
+                    .map(|start| (start, start + alt_search.len(), alt_replace.clone()))
+                    .collect();
+            }
+        }
+        Vec::new()
+    };
+
+    let found = find_all(raw_search, raw_replace);
+    if !found.is_empty() {
+        return Ok(found);
+    }
+
+    if let Some((stripped_search, _)) = strip_numbered_block(raw_search)
+        && !stripped_search.is_empty()
+    {
+        let stripped_replace =
+            strip_numbered_block(raw_replace).map_or_else(|| raw_replace.to_string(), |(r, _)| r);
+        let found = find_all(&stripped_search, &stripped_replace);
+        if !found.is_empty() {
+            return Ok(found);
+        }
+    }
+
+    let hint = nearest_match_hint(content, raw_search);
+    bail!("{hunk_label}: search_string not found in {file_path}.{hint}")
+}
+
+fn locate_hunk_spans(
+    content: &str,
+    file_path: &str,
+    hunk: &EditHunk,
+    hunk_label: &str,
+) -> Result<Vec<(usize, usize, String)>> {
+    if hunk.replace_all {
+        if hunk.end_search_string.is_some() {
+            bail!("{hunk_label}: replace_all cannot be combined with end_search_string");
+        }
+        if hunk.start_line.is_some() {
+            bail!("{hunk_label}: replace_all cannot be combined with start_line");
+        }
+        return locate_replace_all_spans(content, file_path, hunk, hunk_label);
+    }
+
+    if let Some(raw_end) = hunk.end_search_string.as_deref() {
+        let start_anchor = locate_anchor(
+            content,
+            file_path,
+            &hunk.search_string,
+            hunk.start_line,
+            hunk_label,
+            "search_string",
+            0,
+        )?;
+        let tail = &content[start_anchor.end..];
+        let tail_line_offset = content[..start_anchor.end]
+            .bytes()
+            .filter(|&b| b == b'\n')
+            .count();
+        let end_anchor = locate_anchor(
+            tail,
+            file_path,
+            raw_end,
+            None,
+            hunk_label,
+            "end_search_string",
+            tail_line_offset,
+        )?;
+
+        let full_start = start_anchor.start;
+        let full_end = start_anchor.end + end_anchor.end;
+        let matched_text = &content[full_start..full_end];
+        let target_crlf = matched_text.contains("\r\n");
+
+        let eff_replace = if start_anchor.stripped_prefix {
+            strip_numbered_block(&hunk.replace_string)
+                .map_or_else(|| hunk.replace_string.clone(), |(r, _)| r)
+        } else {
+            hunk.replace_string.clone()
+        };
+
+        let final_replace = if start_anchor.used_canonical {
+            let reindented = adjust_replacement_indent(
+                matched_text,
+                &start_anchor.effective_search,
+                &eff_replace,
+            );
+            normalize_eol(&reindented, target_crlf)
+        } else if target_crlf && eff_replace.contains('\n') {
+            normalize_eol(&eff_replace, true)
+        } else {
+            eff_replace
+        };
+
+        return Ok(vec![(full_start, full_end, final_replace)]);
+    }
+
     let raw_search = hunk.search_string.as_str();
     let raw_replace = hunk.replace_string.as_str();
     if raw_search.is_empty() {
@@ -247,7 +603,7 @@ fn locate_hunk_span(
         hunk.start_line,
         hunk_label,
     )? {
-        return Ok(res);
+        return Ok(vec![res]);
     }
 
     if let Some((stripped_search, inferred_line)) = strip_numbered_block(raw_search)
@@ -264,7 +620,7 @@ fn locate_hunk_span(
             effective_line,
             hunk_label,
         )? {
-            return Ok(res);
+            return Ok(vec![res]);
         }
     }
 
@@ -495,6 +851,10 @@ fn find_nonblank_canonical_match(
 /// line-based match and centering the snippet around the mismatched (`!=`)
 /// lines rather than blindly truncating after line 8.
 fn nearest_match_hint(content: &str, search: &str) -> String {
+    nearest_match_hint_with_offset(content, search, 0)
+}
+
+fn nearest_match_hint_with_offset(content: &str, search: &str, line_offset: usize) -> String {
     let cleaned_search =
         strip_numbered_block(search).map_or_else(|| search.to_string(), |(s, _)| s);
     let mut search_lines: Vec<String> = cleaned_search.lines().map(canonical_line).collect();
@@ -550,7 +910,7 @@ fn nearest_match_hint(content: &str, search: &str) -> String {
     let _ = write!(
         out,
         "\n  Closest region near line {} ({} of {} line(s) matched under whitespace normalization).\n",
-        best_start + 1,
+        best_start + 1 + line_offset,
         best_score,
         window
     );
@@ -567,7 +927,13 @@ fn nearest_match_hint(content: &str, search: &str) -> String {
         let idx = best_start + j;
         let matched = canon_lines[idx] == *expected;
         let marker = if matched { "  " } else { "!=" };
-        let _ = writeln!(out, "    {:>4} {} {}", idx + 1, marker, raw_lines[idx]);
+        let _ = writeln!(
+            out,
+            "    {:>4} {} {}",
+            idx + 1 + line_offset,
+            marker,
+            raw_lines[idx]
+        );
     }
     if slice_end < eff_window {
         let _ = writeln!(
@@ -579,7 +945,16 @@ fn nearest_match_hint(content: &str, search: &str) -> String {
     out
 }
 
-pub fn apply_hunks_to_str(content: &str, file_path: &str, edits: &[EditHunk]) -> Result<String> {
+fn span_end_line(start_line: usize, text: &str) -> usize {
+    let without_trailing = text.strip_suffix('\n').unwrap_or(text);
+    start_line + without_trailing.bytes().filter(|&b| b == b'\n').count()
+}
+
+pub fn apply_hunks_detailed(
+    content: &str,
+    file_path: &str,
+    edits: &[EditHunk],
+) -> Result<ApplyEditsResult> {
     if edits.is_empty() {
         bail!("'edits' array cannot be empty");
     }
@@ -595,19 +970,31 @@ pub fn apply_hunks_to_str(content: &str, file_path: &str, edits: &[EditHunk]) ->
 
     let mut resolved: Vec<(usize, usize, usize, String)> = Vec::with_capacity(total);
     let mut errors: Vec<String> = Vec::new();
+    let mut succeeded_hunks = 0usize;
     for (idx, hunk) in edits.iter().enumerate() {
-        match locate_hunk_span(content, file_path, hunk, &label_for(idx)) {
-            Ok((start, end, replacement)) => {
-                for &(prev_idx, prev_start, prev_end, _) in &resolved {
-                    if start < prev_end && prev_start < end {
-                        errors.push(format!(
-                            "{} and {} overlap in {file_path}. Edits must be disjoint.",
-                            label_for(prev_idx),
-                            label_for(idx)
-                        ));
+        match locate_hunk_spans(content, file_path, hunk, &label_for(idx)) {
+            Ok(hunk_spans) => {
+                let mut overlap_err: Option<String> = None;
+                'outer: for &(start, end, _) in &hunk_spans {
+                    for &(prev_idx, prev_start, prev_end, _) in &resolved {
+                        if start < prev_end && prev_start < end {
+                            overlap_err = Some(format!(
+                                "{} and {} overlap in {file_path}. Edits must be disjoint.",
+                                label_for(prev_idx),
+                                label_for(idx)
+                            ));
+                            break 'outer;
+                        }
                     }
                 }
-                resolved.push((idx, start, end, replacement));
+                if let Some(err) = overlap_err {
+                    errors.push(err);
+                } else {
+                    succeeded_hunks += 1;
+                    for (start, end, replacement) in hunk_spans {
+                        resolved.push((idx, start, end, replacement));
+                    }
+                }
             }
             Err(e) => errors.push(e.to_string()),
         }
@@ -615,11 +1002,10 @@ pub fn apply_hunks_to_str(content: &str, file_path: &str, edits: &[EditHunk]) ->
 
     if !errors.is_empty() {
         let mut msg = errors.join("\n\n");
-        if total > 1 && !resolved.is_empty() && errors.len() < total {
+        if total > 1 && succeeded_hunks > 0 && succeeded_hunks < total {
             let _ = write!(
                 msg,
-                "\n\n(Note: {}/{total} hunk(s) matched cleanly, but no changes were written because edits are atomic. Fix the failing hunk(s) and retry.)",
-                total - errors.len()
+                "\n\n(Note: {succeeded_hunks}/{total} hunk(s) matched cleanly, but no changes were written because edits are atomic. Fix the failing hunk(s) and retry.)"
             );
         }
         bail!("{msg}");
@@ -628,14 +1014,60 @@ pub fn apply_hunks_to_str(content: &str, file_path: &str, edits: &[EditHunk]) ->
     resolved.sort_by_key(|&(_, start, _, _)| start);
 
     let mut out = String::with_capacity(content.len());
-    let mut cursor = 0;
-    for (_, start, end, replacement) in resolved {
-        out.push_str(&content[cursor..start]);
+    let mut cursor = 0usize;
+    let mut old_line = 1usize;
+    let mut new_line = 1usize;
+    let mut spans = Vec::with_capacity(resolved.len());
+
+    for (hunk_idx, start, end, replacement) in resolved {
+        let unchanged = &content[cursor..start];
+        let unchanged_newlines = unchanged.bytes().filter(|&b| b == b'\n').count();
+        old_line += unchanged_newlines;
+        new_line += unchanged_newlines;
+
+        out.push_str(unchanged);
+
+        let old_text = &content[start..end];
+        let old_start_line = old_line;
+        let old_end_line = span_end_line(old_start_line, old_text);
+
+        let new_start_line = new_line;
+        let new_end_line = if replacement.is_empty() && old_text.ends_with('\n') {
+            None
+        } else {
+            Some(span_end_line(new_start_line, &replacement))
+        };
+
         out.push_str(&replacement);
+        old_line += old_text.bytes().filter(|&b| b == b'\n').count();
+        new_line += replacement.bytes().filter(|&b| b == b'\n').count();
         cursor = end;
+
+        spans.push(AppliedEditSpan {
+            hunk_idx,
+            old_start_line,
+            old_end_line,
+            new_start_line,
+            new_end_line,
+        });
     }
     out.push_str(&content[cursor..]);
-    Ok(out)
+
+    let total_lines = if out.is_empty() {
+        0
+    } else {
+        out.lines().count()
+    };
+    Ok(ApplyEditsResult {
+        updated: out,
+        spans,
+        hunk_count: total,
+        total_lines,
+    })
+}
+
+pub fn apply_hunks_to_str(content: &str, file_path: &str, edits: &[EditHunk]) -> Result<String> {
+    apply_hunks_detailed(content, file_path, edits).map(|res| res.updated)
 }
 
 #[cfg(test)]
@@ -646,8 +1078,10 @@ mod tests {
     fn hunk(search: &str, replace: &str) -> EditHunk {
         EditHunk {
             search_string: search.into(),
+            end_search_string: None,
             replace_string: replace.into(),
             start_line: None,
+            replace_all: false,
         }
     }
 
@@ -826,6 +1260,7 @@ mod tests {
             search_string: "let x = 1;".into(),
             replace_string: "let x = 99;".into(),
             start_line: Some(6),
+            ..Default::default()
         };
         let out = apply_hunks_to_str(content, "dup.rs", &[h]).unwrap();
         assert_eq!(
@@ -839,6 +1274,7 @@ mod tests {
             search_string: "let a = 1;".into(),
             replace_string: "let a = 2;".into(),
             start_line: Some(3),
+            ..Default::default()
         };
         assert!(apply_hunks_to_str(adj, "adj.rs", &[bad]).is_err());
     }
@@ -896,5 +1332,128 @@ mod tests {
         assert!(err.contains("Hunk 1/3:"), "missing hunk 1 error: {err}");
         assert!(err.contains("Hunk 3/3:"), "missing hunk 3 error: {err}");
         assert!(err.contains("1/3 hunk(s) matched cleanly"), "{err}");
+    }
+
+    #[test]
+    fn end_search_string_replaces_anchor_span_and_reports_lines() {
+        let content = concat!(
+            "fn header() {}\n\n",
+            "fn big_fn() {\n",
+            "    let a = 1;\n",
+            "    let b = 2;\n",
+            "    let c = 3;\n",
+            "    println!(\"{}\", a + b + c);\n",
+            "} // end big_fn\n\n",
+            "fn footer() {}\n",
+        );
+        let h = EditHunk {
+            search_string: "fn big_fn() {".into(),
+            end_search_string: Some("} // end big_fn".into()),
+            replace_string: "fn big_fn() {\n    println!(\"6\");\n}".into(),
+            ..Default::default()
+        };
+        let res = apply_hunks_detailed(content, "span.rs", &[h]).unwrap();
+        assert_eq!(
+            res.updated,
+            "fn header() {}\n\nfn big_fn() {\n    println!(\"6\");\n}\n\nfn footer() {}\n"
+        );
+        assert_eq!(
+            res.format_summary("span.rs"),
+            "Successfully edited span.rs (L3..8 -> L3..5; 7 lines total)"
+        );
+    }
+
+    #[test]
+    fn end_search_string_rejects_ambiguous_closing_anchor_with_file_lines() {
+        let content = concat!(
+            "fn first() {\n",
+            "    body();\n",
+            "}\n",
+            "fn second() {\n",
+            "    body();\n",
+            "}\n",
+        );
+        let h = EditHunk {
+            search_string: "fn first() {".into(),
+            end_search_string: Some("}".into()),
+            replace_string: "fn first() {}".into(),
+            ..Default::default()
+        };
+        let err = apply_hunks_detailed(content, "ambig.rs", &[h])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("end_search_string matched 2 times") && err.contains("at lines 3, 6"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn replace_all_replaces_every_occurrence_and_validates_conflicts() {
+        let content =
+            "let old_name = 1;\nlet x = old_name + old_name;\nprintln!(\"{old_name}\");\n";
+        let h = EditHunk {
+            search_string: "old_name".into(),
+            replace_string: "new_name".into(),
+            replace_all: true,
+            ..Default::default()
+        };
+        let res = apply_hunks_detailed(content, "rename.rs", &[h]).unwrap();
+        assert_eq!(
+            res.updated,
+            "let new_name = 1;\nlet x = new_name + new_name;\nprintln!(\"{new_name}\");\n"
+        );
+        assert_eq!(
+            res.format_summary("rename.rs"),
+            "Successfully edited rename.rs (4 replacements at lines 1, 2, 2, 3; 3 lines total)"
+        );
+
+        let conflict_end = EditHunk {
+            search_string: "old_name".into(),
+            end_search_string: Some(";".into()),
+            replace_string: "new_name".into(),
+            replace_all: true,
+            ..Default::default()
+        };
+        assert!(
+            apply_hunks_detailed(content, "rename.rs", &[conflict_end])
+                .unwrap_err()
+                .to_string()
+                .contains("cannot be combined with end_search_string")
+        );
+
+        let conflict_line = EditHunk {
+            search_string: "old_name".into(),
+            replace_string: "new_name".into(),
+            start_line: Some(1),
+            replace_all: true,
+            ..Default::default()
+        };
+        assert!(
+            apply_hunks_detailed(content, "rename.rs", &[conflict_line])
+                .unwrap_err()
+                .to_string()
+                .contains("cannot be combined with start_line")
+        );
+    }
+
+    #[test]
+    fn detailed_summary_tracks_shifted_line_numbers_and_deletions_across_hunks() {
+        let content = "line1\nline2\nline3\nline4\n";
+        let edits = vec![
+            hunk("line2", "line2a\nline2b\nline2c"),
+            hunk("line4", "LINE4"),
+        ];
+        let res = apply_hunks_detailed(content, "shift.rs", &edits).unwrap();
+        assert_eq!(
+            res.format_summary("shift.rs"),
+            "Successfully applied 2 edits to shift.rs (hunk 1: L2 -> L2..4; hunk 2: L4 -> L6; 6 lines total)"
+        );
+
+        let del = apply_hunks_detailed(content, "del.rs", &[hunk("line2\n", "")]).unwrap();
+        assert_eq!(
+            del.format_summary("del.rs"),
+            "Successfully edited del.rs (L2 -> deleted; 3 lines total)"
+        );
     }
 }

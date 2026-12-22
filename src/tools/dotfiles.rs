@@ -2,7 +2,7 @@ use super::{
     BlockingTool, ToolContext, ToolMeta, display,
     executor::approval,
     executor::utils::{
-        edit::{EditHunk, apply_hunks_to_str},
+        edit::{ApplyEditsResult, EditHunk, apply_hunks_detailed},
         fs::{atomic_write_file, read_file_contents, render_directory_listing},
         path::{
             build_globset, ensure_ancestor_within_root, ensure_parent_dir, ensure_within_root,
@@ -1244,12 +1244,13 @@ fn preview_import(commit: &str, scope_path: &str, config: &Config) -> Result<(us
 fn preview_edit(
     args: &DotfilesArgs,
     config: &Config,
-) -> Result<(PathBuf, String, String, String, usize)> {
+) -> Result<(PathBuf, String, String, ApplyEditsResult)> {
     let effective_edits = if args.edits.is_empty() && args.search_string.is_some() {
         vec![EditHunk {
             search_string: args.search_string.clone().unwrap_or_default(),
             replace_string: args.replace_string.clone().unwrap_or_default(),
             start_line: args.start_line,
+            ..Default::default()
         }]
     } else {
         args.edits.clone()
@@ -1262,14 +1263,8 @@ fn preview_edit(
     }
     let (_, target_path, display) = resolve_existing_config_path(&args.path, false, config)?;
     let original = fs::read_to_string(&target_path).context("Error reading config file")?;
-    let updated = apply_hunks_to_str(&original, &display, &effective_edits)?;
-    Ok((
-        target_path,
-        display,
-        original,
-        updated,
-        effective_edits.len(),
-    ))
+    let applied = apply_hunks_detailed(&original, &display, &effective_edits)?;
+    Ok((target_path, display, original, applied))
 }
 
 fn preview_create(args: &DotfilesArgs, config: &Config) -> Result<(PathBuf, String, bool)> {
@@ -1353,7 +1348,9 @@ impl ToolMeta for Tool {
             match parsed.action {
                 DotfilesAction::Edit => approval::append_diff_result(
                     out,
-                    preview_edit(&parsed, config).map(|(_, d, o, u, n)| (d, o, u, Some(n.max(1)))),
+                    preview_edit(&parsed, config).map(|(_, d, o, applied)| {
+                        (d, o, applied.updated, Some(applied.hunk_count.max(1)))
+                    }),
                 ),
                 DotfilesAction::Create => match preview_create(&parsed, config) {
                     Ok((target_path, display, true)) => {
@@ -1442,6 +1439,7 @@ impl ToolMeta for Tool {
                 search_string,
                 replace_string: parsed.replace_string.unwrap_or_default(),
                 start_line: parsed.start_line,
+                ..Default::default()
             }]
         } else {
             parsed.edits
@@ -1494,6 +1492,7 @@ impl BlockingTool for Tool {
                     &display,
                     args.start_line,
                     args.end_line,
+                    false,
                     ctx.max_output_size,
                 )
             }
@@ -1564,14 +1563,10 @@ impl BlockingTool for Tool {
                 )
             }
             DotfilesAction::Edit => {
-                let (target_path, display, _, updated, hunk_count) =
-                    preview_edit(&args, &ctx.config)?;
-                atomic_write_file(&target_path, updated).context("Error writing config file")?;
-                let mut msg = if hunk_count == 1 {
-                    format!("Successfully edited {display}")
-                } else {
-                    format!("Successfully applied {hunk_count} edits to {display}")
-                };
+                let (target_path, display, _, applied) = preview_edit(&args, &ctx.config)?;
+                atomic_write_file(&target_path, &applied.updated)
+                    .context("Error writing config file")?;
+                let mut msg = applied.format_summary(&display);
                 if let Some(check) = validate_written_file(&target_path) {
                     let _ = write!(msg, "\n{check}");
                 }

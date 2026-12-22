@@ -394,7 +394,14 @@ fn execute_read(
     }
     let target = resolve_repo_path(repo_dir, trimmed)?;
     let display = format!("{label}/{trimmed}");
-    read_file_contents(&target, &display, start_line, end_line, max_output_size)
+    read_file_contents(
+        &target,
+        &display,
+        start_line,
+        end_line,
+        false,
+        max_output_size,
+    )
 }
 
 fn execute_search(
@@ -724,8 +731,9 @@ mod tests {
 
         let range =
             execute_read(&root, "owner/demo", "src/main.rs", Some(2), Some(3), 65536).unwrap();
-        assert!(range.contains("   2:     println!(\"needle_one\");"));
-        assert!(range.contains("   3:     println!(\"line_three\");"));
+        assert!(range.contains("    println!(\"needle_one\");"));
+        assert!(range.contains("    println!(\"line_three\");"));
+        assert!(!range.contains("   2: "));
         assert!(range.contains("[Showing lines 2..3 of 4]"));
 
         // Empty files must succeed rather than erroring as binary/unreadable.

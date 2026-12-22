@@ -926,6 +926,7 @@ fn execute_read(args: &SkillArgs, ctx: &ToolContext) -> Result<String> {
         &display,
         args.start_line,
         args.end_line,
+        false,
         ctx.max_output_size,
     )?;
 

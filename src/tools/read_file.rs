@@ -24,12 +24,15 @@ pub struct FileReadRequest {
     /// `app.read_roots` (e.g. `~/.cargo/registry/src`).
     #[serde(alias = "path")]
     pub file_path: String,
-    /// Optional 1-based starting line number (inclusive). If set, output lines are prefixed with line numbers.
+    /// Optional 1-based starting line number (inclusive).
     #[serde(default)]
     pub start_line: Option<usize>,
-    /// Optional 1-based ending line number (inclusive). If set, output lines are prefixed with line numbers.
+    /// Optional 1-based ending line number (inclusive).
     #[serde(default)]
     pub end_line: Option<usize>,
+    /// Optional flag to prefix each emitted line with its 1-based line number (e.g. `42: ...`). Defaults to `false` (verbatim code, with range metadata in the header/footer).
+    #[serde(default)]
+    pub line_numbers: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -78,6 +81,7 @@ fn parse_file_requests_value(
                 file_path: s,
                 start_line: None,
                 end_line: None,
+                line_numbers: false,
             }])
         }
         _ => Err(format!(
@@ -228,6 +232,7 @@ fn execute_multi_file(requests: &[FileReadRequest], ctx: &ToolContext) -> Result
             display_path,
             req.start_line,
             req.end_line,
+            req.line_numbers,
             initial_read_budget,
         ) {
             Ok(content) => slots.push(SlotState::Ready {
@@ -340,6 +345,7 @@ fn execute_multi_file(requests: &[FileReadRequest], ctx: &ToolContext) -> Result
                 display_path,
                 req.start_line,
                 req.end_line,
+                req.line_numbers,
                 file_budget,
             ) {
                 Ok(content) => {
@@ -447,7 +453,7 @@ fn append_positional_to_files(token: &str, map: &mut Map<String, Value>) {
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "read_file";
-    const DESCRIPTION: &'static str = "Read the contents of one or more files in the workspace, inside an active skill directory (e.g. SKILL.md), or under a configured `app.read_roots` directory, optionally restricted to 1-based line ranges `[start_line, end_line]`. Always batch all files or line ranges you want to inspect into a single `read_file` call via `files` rather than making separate `read_file` calls.";
+    const DESCRIPTION: &'static str = "Read the contents of one or more files in the workspace, inside an active skill directory (e.g. SKILL.md), or under a configured `app.read_roots` directory, optionally restricted to 1-based line ranges `[start_line, end_line]`. Returns verbatim code by default (with range metadata in the header/footer); set `line_numbers: true` on a file request only when explicit per-line numbers are needed. Always batch all files or line ranges you want to inspect into a single `read_file` call via `files` rather than making separate `read_file` calls.";
     const PARAM_HINT: &'static str = "<file_path> [start_line] [end_line] [<file2> ...]";
     const SHORT_SUMMARY: &'static str = "Read one or more workspace, active-skill, or read_roots files with optional 1-based line ranges.";
     type Args = ReadFileArgs;
@@ -527,6 +533,7 @@ impl BlockingTool for Tool {
                 req.file_path.trim(),
                 req.start_line,
                 req.end_line,
+                req.line_numbers,
                 ctx.max_output_size,
             );
         }
@@ -590,16 +597,19 @@ mod tests {
                     file_path: "src/a.rs".into(),
                     start_line: Some(1),
                     end_line: Some(5),
+                    line_numbers: false,
                 },
                 FileReadRequest {
                     file_path: "src/b.rs".into(),
                     start_line: Some(10),
                     end_line: None,
+                    line_numbers: false,
                 },
                 FileReadRequest {
                     file_path: "src/routes/[id].tsx".into(),
                     start_line: None,
                     end_line: None,
+                    line_numbers: false,
                 },
             ]
         );
@@ -607,7 +617,7 @@ mod tests {
         // Double-serialized JSON array in `files`
         let stringified: ReadFileArgs = parse_args(
             &json!({
-                "files": "[{\"file_path\": \"a.rs\", \"start_line\": \"1\", \"end_line\": 20}, \"b.rs\"]"
+                "files": "[{\"file_path\": \"a.rs\", \"start_line\": \"1\", \"end_line\": 20, \"line_numbers\": true}, \"b.rs\"]"
             }),
             Tool::NAME,
         )
@@ -619,11 +629,13 @@ mod tests {
                     file_path: "a.rs".into(),
                     start_line: Some(1),
                     end_line: Some(20),
+                    line_numbers: true,
                 },
                 FileReadRequest {
                     file_path: "b.rs".into(),
                     start_line: None,
                     end_line: None,
+                    line_numbers: false,
                 },
             ]
         );
@@ -660,7 +672,7 @@ mod tests {
         let args: ReadFileArgs = serde_json::from_value(json!({
             "files": [
                 { "file_path": "a.rs", "start_line": 1, "end_line": 2 },
-                { "file_path": "a.rs", "start_line": 4, "end_line": 4 },
+                { "file_path": "a.rs", "start_line": 4, "end_line": 4, "line_numbers": true },
                 { "file_path": "b.toml" },
                 { "file_path": "empty.txt" }
             ]
@@ -668,8 +680,10 @@ mod tests {
         .unwrap();
 
         let out = Tool::execute(args, &ctx).unwrap();
-        assert!(out.contains("=== a.rs (lines 1..2) ===\n   1: line1\n   2: line2"));
-        assert!(out.contains("=== a.rs (lines 4..4) ===\n   4: line4"));
+        assert!(
+            out.contains("=== a.rs (lines 1..2) ===\nline1\nline2\n\n[Showing lines 1..2 of 4]")
+        );
+        assert!(out.contains("=== a.rs (lines 4..4) ===\n4: line4\n\n[Showing lines 4..4 of 4]"));
         assert!(out.contains("=== b.toml ===\n[pkg]\nname = \"demo\""));
         assert!(out.contains("=== empty.txt ===\n(Empty file)"));
     }
@@ -803,7 +817,7 @@ mod tests {
         });
         let raw = concat!(
             "=== src/a.rs (lines 1..2) ===\n",
-            "   1: fn a() {}\n\n",
+            "fn a() {}\n\n",
             "=== Cargo.toml ===\n",
             "[package]\n",
             "name = \"demo\"\n\n",
@@ -811,7 +825,7 @@ mod tests {
             "Error: Target path does not exist: 'missing.rs'"
         );
         let formatted = Tool::format_result(&multi_args, raw, false);
-        assert!(formatted.contains("**src/a.rs (lines 1..2)**\n```rs\n   1: fn a() {}\n```"));
+        assert!(formatted.contains("**src/a.rs (lines 1..2)**\n```rs\nfn a() {}\n```"));
         assert!(formatted.contains("**Cargo.toml**\n```toml\n[package]\nname = \"demo\"\n```"));
         assert!(formatted.contains("**missing.rs**\nError: Target path does not exist"));
         assert!(!formatted.contains("```\nError:"));
