@@ -1,4 +1,4 @@
-//! `image` — deterministic, offline image manipulation.
+//! `image_ops` — deterministic, offline image manipulation.
 //!
 //! This tool performs exact pixel operations on a local raster image:
 //! `info`, `resize`, `crop`, `rotate`, `flip`, `convert` (format), and
@@ -66,8 +66,9 @@ pub struct ImageArgs {
     /// `overlay`'s base? No — this is always the base/canvas image.
     #[serde(default)]
     image: String,
-    /// Output file path (workspace-relative or absolute). Defaults to a new
-    /// non-destructive file in the system temp dir. Ignored for `info`.
+    /// Output file path, relative to the active workspace (absolute paths and
+    /// `..` traversal are rejected). Defaults to a new non-destructive file in
+    /// the system temp dir. Ignored for `info`.
     #[serde(default)]
     output: String,
     /// Overwrite the input file in place instead of writing a new one.
@@ -213,6 +214,11 @@ fn resolve_local_image(raw: &str, ctx: &ToolContext) -> Result<PathBuf> {
 }
 
 /// Canonicalize `path` if it is a file under the system temp dir.
+///
+/// NOTE(post-merge): on `main`, `image_gen` saves to a configurable,
+/// workspace-anchored output dir (`resolve_image_output_dir`). Once that lands
+/// here, this input whitelist should also accept that directory so `image_ops`
+/// can read images produced by `image_gen`.
 fn canonical_if_under_temp_dir(path: &Path) -> Option<PathBuf> {
     if !path.is_file() {
         return None;
@@ -292,18 +298,21 @@ fn target_format(args: &ImageArgs, input: &Path) -> Result<ImageFormat> {
     Ok(ImageFormat::Png)
 }
 
-/// Resolve the output path: `in_place` → input; explicit `output` → that path
-/// (absolute, or workspace-relative); otherwise a fresh temp-dir file.
-fn resolve_output(args: &ImageArgs, input: &Path, fmt: ImageFormat, root: &Path) -> Result<PathBuf> {
+/// Resolve the output path: `in_place` → input; explicit `output` → that
+/// workspace-relative path (validated for containment and exclusions); otherwise
+/// a fresh temp-dir file. Absolute paths and `..` traversal are rejected so the
+/// tool cannot write outside the active workspace.
+fn resolve_output(args: &ImageArgs, input: &Path, fmt: ImageFormat, ctx: &ToolContext) -> Result<PathBuf> {
     if args.in_place {
         return Ok(input.to_path_buf());
     }
 
     let out = args.output.trim();
     if !out.is_empty() {
-        let expanded = shellexpand::tilde(out);
-        let p = PathBuf::from(expanded.as_ref());
-        let p = if p.is_absolute() { p } else { root.join(p) };
+        // Route through the shared writable-path resolver so absolute paths and
+        // `..` traversal are rejected and workspace containment + exclusion rules
+        // apply (consistent with create_file / edit_file / fs).
+        let (p, _) = ctx.resolve_writable_path(out, /*overwrite*/ true)?;
         if let Some(parent) = p.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -313,6 +322,9 @@ fn resolve_output(args: &ImageArgs, input: &Path, fmt: ImageFormat, root: &Path)
         return Ok(p);
     }
 
+    // NOTE(post-merge): default to the system temp dir for now. On `main`,
+    // `image_gen` uses a configurable, workspace-anchored output dir; align this
+    // default with it once that lands so both tools share one output location.
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_micros())
@@ -526,8 +538,15 @@ fn apply_overlay(
 
     let x0 = ox.max(0);
     let y0 = oy.max(0);
-    let x1 = i32::try_from(bw).unwrap_or(i32::MAX).min(ox + i32::try_from(tw).unwrap_or(i32::MAX));
-    let y1 = i32::try_from(bh).unwrap_or(i32::MAX).min(oy + i32::try_from(th).unwrap_or(i32::MAX));
+    let base_w = i32::try_from(bw).unwrap_or(i32::MAX);
+    let base_h = i32::try_from(bh).unwrap_or(i32::MAX);
+    let top_w = i32::try_from(tw).unwrap_or(i32::MAX);
+    let top_h = i32::try_from(th).unwrap_or(i32::MAX);
+    // `saturating_add` keeps the far edge overflow-safe for extreme (attacker-
+    // controlled) offsets; the `x1 <= x0` guard below then drops fully off-canvas
+    // overlays before any per-pixel math runs.
+    let x1 = base_w.min(ox.saturating_add(top_w));
+    let y1 = base_h.min(oy.saturating_add(top_h));
     if x1 <= x0 || y1 <= y0 {
         return;
     }
@@ -562,10 +581,10 @@ fn finish(
     out: DynamicImage,
     verb: &str,
     detail: String,
-    root: &Path,
+    ctx: &ToolContext,
 ) -> Result<String> {
     let fmt = target_format(args, input)?;
-    let out_path = resolve_output(args, input, fmt, root)?;
+    let out_path = resolve_output(args, input, fmt, ctx)?;
     let buf = out.to_rgba8();
     save_buffer(&buf, &out_path, fmt, args.quality)?;
 
@@ -601,7 +620,7 @@ fn perform(
     args: &ImageArgs,
     input: &Path,
     overlay: Option<&Path>,
-    root: &Path,
+    ctx: &ToolContext,
 ) -> Result<String> {
     match args.action {
         ImageAction::Info => do_info(input),
@@ -628,7 +647,7 @@ fn perform(
                 DynamicImage::ImageRgba8(out),
                 "Resized",
                 format!("{}x{}", final_dims.0, final_dims.1),
-                root,
+                ctx,
             )
         }
 
@@ -642,7 +661,7 @@ fn perform(
                 out,
                 "Cropped",
                 format!("{cw}x{ch} at ({cx},{cy})"),
-                root,
+                ctx,
             )
         }
 
@@ -652,7 +671,7 @@ fn perform(
                 .degrees
                 .ok_or_else(|| anyhow::anyhow!("`rotate` requires `degrees`."))?;
             let out = rotate_image(&img, deg, &args.background)?;
-            finish(args, input, out, "Rotated", format!("{deg}°"), root)
+            finish(args, input, out, "Rotated", format!("{deg}°"), ctx)
         }
 
         ImageAction::Flip => {
@@ -666,7 +685,7 @@ fn perform(
                     "Unknown flip direction '{other}'. Use `horizontal` or `vertical`."
                 ),
             };
-            finish(args, input, DynamicImage::ImageRgba8(out), "Flipped", dir, root)
+            finish(args, input, DynamicImage::ImageRgba8(out), "Flipped", dir, ctx)
         }
 
         ImageAction::Convert => {
@@ -679,7 +698,7 @@ fn perform(
                 DynamicImage::ImageRgba8(out),
                 "Converted",
                 format!("{fmt:?}"),
-                root,
+                ctx,
             )
         }
 
@@ -700,7 +719,7 @@ fn perform(
                 DynamicImage::ImageRgba8(out),
                 "Overlaid",
                 format!("{} at ({ox},{oy})", top_path.display()),
-                root,
+                ctx,
             )
         }
     }
@@ -709,7 +728,7 @@ fn perform(
 // ── Tool impls ───────────────────────────────────────────────────────────────
 
 impl ToolMeta for Tool {
-    const NAME: &'static str = "image";
+    const NAME: &'static str = "image_ops";
     const DESCRIPTION: &'static str = "Deterministic local image manipulation: resize, crop, rotate, flip, convert format, or overlay/composite one image onto another. Works offline with no GPU; the result is written to a new file (or in place) and rendered inline in the TUI.";
     const SUBACTIONS: &'static [&'static str] = &["info", "resize", "crop", "rotate", "flip", "convert", "overlay"];
     const DEFAULT_ACTION: Option<&'static str> = Some("info");
@@ -732,7 +751,7 @@ impl BlockingTool for Tool {
             resolve_input_image(&args.overlay_image, ctx)
         })
         .transpose()?;
-        perform(&args, &input, overlay.as_deref(), &ctx.root)
+        perform(&args, &input, overlay.as_deref(), ctx)
     }
 }
 
@@ -742,6 +761,8 @@ impl BlockingTool for Tool {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
+    use crate::config::Config;
+    use crate::tools::{SessionToolState, ToolContext};
     use image::{ImageBuffer, Rgba};
 
     fn make_png(dir: &Path, name: &str, w: u32, h: u32) -> PathBuf {
@@ -784,14 +805,30 @@ mod tests {
         PathBuf::from(line.trim().trim_start_matches("image:").trim())
     }
 
+    /// Build a `ToolContext` rooted at `dir` so write-path resolution (workspace
+    /// containment + exclusions) is exercised against a real, canonical root.
+    fn ctx_for(dir: &Path) -> ToolContext {
+        ToolContext {
+            root: dunce::canonicalize(dir).unwrap(),
+            max_output_size: 4096,
+            active_skill: None,
+            session_id: None,
+            session_tools: SessionToolState::default(),
+            config: Config::default(),
+            attachments: None,
+            bg_tasks: None,
+        }
+    }
+
     #[test]
     fn resize_preserves_aspect_and_saves() {
         let dir = tempfile::tempdir().unwrap();
         let src = make_png(dir.path(), "in.png", 200, 100);
+        let ctx = ctx_for(dir.path());
         let mut a = args(ImageAction::Resize);
         a.width = Some(100); // height auto -> 50 (aspect)
-        a.output = dir.path().join("out.png").to_string_lossy().into();
-        let out = perform(&a, &src, None, dir.path()).unwrap();
+        a.output = "out.png".into();
+        let out = perform(&a, &src, None, &ctx).unwrap();
         let p = output_path_from(&out);
         assert_eq!(image::image_dimensions(&p).unwrap(), (100, 50));
     }
@@ -800,12 +837,13 @@ mod tests {
     fn resize_exact_when_keep_aspect_false() {
         let dir = tempfile::tempdir().unwrap();
         let src = make_png(dir.path(), "in.png", 200, 100);
+        let ctx = ctx_for(dir.path());
         let mut a = args(ImageAction::Resize);
         a.width = Some(50);
         a.height = Some(50);
         a.keep_aspect = Some(false);
-        a.output = dir.path().join("out.png").to_string_lossy().into();
-        let out = perform(&a, &src, None, dir.path()).unwrap();
+        a.output = "out.png".into();
+        let out = perform(&a, &src, None, &ctx).unwrap();
         assert_eq!(image::image_dimensions(output_path_from(&out)).unwrap(), (50, 50));
     }
 
@@ -813,13 +851,14 @@ mod tests {
     fn crop_exact_region() {
         let dir = tempfile::tempdir().unwrap();
         let src = make_png(dir.path(), "in.png", 100, 100);
+        let ctx = ctx_for(dir.path());
         let mut a = args(ImageAction::Crop);
         a.x = Some(10);
         a.y = Some(20);
         a.width = Some(30);
         a.height = Some(40);
-        a.output = dir.path().join("out.png").to_string_lossy().into();
-        let out = perform(&a, &src, None, dir.path()).unwrap();
+        a.output = "out.png".into();
+        let out = perform(&a, &src, None, &ctx).unwrap();
         assert_eq!(image::image_dimensions(output_path_from(&out)).unwrap(), (30, 40));
     }
 
@@ -827,20 +866,22 @@ mod tests {
     fn crop_out_of_bounds_is_rejected() {
         let dir = tempfile::tempdir().unwrap();
         let src = make_png(dir.path(), "in.png", 100, 100);
+        let ctx = ctx_for(dir.path());
         let mut a = args(ImageAction::Crop);
         a.x = Some(90);
         a.width = Some(30); // 90 + 30 > 100
-        assert!(perform(&a, &src, None, dir.path()).is_err());
+        assert!(perform(&a, &src, None, &ctx).is_err());
     }
 
     #[test]
     fn rotate90_swaps_dimensions() {
         let dir = tempfile::tempdir().unwrap();
         let src = make_png(dir.path(), "in.png", 60, 40);
+        let ctx = ctx_for(dir.path());
         let mut a = args(ImageAction::Rotate);
         a.degrees = Some(90);
-        a.output = dir.path().join("out.png").to_string_lossy().into();
-        let out = perform(&a, &src, None, dir.path()).unwrap();
+        a.output = "out.png".into();
+        let out = perform(&a, &src, None, &ctx).unwrap();
         assert_eq!(image::image_dimensions(output_path_from(&out)).unwrap(), (40, 60));
     }
 
@@ -848,11 +889,12 @@ mod tests {
     fn rotate_arbitrary_grows_canvas_and_fills() {
         let dir = tempfile::tempdir().unwrap();
         let src = make_png(dir.path(), "in.png", 40, 40);
+        let ctx = ctx_for(dir.path());
         let mut a = args(ImageAction::Rotate);
         a.degrees = Some(45);
         a.background = "#ff0000".into();
-        a.output = dir.path().join("out.png").to_string_lossy().into();
-        let out = perform(&a, &src, None, dir.path()).unwrap();
+        a.output = "out.png".into();
+        let out = perform(&a, &src, None, &ctx).unwrap();
         let (w, h) = image::image_dimensions(output_path_from(&out)).unwrap();
         // A 45° rotation of a square is strictly larger than the original.
         assert!(w > 40 && h > 40);
@@ -862,10 +904,11 @@ mod tests {
     fn flip_horizontal_mirrors_pixels() {
         let dir = tempfile::tempdir().unwrap();
         let src = make_png(dir.path(), "in.png", 8, 1);
+        let ctx = ctx_for(dir.path());
         let mut a = args(ImageAction::Flip);
         a.direction = "horizontal".into();
-        a.output = dir.path().join("out.png").to_string_lossy().into();
-        let out = perform(&a, &src, None, dir.path()).unwrap();
+        a.output = "out.png".into();
+        let out = perform(&a, &src, None, &ctx).unwrap();
         let img = image::open(output_path_from(&out)).unwrap().to_rgba8();
         // Source row is [0,1,2,...,7]; flipped it must be reversed.
         assert_eq!(img.get_pixel(0, 0)[0], 7);
@@ -876,11 +919,12 @@ mod tests {
     fn convert_to_jpeg_writes_valid_file() {
         let dir = tempfile::tempdir().unwrap();
         let src = make_png(dir.path(), "in.png", 32, 32);
+        let ctx = ctx_for(dir.path());
         let mut a = args(ImageAction::Convert);
         a.format = "jpeg".into();
         a.quality = Some(85);
-        a.output = dir.path().join("out.jpg").to_string_lossy().into();
-        let out = perform(&a, &src, None, dir.path()).unwrap();
+        a.output = "out.jpg".into();
+        let out = perform(&a, &src, None, &ctx).unwrap();
         let p = output_path_from(&out);
         assert_eq!(p.extension().and_then(|e| e.to_str()), Some("jpg"));
         let _ = image::open(&p).unwrap(); // decodes cleanly
@@ -891,11 +935,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let base = make_png(dir.path(), "base.png", 50, 50);
         let top = make_png(dir.path(), "top.png", 20, 20);
+        let ctx = ctx_for(dir.path());
         let mut a = args(ImageAction::Overlay);
         a.overlay_x = Some(10);
         a.overlay_y = Some(10);
-        a.output = dir.path().join("out.png").to_string_lossy().into();
-        let out = perform(&a, &base, Some(&top), dir.path()).unwrap();
+        a.output = "out.png".into();
+        let out = perform(&a, &base, Some(&top), &ctx).unwrap();
         assert_eq!(image::image_dimensions(output_path_from(&out)).unwrap(), (50, 50));
     }
 
@@ -903,8 +948,9 @@ mod tests {
     fn info_reports_dimensions() {
         let dir = tempfile::tempdir().unwrap();
         let src = make_png(dir.path(), "in.png", 64, 32);
+        let ctx = ctx_for(dir.path());
         let a = args(ImageAction::Info);
-        let out = perform(&a, &src, None, dir.path()).unwrap();
+        let out = perform(&a, &src, None, &ctx).unwrap();
         assert!(out.contains("dimensions: 64x32"), "got: {out}");
     }
 }
