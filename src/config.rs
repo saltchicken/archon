@@ -376,8 +376,8 @@ pub const DEFAULT_KNOWLEDGE_DB_PATH: &str = "~/.local/share/archon/knowledge.db"
 /// `[knowledge.tools.<tool_name>]`.
 ///
 /// Tool working knowledge is opt-in per tool: only tools declared in
-/// `KnowledgeSettings::tools` with `enabled = true` participate in load briefs,
-/// error-triggered lookups, and recovery lesson nudges.
+/// `KnowledgeSettings::tools` with `enabled = true` participate in load/use
+/// briefs, error/argument lookups, and recovery/use lesson nudges.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ToolKnowledgeConfig {
@@ -392,15 +392,36 @@ pub struct ToolKnowledgeConfig {
     /// Target collection suggested when recording new lessons for this tool.
     /// Defaults to the first resolved collection when omitted or blank.
     pub write_collection: Option<String>,
-    /// Surface a compact index of recent source titles in `load_tools` output
-    /// when this tool is newly activated for a session. Default: `true`.
+    /// Surface a compact working-knowledge brief in `load_tools` output when
+    /// this deferred tool is newly activated for a session. Default: `true`.
     pub brief_on_load: bool,
+    /// Surface a compact working-knowledge brief on the first model invocation
+    /// of this tool in a session if it has not already been briefed (e.g. for
+    /// always-loaded core tools or skill-activated tools). Deduplicated per
+    /// session with `brief_on_load`. Default: `true`.
+    pub brief_on_use: bool,
+    /// Inline compact excerpts of `pinned` playbook sources directly inside
+    /// load/use briefs (within a tight character budget) instead of listing
+    /// titles only. Default: `true`.
+    pub inline_pinned: bool,
     /// Run a high-precision FTS5 lookup against bound collections when this
     /// tool fails and attach strong matches to the error output. Default: `true`.
     pub lookup_on_error: bool,
+    /// Run a high-precision FTS5 lookup against bound collections using
+    /// distinctive tokens from the tool's arguments on non-error calls,
+    /// deduplicated per source ID across the session. Default: `false`.
+    pub lookup_on_use: bool,
     /// Append a one-line reminder to record a reusable lesson when this tool
     /// succeeds after failing earlier in the same session. Default: `true`.
     pub nudge_on_recovery: bool,
+    /// Append a one-line general learning reminder once per session after this
+    /// tool succeeds `nudge_on_use_after` times (beyond error recovery).
+    /// Default: `false`.
+    pub nudge_on_use: bool,
+    /// Number of successful uses in a session before `nudge_on_use` fires
+    /// (`1` = first successful use; `2+` = iterative/repeated use). Values of
+    /// `0` are clamped to `1`. Default: `1`.
+    pub nudge_on_use_after: u32,
 }
 
 impl Default for ToolKnowledgeConfig {
@@ -410,13 +431,27 @@ impl Default for ToolKnowledgeConfig {
             collections: Vec::new(),
             write_collection: None,
             brief_on_load: true,
+            brief_on_use: true,
+            inline_pinned: true,
             lookup_on_error: true,
+            lookup_on_use: false,
             nudge_on_recovery: true,
+            nudge_on_use: false,
+            nudge_on_use_after: 1,
         }
     }
 }
 
 impl ToolKnowledgeConfig {
+    /// Returns the effective `nudge_on_use_after` threshold (clamped to `>= 1`).
+    #[must_use]
+    pub const fn effective_nudge_on_use_after(&self) -> u32 {
+        if self.nudge_on_use_after == 0 {
+            1
+        } else {
+            self.nudge_on_use_after
+        }
+    }
     /// Resolves this entry's ordered, deduplicated collections, falling back to
     /// `[tool_name]` when `collections` is empty or blank.
     #[must_use]
@@ -465,7 +500,8 @@ pub struct KnowledgeSettings {
     /// available for the turn.
     pub prompt_collections: bool,
     /// Master switch for per-tool working knowledge hooks (`brief_on_load`,
-    /// `lookup_on_error`, `nudge_on_recovery`, and catalog tool tags).
+    /// `brief_on_use`, `inline_pinned`, `lookup_on_error`, `lookup_on_use`,
+    /// `nudge_on_recovery`, `nudge_on_use`, and catalog tool tags).
     /// Individual tools remain opt-in via `[knowledge.tools.<name>]`.
     /// Default: `true`.
     pub tool_knowledge: bool,
@@ -2162,8 +2198,15 @@ collections = ["image_gen", "  ", "image_gen"]
 collections = ["rust-ecosystem", "cargo"]
 write_collection = "cargo"
 brief_on_load = false
+brief_on_use = false
+inline_pinned = false
+lookup_on_use = true
+nudge_on_use = true
+nudge_on_use_after = 3
 
 [tools.browser]
+nudge_on_use = true
+nudge_on_use_after = 0
 
 [tools.disabled_tool]
 enabled = false
@@ -2195,7 +2238,18 @@ collections = ["meta"]
 
         // Explicit collections are trimmed & deduplicated; write_collection falls back to first.
         let ig = settings.tool_config("image_gen").unwrap();
-        assert!(ig.enabled && ig.brief_on_load && ig.lookup_on_error && ig.nudge_on_recovery);
+        assert!(
+            ig.enabled
+                && ig.brief_on_load
+                && ig.brief_on_use
+                && ig.inline_pinned
+                && ig.lookup_on_error
+                && !ig.lookup_on_use
+                && ig.nudge_on_recovery
+                && !ig.nudge_on_use
+        );
+        assert_eq!(ig.nudge_on_use_after, 1);
+        assert_eq!(ig.effective_nudge_on_use_after(), 1);
         assert_eq!(
             settings.resolved_tool_collections("image_gen"),
             vec!["image_gen"]
@@ -2210,8 +2264,14 @@ collections = ["meta"]
         // Multi-collection binding + explicit write_collection + partial flag override.
         let cargo = settings.tool_config("cargo").unwrap();
         assert!(!cargo.brief_on_load);
+        assert!(!cargo.brief_on_use);
+        assert!(!cargo.inline_pinned);
         assert!(cargo.lookup_on_error);
+        assert!(cargo.lookup_on_use);
         assert!(cargo.nudge_on_recovery);
+        assert!(cargo.nudge_on_use);
+        assert_eq!(cargo.nudge_on_use_after, 3);
+        assert_eq!(cargo.effective_nudge_on_use_after(), 3);
         assert_eq!(
             settings.resolved_tool_collections("cargo"),
             vec!["rust-ecosystem", "cargo"]
@@ -2221,7 +2281,10 @@ collections = ["meta"]
             Some("cargo")
         );
 
-        // Empty collections defaults to [tool_name].
+        // Empty collections defaults to [tool_name]; nudge_on_use_after=0 clamps to 1.
+        let browser = settings.tool_config("browser").unwrap();
+        assert!(browser.nudge_on_use);
+        assert_eq!(browser.effective_nudge_on_use_after(), 1);
         assert_eq!(
             settings.resolved_tool_collections("browser"),
             vec!["browser"]

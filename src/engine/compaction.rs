@@ -558,6 +558,11 @@ impl CoreEngine {
         match res {
             Ok(summary) => {
                 self.session.turns_since_auto_compact = 0;
+                // Prior tool briefs and argument hints may have been compacted away;
+                // allow tools to re-hydrate their working memory once post-compaction
+                // while keeping session-level use counts and nudge dedup intact.
+                self.session.briefed_knowledge_tools.clear();
+                self.session.injected_knowledge_sources.clear();
                 // Save a snapshot of the full pre-compaction context before it's replaced.
                 self.save_compaction_snapshot().await;
                 if let Some(pending) = pending_auto {
@@ -993,6 +998,22 @@ mod tests {
             ChatMessage::new("user", "current q"),
         ];
         engine.session.turns_since_auto_compact = 10;
+        engine
+            .session
+            .briefed_knowledge_tools
+            .insert("image_gen".into());
+        engine
+            .session
+            .injected_knowledge_sources
+            .insert("src-pinned".into());
+        engine
+            .session
+            .knowledge_tool_use_counts
+            .insert("image_gen".into(), 2);
+        engine
+            .session
+            .nudged_knowledge_tools
+            .insert("image_gen".into());
         engine.inflight.compact.pending_auto_compact = Some(PendingAutoCompact {
             turn: test_turn(32_768),
             preserved_trailing: vec![ChatMessage::new("user", "current q")],
@@ -1007,6 +1028,13 @@ mod tests {
 
         assert!(engine.inflight.compact.pending_auto_compact.is_none());
         assert_eq!(engine.session.turns_since_auto_compact, 0);
+        assert!(engine.session.briefed_knowledge_tools.is_empty());
+        assert!(engine.session.injected_knowledge_sources.is_empty());
+        assert_eq!(
+            engine.session.knowledge_tool_use_counts.get("image_gen"),
+            Some(&2)
+        );
+        assert!(engine.session.nudged_knowledge_tools.contains("image_gen"));
         assert_eq!(engine.session.messages.len(), 3);
         assert!(
             engine.session.messages[0]

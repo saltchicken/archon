@@ -24,8 +24,14 @@ const MAX_QUERY_LIMIT: usize = 20;
 const MAX_FILE_BYTES: u64 = 1_048_576; // 1 MiB
 const MAX_DIR_FILES: usize = 200;
 const MAX_AUTO_TITLE_CHARS: usize = 80;
-/// Maximum number of recent source titles shown in a `load_tools` working-knowledge brief.
+/// Maximum number of recent source titles shown in a working-knowledge brief.
 const MAX_TOOL_BRIEF_SOURCES: usize = 8;
+/// Maximum number of pinned playbook sources whose body excerpts are inlined in a brief.
+const MAX_TOOL_BRIEF_PINNED_SOURCES: usize = 3;
+/// Maximum byte budget for an individual pinned playbook excerpt inlined in a brief.
+const MAX_TOOL_BRIEF_PINNED_BYTES_PER_SOURCE: usize = 450;
+/// Maximum combined byte budget across all pinned excerpts inlined in a single brief.
+const MAX_TOOL_BRIEF_PINNED_TOTAL_BYTES: usize = 1000;
 /// Maximum number of FTS5 hits attached to a failing tool output.
 const MAX_ERROR_HINT_HITS: usize = 2;
 /// Candidate pool fetched from FTS5 before applying the error precision gate.
@@ -34,6 +40,19 @@ const MAX_ERROR_HINT_CANDIDATES: usize = 6;
 const MAX_ERROR_HINT_TOKENS: usize = 16;
 /// Maximum byte budget per chunk snippet attached to a failing tool output.
 const MAX_ERROR_HINT_CHARS: usize = 500;
+/// Maximum number of FTS5 hits attached by argument-aware `lookup_on_use`.
+const MAX_USE_HINT_HITS: usize = 2;
+/// Candidate pool fetched from FTS5 before precision + session-dedup filtering.
+const MAX_USE_HINT_CANDIDATES: usize = 8;
+/// Maximum number of distinctive argument tokens forwarded to FTS5.
+const MAX_USE_HINT_TOKENS: usize = 12;
+/// Maximum byte budget per chunk snippet attached by `lookup_on_use`.
+const MAX_USE_HINT_CHARS: usize = 450;
+/// Maximum cumulative bytes of JSON string values inspected for `lookup_on_use`.
+const MAX_ARG_SCAN_BYTES: usize = 4096;
+/// Individual JSON string values longer than this are skipped by `lookup_on_use`
+/// (e.g. large file bodies in `create_file`/`edit_file`).
+const MAX_ARG_STRING_BYTES: usize = 2048;
 
 /// High-frequency English and generic CLI/error words stripped from automated
 /// error-triggered FTS5 queries so `OR` lookups don't produce noisy matches.
@@ -276,6 +295,7 @@ enum UpsertOutcome {
 
 #[derive(Debug, Clone)]
 struct QueryHit {
+    source_id: String,
     collection: String,
     title: String,
     heading: String,
@@ -284,6 +304,22 @@ struct QueryHit {
     score: f64,
     kind: KnowledgeKind,
     pinned: bool,
+}
+
+/// Rendered working-knowledge brief for a tool plus the source IDs whose
+/// bodies were inlined (so subsequent per-session lookups skip duplicating them).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolBriefOutput {
+    pub text: String,
+    pub inlined_source_ids: Vec<String>,
+}
+
+/// Rendered argument-matched working-knowledge hints for a tool invocation
+/// plus the source IDs injected (for per-session deduplication).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolUseHints {
+    pub text: String,
+    pub source_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -748,6 +784,7 @@ fn query_chunks(
 
     let mut stmt = conn.prepare(
         "SELECT
+             s.id,
              s.collection,
              s.title,
              c.heading,
@@ -786,15 +823,16 @@ fn query_chunks(
                 limit as i64
             ],
             |row| {
-                let kind_raw: String = row.get(6)?;
-                let pinned_int: i64 = row.get(7)?;
+                let kind_raw: String = row.get(7)?;
+                let pinned_int: i64 = row.get(8)?;
                 Ok(QueryHit {
-                    collection: row.get(0)?,
-                    title: row.get(1)?,
-                    heading: row.get(2)?,
-                    locator: row.get(3)?,
-                    content: row.get(4)?,
-                    score: row.get(5)?,
+                    source_id: row.get(0)?,
+                    collection: row.get(1)?,
+                    title: row.get(2)?,
+                    heading: row.get(3)?,
+                    locator: row.get(4)?,
+                    content: row.get(5)?,
+                    score: row.get(6)?,
                     kind: KnowledgeKind::from_db(&kind_raw),
                     pinned: pinned_int != 0,
                 })
@@ -1299,11 +1337,16 @@ fn format_source_meta_tag(kind: KnowledgeKind, pinned: bool) -> String {
     }
 }
 
+/// Maximum number of excluded source IDs bound directly into a SQL `NOT IN`
+/// predicate so SQLite parameter limits are never approached.
+const MAX_SQL_EXCLUDE_SOURCE_IDS: usize = 500;
+
 fn query_chunks_in_collections(
     conn: &Connection,
     fts_expr: &str,
     collections: &[String],
     workspace_key: &str,
+    exclude_source_ids: &HashSet<String>,
     limit: usize,
 ) -> Result<Vec<QueryHit>> {
     if collections.is_empty() {
@@ -1315,11 +1358,26 @@ fn query_chunks_in_collections(
         .collect::<Vec<_>>()
         .join(", ");
     let ws_idx = collections.len() + 2;
-    let limit_idx = collections.len() + 3;
+
+    let mut excluded: Vec<&str> = exclude_source_ids.iter().map(String::as_str).collect();
+    excluded.sort_unstable();
+    excluded.truncate(MAX_SQL_EXCLUDE_SOURCE_IDS);
+
+    let exclude_clause = if excluded.is_empty() {
+        String::new()
+    } else {
+        let ex_placeholders = (0..excluded.len())
+            .map(|i| format!("?{}", ws_idx + 1 + i))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("\n               AND s.id NOT IN ({ex_placeholders})")
+    };
+    let limit_idx = ws_idx + 1 + excluded.len();
 
     let sql = if has_meta {
         format!(
             "SELECT
+                 s.id,
                  s.collection,
                  s.title,
                  c.heading,
@@ -1333,7 +1391,7 @@ fn query_chunks_in_collections(
              JOIN knowledge_sources s ON s.id = c.source_id
              WHERE knowledge_fts MATCH ?1
                AND s.collection IN ({placeholders})
-               AND s.scope IN ('', ?{ws_idx})
+               AND s.scope IN ('', ?{ws_idx}){exclude_clause}
              ORDER BY
                  (score
                   - CASE WHEN s.pinned != 0 THEN 1.5 ELSE 0.0 END
@@ -1344,6 +1402,7 @@ fn query_chunks_in_collections(
     } else {
         format!(
             "SELECT
+                 s.id,
                  s.collection,
                  s.title,
                  c.heading,
@@ -1355,37 +1414,41 @@ fn query_chunks_in_collections(
              JOIN knowledge_sources s ON s.id = c.source_id
              WHERE knowledge_fts MATCH ?1
                AND s.collection IN ({placeholders})
-               AND s.scope IN ('', ?{ws_idx})
+               AND s.scope IN ('', ?{ws_idx}){exclude_clause}
              ORDER BY score ASC, c.id ASC
              LIMIT ?{limit_idx}"
         )
     };
 
-    let mut bound: Vec<SqlValue> = Vec::with_capacity(collections.len() + 3);
+    let mut bound: Vec<SqlValue> = Vec::with_capacity(collections.len() + excluded.len() + 3);
     bound.push(SqlValue::from(fts_expr.to_string()));
     for col in collections {
         bound.push(SqlValue::from(col.clone()));
     }
     bound.push(SqlValue::from(workspace_key.to_string()));
+    for id in excluded {
+        bound.push(SqlValue::from(id.to_string()));
+    }
     bound.push(SqlValue::from(limit as i64));
 
     let mut stmt = conn.prepare(&sql)?;
     let hits = stmt
         .query_map(params_from_iter(bound), |row| {
             let (kind, pinned) = if has_meta {
-                let kind_raw: String = row.get(6)?;
-                let pinned_int: i64 = row.get(7)?;
+                let kind_raw: String = row.get(7)?;
+                let pinned_int: i64 = row.get(8)?;
                 (KnowledgeKind::from_db(&kind_raw), pinned_int != 0)
             } else {
                 (KnowledgeKind::Note, false)
             };
             Ok(QueryHit {
-                collection: row.get(0)?,
-                title: row.get(1)?,
-                heading: row.get(2)?,
-                locator: row.get(3)?,
-                content: row.get(4)?,
-                score: row.get(5)?,
+                source_id: row.get(0)?,
+                collection: row.get(1)?,
+                title: row.get(2)?,
+                heading: row.get(3)?,
+                locator: row.get(4)?,
+                content: row.get(5)?,
+                score: row.get(6)?,
                 kind,
                 pinned,
             })
@@ -1396,6 +1459,7 @@ fn query_chunks_in_collections(
 }
 
 struct BriefSourceRow {
+    id: String,
     collection: String,
     scope: String,
     title: String,
@@ -1444,7 +1508,7 @@ fn load_tool_brief_sources(
 
     let list_sql = if has_meta {
         format!(
-            "SELECT collection, scope, title, kind, pinned
+            "SELECT id, collection, scope, title, kind, pinned
              FROM knowledge_sources
              WHERE collection IN ({placeholders})
                AND scope IN ('', ?{ws_idx})
@@ -1453,7 +1517,7 @@ fn load_tool_brief_sources(
         )
     } else {
         format!(
-            "SELECT collection, scope, title
+            "SELECT id, collection, scope, title
              FROM knowledge_sources
              WHERE collection IN ({placeholders})
                AND scope IN ('', ?{ws_idx})
@@ -1467,16 +1531,17 @@ fn load_tool_brief_sources(
     let rows = stmt
         .query_map(params_from_iter(base_params), |row| {
             let (kind, pinned) = if has_meta {
-                let kind_raw: String = row.get(3)?;
-                let pinned_int: i64 = row.get(4)?;
+                let kind_raw: String = row.get(4)?;
+                let pinned_int: i64 = row.get(5)?;
                 (KnowledgeKind::from_db(&kind_raw), pinned_int != 0)
             } else {
                 (KnowledgeKind::Note, false)
             };
             Ok(BriefSourceRow {
-                collection: row.get(0)?,
-                scope: row.get(1)?,
-                title: row.get(2)?,
+                id: row.get(0)?,
+                collection: row.get(1)?,
+                scope: row.get(2)?,
+                title: row.get(3)?,
                 kind,
                 pinned,
             })
@@ -1486,23 +1551,60 @@ fn load_tool_brief_sources(
     Ok((total, rows))
 }
 
-/// Formats a compact read-only index of recent knowledge source titles for
-/// `tool_name` when it is newly activated via `load_tools`.
-///
-/// Pinned playbooks and `lesson` entries always sort ahead of general notes
-/// and bulk ingested docs. Returns `None` if tool working knowledge or
-/// `brief_on_load` is disabled for `tool_name`, the database does not exist,
-/// or the bound collections have no sources visible to `workspace_key`.
-#[must_use]
-pub fn format_tool_load_brief(
+fn load_source_excerpt(
+    conn: &Connection,
+    source_id: &str,
+    max_bytes: usize,
+) -> Result<Option<String>> {
+    if max_bytes == 0 {
+        return Ok(None);
+    }
+    let mut stmt = conn.prepare(
+        "SELECT content
+         FROM knowledge_chunks
+         WHERE source_id = ?1
+         ORDER BY chunk_index ASC
+         LIMIT 4",
+    )?;
+    let chunks = stmt
+        .query_map(params![source_id], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut combined = String::new();
+    for chunk in chunks {
+        let trimmed = chunk.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !combined.is_empty() {
+            combined.push('\n');
+        }
+        combined.push_str(trimmed);
+        if combined.len() > max_bytes.saturating_add(64) {
+            break;
+        }
+    }
+    if combined.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(truncate_snippet_bytes(&combined, max_bytes)))
+}
+
+fn append_indented_excerpt(out: &mut String, excerpt: &str) {
+    for raw_line in excerpt.lines() {
+        let line = raw_line.trim_end();
+        if !line.trim().is_empty() {
+            let _ = writeln!(out, "  {line}");
+        }
+    }
+}
+
+fn format_tool_brief_inner(
     settings: &KnowledgeSettings,
     workspace_key: &str,
     tool_name: &str,
-) -> Option<String> {
-    let cfg = settings.tool_config(tool_name)?;
-    if !cfg.brief_on_load {
-        return None;
-    }
+    inline_pinned: bool,
+) -> Option<ToolBriefOutput> {
     let collections = settings.resolved_tool_collections(tool_name);
     if collections.is_empty() {
         return None;
@@ -1512,7 +1614,7 @@ pub fn format_tool_load_brief(
         match load_tool_brief_sources(&conn, &collections, workspace_key, MAX_TOOL_BRIEF_SOURCES) {
             Ok(res) => res,
             Err(err) => {
-                tracing::debug!("Skipping tool load brief for '{tool_name}': {err}");
+                tracing::debug!("Skipping tool brief for '{tool_name}': {err}");
                 return None;
             }
         };
@@ -1532,6 +1634,10 @@ pub fn format_tool_load_brief(
     };
 
     let mut out = format!("Working knowledge for `{tool_name}` ({col_desc}):\n");
+    let mut inlined_count = 0usize;
+    let mut inlined_bytes = 0usize;
+    let mut inlined_source_ids = Vec::new();
+
     for row in &rows {
         let scope_label = format_scope_label(&row.scope, workspace_key);
         let meta_tag = format_source_meta_tag(row.kind, row.pinned);
@@ -1540,6 +1646,22 @@ pub fn format_tool_load_brief(
             "- [{} | {}{meta_tag}] \"{}\"",
             row.collection, scope_label, row.title
         );
+        if inline_pinned
+            && row.pinned
+            && inlined_count < MAX_TOOL_BRIEF_PINNED_SOURCES
+            && inlined_bytes < MAX_TOOL_BRIEF_PINNED_TOTAL_BYTES
+        {
+            let remaining = (MAX_TOOL_BRIEF_PINNED_TOTAL_BYTES - inlined_bytes)
+                .min(MAX_TOOL_BRIEF_PINNED_BYTES_PER_SOURCE);
+            if remaining >= 40
+                && let Ok(Some(excerpt)) = load_source_excerpt(&conn, &row.id, remaining)
+            {
+                append_indented_excerpt(&mut out, &excerpt);
+                inlined_bytes = inlined_bytes.saturating_add(excerpt.len());
+                inlined_count += 1;
+                inlined_source_ids.push(row.id.clone());
+            }
+        }
     }
     let omitted = total.saturating_sub(rows.len());
     if omitted > 0 {
@@ -1556,7 +1678,59 @@ pub fn format_tool_load_brief(
             "Query with `knowledge(action: \"query\", collection: \"...\", query: \"...\")` if relevant.",
         );
     }
-    Some(out)
+    Some(ToolBriefOutput {
+        text: out,
+        inlined_source_ids,
+    })
+}
+
+/// Formats a compact read-only working-knowledge brief for `tool_name` when it
+/// is newly activated via `load_tools`, returning both the rendered text and
+/// any pinned source IDs whose bodies were inlined.
+#[must_use]
+pub fn format_tool_load_brief_with_ids(
+    settings: &KnowledgeSettings,
+    workspace_key: &str,
+    tool_name: &str,
+) -> Option<ToolBriefOutput> {
+    let cfg = settings.tool_config(tool_name)?;
+    if !cfg.brief_on_load {
+        return None;
+    }
+    format_tool_brief_inner(settings, workspace_key, tool_name, cfg.inline_pinned)
+}
+
+/// Formats a compact read-only working-knowledge brief for `tool_name` when it
+/// is newly activated via `load_tools`.
+///
+/// Pinned playbooks (with compact excerpts when `inline_pinned` is enabled) and
+/// `lesson` entries always sort ahead of general notes and bulk ingested docs.
+/// Returns `None` if tool working knowledge or `brief_on_load` is disabled for
+/// `tool_name`, the database does not exist, or the bound collections have no
+/// sources visible to `workspace_key`.
+#[must_use]
+pub fn format_tool_load_brief(
+    settings: &KnowledgeSettings,
+    workspace_key: &str,
+    tool_name: &str,
+) -> Option<String> {
+    format_tool_load_brief_with_ids(settings, workspace_key, tool_name).map(|b| b.text)
+}
+
+/// Formats a compact read-only working-knowledge brief for `tool_name` on its
+/// first model invocation in a session (e.g. for always-loaded core tools or
+/// skill-activated tools that never pass through `load_tools`).
+#[must_use]
+pub fn format_tool_use_brief(
+    settings: &KnowledgeSettings,
+    workspace_key: &str,
+    tool_name: &str,
+) -> Option<ToolBriefOutput> {
+    let cfg = settings.tool_config(tool_name)?;
+    if !cfg.brief_on_use {
+        return None;
+    }
+    format_tool_brief_inner(settings, workspace_key, tool_name, cfg.inline_pinned)
 }
 
 /// Runs a high-precision, read-only FTS5 lookup against `tool_name`'s bound
@@ -1639,11 +1813,13 @@ pub fn format_tool_error_hints_with_extra_collections(
         .join(" OR ");
 
     let conn = open_readonly_knowledge_db(settings)?;
+    let no_exclusions = HashSet::new();
     let candidates = match query_chunks_in_collections(
         &conn,
         &fts_expr,
         &collections,
         workspace_key,
+        &no_exclusions,
         MAX_ERROR_HINT_CANDIDATES,
     ) {
         Ok(hits) => hits,
@@ -1683,6 +1859,211 @@ pub fn format_tool_recovery_nudge(settings: &KnowledgeSettings, tool_name: &str)
     Some(format!(
         "[Working knowledge: `{tool_name}` recovered after an earlier error. If the fix is reusable, record a concise lesson via `knowledge(action: \"add\", collection: \"{write_col}\", kind: \"lesson\", ...)`]"
     ))
+}
+
+/// Formats a compact one-line general learning reminder once per session after
+/// `tool_name` has been used successfully (beyond error recovery).
+#[must_use]
+pub fn format_tool_use_nudge(settings: &KnowledgeSettings, tool_name: &str) -> Option<String> {
+    let cfg = settings.tool_config(tool_name)?;
+    if !cfg.nudge_on_use {
+        return None;
+    }
+    let write_col = settings.resolved_tool_write_collection(tool_name)?;
+    Some(format!(
+        "[Working knowledge: if using `{tool_name}` uncovered a reusable preference, recipe, workflow pattern, or gotcha, record a concise entry or update a pinned playbook via `knowledge(action: \"add\", collection: \"{write_col}\", ...)` (skip routine calls).]"
+    ))
+}
+
+/// Extracts bounded, distinctive search tokens from a tool call's JSON
+/// arguments for `lookup_on_use`, prioritizing short parameter values (e.g.
+/// `action`, `model`, `workflow`, `crate_name`) and technical tokens while
+/// skipping large prose/file blobs.
+fn extract_argument_signal_tokens(arguments: &serde_json::Value) -> Vec<String> {
+    fn collect_strings<'a>(
+        val: &'a serde_json::Value,
+        depth: usize,
+        short_strs: &mut Vec<&'a str>,
+        long_strs: &mut Vec<&'a str>,
+        scanned_bytes: &mut usize,
+    ) {
+        if depth > 4 || *scanned_bytes >= MAX_ARG_SCAN_BYTES {
+            return;
+        }
+        match val {
+            serde_json::Value::String(s) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() || trimmed.len() > MAX_ARG_STRING_BYTES {
+                    return;
+                }
+                let take_len = trimmed.len().min(MAX_ARG_SCAN_BYTES - *scanned_bytes);
+                let cut = trimmed.floor_char_boundary(take_len);
+                let slice = &trimmed[..cut];
+                if slice.is_empty() {
+                    return;
+                }
+                *scanned_bytes += slice.len();
+                if trimmed.len() <= 120 {
+                    short_strs.push(slice);
+                } else {
+                    long_strs.push(slice);
+                }
+            }
+            serde_json::Value::Array(arr) => {
+                for item in arr.iter().take(16) {
+                    collect_strings(item, depth + 1, short_strs, long_strs, scanned_bytes);
+                }
+            }
+            serde_json::Value::Object(map) => {
+                for v in map.values() {
+                    collect_strings(v, depth + 1, short_strs, long_strs, scanned_bytes);
+                }
+            }
+            serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {
+            }
+        }
+    }
+
+    let mut short_strs = Vec::new();
+    let mut long_strs = Vec::new();
+    let mut scanned = 0usize;
+    collect_strings(arguments, 0, &mut short_strs, &mut long_strs, &mut scanned);
+
+    let mut strong = Vec::new();
+    let mut short_other = Vec::new();
+    let mut general = Vec::new();
+    let mut seen_strong = HashSet::new();
+    let mut seen_short = HashSet::new();
+    let mut seen_general = HashSet::new();
+
+    let mut push_tokens = |text: &str, is_short: bool| {
+        let mut current = String::new();
+        let mut flush = |buf: &mut String| {
+            if buf.is_empty() {
+                return;
+            }
+            let lower = buf.to_lowercase();
+            buf.clear();
+            if lower.chars().count() < 3
+                || lower.chars().all(|c| c.is_ascii_digit())
+                || ERROR_QUERY_STOP_WORDS.contains(&lower.as_str())
+            {
+                return;
+            }
+            if is_strong_technical_token(&lower) {
+                if strong.len() < MAX_USE_HINT_TOKENS && seen_strong.insert(lower.clone()) {
+                    strong.push(lower);
+                }
+            } else if is_short {
+                if short_other.len() < MAX_USE_HINT_TOKENS && seen_short.insert(lower.clone()) {
+                    short_other.push(lower);
+                }
+            } else if general.len() < MAX_USE_HINT_TOKENS && seen_general.insert(lower.clone()) {
+                general.push(lower);
+            }
+        };
+        for ch in text.chars() {
+            if ch.is_alphanumeric() || ch == '_' {
+                current.push(ch);
+            } else {
+                flush(&mut current);
+            }
+        }
+        flush(&mut current);
+    };
+
+    for s in short_strs {
+        push_tokens(s, true);
+    }
+    for s in long_strs {
+        push_tokens(s, false);
+    }
+
+    let mut out = Vec::with_capacity(MAX_USE_HINT_TOKENS);
+    let mut emitted = HashSet::new();
+    for tok in strong.into_iter().chain(short_other).chain(general) {
+        if out.len() >= MAX_USE_HINT_TOKENS {
+            break;
+        }
+        if emitted.insert(tok.clone()) {
+            out.push(tok);
+        }
+    }
+    out
+}
+
+/// Runs a high-precision, read-only FTS5 lookup against `tool_name`'s bound
+/// collections using distinctive tokens from `arguments`, skipping any source
+/// IDs already injected earlier in the session.
+#[must_use]
+pub fn format_tool_use_hints(
+    settings: &KnowledgeSettings,
+    workspace_key: &str,
+    tool_name: &str,
+    arguments: &serde_json::Value,
+    exclude_source_ids: &HashSet<String>,
+) -> Option<ToolUseHints> {
+    let cfg = settings.tool_config(tool_name)?;
+    if !cfg.lookup_on_use {
+        return None;
+    }
+    let collections = settings.resolved_tool_collections(tool_name);
+    if collections.is_empty() {
+        return None;
+    }
+
+    let tokens = extract_argument_signal_tokens(arguments);
+    if tokens.is_empty() {
+        return None;
+    }
+    let fts_expr = tokens
+        .iter()
+        .map(|t| format!("\"{t}\""))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+
+    let conn = open_readonly_knowledge_db(settings)?;
+    let candidates = match query_chunks_in_collections(
+        &conn,
+        &fts_expr,
+        &collections,
+        workspace_key,
+        exclude_source_ids,
+        MAX_USE_HINT_CANDIDATES,
+    ) {
+        Ok(hits) => hits,
+        Err(err) => {
+            tracing::debug!("Skipping tool argument lookup for '{tool_name}': {err}");
+            return None;
+        }
+    };
+
+    let mut seen_sources = HashSet::new();
+    let matched: Vec<QueryHit> = candidates
+        .into_iter()
+        .filter(|hit| {
+            !exclude_source_ids.contains(&hit.source_id)
+                && hit_passes_error_precision(hit, &tokens)
+                && seen_sources.insert(hit.source_id.clone())
+        })
+        .take(MAX_USE_HINT_HITS)
+        .collect();
+    if matched.is_empty() {
+        return None;
+    }
+
+    let mut out = format!("[Working knowledge for `{tool_name}` (matched arguments)]");
+    let mut source_ids = Vec::with_capacity(matched.len());
+    for (idx, hit) in matched.iter().enumerate() {
+        let header = format_hit_header(hit);
+        let snippet = truncate_snippet_bytes(&hit.content, MAX_USE_HINT_CHARS);
+        let _ = write!(out, "\n{}. {}\n{}", idx + 1, header, snippet);
+        source_ids.push(hit.source_id.clone());
+    }
+    Some(ToolUseHints {
+        text: out,
+        source_ids,
+    })
 }
 
 fn delete_by_id(
@@ -3826,5 +4207,250 @@ SSRF checks run before requests.
             .unwrap();
         assert_eq!(k, "note");
         assert_eq!(p, 0);
+    }
+
+    #[tokio::test]
+    async fn tool_brain_inline_pinned_brief_arg_hints_and_use_nudge() {
+        use crate::config::ToolKnowledgeConfig;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut ctx = test_ctx(&tmp);
+        ctx.config.knowledge.tools.insert(
+            "image_gen".into(),
+            ToolKnowledgeConfig {
+                collections: vec!["image_gen".into()],
+                write_collection: Some("image_gen".into()),
+                lookup_on_use: true,
+                nudge_on_use: true,
+                ..ToolKnowledgeConfig::default()
+            },
+        );
+        let ws_key = ctx.config.workspace_key();
+
+        // Add one pinned living playbook, one non-pinned lesson, and one workflow-specific note.
+        <Tool as AsyncTool>::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Add,
+                collection: Some("image_gen".into()),
+                scope: Some(KnowledgeScope::Global),
+                title: Some("image_gen Playbook".into()),
+                content: Some(
+                    "Default to cinematic natural lighting and avoid over-saturated HDR bloom."
+                        .into(),
+                ),
+                kind: Some(KnowledgeKind::Note),
+                pinned: Some(true),
+                ..Default::default()
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+        <Tool as AsyncTool>::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Add,
+                collection: Some("image_gen".into()),
+                scope: Some(KnowledgeScope::Global),
+                title: Some("Krea2 Turbo Recipe".into()),
+                content: Some(
+                    "For krea2_turbo generations, use cfg=1.0, steps=6, and concise subject prompts."
+                        .into(),
+                ),
+                kind: Some(KnowledgeKind::Lesson),
+                pinned: Some(false),
+                ..Default::default()
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+        // 1. `format_tool_use_brief` inlines the pinned playbook excerpt and returns its source ID,
+        //    while keeping non-pinned lessons titles-only.
+        let brief = format_tool_use_brief(&ctx.config.knowledge, &ws_key, "image_gen").unwrap();
+        assert!(
+            brief
+                .text
+                .contains("[image_gen | global | pinned] \"image_gen Playbook\"")
+        );
+        assert!(
+            brief
+                .text
+                .contains("  Default to cinematic natural lighting"),
+            "expected pinned body to be inlined, got:\n{}",
+            brief.text
+        );
+        assert!(
+            brief
+                .text
+                .contains("[image_gen | global | lesson] \"Krea2 Turbo Recipe\"")
+        );
+        assert!(
+            !brief.text.contains("For krea2_turbo generations"),
+            "non-pinned lesson body should not be inlined in brief"
+        );
+        assert_eq!(brief.inlined_source_ids.len(), 1);
+
+        // 2. Disabling `inline_pinned` suppresses pinned body excerpts and returns no inlined IDs.
+        let mut titles_only = ctx.config.knowledge.clone();
+        titles_only
+            .tools
+            .get_mut("image_gen")
+            .unwrap()
+            .inline_pinned = false;
+        let brief_titles = format_tool_use_brief(&titles_only, &ws_key, "image_gen").unwrap();
+        assert!(brief_titles.text.contains("image_gen Playbook"));
+        assert!(
+            !brief_titles
+                .text
+                .contains("Default to cinematic natural lighting")
+        );
+        assert!(brief_titles.inlined_source_ids.is_empty());
+
+        // 3. Disabling `brief_on_use` suppresses `format_tool_use_brief`.
+        let mut no_use_brief = ctx.config.knowledge.clone();
+        no_use_brief
+            .tools
+            .get_mut("image_gen")
+            .unwrap()
+            .brief_on_use = false;
+        assert!(format_tool_use_brief(&no_use_brief, &ws_key, "image_gen").is_none());
+
+        // 4. `format_tool_use_hints` matches distinctive argument tokens and respects `exclude_source_ids`.
+        let mut excluded: HashSet<String> = brief.inlined_source_ids.iter().cloned().collect();
+        let args = serde_json::json!({
+            "action": "krea2_turbo",
+            "prompt": "a moody portrait in neon rain"
+        });
+        let hints = format_tool_use_hints(
+            &ctx.config.knowledge,
+            &ws_key,
+            "image_gen",
+            &args,
+            &excluded,
+        )
+        .unwrap();
+        assert!(
+            hints
+                .text
+                .contains("[Working knowledge for `image_gen` (matched arguments)]")
+        );
+        assert!(hints.text.contains("Krea2 Turbo Recipe"));
+        assert_eq!(hints.source_ids.len(), 1);
+
+        // Re-running with that source ID excluded deduplicates cleanly.
+        excluded.extend(hints.source_ids.iter().cloned());
+        assert!(
+            format_tool_use_hints(
+                &ctx.config.knowledge,
+                &ws_key,
+                "image_gen",
+                &args,
+                &excluded
+            )
+            .is_none()
+        );
+
+        // Giant argument blobs (> MAX_ARG_STRING_BYTES) are skipped safely.
+        let huge_args = serde_json::json!({
+            "content": format!("krea2_turbo {}", "x".repeat(MAX_ARG_STRING_BYTES + 100))
+        });
+        assert!(
+            format_tool_use_hints(
+                &ctx.config.knowledge,
+                &ws_key,
+                "image_gen",
+                &huge_args,
+                &HashSet::new()
+            )
+            .is_none()
+        );
+
+        // Disabling `lookup_on_use` suppresses argument hints.
+        let mut no_arg_lookup = ctx.config.knowledge.clone();
+        no_arg_lookup
+            .tools
+            .get_mut("image_gen")
+            .unwrap()
+            .lookup_on_use = false;
+        assert!(
+            format_tool_use_hints(&no_arg_lookup, &ws_key, "image_gen", &args, &HashSet::new())
+                .is_none()
+        );
+
+        // 5. `format_tool_use_nudge` formats general-learning nudge and respects `nudge_on_use`.
+        let nudge = format_tool_use_nudge(&ctx.config.knowledge, "image_gen").unwrap();
+        assert!(nudge.contains("if using `image_gen` uncovered"));
+        assert!(nudge.contains("collection: \"image_gen\""));
+        assert!(nudge.contains("pinned playbook"));
+
+        let mut no_use_nudge = ctx.config.knowledge.clone();
+        no_use_nudge
+            .tools
+            .get_mut("image_gen")
+            .unwrap()
+            .nudge_on_use = false;
+        assert!(format_tool_use_nudge(&no_use_nudge, "image_gen").is_none());
+
+        // 6. Multi-chunk excluded pinned source (> MAX_USE_HINT_CANDIDATES chunks) must NOT
+        //    starve an unseen matching source ranked behind it.
+        let mut small_chunk_ctx = ctx.clone();
+        small_chunk_ctx.config.knowledge.chunk_chars = 120;
+        small_chunk_ctx.config.knowledge.chunk_overlap = 0;
+        let big_pinned_body = (0..12)
+            .map(|i| {
+                format!(
+                    "## Section {i}\nDetailed flux_kontext_pro guidance item {i} with padding text to force separate chunks."
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        <Tool as AsyncTool>::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Add,
+                collection: Some("image_gen".into()),
+                scope: Some(KnowledgeScope::Global),
+                title: Some("Huge Pinned Kontext Playbook".into()),
+                content: Some(big_pinned_body),
+                kind: Some(KnowledgeKind::Note),
+                pinned: Some(true),
+                ..Default::default()
+            },
+            &small_chunk_ctx,
+        )
+        .await
+        .unwrap();
+        <Tool as AsyncTool>::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Add,
+                collection: Some("image_gen".into()),
+                scope: Some(KnowledgeScope::Global),
+                title: Some("Flux Kontext Pro Lesson".into()),
+                content: Some(
+                    "Use flux_kontext_pro with guidance=2.5 for reference-preserving edits.".into(),
+                ),
+                kind: Some(KnowledgeKind::Lesson),
+                pinned: Some(false),
+                ..Default::default()
+            },
+            &small_chunk_ctx,
+        )
+        .await
+        .unwrap();
+
+        let brief_big =
+            format_tool_use_brief(&small_chunk_ctx.config.knowledge, &ws_key, "image_gen").unwrap();
+        let excluded_pinned: HashSet<String> = brief_big.inlined_source_ids.into_iter().collect();
+        let kontext_args = serde_json::json!({ "action": "flux_kontext_pro" });
+        let kontext_hints = format_tool_use_hints(
+            &small_chunk_ctx.config.knowledge,
+            &ws_key,
+            "image_gen",
+            &kontext_args,
+            &excluded_pinned,
+        )
+        .expect("SQL-level exclusion must prevent multi-chunk pinned source from starving lesson");
+        assert!(kontext_hints.text.contains("Flux Kontext Pro Lesson"));
+        assert!(!kontext_hints.text.contains("Huge Pinned Kontext Playbook"));
     }
 }

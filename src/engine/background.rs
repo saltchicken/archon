@@ -1607,4 +1607,108 @@ mod tests {
         assert!(!local_msg.contains("Working knowledge"));
         assert!(!engine.session.errored_knowledge_tools.contains("image_gen"));
     }
+
+    #[tokio::test]
+    async fn background_tool_use_nudge_fires_once_at_threshold_on_async_completion() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.app.history_dir = tmp.path().join("sessions").to_string_lossy().into_owned();
+        cfg.workspace = Some(tmp.path().to_string_lossy().into_owned());
+        cfg.knowledge.db_path = tmp
+            .path()
+            .join("knowledge.db")
+            .to_string_lossy()
+            .into_owned();
+        cfg.knowledge.tools.insert(
+            "image_gen".into(),
+            crate::config::ToolKnowledgeConfig {
+                collections: vec!["image_gen".into()],
+                nudge_on_use: true,
+                nudge_on_use_after: 2,
+                ..crate::config::ToolKnowledgeConfig::default()
+            },
+        );
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut engine = CoreEngine::new("test-model".to_string(), cfg, tx).unwrap();
+        engine.set_save_session(false);
+        let sid = engine.session.id.clone();
+
+        // 1. Local-only (`include_in_context = false`) completion does not advance count or nudge.
+        engine
+            .handle_background_event(BackgroundTaskEvent::Finished {
+                id: "bg-local".into(),
+                session_id: sid.clone(),
+                tool_name: "image_gen:krea2".into(),
+                label: "krea2 [manual]".into(),
+                output: Ok("Generated 1 image(s)".into()),
+                include_in_context: false,
+            })
+            .await;
+        assert!(engine.session.knowledge_tool_use_counts.is_empty());
+
+        // 2. First in-context success increments count to 1 (< 2): no nudge yet.
+        engine
+            .handle_background_event(BackgroundTaskEvent::Finished {
+                id: "bg-1".into(),
+                session_id: sid.clone(),
+                tool_name: "image_gen:krea2".into(),
+                label: "krea2 [first]".into(),
+                output: Ok("Generated 1 image(s)".into()),
+                include_in_context: true,
+            })
+            .await;
+        assert_eq!(
+            engine.session.knowledge_tool_use_counts.get("image_gen"),
+            Some(&1)
+        );
+        assert!(
+            !engine
+                .session
+                .messages
+                .last()
+                .unwrap()
+                .content
+                .contains("Working knowledge:")
+        );
+
+        // 3. Second in-context success hits threshold (2) and emits `nudge_on_use` once.
+        engine
+            .handle_background_event(BackgroundTaskEvent::Finished {
+                id: "bg-2".into(),
+                session_id: sid.clone(),
+                tool_name: "image_gen:krea2".into(),
+                label: "krea2 [second]".into(),
+                output: Ok("Generated 1 image(s)".into()),
+                include_in_context: true,
+            })
+            .await;
+        let msg2 = &engine.session.messages.last().unwrap().content;
+        assert!(
+            msg2.contains("if using `image_gen` uncovered"),
+            "expected general use nudge on 2nd async completion, got:\n{msg2}"
+        );
+        assert!(engine.session.nudged_knowledge_tools.contains("image_gen"));
+
+        // 4. Third in-context success does NOT re-emit the nudge.
+        engine
+            .handle_background_event(BackgroundTaskEvent::Finished {
+                id: "bg-3".into(),
+                session_id: sid,
+                tool_name: "image_gen:krea2".into(),
+                label: "krea2 [third]".into(),
+                output: Ok("Generated 1 image(s)".into()),
+                include_in_context: true,
+            })
+            .await;
+        assert!(
+            !engine
+                .session
+                .messages
+                .last()
+                .unwrap()
+                .content
+                .contains("Working knowledge:")
+        );
+    }
 }

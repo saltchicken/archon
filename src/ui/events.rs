@@ -664,7 +664,10 @@ mod tests {
             index: 0,
             total: 1,
         });
-        assert!(app.follow_tail, "should keep following the tail when already at the bottom");
+        assert!(
+            app.follow_tail,
+            "should keep following the tail when already at the bottom"
+        );
 
         // Case 2: user scrolled up to read earlier content → passive event must NOT yank them back.
         app.follow_tail = false;

@@ -31,7 +31,7 @@ use context_tokens::TokenCalibration;
 use reqwest::Client;
 use runner::PendingTruncatedTool;
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::Arc,
 };
@@ -74,6 +74,18 @@ struct ActiveSessionState {
     /// failed earlier in this session and have not yet recovered. Cleared on
     /// recovery, session load/fork, or chat reset.
     errored_knowledge_tools: HashSet<String>,
+    /// Tools whose working-knowledge brief has already been surfaced in this
+    /// session (via `load_tools` or first use), preventing duplicate briefs.
+    briefed_knowledge_tools: HashSet<String>,
+    /// Knowledge `source_id`s already inlined in a brief or injected via
+    /// `lookup_on_use` in this session, preventing duplicate injections.
+    injected_knowledge_sources: HashSet<String>,
+    /// Count of completed successful uses per opted-in tool in this session
+    /// (used to trigger `nudge_on_use` at `nudge_on_use_after`).
+    knowledge_tool_use_counts: HashMap<String, u32>,
+    /// Tools that have already emitted a `nudge_on_use` (or recovery nudge)
+    /// reminder in this session so general learning nudges never repeat.
+    nudged_knowledge_tools: HashSet<String>,
     auto_plan_turns: usize,
     turns_since_auto_compact: u32,
     /// Cumulative input (prompt) tokens consumed across all model calls this
@@ -127,6 +139,10 @@ impl ActiveSessionState {
             auto_approve: HashSet::new(),
             executed_skill_hooks: HashSet::new(),
             errored_knowledge_tools: HashSet::new(),
+            briefed_knowledge_tools: HashSet::new(),
+            injected_knowledge_sources: HashSet::new(),
+            knowledge_tool_use_counts: HashMap::new(),
+            nudged_knowledge_tools: HashSet::new(),
             auto_plan_turns: 0,
             turns_since_auto_compact: u32::MAX,
             total_input_tokens: 0,
@@ -136,6 +152,23 @@ impl ActiveSessionState {
         }
     }
 
+    /// Clears all per-session working-knowledge tracking sets and counters.
+    pub(super) fn clear_tool_knowledge_state(&mut self) {
+        self.errored_knowledge_tools.clear();
+        self.briefed_knowledge_tools.clear();
+        self.injected_knowledge_sources.clear();
+        self.knowledge_tool_use_counts.clear();
+        self.nudged_knowledge_tools.clear();
+    }
+
+    /// Clears per-session working-knowledge tracking for a single tool.
+    pub(super) fn clear_tool_knowledge_state_for(&mut self, tool_name: &str) {
+        self.errored_knowledge_tools.remove(tool_name);
+        self.briefed_knowledge_tools.remove(tool_name);
+        self.knowledge_tool_use_counts.remove(tool_name);
+        self.nudged_knowledge_tools.remove(tool_name);
+    }
+
     /// Resets per-session transient bookkeeping (auto-approve rules, executed
     /// hooks, the plan-loop counter, and the auto-compact cooldown) to defaults.
     /// Used when loading or forking a session; `tools` overrides are handled
@@ -143,7 +176,7 @@ impl ActiveSessionState {
     fn reset_transient_state(&mut self) {
         self.auto_approve.clear();
         self.executed_skill_hooks.clear();
-        self.errored_knowledge_tools.clear();
+        self.clear_tool_knowledge_state();
         self.auto_plan_turns = 0;
         self.turns_since_auto_compact = u32::MAX;
         self.total_input_tokens = 0;

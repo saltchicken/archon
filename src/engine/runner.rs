@@ -240,12 +240,12 @@ impl CoreEngine {
         avail_tokens.saturating_mul(4)
     }
 
-    fn apply_load_tools_side_effect(&mut self, arguments: &serde_json::Value) {
+    fn apply_load_tools_side_effect(&mut self, arguments: &serde_json::Value) -> Vec<String> {
         let Ok(parsed) = tools::parse_args::<tools::executor::load_tools::LoadToolsArgs>(
             arguments,
             tools::LOAD_TOOLS_NAME,
         ) else {
-            return;
+            return Vec::new();
         };
         let Ok(res) = tools::executor::load_tools::resolve_load_tools_request(
             &parsed.names,
@@ -253,7 +253,7 @@ impl CoreEngine {
             &self.session.tools,
             self.active_turn_skill(),
         ) else {
-            return;
+            return Vec::new();
         };
         if !res.newly_loaded.is_empty() {
             let core_count = tools::TurnToolSet::new(
@@ -275,6 +275,55 @@ impl CoreEngine {
             let _ = self
                 .tx
                 .send(EngineEvent::SessionToolsUpdated(self.session.tools.clone()));
+        }
+        res.newly_loaded
+    }
+
+    /// Marks tools whose `load_tools` call already surfaced a working-knowledge
+    /// brief in context so `brief_on_use` never duplicates it, and records any
+    /// pinned source IDs inlined in those briefs for `lookup_on_use` dedup.
+    async fn record_load_tools_briefed(&mut self, newly_loaded: &[String]) {
+        if newly_loaded.is_empty()
+            || !tools::is_tool_enabled_for_turn(
+                <tools::knowledge::Tool as tools::ToolMeta>::NAME,
+                &self.config,
+                &self.session.tools,
+                self.turn.skill.name.as_deref(),
+            )
+        {
+            return;
+        }
+        let mut need_pinned_ids = Vec::new();
+        for tool_name in newly_loaded {
+            if let Some(cfg) = self.config.knowledge.tool_config(tool_name)
+                && cfg.brief_on_load
+            {
+                self.session
+                    .briefed_knowledge_tools
+                    .insert(tool_name.clone());
+                if cfg.inline_pinned && cfg.lookup_on_use {
+                    need_pinned_ids.push(tool_name.clone());
+                }
+            }
+        }
+        if !need_pinned_ids.is_empty() {
+            let settings = self.config.knowledge.clone();
+            let ws_key = self.config.workspace_key();
+            if let Ok(ids) = tokio::task::spawn_blocking(move || {
+                let mut out = Vec::new();
+                for tool_name in need_pinned_ids {
+                    if let Some(brief) = tools::knowledge::format_tool_load_brief_with_ids(
+                        &settings, &ws_key, &tool_name,
+                    ) {
+                        out.extend(brief.inlined_source_ids);
+                    }
+                }
+                out
+            })
+            .await
+            {
+                self.session.injected_knowledge_sources.extend(ids);
+            }
         }
     }
 
@@ -335,9 +384,13 @@ impl CoreEngine {
         arguments: &serde_json::Value,
         output: &str,
         is_error: bool,
+        include_in_context: bool,
     ) {
         if tool_name == tools::LOAD_TOOLS_NAME && !is_error {
-            self.apply_load_tools_side_effect(arguments);
+            let newly_loaded = self.apply_load_tools_side_effect(arguments);
+            if include_in_context {
+                self.record_load_tools_briefed(&newly_loaded).await;
+            }
         }
         self.maybe_attach_browser_screenshot(tool_name, arguments, output, is_error)
             .await;
@@ -346,9 +399,78 @@ impl CoreEngine {
         self.sync_tool_side_effects(tool_name);
     }
 
-    /// Tracks per-session failure/recovery state for tools opted into
-    /// `knowledge.tools.<name>.nudge_on_recovery` and returns a one-line
-    /// lesson-capture reminder when a previously failing tool succeeds.
+    /// Attaches session-deduplicated working-knowledge recall hooks (`brief_on_use`
+    /// and argument-aware `lookup_on_use`) to a model tool's output.
+    async fn attach_tool_knowledge_recall(
+        &mut self,
+        tool_name: &str,
+        arguments: &serde_json::Value,
+        failed: bool,
+        output: &mut String,
+    ) {
+        if !tools::is_tool_enabled_for_turn(
+            <tools::knowledge::Tool as tools::ToolMeta>::NAME,
+            &self.config,
+            &self.session.tools,
+            self.turn.skill.name.as_deref(),
+        ) {
+            return;
+        }
+        let Some(cfg) = self.config.knowledge.tool_config(tool_name).cloned() else {
+            return;
+        };
+
+        // 1. First-use brief (deduplicated per session with `brief_on_load`).
+        if cfg.brief_on_use
+            && self
+                .session
+                .briefed_knowledge_tools
+                .insert(tool_name.to_string())
+        {
+            let settings = self.config.knowledge.clone();
+            let ws_key = self.config.workspace_key();
+            let tool = tool_name.to_string();
+            if let Ok(Some(brief)) = tokio::task::spawn_blocking(move || {
+                tools::knowledge::format_tool_use_brief(&settings, &ws_key, &tool)
+            })
+            .await
+            {
+                if !output.is_empty() {
+                    output.push_str("\n\n");
+                }
+                output.push_str(&brief.text);
+                self.session
+                    .injected_knowledge_sources
+                    .extend(brief.inlined_source_ids);
+            }
+        }
+
+        // 2. Argument-aware FTS5 lookup on non-error calls, deduplicated by `source_id`.
+        if cfg.lookup_on_use && !failed {
+            let settings = self.config.knowledge.clone();
+            let ws_key = self.config.workspace_key();
+            let tool = tool_name.to_string();
+            let args = arguments.clone();
+            let excluded = self.session.injected_knowledge_sources.clone();
+            if let Ok(Some(hints)) = tokio::task::spawn_blocking(move || {
+                tools::knowledge::format_tool_use_hints(&settings, &ws_key, &tool, &args, &excluded)
+            })
+            .await
+            {
+                if !output.is_empty() {
+                    output.push_str("\n\n");
+                }
+                output.push_str(&hints.text);
+                self.session
+                    .injected_knowledge_sources
+                    .extend(hints.source_ids);
+            }
+        }
+    }
+
+    /// Tracks per-session failure/recovery and successful-use state for tools
+    /// opted into `nudge_on_recovery` and/or `nudge_on_use`, returning at most
+    /// one concise lesson-capture reminder per call.
     pub(super) fn record_tool_knowledge_outcome(
         &mut self,
         tool_name: &str,
@@ -362,24 +484,52 @@ impl CoreEngine {
         ) {
             return None;
         }
-        let nudge_enabled = self
-            .config
-            .knowledge
-            .tool_config(tool_name)
-            .is_some_and(|c| c.nudge_on_recovery);
-        if !nudge_enabled {
+        let cfg = self.config.knowledge.tool_config(tool_name)?.clone();
+        if !cfg.nudge_on_recovery && !cfg.nudge_on_use {
             return None;
         }
         if failed {
-            self.session
-                .errored_knowledge_tools
-                .insert(tool_name.to_string());
-            None
-        } else if self.session.errored_knowledge_tools.remove(tool_name) {
-            tools::knowledge::format_tool_recovery_nudge(&self.config.knowledge, tool_name)
-        } else {
-            None
+            if cfg.nudge_on_recovery {
+                self.session
+                    .errored_knowledge_tools
+                    .insert(tool_name.to_string());
+            }
+            return None;
         }
+
+        if cfg.nudge_on_use {
+            let count = self
+                .session
+                .knowledge_tool_use_counts
+                .entry(tool_name.to_string())
+                .or_insert(0);
+            *count = count.saturating_add(1);
+        }
+
+        if cfg.nudge_on_recovery && self.session.errored_knowledge_tools.remove(tool_name) {
+            // Avoid stacking a general-use nudge on top of a recovery nudge in this session.
+            self.session
+                .nudged_knowledge_tools
+                .insert(tool_name.to_string());
+            return tools::knowledge::format_tool_recovery_nudge(&self.config.knowledge, tool_name);
+        }
+
+        if cfg.nudge_on_use && !self.session.nudged_knowledge_tools.contains(tool_name) {
+            let count = self
+                .session
+                .knowledge_tool_use_counts
+                .get(tool_name)
+                .copied()
+                .unwrap_or(0);
+            if count >= cfg.effective_nudge_on_use_after() {
+                self.session
+                    .nudged_knowledge_tools
+                    .insert(tool_name.to_string());
+                return tools::knowledge::format_tool_use_nudge(&self.config.knowledge, tool_name);
+            }
+        }
+
+        None
     }
 
     async fn complete_tool_exec(
@@ -407,16 +557,19 @@ impl CoreEngine {
                     .flags
                     .loop_guard
                     .record_outcome(&tool_name, &arguments, is_error);
-                self.apply_tool_side_effects(&tool_name, &arguments, &output, is_error)
+                self.apply_tool_side_effects(&tool_name, &arguments, &output, is_error, true)
                     .await;
-                if let Some(failed) = knowledge_failed_outcome
-                    && (failed || !self.has_pending_bg_task_for_tool(&tool_name))
-                    && let Some(nudge) = self.record_tool_knowledge_outcome(&tool_name, failed)
-                {
-                    if !output.is_empty() {
-                        output.push_str("\n\n");
+                if let Some(failed) = knowledge_failed_outcome {
+                    self.attach_tool_knowledge_recall(&tool_name, &arguments, failed, &mut output)
+                        .await;
+                    if (failed || !self.has_pending_bg_task_for_tool(&tool_name))
+                        && let Some(nudge) = self.record_tool_knowledge_outcome(&tool_name, failed)
+                    {
+                        if !output.is_empty() {
+                            output.push_str("\n\n");
+                        }
+                        output.push_str(&nudge);
                     }
-                    output.push_str(&nudge);
                 }
                 self.session.messages.push(ChatMessage::new_tool(
                     tool_name, output, truncated, is_error,
@@ -439,8 +592,14 @@ impl CoreEngine {
                 arguments,
                 include_in_context,
             } => {
-                self.apply_tool_side_effects(&tool_name, &arguments, &output, is_error)
-                    .await;
+                self.apply_tool_side_effects(
+                    &tool_name,
+                    &arguments,
+                    &output,
+                    is_error,
+                    include_in_context,
+                )
+                .await;
                 self.session.messages.push(ChatMessage {
                     truncated,
                     include_in_context,
@@ -1874,5 +2033,264 @@ Coder."#,
                 .content
                 .contains("Working knowledge:")
         );
+    }
+
+    #[tokio::test]
+    async fn tool_brain_brief_on_use_load_dedup_arg_lookup_and_use_nudge() {
+        use crate::tools::{AsyncTool, SessionToolState, ToolContext, knowledge};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = config::Config::default();
+        cfg.app.history_dir = tmp.path().join("sessions").to_string_lossy().into_owned();
+        cfg.workspace = Some(tmp.path().to_string_lossy().into_owned());
+        cfg.knowledge.db_path = tmp
+            .path()
+            .join("knowledge.db")
+            .to_string_lossy()
+            .into_owned();
+
+        // Core tool (`edit_file`): brief_on_use + inline_pinned + nudge_on_use (default after=1).
+        cfg.knowledge.tools.insert(
+            "edit_file".into(),
+            config::ToolKnowledgeConfig {
+                collections: vec!["edit_file".into()],
+                nudge_on_use: true,
+                ..config::ToolKnowledgeConfig::default()
+            },
+        );
+        // Deferred tool (`image_gen`): brief_on_load + brief_on_use + inline_pinned
+        // + lookup_on_use + nudge_on_use_after = 2.
+        cfg.knowledge.tools.insert(
+            "image_gen".into(),
+            config::ToolKnowledgeConfig {
+                collections: vec!["image_gen".into()],
+                lookup_on_use: true,
+                nudge_on_use: true,
+                nudge_on_use_after: 2,
+                ..config::ToolKnowledgeConfig::default()
+            },
+        );
+
+        let kb_ctx = ToolContext {
+            root: tmp.path().to_path_buf(),
+            max_output_size: 4096,
+            active_skill: None,
+            session_id: None,
+            session_tools: SessionToolState::default(),
+            config: cfg.clone(),
+            attachments: None,
+            bg_tasks: None,
+        };
+        <knowledge::Tool as AsyncTool>::execute(
+            knowledge::KnowledgeArgs {
+                action: knowledge::KnowledgeAction::Add,
+                collection: Some("edit_file".into()),
+                scope: Some(knowledge::KnowledgeScope::Global),
+                title: Some("edit_file Playbook".into()),
+                content: Some(
+                    "Prefer minimal unique hunks and pass start_line on duplicates.".into(),
+                ),
+                pinned: Some(true),
+                ..Default::default()
+            },
+            &kb_ctx,
+        )
+        .await
+        .unwrap();
+        <knowledge::Tool as AsyncTool>::execute(
+            knowledge::KnowledgeArgs {
+                action: knowledge::KnowledgeAction::Add,
+                collection: Some("image_gen".into()),
+                scope: Some(knowledge::KnowledgeScope::Global),
+                title: Some("image_gen Playbook".into()),
+                content: Some(
+                    "Keep prompts concise and avoid over-saturated bloom on krea2_turbo runs."
+                        .into(),
+                ),
+                pinned: Some(true),
+                ..Default::default()
+            },
+            &kb_ctx,
+        )
+        .await
+        .unwrap();
+        <knowledge::Tool as AsyncTool>::execute(
+            knowledge::KnowledgeArgs {
+                action: knowledge::KnowledgeAction::Add,
+                collection: Some("image_gen".into()),
+                scope: Some(knowledge::KnowledgeScope::Global),
+                title: Some("Krea2 Turbo Defaults".into()),
+                content: Some("krea2_turbo works best with cfg=1.0 and 6 steps.".into()),
+                kind: Some(knowledge::KnowledgeKind::Lesson),
+                ..Default::default()
+            },
+            &kb_ctx,
+        )
+        .await
+        .unwrap();
+        <knowledge::Tool as AsyncTool>::execute(
+            knowledge::KnowledgeArgs {
+                action: knowledge::KnowledgeAction::Add,
+                collection: Some("image_gen".into()),
+                scope: Some(knowledge::KnowledgeScope::Global),
+                title: Some("Upscale 4x Settings".into()),
+                content: Some("upscale_4x needs denoise=0.25 to preserve skin texture.".into()),
+                kind: Some(knowledge::KnowledgeKind::Lesson),
+                ..Default::default()
+            },
+            &kb_ctx,
+        )
+        .await
+        .unwrap();
+
+        let (tx, _rx) = unbounded_channel();
+        let mut engine = CoreEngine::new("test-model".to_string(), cfg, tx).unwrap();
+        engine.set_save_session(false);
+
+        // 1. Always-loaded core tool (`edit_file`) wakes up on first use with pinned content inlined
+        //    AND fires `nudge_on_use` (after=1) once.
+        let edit_src = || ToolExecSource::Model {
+            tool_name: "edit_file".into(),
+            summary: "edit_file src/lib.rs".into(),
+            arguments: json!({"file_path": "src/lib.rs"}),
+        };
+        engine
+            .complete_tool_exec(
+                edit_src(),
+                "Edited src/lib.rs".into(),
+                false,
+                false,
+                Some(false),
+            )
+            .await;
+        let e1 = &engine.session.messages.last().unwrap().content;
+        assert!(
+            e1.contains("Working knowledge for `edit_file`"),
+            "expected first-use brief for core tool, got:\n{e1}"
+        );
+        assert!(
+            e1.contains("  Prefer minimal unique hunks"),
+            "expected inline pinned playbook body, got:\n{e1}"
+        );
+        assert!(
+            e1.contains("if using `edit_file` uncovered"),
+            "expected first-use general learning nudge, got:\n{e1}"
+        );
+
+        // 2. Second `edit_file` call does NOT duplicate the brief or the use nudge.
+        engine
+            .complete_tool_exec(
+                edit_src(),
+                "Edited src/lib.rs".into(),
+                false,
+                false,
+                Some(false),
+            )
+            .await;
+        let e2 = &engine.session.messages.last().unwrap().content;
+        assert_eq!(e2, "Edited src/lib.rs");
+
+        // 3. Deferred tool (`image_gen`) activated via `load_tools` marks `briefed_knowledge_tools`
+        //    and records its inlined pinned source ID so call #1 does NOT duplicate the brief or
+        //    re-inject the pinned playbook via `lookup_on_use`.
+        let load_src = ToolExecSource::Model {
+            tool_name: tools::LOAD_TOOLS_NAME.into(),
+            summary: "load_tools image_gen".into(),
+            arguments: json!({"names": ["image_gen"]}),
+        };
+        engine
+            .complete_tool_exec(
+                load_src,
+                "Activated tool(s): image_gen".into(),
+                false,
+                false,
+                Some(false),
+            )
+            .await;
+        assert!(engine.session.briefed_knowledge_tools.contains("image_gen"));
+        assert_eq!(engine.session.injected_knowledge_sources.len(), 2); // edit_file + image_gen playbooks
+
+        // 4. First `image_gen` call (`krea2_turbo`): no duplicate brief, injects Krea2 Turbo Defaults
+        //    (skipping already-inlined playbook!), and does NOT fire `nudge_on_use` yet (after=2).
+        let krea_src = || ToolExecSource::Model {
+            tool_name: "image_gen".into(),
+            summary: "image_gen krea2_turbo".into(),
+            arguments: json!({"action": "krea2_turbo", "prompt": "sunset skyline"}),
+        };
+        engine
+            .complete_tool_exec(
+                krea_src(),
+                "Generated 1 image".into(),
+                false,
+                false,
+                Some(false),
+            )
+            .await;
+        let ig1 = &engine.session.messages.last().unwrap().content;
+        assert!(!ig1.contains("Working knowledge for `image_gen` (collection"));
+        assert!(
+            ig1.contains("[Working knowledge for `image_gen` (matched arguments)]"),
+            "expected argument-matched hint, got:\n{ig1}"
+        );
+        assert!(ig1.contains("Krea2 Turbo Defaults"));
+        assert!(
+            !ig1.contains("image_gen Playbook"),
+            "already-inlined pinned playbook must not be duplicated by lookup_on_use:\n{ig1}"
+        );
+        assert!(!ig1.contains("if using `image_gen` uncovered"));
+
+        // 5. Failed call does NOT advance successful use count or emit `nudge_on_use`.
+        engine
+            .complete_tool_exec(krea_src(), "Error: timeout".into(), false, true, Some(true))
+            .await;
+        assert_eq!(
+            engine.session.knowledge_tool_use_counts.get("image_gen"),
+            Some(&1)
+        );
+
+        // 6. Second successful `image_gen` call (now recovering from step 5's error) with same args:
+        //    does NOT re-inject Krea2 Turbo Defaults, emits recovery nudge, and does NOT stack
+        //    `nudge_on_use` on top of recovery nudge.
+        engine
+            .complete_tool_exec(
+                krea_src(),
+                "Generated 1 image".into(),
+                false,
+                false,
+                Some(false),
+            )
+            .await;
+        let ig2 = &engine.session.messages.last().unwrap().content;
+        assert!(!ig2.contains("Krea2 Turbo Defaults"));
+        assert!(ig2.contains("`image_gen` recovered after an earlier error"));
+        assert!(!ig2.contains("if using `image_gen` uncovered"));
+        assert!(engine.session.nudged_knowledge_tools.contains("image_gen"));
+
+        // 7. Third call switching to `upscale_4x` injects the newly relevant source once,
+        //    and still does not re-emit `nudge_on_use`.
+        let upscale_src = ToolExecSource::Model {
+            tool_name: "image_gen".into(),
+            summary: "image_gen upscale_4x".into(),
+            arguments: json!({"action": "upscale_4x"}),
+        };
+        engine
+            .complete_tool_exec(
+                upscale_src,
+                "Upscaled image".into(),
+                false,
+                false,
+                Some(false),
+            )
+            .await;
+        let ig3 = &engine.session.messages.last().unwrap().content;
+        assert!(ig3.contains("Upscale 4x Settings"));
+        assert!(!ig3.contains("if using `image_gen` uncovered"));
+
+        // 8. Chat reset clears all per-session tool-brain tracking state.
+        engine.handle_reset_chat().await;
+        assert!(engine.session.briefed_knowledge_tools.is_empty());
+        assert!(engine.session.injected_knowledge_sources.is_empty());
+        assert!(engine.session.knowledge_tool_use_counts.is_empty());
+        assert!(engine.session.nudged_knowledge_tools.is_empty());
     }
 }

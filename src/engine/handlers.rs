@@ -262,13 +262,30 @@ impl CoreEngine {
                     let write_col = cfg.resolved_write_collection(tool_name);
                     let mut hooks = Vec::new();
                     if cfg.brief_on_load {
-                        hooks.push("brief");
+                        hooks.push("brief-load".to_string());
+                    }
+                    if cfg.brief_on_use {
+                        hooks.push("brief-use".to_string());
+                    }
+                    if cfg.inline_pinned && (cfg.brief_on_load || cfg.brief_on_use) {
+                        hooks.push("inline-pinned".to_string());
                     }
                     if cfg.lookup_on_error {
-                        hooks.push("error");
+                        hooks.push("error".to_string());
+                    }
+                    if cfg.lookup_on_use {
+                        hooks.push("arg-lookup".to_string());
                     }
                     if cfg.nudge_on_recovery {
-                        hooks.push("nudge");
+                        hooks.push("nudge-recovery".to_string());
+                    }
+                    if cfg.nudge_on_use {
+                        let after = cfg.effective_nudge_on_use_after();
+                        if after > 1 {
+                            hooks.push(format!("nudge-use(>={after})"));
+                        } else {
+                            hooks.push("nudge-use".to_string());
+                        }
                     }
                     let hooks_str = if hooks.is_empty() {
                         "none".to_string()
@@ -341,7 +358,7 @@ impl CoreEngine {
             SessionKnowledgeAction::SetMaster(enabled) => {
                 self.config.knowledge.tool_knowledge = enabled;
                 if !enabled {
-                    self.session.errored_knowledge_tools.clear();
+                    self.session.clear_tool_knowledge_state();
                 }
                 affects_prompt = true;
                 let state = if enabled { "ENABLED" } else { "DISABLED" };
@@ -411,6 +428,7 @@ impl CoreEngine {
                         entry.write_collection = None;
                     }
                     let effective = entry.resolved_collections(&tool_name);
+                    self.session.clear_tool_knowledge_state_for(&tool_name);
                     let pause_note = if self.config.knowledge.tool_knowledge {
                         ""
                     } else {
@@ -433,7 +451,7 @@ impl CoreEngine {
                         .entry(tool_name.clone())
                         .or_default();
                     entry.enabled = false;
-                    self.session.errored_knowledge_tools.remove(&tool_name);
+                    self.session.clear_tool_knowledge_state_for(&tool_name);
                     notes.push(format!("Disabled working knowledge for `{tool_name}`"));
                 }
 
@@ -446,6 +464,8 @@ impl CoreEngine {
             }
             SessionKnowledgeAction::Reload => {
                 self.refresh_knowledge_collections().await;
+                self.session.briefed_knowledge_tools.clear();
+                self.session.injected_knowledge_sources.clear();
                 affects_prompt = true;
                 let count = self.config.knowledge_collections.len();
                 let word = if count == 1 {
@@ -460,7 +480,7 @@ impl CoreEngine {
             }
             SessionKnowledgeAction::Reset => {
                 self.config.knowledge = self.default_knowledge.clone();
-                self.session.errored_knowledge_tools.clear();
+                self.session.clear_tool_knowledge_state();
                 affects_prompt = true;
                 format!(
                     "Reset session working-knowledge overrides to config defaults.\n\n{}",
@@ -1053,7 +1073,13 @@ mod tests {
         assert_eq!(engine.config.knowledge_collections.len(), 1);
         assert_eq!(engine.config.knowledge_collections[0].name, "git-notes");
 
-        // 6. Reset restores initial config defaults.
+        // 6. Reset restores initial config defaults and clears session tracking.
+        engine.session.briefed_knowledge_tools.insert("git".into());
+        engine
+            .session
+            .injected_knowledge_sources
+            .insert("src-1".into());
+        engine.session.nudged_knowledge_tools.insert("git".into());
         engine
             .handle_manage_knowledge(SessionKnowledgeAction::Reset)
             .await;
@@ -1061,5 +1087,24 @@ mod tests {
         assert!(engine.config.knowledge.tool_config("browser").is_some());
         assert!(engine.config.knowledge.tool_config("cargo").is_none());
         assert!(engine.config.knowledge.tool_config("git").is_none());
+        assert!(engine.session.briefed_knowledge_tools.is_empty());
+        assert!(engine.session.injected_knowledge_sources.is_empty());
+        assert!(engine.session.nudged_knowledge_tools.is_empty());
+
+        // 7. Status lists the expanded tool-brain hook labels cleanly.
+        let browser_cfg = engine.config.knowledge.tools.get_mut("browser").unwrap();
+        browser_cfg.lookup_on_use = true;
+        browser_cfg.nudge_on_use = true;
+        browser_cfg.nudge_on_use_after = 3;
+        engine
+            .handle_manage_knowledge(SessionKnowledgeAction::Status)
+            .await;
+        let status = &engine.session.messages.last().unwrap().content;
+        assert!(status.contains("brief-load"), "{status}");
+        assert!(status.contains("brief-use"), "{status}");
+        assert!(status.contains("inline-pinned"), "{status}");
+        assert!(status.contains("arg-lookup"), "{status}");
+        assert!(status.contains("nudge-recovery"), "{status}");
+        assert!(status.contains("nudge-use(>=3)"), "{status}");
     }
 }
