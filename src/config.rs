@@ -989,6 +989,7 @@ impl Default for AppSettings {
                 "search",
                 "repo_map",
                 "plan",
+                "knowledge",
             ]
             .map(String::from)
             .into(),
