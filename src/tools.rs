@@ -14,6 +14,7 @@ mod git;
 mod github_issues;
 mod github_repo;
 mod image_gen;
+mod image;
 pub mod knowledge;
 pub mod loop_guard;
 mod lua;
@@ -1399,6 +1400,7 @@ register_tools! {
     async: github_repo,
     async: github_issues,
     async: image_gen,
+    blocking: image,
     async: knowledge,
     async: lua,
     blocking: memory,

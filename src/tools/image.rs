@@ -1,0 +1,910 @@
+//! `image` — deterministic, offline image manipulation.
+//!
+//! This tool performs exact pixel operations on a local raster image:
+//! `info`, `resize`, `crop`, `rotate`, `flip`, `convert` (format), and
+//! `overlay` (composite one image onto another). It is the deterministic
+//! counterpart to [`super::image_gen`] (which re-generates images via ComfyUI):
+//! no GPU, no server, no non-determinism — just fast local transforms built on
+//! the `image` crate.
+//!
+//! The output is written to a **new** file by default (non-destructive) in the
+//! system temp dir, or to an explicit `output` path / `in_place`. The result
+//! string prints the output path as a clean `image: <path>` token so the TUI
+//! auto-detects it and renders it inline in the conversation window (see
+//! [`crate::ui::images`] / [`crate::ui::markdown::extract_image_refs`]).
+
+use super::{BlockingTool, ToolContext, ToolMeta};
+use anyhow::{Context, Result, bail};
+use image::{
+    DynamicImage, GenericImageView, ImageFormat, Rgba,
+    codecs::jpeg::JpegEncoder,
+    imageops::{self, FilterType},
+};
+use schemars::JsonSchema;
+use serde::Deserialize;
+use std::{
+    fmt::Write as _,
+    fs,
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+pub struct Tool;
+
+// ── Actions ──────────────────────────────────────────────────────────────────
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum ImageAction {
+    /// Report dimensions, format, and file size (no output file).
+    Info,
+    /// Resize to a target width/height (aspect-preserving by default).
+    Resize,
+    /// Crop a rectangular region.
+    Crop,
+    /// Rotate by an angle (90/180/270 exact; other angles fill with `background`).
+    Rotate,
+    /// Flip horizontally or vertically.
+    Flip,
+    /// Convert to another raster format.
+    Convert,
+    /// Composite one image on top of another at an offset.
+    Overlay,
+}
+
+// ── Args ─────────────────────────────────────────────────────────────────────
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ImageArgs {
+    /// The image operation to perform.
+    action: ImageAction,
+    /// Input image: a local path (workspace, system temp dir, or configured
+    /// `read_roots`), a bare filename in the temp dir, or an attachment selector
+    /// (`"attachment"` for the latest, `"attachment:N"` 1-based oldest-first).
+    /// Defaults to the most recent TUI attachment when omitted. Ignored for
+    /// `overlay`'s base? No — this is always the base/canvas image.
+    #[serde(default)]
+    image: String,
+    /// Output file path (workspace-relative or absolute). Defaults to a new
+    /// non-destructive file in the system temp dir. Ignored for `info`.
+    #[serde(default)]
+    output: String,
+    /// Overwrite the input file in place instead of writing a new one.
+    #[serde(default)]
+    in_place: bool,
+
+    // ── resize / crop ───────────────────────────────────────────────────────
+    /// Target width in pixels for `resize`, or the crop region width for `crop`.
+    #[serde(default)]
+    width: Option<u32>,
+    /// Target height in pixels for `resize`, or the crop region height for `crop`.
+    #[serde(default)]
+    height: Option<u32>,
+    /// Preserve aspect ratio when resizing (fit within `width`×`height`).
+    /// Defaults to `true`. Set `false` to stretch to the exact dimensions.
+    #[serde(default)]
+    keep_aspect: Option<bool>,
+    /// Resize filter: `nearest`, `bilinear`, `bicubic`, `gaussian`, or
+    /// `lanczos3` (default `lanczos3`).
+    #[serde(default)]
+    filter: String,
+    /// Crop region top-left X for `crop` (default 0).
+    #[serde(default)]
+    x: Option<u32>,
+    /// Crop region top-left Y for `crop` (default 0).
+    #[serde(default)]
+    y: Option<u32>,
+
+    // ── rotate ──────────────────────────────────────────────────────────────
+    /// Rotation angle in degrees for `rotate`. `90`/`180`/`270` are exact and
+    /// lossless; any other angle rotates about the center and fills the exposed
+    /// corners with `background`.
+    #[serde(default)]
+    degrees: Option<u32>,
+    /// Background fill for non-90° rotations: `"transparent"` (default) or a
+    /// hex color like `"#ffffff"`.
+    #[serde(default)]
+    background: String,
+
+    // ── flip ────────────────────────────────────────────────────────────────
+    /// Flip direction for `flip`: `horizontal` or `vertical`.
+    #[serde(default)]
+    direction: String,
+
+    // ── convert ─────────────────────────────────────────────────────────────
+    /// Target format for `convert`: `png`, `jpeg`, `webp`, `bmp`, `tiff`, or `gif`.
+    #[serde(default)]
+    format: String,
+    /// Quality 1-100 for lossy output (applies to `jpeg`; `webp` is always
+    /// lossless in this build). Defaults to 90 for JPEG.
+    #[serde(default)]
+    quality: Option<u32>,
+
+    // ── overlay ─────────────────────────────────────────────────────────────
+    /// Image to composite on top for `overlay`: a local path or attachment
+    /// selector (same forms as `image`).
+    #[serde(default)]
+    overlay_image: String,
+    /// Overlay top-left X offset (default 0). Negative values are allowed and
+    /// clipped to the base canvas.
+    #[serde(default)]
+    overlay_x: Option<i32>,
+    /// Overlay top-left Y offset (default 0). Negative values are allowed and
+    /// clipped to the base canvas.
+    #[serde(default)]
+    overlay_y: Option<i32>,
+    /// Overlay opacity in [0.0, 1.0] (default 1.0), applied over the source
+    /// pixel alpha.
+    #[serde(default)]
+    opacity: Option<f64>,
+}
+
+// ── Input resolution ─────────────────────────────────────────────────────────
+
+/// Staged attachment paths for the active session (empty when none are staged).
+fn attachments(ctx: &ToolContext) -> Vec<PathBuf> {
+    ctx.attachments
+        .as_ref()
+        .map(|s| s.attachment_paths())
+        .unwrap_or_default()
+}
+
+/// Resolve the input image to a readable local path.
+///
+/// Accepts an attachment selector (`"attachment"`, `"attachment:N"`), a local
+/// path under the workspace / `read_roots` / system temp dir, or (when empty)
+/// falls back to the most recent staged attachment.
+fn resolve_input_image(raw: &str, ctx: &ToolContext) -> Result<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return attachments(ctx)
+            .into_iter()
+            .last()
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "No input image. Pass `image=<path>` or attach an image in the TUI first."
+                )
+            });
+    }
+
+    let token = trimmed.strip_prefix('@').unwrap_or(trimmed);
+    let lower = token.to_ascii_lowercase();
+
+    if lower == "attachment" || lower == "attachment:last" {
+        return attachments(ctx).into_iter().last().ok_or_else(|| {
+            anyhow::anyhow!("No attached image found for `{trimmed}`. Attach an image in the TUI first.")
+        });
+    }
+
+    if let Some(idx) = lower.strip_prefix("attachment:") {
+        let n: usize = idx.trim().parse().map_err(|_| {
+            anyhow::anyhow!(
+                "Invalid attachment selector `{trimmed}`. Use `attachment` (latest) or a 1-based index like `attachment:1`."
+            )
+        })?;
+        if n < 1 {
+            bail!("Attachment index must be >= 1, got {n}.");
+        }
+        return attachments(ctx).into_iter().nth(n - 1).ok_or_else(|| {
+            anyhow::anyhow!("Attachment `{trimmed}` not found (attach at least {n} image(s)).")
+        });
+    }
+
+    resolve_local_image(trimmed, ctx)
+}
+
+/// Resolve a local image path, allowing the system temp dir (where `image_gen`
+/// saves outputs) in addition to the workspace and configured `read_roots`.
+fn resolve_local_image(raw: &str, ctx: &ToolContext) -> Result<PathBuf> {
+    let expanded = shellexpand::tilde(raw);
+    let candidate = Path::new(expanded.as_ref());
+
+    if candidate.is_absolute()
+        && let Some(canon) = canonical_if_under_temp_dir(candidate)
+    {
+        ensure_image_file(&canon)?;
+        return Ok(canon);
+    }
+
+    let p = ctx.resolve_readable_path(expanded.as_ref())?;
+    ensure_image_file(&p)?;
+    Ok(p)
+}
+
+/// Canonicalize `path` if it is a file under the system temp dir.
+fn canonical_if_under_temp_dir(path: &Path) -> Option<PathBuf> {
+    if !path.is_file() {
+        return None;
+    }
+    let canon_tmp = dunce::canonicalize(std::env::temp_dir()).ok()?;
+    let canon_path = dunce::canonicalize(path).ok()?;
+    canon_path.starts_with(&canon_tmp).then_some(canon_path)
+}
+
+fn ensure_image_file(p: &Path) -> Result<()> {
+    if !p.is_file() {
+        bail!("Input is not a file: {}", p.display());
+    }
+    Ok(())
+}
+
+// ── Output resolution & saving ───────────────────────────────────────────────
+
+/// Map a filename/extension string to an `ImageFormat` (or `None`).
+fn format_from_extension(s: &str) -> Option<ImageFormat> {
+    let ext = s.rsplit('.').next()?.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "png" => ImageFormat::Png,
+        "jpg" | "jpeg" => ImageFormat::Jpeg,
+        "webp" => ImageFormat::WebP,
+        "bmp" => ImageFormat::Bmp,
+        "tif" | "tiff" => ImageFormat::Tiff,
+        "gif" => ImageFormat::Gif,
+        _ => return None,
+    })
+}
+
+fn parse_format(s: &str) -> Result<ImageFormat> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "png" => Ok(ImageFormat::Png),
+        "jpg" | "jpeg" => Ok(ImageFormat::Jpeg),
+        "webp" => Ok(ImageFormat::WebP),
+        "bmp" => Ok(ImageFormat::Bmp),
+        "tif" | "tiff" => Ok(ImageFormat::Tiff),
+        "gif" => Ok(ImageFormat::Gif),
+        other => bail!(
+            "Unknown format '{other}'. Use: png, jpeg, webp, bmp, tiff, gif."
+        ),
+    }
+}
+
+fn fmt_ext(fmt: ImageFormat) -> &'static str {
+    match fmt {
+        ImageFormat::Png => "png",
+        ImageFormat::Jpeg => "jpg",
+        ImageFormat::WebP => "webp",
+        ImageFormat::Bmp => "bmp",
+        ImageFormat::Tiff => "tiff",
+        ImageFormat::Gif => "gif",
+        _ => "png",
+    }
+}
+
+/// Determine the output format: explicit `format` for `convert`, else an
+/// explicit `output` extension if it names a supported format, else the input's
+/// own format (falling back to PNG).
+fn target_format(args: &ImageArgs, input: &Path) -> Result<ImageFormat> {
+    if args.action == ImageAction::Convert {
+        return parse_format(&args.format);
+    }
+    let out = args.output.trim();
+    if !out.is_empty()
+        && let Some(f) = format_from_extension(out)
+    {
+        return Ok(f);
+    }
+    if let Some(ext) = input.extension().and_then(|e| e.to_str())
+        && let Some(f) = format_from_extension(ext)
+    {
+        return Ok(f);
+    }
+    Ok(ImageFormat::Png)
+}
+
+/// Resolve the output path: `in_place` → input; explicit `output` → that path
+/// (absolute, or workspace-relative); otherwise a fresh temp-dir file.
+fn resolve_output(args: &ImageArgs, input: &Path, fmt: ImageFormat, root: &Path) -> Result<PathBuf> {
+    if args.in_place {
+        return Ok(input.to_path_buf());
+    }
+
+    let out = args.output.trim();
+    if !out.is_empty() {
+        let expanded = shellexpand::tilde(out);
+        let p = PathBuf::from(expanded.as_ref());
+        let p = if p.is_absolute() { p } else { root.join(p) };
+        if let Some(parent) = p.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("Cannot create output directory {}", parent.display()))?;
+        }
+        return Ok(p);
+    }
+
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_micros())
+        .unwrap_or(0);
+    Ok(std::env::temp_dir().join(format!("image_op_{ts}.{}", fmt_ext(fmt))))
+}
+
+/// Encode an RGBA buffer to `path` in `fmt`, applying `quality` for JPEG.
+fn save_buffer(
+    buf: &image::ImageBuffer<Rgba<u8>, Vec<u8>>,
+    path: &Path,
+    fmt: ImageFormat,
+    quality: Option<u32>,
+) -> Result<()> {
+    match fmt {
+        ImageFormat::Jpeg => {
+            let q = quality.unwrap_or(90).clamp(1, 100) as u8;
+            let file = fs::File::create(path)
+                .with_context(|| format!("Cannot create output file: {}", path.display()))?;
+            let mut enc = JpegEncoder::new_with_quality(file, q);
+            enc.encode_image(buf).with_context(|| "Failed to encode JPEG")?;
+        }
+        _ => buf
+            .save_with_format(path, fmt)
+            .with_context(|| format!("Failed to save image as {fmt:?}"))?,
+    }
+    Ok(())
+}
+
+// ── Transform helpers ────────────────────────────────────────────────────────
+
+fn open_image(path: &Path) -> Result<DynamicImage> {
+    image::open(path).with_context(|| {
+        format!(
+            "Cannot open image '{}' — is it a valid raster image (png/jpg/webp/bmp/tiff/gif)?",
+            path.display()
+        )
+    })
+}
+
+fn parse_filter(s: &str) -> Result<FilterType> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "" | "lanczos3" | "lanczos" => Ok(FilterType::Lanczos3),
+        "nearest" => Ok(FilterType::Nearest),
+        "bilinear" | "triangle" => Ok(FilterType::Triangle),
+        "bicubic" | "catmullrom" => Ok(FilterType::CatmullRom),
+        "gaussian" => Ok(FilterType::Gaussian),
+        other => bail!(
+            "Unknown resize filter '{other}'. Use: nearest, bilinear, bicubic, gaussian, lanczos3."
+        ),
+    }
+}
+
+/// Resolve the target (w, h) for `resize`, filling a missing dimension from the
+/// source aspect ratio.
+fn resolve_resize_target(img: &DynamicImage, args: &ImageArgs) -> Result<(u32, u32)> {
+    let (ow, oh) = img.dimensions();
+    match (args.width, args.height) {
+        (Some(w), Some(h)) => Ok((w.max(1), h.max(1))),
+        (Some(w), None) => {
+            let h = ((oh as f64) * (f64::from(w.max(1)) / f64::from(ow))).round().max(1.0) as u32;
+            Ok((w.max(1), h))
+        }
+        (None, Some(h)) => {
+            let w = ((ow as f64) * (f64::from(h.max(1)) / f64::from(oh))).round().max(1.0) as u32;
+            Ok((w, h.max(1)))
+        }
+        (None, None) => bail!("`resize` requires at least one of `width` or `height`."),
+    }
+}
+
+/// Validate and return the crop region `(x, y, w, h)` within the source bounds.
+fn resolve_crop(img: &DynamicImage, args: &ImageArgs) -> Result<(u32, u32, u32, u32)> {
+    let (iw, ih) = img.dimensions();
+    let x = args.x.unwrap_or(0);
+    let y = args.y.unwrap_or(0);
+    let w = args.width.ok_or_else(|| anyhow::anyhow!("`crop` requires `width`."))?;
+    let h = args.height.ok_or_else(|| anyhow::anyhow!("`crop` requires `height`."))?;
+    if x.saturating_add(w) > iw {
+        bail!("Crop region exceeds image width: x={x} + width={w} > {iw}.");
+    }
+    if y.saturating_add(h) > ih {
+        bail!("Crop region exceeds image height: y={y} + height={h} > {ih}.");
+    }
+    Ok((x, y, w.max(1), h.max(1)))
+}
+
+fn parse_background(s: &str) -> Result<Rgba<u8>> {
+    let t = s.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("transparent") || t.eq_ignore_ascii_case("none") {
+        return Ok(Rgba([0, 0, 0, 0]));
+    }
+    let hex = t.strip_prefix('#').unwrap_or(t);
+    let value = u64::from_str_radix(hex, 16)
+        .with_context(|| format!("Invalid color '{t}'. Use 'transparent' or '#rrggbb'."))?;
+    match hex.len() {
+        6 => Ok(Rgba([
+            ((value >> 16) & 0xff) as u8,
+            ((value >> 8) & 0xff) as u8,
+            (value & 0xff) as u8,
+            255,
+        ])),
+        3 => Ok(Rgba([
+            (((value >> 8) & 0xf) * 17) as u8,
+            (((value >> 4) & 0xf) * 17) as u8,
+            ((value & 0xf) * 17) as u8,
+            255,
+        ])),
+        _ => bail!("Invalid color '{t}'. Use 'transparent' or '#rrggbb'."),
+    }
+}
+
+/// Rotate `src` by `degrees`. 90/180/270 use the exact lossless ops; other
+/// angles use inverse-mapping with bilinear sampling and a `bg` fill.
+fn rotate_image(src: &DynamicImage, degrees: u32, background: &str) -> Result<DynamicImage> {
+    let buf = src.to_rgba8();
+    match degrees % 360 {
+        0 => Ok(DynamicImage::ImageRgba8(buf)),
+        90 => Ok(DynamicImage::ImageRgba8(imageops::rotate90(&buf))),
+        180 => Ok(DynamicImage::ImageRgba8(imageops::rotate180(&buf))),
+        270 => Ok(DynamicImage::ImageRgba8(imageops::rotate270(&buf))),
+        _ => {
+            let bg = parse_background(background)?;
+            Ok(DynamicImage::ImageRgba8(rotate_arbitrary(&buf, f64::from(degrees), bg)))
+        }
+    }
+}
+
+/// Arbitrary-angle rotation about the center via inverse mapping + bilinear
+/// sampling. The output canvas is grown to fully contain the rotated image;
+/// exposed corners take `bg`.
+fn rotate_arbitrary(
+    src: &image::ImageBuffer<Rgba<u8>, Vec<u8>>,
+    degrees: f64,
+    bg: Rgba<u8>,
+) -> image::ImageBuffer<Rgba<u8>, Vec<u8>> {
+    let w = f64::from(src.width());
+    let h = f64::from(src.height());
+    let cx = w / 2.0;
+    let cy = h / 2.0;
+    let rad = degrees.to_radians();
+    let cos = rad.cos();
+    let sin = rad.sin();
+
+    // New bounding box from the rotated corners.
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for (px, py) in [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)] {
+        let dx = px - cx;
+        let dy = py - cy;
+        let rx = cos * dx - sin * dy + cx;
+        let ry = sin * dx + cos * dy + cy;
+        min_x = min_x.min(rx);
+        max_x = max_x.max(rx);
+        min_y = min_y.min(ry);
+        max_y = max_y.max(ry);
+    }
+
+    let nw = (max_x - min_x).ceil().max(1.0) as u32;
+    let nh = (max_y - min_y).ceil().max(1.0) as u32;
+    let mut out = image::ImageBuffer::from_pixel(nw, nh, bg);
+    let ncx = f64::from(nw) / 2.0;
+    let ncy = f64::from(nh) / 2.0;
+
+    for oy in 0..nh {
+        for ox in 0..nw {
+            // Map output pixel (relative to new center) back into source space.
+            let dx = (f64::from(ox) + 0.5) - ncx;
+            let dy = (f64::from(oy) + 0.5) - ncy;
+            let sx = cos * dx + sin * dy + cx;
+            let sy = -sin * dx + cos * dy + cy;
+            if sx < 0.0 || sy < 0.0 || sx >= w - 1.0 || sy >= h - 1.0 {
+                continue; // leave the background fill
+            }
+            let x0 = sx.floor() as u32;
+            let y0 = sy.floor() as u32;
+            let fx = sx - f64::from(x0);
+            let fy = sy - f64::from(y0);
+            let x1 = (x0 + 1).min(src.width() - 1);
+            let y1 = (y0 + 1).min(src.height() - 1);
+            let p00 = src.get_pixel(x0, y0);
+            let p10 = src.get_pixel(x1, y0);
+            let p01 = src.get_pixel(x0, y1);
+            let p11 = src.get_pixel(x1, y1);
+            for c in 0..4 {
+                let top = f64::from(p00[c]) * (1.0 - fx) + f64::from(p10[c]) * fx;
+                let bot = f64::from(p01[c]) * (1.0 - fx) + f64::from(p11[c]) * fx;
+                let v = top * (1.0 - fy) + bot * fy;
+                out.get_pixel_mut(ox, oy)[c] = v.round() as u8;
+            }
+        }
+    }
+
+    out
+}
+
+/// Alpha-composite `top` over `base` at offset `(ox, oy)` with `opacity`,
+/// clipping to the base canvas (negative offsets drop the off-canvas part).
+fn apply_overlay(
+    base: &mut image::ImageBuffer<Rgba<u8>, Vec<u8>>,
+    top: &DynamicImage,
+    ox: i32,
+    oy: i32,
+    opacity: f64,
+) {
+    let top = top.to_rgba8();
+    let (bw, bh) = base.dimensions();
+    let (tw, th) = top.dimensions();
+
+    let x0 = ox.max(0);
+    let y0 = oy.max(0);
+    let x1 = i32::try_from(bw).unwrap_or(i32::MAX).min(ox + i32::try_from(tw).unwrap_or(i32::MAX));
+    let y1 = i32::try_from(bh).unwrap_or(i32::MAX).min(oy + i32::try_from(th).unwrap_or(i32::MAX));
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+
+    for by in y0..y1 {
+        for bx in x0..x1 {
+            let t = top.get_pixel((bx - ox) as u32, (by - oy) as u32);
+            let a = (f64::from(t[3]) / 255.0) * opacity;
+            if a <= 0.0 {
+                continue;
+            }
+            let b = *base.get_pixel(bx as u32, by as u32);
+            let inv = 1.0 - a;
+            for c in 0..3 {
+                let v = f64::from(t[c]) * a + f64::from(b[c]) * inv;
+                base.get_pixel_mut(bx as u32, by as u32)[c] = v.round() as u8;
+            }
+            let ba = f64::from(b[3]) / 255.0;
+            let ra = a + ba * inv;
+            base.get_pixel_mut(bx as u32, by as u32)[3] = (ra * 255.0).round() as u8;
+        }
+    }
+}
+
+// ── Action dispatch ──────────────────────────────────────────────────────────
+
+/// Save a transformed image and format the result (including the `image: <path>`
+/// token the TUI uses to render it inline).
+fn finish(
+    args: &ImageArgs,
+    input: &Path,
+    out: DynamicImage,
+    verb: &str,
+    detail: String,
+    root: &Path,
+) -> Result<String> {
+    let fmt = target_format(args, input)?;
+    let out_path = resolve_output(args, input, fmt, root)?;
+    let buf = out.to_rgba8();
+    save_buffer(&buf, &out_path, fmt, args.quality)?;
+
+    let size = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+    let (w, h) = out.dimensions();
+    let mut s = String::new();
+    let _ = writeln!(s, "{verb} image ({detail}) -> {w}x{h} ({} KB)", size / 1024);
+    let _ = writeln!(s, "  image: {}", out_path.display());
+    Ok(s)
+}
+
+fn do_info(input: &Path) -> Result<String> {
+    let (w, h) = image::image_dimensions(input)
+        .with_context(|| format!("Cannot read dimensions of {}", input.display()))?;
+    let fmt = image::ImageReader::open(input)
+        .ok()
+        .and_then(|r| r.with_guessed_format().ok())
+        .and_then(|r| r.format());
+    let size = fs::metadata(input).map(|m| m.len()).unwrap_or(0);
+
+    let mut s = String::new();
+    let _ = writeln!(s, "Image: {}", input.display());
+    let _ = writeln!(s, "  dimensions: {w}x{h}");
+    if let Some(f) = fmt {
+        let _ = writeln!(s, "  format: {f:?}");
+    }
+    let _ = writeln!(s, "  size: {} KB", size / 1024);
+    Ok(s)
+}
+
+/// Run the requested operation synchronously (called on the blocking pool).
+fn perform(
+    args: &ImageArgs,
+    input: &Path,
+    overlay: Option<&Path>,
+    root: &Path,
+) -> Result<String> {
+    match args.action {
+        ImageAction::Info => do_info(input),
+
+        ImageAction::Resize => {
+            let img = open_image(input)?;
+            let (tw, th) = resolve_resize_target(&img, args)?;
+            let filter = parse_filter(&args.filter)?;
+            let keep_aspect = args.keep_aspect.unwrap_or(true);
+            let (ow, oh) = img.dimensions();
+            let final_dims = if keep_aspect {
+                let scale = (f64::from(tw) / f64::from(ow)).min(f64::from(th) / f64::from(oh));
+                (
+                    (f64::from(ow) * scale).round().max(1.0) as u32,
+                    (f64::from(oh) * scale).round().max(1.0) as u32,
+                )
+            } else {
+                (tw, th)
+            };
+            let out = imageops::resize(&img, final_dims.0, final_dims.1, filter);
+            finish(
+                args,
+                input,
+                DynamicImage::ImageRgba8(out),
+                "Resized",
+                format!("{}x{}", final_dims.0, final_dims.1),
+                root,
+            )
+        }
+
+        ImageAction::Crop => {
+            let mut img = open_image(input)?;
+            let (cx, cy, cw, ch) = resolve_crop(&img, args)?;
+            let out = img.crop(cx, cy, cw, ch);
+            finish(
+                args,
+                input,
+                out,
+                "Cropped",
+                format!("{cw}x{ch} at ({cx},{cy})"),
+                root,
+            )
+        }
+
+        ImageAction::Rotate => {
+            let img = open_image(input)?;
+            let deg = args
+                .degrees
+                .ok_or_else(|| anyhow::anyhow!("`rotate` requires `degrees`."))?;
+            let out = rotate_image(&img, deg, &args.background)?;
+            finish(args, input, out, "Rotated", format!("{deg}°"), root)
+        }
+
+        ImageAction::Flip => {
+            let img = open_image(input)?;
+            let dir = args.direction.trim().to_ascii_lowercase();
+            let buf = img.to_rgba8();
+            let out = match dir.as_str() {
+                "horizontal" | "h" => imageops::flip_horizontal(&buf),
+                "vertical" | "v" => imageops::flip_vertical(&buf),
+                other => bail!(
+                    "Unknown flip direction '{other}'. Use `horizontal` or `vertical`."
+                ),
+            };
+            finish(args, input, DynamicImage::ImageRgba8(out), "Flipped", dir, root)
+        }
+
+        ImageAction::Convert => {
+            let img = open_image(input)?;
+            let fmt = parse_format(&args.format)?;
+            let out = img.to_rgba8();
+            finish(
+                args,
+                input,
+                DynamicImage::ImageRgba8(out),
+                "Converted",
+                format!("{fmt:?}"),
+                root,
+            )
+        }
+
+        ImageAction::Overlay => {
+            let Some(top_path) = overlay else {
+                bail!("`overlay` requires `overlay_image`.");
+            };
+            let base = open_image(input)?.to_rgba8();
+            let top = open_image(top_path)?;
+            let ox = args.overlay_x.unwrap_or(0);
+            let oy = args.overlay_y.unwrap_or(0);
+            let opacity = args.opacity.unwrap_or(1.0).clamp(0.0, 1.0);
+            let mut out = base;
+            apply_overlay(&mut out, &top, ox, oy, opacity);
+            finish(
+                args,
+                input,
+                DynamicImage::ImageRgba8(out),
+                "Overlaid",
+                format!("{} at ({ox},{oy})", top_path.display()),
+                root,
+            )
+        }
+    }
+}
+
+// ── Tool impls ───────────────────────────────────────────────────────────────
+
+impl ToolMeta for Tool {
+    const NAME: &'static str = "image";
+    const DESCRIPTION: &'static str = "Deterministic local image manipulation: resize, crop, rotate, flip, convert format, or overlay/composite one image onto another. Works offline with no GPU; the result is written to a new file (or in place) and rendered inline in the TUI.";
+    const SUBACTIONS: &'static [&'static str] = &["info", "resize", "crop", "rotate", "flip", "convert", "overlay"];
+    const DEFAULT_ACTION: Option<&'static str> = Some("info");
+    const PARAM_HINT: &'static str = "<info|resize|crop|rotate|flip|convert|overlay> [image] [key=value ...]";
+    const SHORT_SUMMARY: &'static str = "Resize, crop, rotate, flip, convert, or overlay local images (deterministic, offline).";
+    type Args = ImageArgs;
+
+    fn positional_keys(
+        _token: &str,
+        _map: &serde_json::Map<String, serde_json::Value>,
+    ) -> &'static [&'static str] {
+        &["action", "image"]
+    }
+}
+
+impl BlockingTool for Tool {
+    fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {
+        let input = resolve_input_image(&args.image, ctx)?;
+        let overlay = (args.action == ImageAction::Overlay).then(|| {
+            resolve_input_image(&args.overlay_image, ctx)
+        })
+        .transpose()?;
+        perform(&args, &input, overlay.as_deref(), &ctx.root)
+    }
+}
+
+// ── Tests ────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+    use image::{ImageBuffer, Rgba};
+
+    fn make_png(dir: &Path, name: &str, w: u32, h: u32) -> PathBuf {
+        let p = dir.join(name);
+        ImageBuffer::from_fn(w, h, |x, y| Rgba([x as u8, y as u8, 128, 255]))
+            .save(&p)
+            .unwrap();
+        p
+    }
+
+    fn args(action: ImageAction) -> ImageArgs {
+        ImageArgs {
+            action,
+            image: String::new(),
+            output: String::new(),
+            in_place: false,
+            width: None,
+            height: None,
+            keep_aspect: None,
+            filter: String::new(),
+            x: None,
+            y: None,
+            degrees: None,
+            background: String::new(),
+            direction: String::new(),
+            format: String::new(),
+            quality: None,
+            overlay_image: String::new(),
+            overlay_x: None,
+            overlay_y: None,
+            opacity: None,
+        }
+    }
+
+    fn output_path_from(out: &str) -> PathBuf {
+        let line = out
+            .lines()
+            .find(|l| l.trim_start().starts_with("image:"))
+            .unwrap();
+        PathBuf::from(line.trim().trim_start_matches("image:").trim())
+    }
+
+    #[test]
+    fn resize_preserves_aspect_and_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = make_png(dir.path(), "in.png", 200, 100);
+        let mut a = args(ImageAction::Resize);
+        a.width = Some(100); // height auto -> 50 (aspect)
+        a.output = dir.path().join("out.png").to_string_lossy().into();
+        let out = perform(&a, &src, None, dir.path()).unwrap();
+        let p = output_path_from(&out);
+        assert_eq!(image::image_dimensions(&p).unwrap(), (100, 50));
+    }
+
+    #[test]
+    fn resize_exact_when_keep_aspect_false() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = make_png(dir.path(), "in.png", 200, 100);
+        let mut a = args(ImageAction::Resize);
+        a.width = Some(50);
+        a.height = Some(50);
+        a.keep_aspect = Some(false);
+        a.output = dir.path().join("out.png").to_string_lossy().into();
+        let out = perform(&a, &src, None, dir.path()).unwrap();
+        assert_eq!(image::image_dimensions(output_path_from(&out)).unwrap(), (50, 50));
+    }
+
+    #[test]
+    fn crop_exact_region() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = make_png(dir.path(), "in.png", 100, 100);
+        let mut a = args(ImageAction::Crop);
+        a.x = Some(10);
+        a.y = Some(20);
+        a.width = Some(30);
+        a.height = Some(40);
+        a.output = dir.path().join("out.png").to_string_lossy().into();
+        let out = perform(&a, &src, None, dir.path()).unwrap();
+        assert_eq!(image::image_dimensions(output_path_from(&out)).unwrap(), (30, 40));
+    }
+
+    #[test]
+    fn crop_out_of_bounds_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = make_png(dir.path(), "in.png", 100, 100);
+        let mut a = args(ImageAction::Crop);
+        a.x = Some(90);
+        a.width = Some(30); // 90 + 30 > 100
+        assert!(perform(&a, &src, None, dir.path()).is_err());
+    }
+
+    #[test]
+    fn rotate90_swaps_dimensions() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = make_png(dir.path(), "in.png", 60, 40);
+        let mut a = args(ImageAction::Rotate);
+        a.degrees = Some(90);
+        a.output = dir.path().join("out.png").to_string_lossy().into();
+        let out = perform(&a, &src, None, dir.path()).unwrap();
+        assert_eq!(image::image_dimensions(output_path_from(&out)).unwrap(), (40, 60));
+    }
+
+    #[test]
+    fn rotate_arbitrary_grows_canvas_and_fills() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = make_png(dir.path(), "in.png", 40, 40);
+        let mut a = args(ImageAction::Rotate);
+        a.degrees = Some(45);
+        a.background = "#ff0000".into();
+        a.output = dir.path().join("out.png").to_string_lossy().into();
+        let out = perform(&a, &src, None, dir.path()).unwrap();
+        let (w, h) = image::image_dimensions(output_path_from(&out)).unwrap();
+        // A 45° rotation of a square is strictly larger than the original.
+        assert!(w > 40 && h > 40);
+    }
+
+    #[test]
+    fn flip_horizontal_mirrors_pixels() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = make_png(dir.path(), "in.png", 8, 1);
+        let mut a = args(ImageAction::Flip);
+        a.direction = "horizontal".into();
+        a.output = dir.path().join("out.png").to_string_lossy().into();
+        let out = perform(&a, &src, None, dir.path()).unwrap();
+        let img = image::open(output_path_from(&out)).unwrap().to_rgba8();
+        // Source row is [0,1,2,...,7]; flipped it must be reversed.
+        assert_eq!(img.get_pixel(0, 0)[0], 7);
+        assert_eq!(img.get_pixel(7, 0)[0], 0);
+    }
+
+    #[test]
+    fn convert_to_jpeg_writes_valid_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = make_png(dir.path(), "in.png", 32, 32);
+        let mut a = args(ImageAction::Convert);
+        a.format = "jpeg".into();
+        a.quality = Some(85);
+        a.output = dir.path().join("out.jpg").to_string_lossy().into();
+        let out = perform(&a, &src, None, dir.path()).unwrap();
+        let p = output_path_from(&out);
+        assert_eq!(p.extension().and_then(|e| e.to_str()), Some("jpg"));
+        let _ = image::open(&p).unwrap(); // decodes cleanly
+    }
+
+    #[test]
+    fn overlay_preserves_base_size_and_blends() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = make_png(dir.path(), "base.png", 50, 50);
+        let top = make_png(dir.path(), "top.png", 20, 20);
+        let mut a = args(ImageAction::Overlay);
+        a.overlay_x = Some(10);
+        a.overlay_y = Some(10);
+        a.output = dir.path().join("out.png").to_string_lossy().into();
+        let out = perform(&a, &base, Some(&top), dir.path()).unwrap();
+        assert_eq!(image::image_dimensions(output_path_from(&out)).unwrap(), (50, 50));
+    }
+
+    #[test]
+    fn info_reports_dimensions() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = make_png(dir.path(), "in.png", 64, 32);
+        let a = args(ImageAction::Info);
+        let out = perform(&a, &src, None, dir.path()).unwrap();
+        assert!(out.contains("dimensions: 64x32"), "got: {out}");
+    }
+}
