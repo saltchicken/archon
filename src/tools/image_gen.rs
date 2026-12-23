@@ -50,9 +50,9 @@ const DEFAULT_HEIGHT: u32 = 1024;
 const IMAGE_OUTPUT_KEYS: &[&str] = &["images"];
 
 // ── Qwen Image 2.1 edit defaults ─────────────────────────────────────────────
-const EDIT_DEFAULT_UNET: &str = "qwen_image_2.1_int8_convrot.safetensors";
-const EDIT_DEFAULT_CLIP: &str = "qwen3vl_8b_int8_convrot.safetensors";
-const EDIT_DEFAULT_VAE: &str = "qwen_image_2.1_vae_bf16.safetensors";
+const EDIT_DEFAULT_UNET: &str = "qwen_image/qwen_image_2.1_int8_convrot.safetensors";
+const EDIT_DEFAULT_CLIP: &str = "qwen_image/qwen3vl_8b_int8_convrot.safetensors";
+const EDIT_DEFAULT_VAE: &str = "qwen_image/qwen_image_2.1_vae_bf16.safetensors";
 const EDIT_DEFAULT_STEPS: u32 = 25;
 const EDIT_DEFAULT_CFG: f64 = 1.0;
 const EDIT_DEFAULT_SAMPLER: &str = "euler";
@@ -60,9 +60,9 @@ const EDIT_DEFAULT_SCHEDULER: &str = "simple";
 const EDIT_DEFAULT_DENOISE: f64 = 1.0;
 
 // ── Krea2 Turbo defaults (from krea2.json) ───────────────────────────────────
-const KREA2_DEFAULT_UNET: &str = "krea2_turbo_fp8_scaled.safetensors";
-const KREA2_DEFAULT_CLIP: &str = "qwen3vl_4b_fp8_scaled.safetensors";
-const KREA2_DEFAULT_VAE: &str = "qwen_image_vae.safetensors";
+const KREA2_DEFAULT_UNET: &str = "krea2/krea2_turbo_fp8_scaled.safetensors";
+const KREA2_DEFAULT_CLIP: &str = "krea2/qwen3vl_4b_fp8_scaled.safetensors";
+const KREA2_DEFAULT_VAE: &str = "krea2/qwen_image_vae.safetensors";
 const KREA2_DEFAULT_LORA: &str = "krea2/krea2_darkbrush.safetensors";
 const KREA2_DEFAULT_LORA_STRENGTH: f64 = 0.8;
 const KREA2_DEFAULT_LORA_TRIGGER: &str = "muted minimalist sketch style";

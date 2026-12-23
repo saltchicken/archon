@@ -25,12 +25,12 @@ use serde_json::{Value, json};
 use std::fmt::Write as _;
 
 // ── MiniMax H3 defaults ──────────────────────────────────────────────────────
-const DEFAULT_UNET: &str = "minimax_h3_fl2va_pruned_int8_convrot.safetensors";
-const DEFAULT_CLIP: &str = "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors";
+const DEFAULT_UNET: &str = "minimax_h3/minimax_h3_fl2va_pruned_int8_convrot.safetensors";
+const DEFAULT_CLIP: &str = "minimax_h3/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors";
 const DEFAULT_CLIP_TYPE: &str = "minimax";
-const DEFAULT_VIDEO_VAE: &str = "minimax_h3_video_vae_int8_convrot.safetensors";
-const DEFAULT_AUDIO_VAE: &str = "minimax_h3_audio_vae_fp32.safetensors";
-const DEFAULT_TURBO_LORA: &str = "minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors";
+const DEFAULT_VIDEO_VAE: &str = "minimax_h3/minimax_h3_video_vae_int8_convrot.safetensors";
+const DEFAULT_AUDIO_VAE: &str = "minimax_h3/minimax_h3_audio_vae_fp32.safetensors";
+const DEFAULT_TURBO_LORA: &str = "minimax_h3/minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors";
 const DEFAULT_TURBO_STRENGTH: f64 = 1.0;
 const DEFAULT_LORA_STRENGTH: f64 = 1.0;
 const DEFAULT_STEPS: u32 = 20;
@@ -146,7 +146,7 @@ pub struct VideoGenArgs {
     #[serde(default)]
     turbo: Option<bool>,
     /// Custom turbo LoRA filename when `turbo=true` (default
-    /// `minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors`).
+    /// `minimax_h3/minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors`).
     #[serde(default)]
     turbo_lora_name: String,
     /// Turbo LoRA model strength when `turbo=true` (default `1.0`).
@@ -167,21 +167,21 @@ pub struct VideoGenArgs {
     #[serde(default)]
     loras: Vec<LoraSpec>,
     /// Diffusion model (UNET) filename (default
-    /// `minimax_h3_fl2va_pruned_int8_convrot.safetensors`).
+    /// `minimax_h3/minimax_h3_fl2va_pruned_int8_convrot.safetensors`).
     #[serde(default)]
     unet_name: String,
     /// Text encoder (CLIP) filename (default
-    /// `qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors`).
+    /// `minimax_h3/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors`).
     #[serde(default)]
     clip_name: String,
     /// CLIP architecture type (default `"minimax"`).
     #[serde(default)]
     clip_type: String,
     /// Video VAE filename (default
-    /// `minimax_h3_video_vae_int8_convrot.safetensors`).
+    /// `minimax_h3/minimax_h3_video_vae_int8_convrot.safetensors`).
     #[serde(default)]
     vae_name: String,
-    /// Audio VAE filename (default `minimax_h3_audio_vae_fp32.safetensors`).
+    /// Audio VAE filename (default `minimax_h3/minimax_h3_audio_vae_fp32.safetensors`).
     #[serde(default)]
     audio_vae_name: String,
     /// Filename prefix for `SaveVideo` (default `"video/MiniMax_H3"`).
