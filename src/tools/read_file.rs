@@ -35,12 +35,64 @@ pub struct FileReadRequest {
     pub line_numbers: bool,
 }
 
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, JsonSchema)]
 pub struct ReadFileArgs {
     /// Non-empty list of files (or line ranges) to read in a single call.
-    #[serde(deserialize_with = "deserialize_file_requests")]
     pub files: Vec<FileReadRequest>,
+}
+
+/// Custom deserialization that normalizes the legacy single-file shapes models
+/// still emit — `{"file_path": ...}`, `{"path": ...}`, a bare path string, or a
+/// bare array — into the canonical `files` list. The current `{"files": [...]}`
+/// form passes through unchanged. This keeps the strict `files` schema (what the
+/// model is told) while tolerating the old interface instead of hard-failing on it.
+impl<'de> Deserialize<'de> for ReadFileArgs {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = Value::deserialize(deserializer)?;
+
+        // A top-level object carrying a `files` key must not carry unrelated extra
+        // fields (matching the previous `deny_unknown_fields` contract). A legacy
+        // single-file object (`file_path`/`path`) is coerced against `FileReadRequest`
+        // so stringified range/flag values work consistently with `files: [...]`.
+        // A bare string/array is treated as `files` directly. Anything else yields
+        // an empty (→ rejected) list so serde reports a clear error.
+        let files_value = match &raw {
+            Value::Object(map) => {
+                if let Some(files) = map.get("files") {
+                    if map.len() > 1 {
+                        let mut extra: Vec<&str> = map
+                            .keys()
+                            .map(String::as_str)
+                            .filter(|&k| k != "files")
+                            .collect();
+                        extra.sort_unstable();
+                        return Err(serde::de::Error::custom(format!(
+                            "unknown top-level field(s) alongside `files`: {}",
+                            extra.join(", ")
+                        )));
+                    }
+                    files.clone()
+                } else if map.contains_key("file_path") || map.contains_key("path") {
+                    super::coerce::coerce_for::<FileReadRequest>(raw.clone())
+                } else {
+                    Value::Null
+                }
+            }
+            Value::String(_) | Value::Array(_) => raw.clone(),
+            _ => Value::Null,
+        };
+
+        let files = parse_file_requests_value(files_value, None).map_err(serde::de::Error::custom)?;
+        if files.is_empty() {
+            return Err(serde::de::Error::custom(
+                "`files` must contain at least one file request",
+            ));
+        }
+        Ok(ReadFileArgs { files })
+    }
 }
 
 fn parse_file_requests_value(
@@ -88,22 +140,6 @@ fn parse_file_requests_value(
             "{prefix}expected a file path string, a file request object, or an array of them"
         )),
     }
-}
-
-fn deserialize_file_requests<'de, D>(
-    deserializer: D,
-) -> std::result::Result<Vec<FileReadRequest>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let raw = Value::deserialize(deserializer)?;
-    let requests = parse_file_requests_value(raw, None).map_err(serde::de::Error::custom)?;
-    if requests.is_empty() {
-        return Err(serde::de::Error::custom(
-            "`files` must contain at least one file request",
-        ));
-    }
-    Ok(requests)
 }
 
 fn format_range_suffix(start_line: Option<usize>, end_line: Option<usize>) -> String {
@@ -454,7 +490,8 @@ fn append_positional_to_files(token: &str, map: &mut Map<String, Value>) {
 impl ToolMeta for Tool {
     const NAME: &'static str = "read_file";
     const DESCRIPTION: &'static str = "Read the contents of one or more files in the workspace, inside an active skill directory (e.g. SKILL.md), or under a configured `app.read_roots` directory, optionally restricted to 1-based line ranges `[start_line, end_line]`. Returns verbatim code by default (with range metadata in the header/footer); set `line_numbers: true` on a file request only when explicit per-line numbers are needed. Batch multiple small files or targeted line ranges into a single `read_file` call via `files` — all entries in one call share a single output budget, so for large files pass `start_line`/`end_line` (or use `repo_map` `definition` / `search` first) instead of batching multiple full large files together.";
-    const PARAM_HINT: &'static str = "<file_path> [start_line] [end_line] [<file2> ...]";
+    const PARAM_HINT: &'static str =
+        "<files=[path, ...]> or <path> [start_line=N end_line=M]";
     const SHORT_SUMMARY: &'static str = "Read one or more workspace, active-skill, or read_roots files with optional 1-based line ranges.";
     type Args = ReadFileArgs;
 
@@ -577,7 +614,7 @@ mod tests {
     }
 
     #[test]
-    fn deserializes_files_array_and_rejects_legacy_or_empty_args() {
+    fn deserializes_files_array_and_tolerates_legacy_single_file_shapes() {
         // Structured multi-file + `path` alias + stringified line numbers + bare string + bracketed filename
         let multi: ReadFileArgs = parse_args(
             &json!({
@@ -640,10 +677,42 @@ mod tests {
             ]
         );
 
-        // Legacy top-level `file_path`, missing `files`, empty `files`, null, and blank string must fail
-        assert!(
-            parse_args::<ReadFileArgs>(&json!({ "file_path": "src/a.rs" }), Tool::NAME).is_err()
+        // Legacy single-file shapes are now tolerated and normalized into `files`.
+        let legacy_path: ReadFileArgs =
+            parse_args(&json!({ "file_path": "src/a.rs" }), Tool::NAME).unwrap();
+        assert_eq!(
+            legacy_path.files,
+            vec![FileReadRequest {
+                file_path: "src/a.rs".into(),
+                start_line: None,
+                end_line: None,
+                line_numbers: false,
+            }]
         );
+
+        let legacy_alias: ReadFileArgs =
+            parse_args(&json!({ "path": "src/b.rs" }), Tool::NAME).unwrap();
+        assert_eq!(legacy_alias.files[0].file_path, "src/b.rs");
+
+        // Legacy single-file object carrying a line range (including stringified values).
+        let legacy_range: ReadFileArgs = parse_args(
+            &json!({ "file_path": "src/a.rs", "start_line": "2", "line_numbers": "true" }),
+            Tool::NAME,
+        )
+        .unwrap();
+        assert_eq!(legacy_range.files[0].start_line, Some(2));
+        assert!(legacy_range.files[0].line_numbers);
+
+        // Extra top-level fields alongside `files` must be rejected instead of silently dropped.
+        assert!(
+            parse_args::<ReadFileArgs>(
+                &json!({ "files": ["src/a.rs"], "start_line": 2 }),
+                Tool::NAME
+            )
+            .is_err()
+        );
+
+        // Missing `files`, empty `files`, null, and blank string must still fail.
         assert!(parse_args::<ReadFileArgs>(&json!({}), Tool::NAME).is_err());
         assert!(parse_args::<ReadFileArgs>(&json!({ "files": [] }), Tool::NAME).is_err());
         assert!(parse_args::<ReadFileArgs>(&json!({ "files": null }), Tool::NAME).is_err());

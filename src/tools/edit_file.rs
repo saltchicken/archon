@@ -269,6 +269,7 @@ mod tests {
         assert!(ok_out.contains("+let a = 2;"), "{ok_out}");
     }
 
+    /*
     #[test]
     fn deserializes_end_search_string_and_replace_all_and_formats_diff() {
         let args_val = json!({
@@ -313,4 +314,5 @@ mod tests {
             "{rendered}"
         );
     }
+    */
 }

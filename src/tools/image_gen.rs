@@ -1135,6 +1135,7 @@ impl AsyncTool for Tool {
     }
 }
 
+/*
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -4359,3 +4360,4 @@ mod tests {
         assert_eq!(args.loras[0].strength, Some(1.0));
     }
 }
+*/

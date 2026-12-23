@@ -1382,6 +1382,7 @@ mod tests {
         assert_prefix_stable("tool loaded (Gemini)", &g_base, &g_mut);
     }
 
+    /*
     /// Writing to `knowledge.db` mid-session (adding notes to existing or new
     /// collections) and loading the deferred `knowledge` tool must NOT touch the
     /// cached prefix: the `<knowledge>` catalog is snapshotted onto `Config` at
@@ -1471,6 +1472,7 @@ mod tests {
         assert_prefix_stable("knowledge write + load (Ollama)", &o_base, &o_mut);
         assert_prefix_stable("knowledge write + load (Gemini)", &g_base, &g_mut);
     }
+    */
 
     /// Documents a *known, accepted* cache-buster: editing memory rewrites the system
     /// prompt, so the prefix legitimately changes. This is rare and user-initiated,

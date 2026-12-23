@@ -387,6 +387,15 @@ impl LoopGuard {
             let mut targets = Vec::new();
             if let Some(files_val) = obj.get("files") {
                 Self::collect_files_targets(files_val, &mut targets);
+            } else {
+                for key in ["file_path", "path"] {
+                    if let Some(val) = obj.get(key).and_then(serde_json::Value::as_str)
+                        && let Some(t) = Self::normalize_target_str(val)
+                    {
+                        targets.push(t);
+                        break;
+                    }
+                }
             }
             return targets;
         }
@@ -837,5 +846,44 @@ mod tests {
             guard.check_call("read_file", &attempt4),
             LoopGuardAction::Nudge(msg) if msg.contains("missing_a.rs, missing_b.rs")
         ));
+    }
+
+    #[test]
+    fn legacy_single_file_read_file_preserves_target_tracking() {
+        let mut guard = LoopGuard::new();
+        let edit_other = json!({"file_path": "src/other.rs", "edits": []});
+        let legacy_read = json!({"file_path": "src/a.rs"});
+        let legacy_alias = json!({"path": "src/a.rs"});
+
+        assert_eq!(
+            LoopGuard::extract_target("read_file", &legacy_read),
+            Some("src/a.rs".into())
+        );
+        assert_eq!(
+            LoopGuard::extract_target("read_file", &legacy_alias),
+            Some("src/a.rs".into())
+        );
+
+        // Failing edits on `src/other.rs` must keep their `blind_errors` when
+        // reading a different file via the legacy shape.
+        guard.record_outcome("edit_file", &edit_other, true);
+        guard.record_outcome("read_file", &legacy_read, false);
+        assert_eq!(
+            guard
+                .target_errors
+                .get(&("edit_file".to_string(), "src/other.rs".to_string()))
+                .map(|s| s.blind_errors),
+            Some(1)
+        );
+
+        // Failing legacy `read_file` must increment error tracking for that file.
+        guard.record_outcome("read_file", &legacy_alias, true);
+        assert_eq!(
+            guard
+                .target_errors
+                .get(&("read_file".to_string(), "src/a.rs".to_string()))
+                .map(|s| s.total_errors),
+            Some(1)
+        );
     }
 }

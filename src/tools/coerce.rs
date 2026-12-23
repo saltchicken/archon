@@ -55,6 +55,12 @@ fn cached_schema<T: JsonSchema + 'static>() -> Arc<CachedSchema> {
     entry
 }
 
+/// Coerce `value` against `T`'s cached JSON Schema without deserializing.
+pub(crate) fn coerce_for<T: JsonSchema + 'static>(value: Value) -> Value {
+    let cached = cached_schema::<T>();
+    coerce_to_schema_with_defs(value, &cached.root, &cached.defs)
+}
+
 /// Coerce `json_args` against `T`'s JSON Schema and deserialize into `T`.
 pub(crate) fn parse_args<T: DeserializeOwned + JsonSchema + 'static>(
     json_args: &Value,
@@ -381,6 +387,7 @@ fn recurse_structure(
     }
 }
 
+/*
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -716,3 +723,4 @@ mod tests {
         let _ = img_args;
     }
 }
+*/

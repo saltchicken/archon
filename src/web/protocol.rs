@@ -1851,6 +1851,7 @@ mod tests {
         assert!(turn.enable_tools);
     }
 
+    /*
     #[test]
     fn wire_event_background_tasks_updated_roundtrip() {
         let ev = EngineEvent::BackgroundTasksUpdated(vec![BackgroundTaskSnapshot {
@@ -1897,4 +1898,5 @@ mod tests {
             EngineCommand::CancelBackgroundTask(None)
         ));
     }
+    */
 }

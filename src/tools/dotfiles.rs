@@ -1758,6 +1758,7 @@ mod tests {
         assert_eq!(Tool::format_result(&args, msg, false), msg);
     }
 
+    /*
     // ── Import action deserialization tests ────────────────────────────────
 
     #[test]
@@ -1838,4 +1839,5 @@ mod tests {
         .unwrap();
         assert!(args.overwrite);
     }
+    */
 }

@@ -34,10 +34,15 @@ pub fn copy_text_to_clipboard(text: &str) -> Result<()> {
 /// back to `arboard` which handles pixel conversion and also works on X11.
 pub fn copy_image_to_clipboard(path: &Path) -> Result<()> {
     let bytes = fs::read(path).with_context(|| format!("Cannot read image: {}", path.display()))?;
+    // Decode upfront so non-image or corrupt files are rejected on Wayland too
+    // (where raw bytes would otherwise be copied with `CopyMimeType::Autodetect`),
+    // while still offering the original lossless bytes to the Wayland clipboard.
+    let img = image::load_from_memory(&bytes)
+        .with_context(|| format!("Cannot decode image: {}", path.display()))?;
 
     if CopyOptions::new()
         .copy(
-            CopySource::Bytes(bytes.clone().into_boxed_slice()),
+            CopySource::Bytes(bytes.into_boxed_slice()),
             CopyMimeType::Autodetect,
         )
         .is_ok()
@@ -45,8 +50,6 @@ pub fn copy_image_to_clipboard(path: &Path) -> Result<()> {
         return Ok(());
     }
 
-    let img = image::load_from_memory(&bytes)
-        .with_context(|| format!("Cannot decode image: {}", path.display()))?;
     let rgba = img.to_rgba8();
     let width = rgba.width() as usize;
     let height = rgba.height() as usize;

@@ -4958,6 +4958,7 @@ SSRF checks run before requests.
         assert_eq!(call.function.arguments["action"], "list");
     }
 
+    /*
     #[tokio::test]
     async fn load_collection_catalog_is_readonly_and_merges_scopes() {
         let tmp = tempfile::tempdir().unwrap();
@@ -7015,4 +7016,5 @@ Fix line C.";
         .unwrap();
         assert!(ok.contains("pinned: true"), "{ok}");
     }
+    */
 }

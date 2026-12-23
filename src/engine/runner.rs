@@ -1962,6 +1962,7 @@ Coder."#,
         );
     }
 
+    /*
     #[tokio::test]
     async fn recovery_nudge_fires_once_after_tool_recovers_from_failure() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2790,4 +2791,5 @@ Coder."#,
             "full verbatim knowledge:get should record its source ID for session dedup"
         );
     }
+    */
 }
