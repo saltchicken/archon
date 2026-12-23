@@ -7,30 +7,47 @@
 //! directory, and report the saved image path or `/view` URL) so callers no
 //! longer need the manual `curl`-based ComfyUI skill.
 
+pub use super::comfyui::LoraSpec;
+pub(crate) use super::comfyui::resolve_image_output_dir;
+#[cfg(test)]
+use super::comfyui::{
+    build_comfy_headers, cancel_comfy_prompt, comfy_status_error_detail, dest_path, emit_progress,
+    extract_outputs, record_generated_images, resolve_server_url, same_origin,
+};
+pub(super) use super::comfyui::{canonical_if_under_image_dirs, canonical_if_under_root};
+#[cfg(test)]
+use super::executor::progress::TOOL_PROGRESS_TX;
 use super::{
     AsyncTool, ToolContext, ToolMeta,
-    executor::progress::TOOL_PROGRESS_TX,
-    executor::utils::http::{SsrfPolicy, build_pinned_client_with_headers, validate_public_url},
+    comfyui::{
+        ComfyTimeouts, InputImageSource, ResolvedLora, SavedMedia, SubmitSpec, build_client,
+        format_prompt_label, format_prompt_label_str, parse_aspect_ratio, random_seed,
+        resolve_input_image, run_bg_cancel, run_bg_status, snap_dim, submit_with_bg_support,
+        upload_image, view_url,
+    },
 };
-use crate::config::{ComfyUiSettings, same_origin_url};
-use crate::engine::{
-    BackgroundTaskSpec, EngineEvent, background::format_background_task_list, cancel_hook,
-};
-use anyhow::{Context, Result, bail};
-use reqwest::header::{self, HeaderMap, HeaderName, HeaderValue};
-use reqwest::{Client, Url};
+#[cfg(test)]
+use crate::config::ComfyUiSettings;
+#[cfg(test)]
+use crate::engine::{BackgroundTaskSpec, EngineEvent};
+use anyhow::{Result, bail};
+#[cfg(test)]
+use reqwest::Client;
+use reqwest::Url;
+#[cfg(test)]
+use reqwest::header;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::path::{Component, Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[cfg(test)]
+use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const CLIENT_ID: &str = "archon";
 const DEFAULT_WIDTH: u32 = 1024;
 const DEFAULT_HEIGHT: u32 = 1024;
+const IMAGE_OUTPUT_KEYS: &[&str] = &["images"];
 
 // ── Qwen Image 2.1 edit defaults ─────────────────────────────────────────────
 const EDIT_DEFAULT_UNET: &str = "qwen_image_2.1_int8_convrot.safetensors";
@@ -60,33 +77,6 @@ const KREA2_DEFAULT_FILENAME_PREFIX: &str = "Krea2_turbo";
 /// re-generated; override with `denoise=` (1.0 = full re-generation, 0.0 = no change).
 const KREA2_IMG2IMG_DEFAULT_DENOISE: f64 = 0.75;
 
-/// Resolve the image output directory from ComfyUI settings.
-///
-/// If `output_dir` is set and non-empty, expand `~/...` and `$VAR` references;
-/// relative paths are anchored against `workspace_root` so output paths remain
-/// consistent across `/cd` workspace switches and inline TUI image rendering.
-/// Otherwise, fall back to `$XDG_CACHE_HOME/archon/images` (via
-/// `dirs::cache_dir()`), `~/.cache/archon/images`, or
-/// `std::env::temp_dir()/archon/images` as a last resort.
-pub(crate) fn resolve_image_output_dir(
-    settings: &ComfyUiSettings,
-    workspace_root: &Path,
-) -> PathBuf {
-    let raw = settings.output_dir.trim();
-    if !raw.is_empty() {
-        let expanded = crate::config::expand_tilde(raw);
-        return if expanded.is_absolute() {
-            expanded
-        } else {
-            workspace_root.join(expanded)
-        };
-    }
-    let base = dirs::cache_dir()
-        .or_else(|| dirs::home_dir().map(|h| h.join(".cache")))
-        .unwrap_or_else(std::env::temp_dir);
-    base.join("archon").join("images")
-}
-
 // ── Actions ──────────────────────────────────────────────────────────────────
 
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, JsonSchema)]
@@ -107,23 +97,6 @@ enum ImageGenAction {
 }
 
 // ── Args ─────────────────────────────────────────────────────────────────────
-
-/// A single LoRA to stack in the `txt2img` / `img2img` action (multi-LoRA support).
-///
-/// Multiple entries are chained in order (`LoraLoaderModelOnly` → next), and
-/// each entry's optional `trigger` phrase is appended to the prompt.
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct LoraSpec {
-    /// LoRA filename (e.g. `krea2/characters/char_meriel.safetensors`).
-    name: String,
-    /// LoRA model strength (default `0.8` when omitted).
-    #[serde(default)]
-    strength: Option<f64>,
-    /// Trigger phrase appended to the prompt for this LoRA (optional).
-    #[serde(default)]
-    trigger: String,
-}
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -264,66 +237,7 @@ pub struct ImageGenArgs {
     job_id: String,
 }
 
-/// A single generated image plus where (if anywhere) it was saved locally.
-#[derive(Debug)]
-struct SavedImage {
-    filename: String,
-    subfolder: String,
-    typ: String,
-    /// Path in the configured image output directory if the bytes were downloaded and
-    /// written; `None` when the download failed (fall back to the ComfyUI `/view` URL).
-    local_path: Option<PathBuf>,
-    /// Human-readable reason the local download failed (set only when
-    /// `local_path` is `None`) so the result can tell the user *why* instead of
-    /// a generic "could not download" line.
-    download_error: Option<String>,
-}
-
 // ── Dimension resolution ─────────────────────────────────────────────────────
-
-/// Bounds on accepted aspect ratios so extreme inputs like `"1e-308"` or
-/// `"1000:1"` cannot overflow or produce degenerate pixel dimensions.
-const MIN_ASPECT_RATIO: f64 = 1.0 / 64.0;
-const MAX_ASPECT_RATIO: f64 = 64.0;
-
-/// Parse an aspect-ratio spec into a `width / height` ratio.
-///
-/// Accepts `"16:9"`, `"4:3"`, `"1:1"`, `"21:9"` (also `"16x9"` / `"16-9"`), or a
-/// bare number like `"1.78"`. Returns `None` when the value is blank, non-finite,
-/// non-positive, out of bounds (`1:64..=64:1`), or otherwise invalid.
-fn parse_aspect_ratio(value: &str) -> Option<f64> {
-    let s = value.trim();
-    if s.is_empty() {
-        return None;
-    }
-    // Parse bare numeric strings before scanning separators so values like
-    // `"1e-308"` or `"-1.78"` are not split on `'-'`.
-    if let Ok(r) = s.parse::<f64>() {
-        return (r.is_finite() && (MIN_ASPECT_RATIO..=MAX_ASPECT_RATIO).contains(&r)).then_some(r);
-    }
-    for sep in [':', 'x', 'X', '-'] {
-        if let Some(idx) = s.find(sep) {
-            let (a, b) = (&s[..idx], &s[idx + sep.len_utf8()..]);
-            let a: f64 = a.trim().parse().ok()?;
-            let b: f64 = b.trim().parse().ok()?;
-            if !a.is_finite() || !b.is_finite() || a <= 0.0 || b <= 0.0 {
-                return None;
-            }
-            let ratio = a / b;
-            return (ratio.is_finite() && (MIN_ASPECT_RATIO..=MAX_ASPECT_RATIO).contains(&ratio))
-                .then_some(ratio);
-        }
-    }
-    None
-}
-
-/// Snap a pixel dimension to the nearest multiple of `multiple` (VAE-friendly),
-/// clamped to at least `multiple`.
-fn snap_dim(value: f64, multiple: u32) -> u32 {
-    let m = multiple as f64;
-    let snapped = (value / m).round() * m;
-    (snapped as u32).max(multiple)
-}
 
 /// Resolve output dimensions from explicit `width`/`height`, an `aspect_ratio`,
 /// or the 1024×1024 default.
@@ -446,14 +360,6 @@ fn resolve_edit_params(args: &ImageGenArgs) -> Result<ResolvedEdit> {
 }
 
 // ── txt2img / img2img action ───────────────────────────────────────────────
-
-/// A fully-resolved LoRA entry for the text-to-image generation action.
-#[derive(Debug)]
-struct ResolvedLora {
-    name: String,
-    strength: f64,
-    trigger: String,
-}
 
 /// Fully-resolved parameters for the txt2img / img2img generation action.
 #[derive(Debug)]
@@ -936,774 +842,9 @@ fn build_txt2img_graph(p: &ResolvedTxt2Img) -> Value {
     Value::Object(graph)
 }
 
-// ── HTTP helpers ─────────────────────────────────────────────────────────────
-
-/// Resolved per-call ComfyUI timeout and polling cadence.
-#[derive(Clone, Copy, Debug)]
-struct ComfyTimeouts {
-    request_secs: u64,
-    poll_secs: u64,
-    poll_interval_ms: u64,
-}
-
-impl ComfyTimeouts {
-    fn from_config(args: &ImageGenArgs, settings: &ComfyUiSettings) -> Self {
-        Self {
-            request_secs: settings.resolved_request_timeout_secs(),
-            poll_secs: resolve_timeout_secs(args, settings),
-            poll_interval_ms: settings.resolved_poll_interval_ms(),
-        }
-    }
-}
-
-/// Resolve the ComfyUI server base URL from an optional per-call override or
-/// `[comfyui] server_url` in config.
-fn resolve_server_url<'a>(arg_url: &'a str, settings: &'a ComfyUiSettings) -> &'a str {
-    let trimmed = arg_url.trim();
-    if trimmed.is_empty() {
-        settings.resolved_server_url()
-    } else {
-        trimmed
-    }
-}
-
-/// Returns `true` when `a` and `b` share the same scheme, host, and effective port.
-fn same_origin(a: &Url, b: &Url) -> bool {
-    same_origin_url(a, b)
-}
-
-/// Build default HTTP headers (custom headers + optional Bearer token) from
-/// `[comfyui]` settings. Blank header values are ignored so a placeholder
-/// like `Authorization = ""` does not suppress `api_key`. Error messages
-/// intentionally omit header/key values.
-fn build_comfy_headers(settings: &ComfyUiSettings) -> Result<HeaderMap> {
-    let mut headers = HeaderMap::new();
-    let mut has_auth = false;
-
-    for (raw_name, raw_value) in &settings.headers {
-        let name = raw_name.trim();
-        let header_name = HeaderName::from_bytes(name.as_bytes())
-            .with_context(|| format!("Invalid header name in comfyui.headers: '{name}'"))?;
-        let val = raw_value.trim();
-        if val.is_empty() {
-            continue;
-        }
-        let mut header_value = HeaderValue::from_str(val)
-            .with_context(|| format!("Invalid header value in comfyui.headers for '{name}'"))?;
-        header_value.set_sensitive(true);
-        if header_name == header::AUTHORIZATION {
-            has_auth = true;
-        }
-        headers.insert(header_name, header_value);
-    }
-
-    if !has_auth && let Some(api_key) = settings.resolve_api_key() {
-        let mut auth_val = HeaderValue::from_str(&format!("Bearer {api_key}"))
-            .context("Invalid comfyui.api_key value for Authorization header")?;
-        auth_val.set_sensitive(true);
-        headers.insert(header::AUTHORIZATION, auth_val);
-    }
-
-    Ok(headers)
-}
-
-/// Compute the effective SSRF policy for ComfyUI requests.
-///
-/// `comfyui.allow_private = true` permits private/loopback/Tailscale addresses
-/// only for the configured ComfyUI origin (not arbitrary per-call `server_url`
-/// overrides), avoiding widening SSRF exposure beyond the configured server.
-fn comfy_ssrf_policy(ctx: &ToolContext, is_configured_origin: bool) -> SsrfPolicy {
-    if ctx.config.comfyui.allow_private && is_configured_origin {
-        SsrfPolicy::from_config(true, &[])
-    } else {
-        SsrfPolicy::from_config(
-            ctx.config.app.http_allow_private,
-            &ctx.config.app.http_allowed_cidrs,
-        )
-    }
-}
-
-/// Resolve the ComfyUI base URL and build an SSRF-checked, IP-pinned client.
-async fn build_client(server_url: &str, ctx: &ToolContext) -> Result<(Client, Url)> {
-    let settings = &ctx.config.comfyui;
-    let base_raw = resolve_server_url(server_url, settings);
-    let mut base = Url::parse(base_raw)
-        .with_context(|| format!("Invalid ComfyUI server URL: '{base_raw}'"))?;
-    // Ensure the base path ends with '/' so that `Url::join("prompt")` appends
-    // rather than replacing the last segment (e.g. `http://host/comfyui/prompt`
-    // instead of `http://host/prompt`).
-    if !base.path().ends_with('/') {
-        base.set_path(&format!("{}/", base.path().trim_end_matches('/')));
-    }
-    // Scope both `comfyui.allow_private` and configured credentials/headers to
-    // the configured ComfyUI origin so a per-call `server_url` override cannot
-    // reach unintended private hosts or leak secrets to another server.
-    let is_configured_origin = server_url.trim().is_empty()
-        || Url::parse(settings.resolved_server_url())
-            .ok()
-            .is_some_and(|configured| same_origin(&base, &configured));
-    let policy = comfy_ssrf_policy(ctx, is_configured_origin);
-    let addrs = validate_public_url(&base, &policy)
-        .await
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "ComfyUI server '{base}' is not reachable: {e}. For a local or private-network server, configure `server_url` and `allow_private = true` under `[comfyui]` (or add its CIDR to `app.http_allowed_cidrs`) in your config."
-            )
-        })?;
-    let default_headers = if is_configured_origin {
-        build_comfy_headers(settings)?
-    } else {
-        HeaderMap::new()
-    };
-    let client = build_pinned_client_with_headers(&base, &addrs, default_headers)?;
-    Ok((client, base))
-}
-
-/// Produce a pseudo-random seed from wall-clock nanos mixed with the process id.
-/// Sufficient entropy for image-generation seeds without pulling in `rand`.
-fn random_seed() -> u64 {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0) as u64;
-    nanos ^ (std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-}
-
-/// Resolve the generation poll timeout from args, falling back to `[comfyui] poll_timeout_secs`.
+#[cfg(test)]
 fn resolve_timeout_secs(args: &ImageGenArgs, settings: &ComfyUiSettings) -> u64 {
-    args.timeout_secs
-        .filter(|&t| t > 0)
-        .unwrap_or_else(|| settings.resolved_poll_timeout_secs())
-}
-
-/// Emit a live progress event to the UI so long generations don't look frozen.
-///
-/// No-ops when no task-local progress channel is scoped (e.g. in tests or when
-/// run outside an engine-spawned tool task), mirroring `subagent::emit_progress`.
-fn emit_progress(summary: String) {
-    let _ = TOOL_PROGRESS_TX.try_with(|tx| {
-        let _ = tx.send(EngineEvent::ToolStarted {
-            summary,
-            label: None,
-            index: 0,
-            total: 0,
-        });
-    });
-}
-
-/// Upload a local image file to ComfyUI's `/upload/image` endpoint and return
-/// the server-side filename that can be referenced in a `LoadImage` node.
-async fn upload_image(
-    client: &Client,
-    base: &Url,
-    local_path: &Path,
-    request_timeout_secs: u64,
-) -> Result<String> {
-    let url = base
-        .join("upload/image")
-        .with_context(|| "Failed to build /upload/image URL")?;
-    let form = reqwest::multipart::Form::new()
-        .file("image", local_path)
-        .await
-        .with_context(|| format!("Failed to read local image file: {}", local_path.display()))?;
-    let resp = client
-        .post(url)
-        .multipart(form)
-        .timeout(Duration::from_secs(request_timeout_secs))
-        .send()
-        .await
-        .with_context(|| "Failed to POST image to ComfyUI /upload/image")?;
-    let status = resp.status();
-    let text = resp
-        .text()
-        .await
-        .context("Failed to read /upload/image response body")?;
-    if !status.is_success() {
-        bail!("ComfyUI /upload/image returned HTTP {status}: {text}");
-    }
-    let parsed: Value = serde_json::from_str(&text)
-        .with_context(|| format!("Invalid JSON from ComfyUI /upload/image: {text}"))?;
-    parsed
-        .get("name")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .ok_or_else(|| anyhow::anyhow!("ComfyUI /upload/image response missing 'name': {text}"))
-}
-
-/// Extract the most informative human-readable error message from a ComfyUI
-/// `/history` status object. Prefers the `execution_error` entry's
-/// `exception_message` (e.g. "Model not found: ..."), falling back to the raw
-/// JSON so no diagnostic detail is lost when the shape is unexpected.
-fn comfy_status_error_detail(status: &Value) -> String {
-    if let Some(messages) = status.get("messages").and_then(Value::as_array) {
-        // Scan newest-first so the terminal error wins over earlier lifecycle events.
-        for msg in messages.iter().rev() {
-            if msg.get(0).and_then(Value::as_str) == Some("execution_error")
-                && let Some(detail) = msg
-                    .get(1)
-                    .and_then(|v| v.get("exception_message"))
-                    .and_then(Value::as_str)
-            {
-                return detail.to_string();
-            }
-        }
-    }
-    status.to_string()
-}
-
-/// Submit a workflow graph to ComfyUI's `/prompt` endpoint and return the
-/// assigned `prompt_id`.
-///
-/// Running submission synchronously before handing off polling ensures that
-/// connectivity, SSRF, and ComfyUI validation errors fail fast as direct tool
-/// errors even for backgrounded generations.
-async fn submit_prompt(
-    client: &Client,
-    base: &Url,
-    graph: Value,
-    request_timeout_secs: u64,
-) -> Result<String> {
-    let prompt_url = base
-        .join("prompt")
-        .with_context(|| "Failed to build /prompt URL")?;
-    let body = json!({ "prompt": graph, "client_id": CLIENT_ID }).to_string();
-    let resp = client
-        .post(prompt_url)
-        .body(body)
-        .timeout(Duration::from_secs(request_timeout_secs))
-        .send()
-        .await
-        .with_context(|| "Failed to POST workflow to ComfyUI /prompt")?;
-    let status = resp.status();
-    let text = resp
-        .text()
-        .await
-        .context("Failed to read /prompt response body")?;
-    if !status.is_success() {
-        bail!("ComfyUI /prompt returned HTTP {status}: {text}");
-    }
-    let parsed: Value = serde_json::from_str(&text)
-        .with_context(|| format!("Invalid JSON from ComfyUI /prompt: {text}"))?;
-    parsed
-        .get("prompt_id")
-        .and_then(Value::as_str)
-        .map(ToString::to_string)
-        .ok_or_else(|| anyhow::anyhow!("ComfyUI /prompt response missing 'prompt_id': {text}"))
-}
-
-/// Poll ComfyUI `/history/{prompt_id}` until the generation finishes (or times
-/// out), then download all output images to the configured output directory.
-///
-/// `on_progress` receives periodic human-readable status updates (routed either
-/// to `TOOL_PROGRESS_TX` for synchronous calls or `BackgroundProgress` for
-/// background tasks).
-async fn poll_and_download<F>(
-    client: &Client,
-    base: &Url,
-    prompt_id: &str,
-    timeouts: ComfyTimeouts,
-    output_dir: &Path,
-    mut on_progress: F,
-) -> Result<Vec<SavedImage>>
-where
-    F: FnMut(String),
-{
-    let history_url = base
-        .join(&format!("history/{prompt_id}"))
-        .with_context(|| "Failed to build /history URL")?;
-    let deadline = Instant::now() + Duration::from_secs(timeouts.poll_secs);
-    let started = Instant::now();
-    let mut last_emitted_secs: u64 = 0;
-    loop {
-        let resp = client
-            .get(history_url.clone())
-            .timeout(Duration::from_secs(timeouts.request_secs))
-            .send()
-            .await
-            .with_context(|| "Failed to GET ComfyUI /history")?;
-        let status = resp.status();
-        let text = resp
-            .text()
-            .await
-            .context("Failed to read /history response body")?;
-        if !status.is_success() {
-            bail!("ComfyUI /history returned HTTP {status}: {text}");
-        }
-        let hist: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-        if let Some(entry) = hist.get(prompt_id) {
-            // Surface a hard failure early instead of polling to the deadline.
-            if let Some(status_str) = entry
-                .get("status")
-                .and_then(|s| s.get("status_str"))
-                .and_then(Value::as_str)
-                && (status_str == "error" || status_str == "failure")
-            {
-                let detail = match entry.get("status") {
-                    Some(s) => comfy_status_error_detail(s),
-                    None => String::new(),
-                };
-                bail!("ComfyUI generation failed (prompt_id={prompt_id}): {detail}");
-            }
-            if let Some(outputs) = entry.get("outputs") {
-                let images = extract_images(outputs);
-                if !images.is_empty() {
-                    let mut saved: Vec<SavedImage> = Vec::with_capacity(images.len());
-                    for (filename, subfolder, typ) in images {
-                        match download_and_save(
-                            client,
-                            base,
-                            &filename,
-                            &subfolder,
-                            &typ,
-                            output_dir,
-                            timeouts.request_secs,
-                        )
-                        .await
-                        {
-                            Ok(path) => saved.push(SavedImage {
-                                filename,
-                                subfolder,
-                                typ,
-                                local_path: Some(path),
-                                download_error: None,
-                            }),
-                            Err(e) => saved.push(SavedImage {
-                                filename,
-                                subfolder,
-                                typ,
-                                local_path: None,
-                                download_error: Some(format!("{e:#}")),
-                            }),
-                        }
-                    }
-                    return Ok(saved);
-                }
-            }
-        }
-        if Instant::now() >= deadline {
-            bail!(
-                "Timed out after {}s waiting for ComfyUI to finish (prompt_id={prompt_id}). The image may still be rendering — check the ComfyUI UI or retry. You can raise `timeout_secs` for high-resolution or many-step runs.",
-                timeouts.poll_secs
-            );
-        }
-        // Emit periodic progress so long generations don't look frozen.
-        let elapsed = started.elapsed().as_secs();
-        if elapsed >= last_emitted_secs + 5 {
-            on_progress(format!("sampling... {elapsed}s elapsed"));
-            last_emitted_secs = elapsed;
-        }
-        tokio::time::sleep(Duration::from_millis(timeouts.poll_interval_ms)).await;
-    }
-}
-
-/// Submit a workflow graph to ComfyUI, poll until completion, and download all
-/// output images synchronously.
-///
-/// `timeouts.poll_secs` bounds how long we keep polling; live progress events are
-/// emitted while waiting so the TUI doesn't look frozen during long runs.
-async fn submit_and_collect(
-    client: &Client,
-    base: &Url,
-    graph: Value,
-    timeouts: ComfyTimeouts,
-    output_dir: &Path,
-) -> Result<Vec<SavedImage>> {
-    let prompt_id = submit_prompt(client, base, graph, timeouts.request_secs).await?;
-    emit_progress(format!("submitted (prompt_id={prompt_id})"));
-    poll_and_download(
-        client,
-        base,
-        &prompt_id,
-        timeouts,
-        output_dir,
-        emit_progress,
-    )
-    .await
-}
-
-/// Best-effort ComfyUI cancellation for a backgrounded prompt.
-///
-/// 1. Posts `{"delete": [prompt_id]}` to `/queue` to remove the prompt if it is
-///    still waiting in `queue_pending`.
-/// 2. Queries `GET /queue` and, only if `prompt_id` is currently executing in
-///    `queue_running`, posts `{"prompt_id": prompt_id}` to `/interrupt` so we
-///    never accidentally interrupt a different generation.
-async fn cancel_comfy_prompt(client: Client, base: Url, prompt_id: String) {
-    const CANCEL_REQ_TIMEOUT_SECS: u64 = 3;
-
-    if let Ok(queue_url) = base.join("queue") {
-        let _ = client
-            .post(queue_url.clone())
-            .json(&json!({ "delete": [&prompt_id] }))
-            .timeout(Duration::from_secs(CANCEL_REQ_TIMEOUT_SECS))
-            .send()
-            .await;
-
-        let is_running = match client
-            .get(queue_url)
-            .timeout(Duration::from_secs(CANCEL_REQ_TIMEOUT_SECS))
-            .send()
-            .await
-        {
-            Ok(resp) if resp.status().is_success() => resp
-                .text()
-                .await
-                .ok()
-                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-                .is_some_and(|v| comfy_queue_contains_running(&v, &prompt_id)),
-            _ => false,
-        };
-
-        if is_running && let Ok(interrupt_url) = base.join("interrupt") {
-            let _ = client
-                .post(interrupt_url)
-                .json(&json!({ "prompt_id": &prompt_id }))
-                .timeout(Duration::from_secs(CANCEL_REQ_TIMEOUT_SECS))
-                .send()
-                .await;
-        }
-    }
-}
-
-/// Returns `true` if a ComfyUI `GET /queue` payload lists `prompt_id` in its
-/// `queue_running` array (where each item is `[number, prompt_id, ...]`).
-fn comfy_queue_contains_running(queue_json: &Value, prompt_id: &str) -> bool {
-    queue_json
-        .get("queue_running")
-        .and_then(Value::as_array)
-        .is_some_and(|items| {
-            items
-                .iter()
-                .any(|item| item.get(1).and_then(Value::as_str) == Some(prompt_id))
-        })
-}
-
-/// Shared execution pipeline for ComfyUI workflows (`edit`, `txt2img`, `img2img`).
-///
-/// Submits to `/prompt` synchronously so validation/connectivity errors fail
-/// fast; when an engine [`crate::engine::BackgroundTaskSpawner`] is available
-/// and `wait != Some(true)`, hands off polling/download to a background task
-/// wired with a ComfyUI cancellation hook.
-#[allow(clippy::too_many_arguments)]
-async fn submit_with_bg_support<F>(
-    client: Client,
-    base: Url,
-    graph: Value,
-    timeouts: ComfyTimeouts,
-    wait: Option<bool>,
-    ctx: &ToolContext,
-    tool_name: &str,
-    label: String,
-    queued_header: &str,
-    queued_summary: String,
-    format_result: F,
-) -> Result<String>
-where
-    F: FnOnce(&Url, &[SavedImage]) -> String + Send + 'static,
-{
-    let run_in_background = !wait.unwrap_or(false);
-    let output_dir = resolve_image_output_dir(&ctx.config.comfyui, &ctx.root);
-    if run_in_background
-        && let Some(spawner) = ctx.bg_tasks.as_ref()
-        && let Some(session_id) = ctx.session_id.clone()
-    {
-        let prompt_id = submit_prompt(&client, &base, graph, timeouts.request_secs).await?;
-        let prompt_id_bg = prompt_id.clone();
-        let cancel_client = client.clone();
-        let cancel_base = base.clone();
-        let cancel_prompt_id = prompt_id.clone();
-        let output_dir_bg = output_dir.clone();
-
-        let session_id_bg = session_id.clone();
-        let job_id = spawner.spawn_with_cancel(
-            BackgroundTaskSpec {
-                session_id,
-                tool_name: tool_name.to_string(),
-                label,
-                include_in_context: true,
-            },
-            Some(cancel_hook(move || {
-                cancel_comfy_prompt(cancel_client, cancel_base, cancel_prompt_id)
-            })),
-            move |progress| async move {
-                progress.report(format!("submitted (prompt_id={prompt_id_bg})"));
-                let saved = poll_and_download(
-                    &client,
-                    &base,
-                    &prompt_id_bg,
-                    timeouts,
-                    &output_dir_bg,
-                    |status| progress.report(status),
-                )
-                .await?;
-                record_generated_images(Some(&session_id_bg), &saved);
-                Ok(format_result(&base, &saved))
-            },
-        );
-
-        return Ok(format!(
-            "Queued {queued_header} in background (job={job_id}, prompt_id={prompt_id}).\n{queued_summary}\n\nThe generated image will appear in chat automatically once rendering finishes."
-        ));
-    }
-
-    let saved = submit_and_collect(&client, &base, graph, timeouts, &output_dir).await?;
-    record_generated_images(ctx.session_id.as_deref(), &saved);
-    Ok(format_result(&base, &saved))
-}
-
-// ── Input image resolution & session generated-image tracking ────────────────
-
-/// Process-local map of `session_id -> most recently downloaded image path`,
-/// so `edit` / `img2img` can operate directly on an image generated
-/// earlier in the same session even when no TUI attachment is staged.
-static LAST_GENERATED_IMAGES: OnceLock<Mutex<HashMap<String, PathBuf>>> = OnceLock::new();
-const MAX_TRACKED_SESSIONS: usize = 64;
-
-fn record_generated_images(session_id: Option<&str>, saved: &[SavedImage]) {
-    let Some(sid) = session_id else {
-        return;
-    };
-    let Some(path) = saved.iter().rev().find_map(|img| img.local_path.as_ref()) else {
-        return;
-    };
-    let map = LAST_GENERATED_IMAGES.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(mut guard) = map.lock() {
-        if guard.len() >= MAX_TRACKED_SESSIONS && !guard.contains_key(sid) {
-            guard.clear();
-        }
-        guard.insert(sid.to_string(), path.clone());
-    }
-}
-
-fn last_generated_image(session_id: &str) -> Option<PathBuf> {
-    let map = LAST_GENERATED_IMAGES.get()?;
-    let guard = map.lock().ok()?;
-    let path = guard.get(session_id)?.clone();
-    path.is_file().then_some(path)
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum InputImageSource {
-    /// Local image file that must be uploaded to ComfyUI's `/upload/image`.
-    LocalUpload(PathBuf),
-    /// Server-side filename already in ComfyUI's `input/` directory.
-    ServerFilename(String),
-}
-
-fn has_image_extension(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| {
-            matches!(
-                ext.to_ascii_lowercase().as_str(),
-                "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" | "tif" | "tiff"
-            )
-        })
-}
-
-fn is_single_normal_filename(s: &str) -> bool {
-    if s.contains('/') || s.contains('\\') {
-        return false;
-    }
-    let mut comps = Path::new(s).components();
-    matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none()
-}
-
-fn is_explicit_local_path(s: &str) -> bool {
-    s.starts_with('/')
-        || s.starts_with("./")
-        || s.starts_with("../")
-        || s.starts_with("~/")
-        || s == "~"
-        || Path::new(s).is_absolute()
-}
-
-pub(super) fn canonical_if_under_root(path: &Path, root: &Path) -> Option<PathBuf> {
-    if !path.is_file() {
-        return None;
-    }
-    let canon_root = dunce::canonicalize(root).ok()?;
-    let canon_path = dunce::canonicalize(path).ok()?;
-    canon_path.starts_with(&canon_root).then_some(canon_path)
-}
-
-/// Check whether `path` is an existing file under either the configured image
-/// output directory or the system temp dir (for backward compatibility with
-/// images generated before the `output_dir` config was introduced).
-pub(super) fn canonical_if_under_image_dirs(path: &Path, output_dir: &Path) -> Option<PathBuf> {
-    if let Some(canon) = canonical_if_under_root(path, output_dir) {
-        return Some(canon);
-    }
-    // Backward compat: also accept images in the system temp dir.
-    canonical_if_under_root(path, &std::env::temp_dir())
-}
-
-/// Resolve special session image selectors (`"attachment"`, `"attachment:N"`,
-/// `"attachment:last"`, `"last_generated"`, with optional leading `@`).
-///
-/// Returns `None` if `trimmed` is not a recognized selector token so callers
-/// fall through to normal local-path / server-filename resolution.
-async fn resolve_special_image_token(
-    trimmed: &str,
-    ctx: &ToolContext,
-) -> Option<Result<InputImageSource>> {
-    let token = trimmed.strip_prefix('@').unwrap_or(trimmed);
-    let lower = token.to_ascii_lowercase();
-
-    if lower == "attachment" || lower == "attachment:last" {
-        let attachments = ctx.attachment_paths().await;
-        return Some(match attachments.into_iter().last() {
-            Some(path) => Ok(InputImageSource::LocalUpload(path)),
-            None => Err(anyhow::anyhow!(
-                "No attached image found for `{trimmed}`. Attach an image in the TUI/Web UI first, or pass a local path or ComfyUI server filename."
-            )),
-        });
-    }
-
-    if let Some(idx_str) = lower.strip_prefix("attachment:") {
-        let attachments = ctx.attachment_paths().await;
-        let parsed = idx_str.parse::<usize>().ok().filter(|&n| n >= 1);
-        return Some(match parsed {
-            Some(n) => match attachments.into_iter().nth(n - 1) {
-                Some(path) => Ok(InputImageSource::LocalUpload(path)),
-                None => Err(anyhow::anyhow!(
-                    "Attachment `{trimmed}` not found (1-based index out of range; attach at least {n} image(s) or use `attachment` for the latest)."
-                )),
-            },
-            None => Err(anyhow::anyhow!(
-                "Invalid attachment selector `{trimmed}`. Use `attachment` (latest) or a 1-based index like `attachment:1`, `attachment:2` (oldest-first)."
-            )),
-        });
-    }
-
-    if lower == "last_generated" {
-        return Some(
-            match ctx.session_id.as_deref().and_then(last_generated_image) {
-                Some(path) => Ok(InputImageSource::LocalUpload(path)),
-                None => Err(anyhow::anyhow!(
-                    "No previously generated image found in this session for `{trimmed}`."
-                )),
-            },
-        );
-    }
-
-    None
-}
-
-/// Resolve the input image for `edit` or `img2img`.
-///
-/// - When `raw_image` is empty: uses the most recent TUI attachment, falling
-///   back to the most recently generated image in the current session.
-/// - When `raw_image` is a session selector (`"attachment"`, `"attachment:N"`,
-///   `"attachment:last"`, or `"last_generated"`, with optional leading `@`):
-///   resolves directly from staged attachments or the session's last generated
-///   image (failing fast if absent).
-/// - When `raw_image` is a bare filename: checks the configured image output
-///   directory (or system temp dir for backward compatibility) and the workspace
-///   first so bare names like `Krea2_turbo_00151_.png` auto-upload seamlessly;
-///   otherwise passes the filename through as a ComfyUI server-side input filename.
-/// - When `raw_image` is a local path under the output dir, temp dir, workspace,
-///   or configured `read_roots`: validates it is an image file and auto-uploads.
-async fn resolve_input_image(raw_image: &str, ctx: &ToolContext) -> Result<InputImageSource> {
-    let trimmed = raw_image.trim();
-    if trimmed.is_empty() {
-        if let Some(attachment) = ctx.attachment_paths().await.into_iter().last() {
-            return Ok(InputImageSource::LocalUpload(attachment));
-        }
-        if let Some(sid) = ctx.session_id.as_deref()
-            && let Some(last) = last_generated_image(sid)
-        {
-            return Ok(InputImageSource::LocalUpload(last));
-        }
-        bail!(
-            "No attached image found. Attach an image in the TUI first, or pass `image=<path-or-filename>` with a local image path or a file already on the ComfyUI server."
-        );
-    }
-
-    if let Some(resolved) = resolve_special_image_token(trimmed, ctx).await {
-        return resolved;
-    }
-
-    let output_dir = resolve_image_output_dir(&ctx.config.comfyui, &ctx.root);
-
-    if is_single_normal_filename(trimmed) {
-        // Check configured output dir first.
-        let out_candidate = output_dir.join(trimmed);
-        if let Some(canon) = canonical_if_under_root(&out_candidate, &output_dir)
-            && has_image_extension(&canon)
-        {
-            return Ok(InputImageSource::LocalUpload(canon));
-        }
-        // Backward compat: check system temp dir (images from before output_dir config).
-        let tmp_candidate = std::env::temp_dir().join(trimmed);
-        if let Some(canon) = canonical_if_under_root(&tmp_candidate, &std::env::temp_dir())
-            && has_image_extension(&canon)
-        {
-            return Ok(InputImageSource::LocalUpload(canon));
-        }
-        if let Ok(local) = ctx.resolve_readable_path(trimmed)
-            && local.is_file()
-            && has_image_extension(&local)
-        {
-            return Ok(InputImageSource::LocalUpload(local));
-        }
-        return Ok(InputImageSource::ServerFilename(trimmed.to_string()));
-    }
-
-    let expanded = shellexpand::tilde(trimmed);
-    let candidate = Path::new(expanded.as_ref());
-    let is_explicit = is_explicit_local_path(trimmed) || candidate.is_absolute();
-
-    // Accept files inside the configured image output directory (absolute or
-    // workspace-relative), plus absolute paths inside the system temp dir for
-    // backward compatibility with pre-`output_dir` images. Relative paths never
-    // match the temp-dir fallback so workspace exclusion rules still apply when
-    // `ctx.root` itself lives under `/tmp`.
-    let allowed_image_dir_path = if candidate.is_absolute() {
-        canonical_if_under_image_dirs(candidate, &output_dir)
-    } else {
-        canonical_if_under_root(&ctx.root.join(candidate), &output_dir)
-    };
-    if let Some(canon) = allowed_image_dir_path {
-        if !has_image_extension(&canon) {
-            bail!("Refusing to upload non-image file: {}", canon.display());
-        }
-        return Ok(InputImageSource::LocalUpload(canon));
-    }
-
-    match ctx.resolve_readable_path(expanded.as_ref()) {
-        Ok(local) if local.is_file() => {
-            if !has_image_extension(&local) {
-                bail!("Refusing to upload non-image file: {}", local.display());
-            }
-            return Ok(InputImageSource::LocalUpload(local));
-        }
-        Ok(_) if is_explicit => {
-            bail!("Local image path is not a file: {trimmed}");
-        }
-        Err(err) if is_explicit => {
-            let check_path = if candidate.is_absolute() {
-                candidate.to_path_buf()
-            } else {
-                ctx.root.join(candidate)
-            };
-            if !check_path.exists() {
-                bail!("Local image file not found: {trimmed}");
-            }
-            if check_path.is_dir() {
-                bail!("Local image path is not a file: {trimmed}");
-            }
-            return Err(err).with_context(|| {
-                format!(
-                    "Local image path '{trimmed}' is not readable (must be inside the workspace, configured image output directory, temp directory, or configured read_roots)"
-                )
-            });
-        }
-        Ok(_) | Err(_) => {}
-    }
-
-    Ok(InputImageSource::ServerFilename(trimmed.to_string()))
+    ComfyTimeouts::for_images(args.timeout_secs, settings).poll_secs
 }
 
 // ── Actions: edit / txt2img / img2img / status / cancel ────────────────────
@@ -1732,7 +873,7 @@ async fn run_edit(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
         sources.push(resolve_input_image(ref_raw, ctx).await?);
     }
 
-    let timeouts = ComfyTimeouts::from_config(args, &ctx.config.comfyui);
+    let timeouts = ComfyTimeouts::for_images(args.timeout_secs, &ctx.config.comfyui);
     let (client, base) = build_client(&args.server_url, ctx).await?;
 
     // Upload local files (canvas → `images.image_1`, refs → `image_2`, ...).
@@ -1748,6 +889,7 @@ async fn run_edit(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
     let graph = build_edit_graph(&params)?;
     let label = format_prompt_label_str("edit", &params.prompt);
     let queued_summary = format_edit_queued(&params);
+    let output_dir = resolve_image_output_dir(&ctx.config.comfyui, &ctx.root);
     submit_with_bg_support(
         client,
         base,
@@ -1755,10 +897,17 @@ async fn run_edit(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
         timeouts,
         args.wait,
         ctx,
-        "image_gen:edit",
-        label,
-        "Qwen Image 2.1 edit",
-        queued_summary,
+        SubmitSpec {
+            tool_name: "image_gen:edit",
+            label,
+            queued_header: "Qwen Image 2.1 edit",
+            queued_summary,
+            completion_notice: "The generated image will appear in chat automatically once rendering finishes.",
+            output_dir,
+            output_keys: IMAGE_OUTPUT_KEYS,
+            media_noun: "image",
+            record_last_image: true,
+        },
         move |base, saved| format_edit_result(base, &params, saved),
     )
     .await
@@ -1775,10 +924,11 @@ async fn run_txt2img(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
     let params = resolve_txt2img_params(args)?;
     let graph = build_txt2img_graph(&params);
 
-    let timeouts = ComfyTimeouts::from_config(args, &ctx.config.comfyui);
+    let timeouts = ComfyTimeouts::for_images(args.timeout_secs, &ctx.config.comfyui);
     let (client, base) = build_client(&args.server_url, ctx).await?;
     let label = format_prompt_label_str("txt2img", &params.prompt);
     let queued_summary = format_txt2img_queued(&params);
+    let output_dir = resolve_image_output_dir(&ctx.config.comfyui, &ctx.root);
     submit_with_bg_support(
         client,
         base,
@@ -1786,10 +936,17 @@ async fn run_txt2img(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
         timeouts,
         args.wait,
         ctx,
-        "image_gen:txt2img",
-        label,
-        "Text-to-image generation",
-        queued_summary,
+        SubmitSpec {
+            tool_name: "image_gen:txt2img",
+            label,
+            queued_header: "Text-to-image generation",
+            queued_summary,
+            completion_notice: "The generated image will appear in chat automatically once rendering finishes.",
+            output_dir,
+            output_keys: IMAGE_OUTPUT_KEYS,
+            media_noun: "image",
+            record_last_image: true,
+        },
         move |base, saved| format_txt2img_result(base, &params, saved),
     )
     .await
@@ -1810,7 +967,7 @@ async fn run_img2img(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
     // instead of an SSRF/DNS failure.
     let source = resolve_input_image(&args.image, ctx).await?;
 
-    let timeouts = ComfyTimeouts::from_config(args, &ctx.config.comfyui);
+    let timeouts = ComfyTimeouts::for_images(args.timeout_secs, &ctx.config.comfyui);
     let (client, base) = build_client(&args.server_url, ctx).await?;
     params.input_image = Some(match source {
         InputImageSource::LocalUpload(path) => {
@@ -1822,6 +979,7 @@ async fn run_img2img(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
     let graph = build_txt2img_graph(&params);
     let label = format_prompt_label_str("img2img", &params.prompt);
     let queued_summary = format_txt2img_queued(&params);
+    let output_dir = resolve_image_output_dir(&ctx.config.comfyui, &ctx.root);
     submit_with_bg_support(
         client,
         base,
@@ -1829,10 +987,17 @@ async fn run_img2img(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
         timeouts,
         args.wait,
         ctx,
-        "image_gen:img2img",
-        label,
-        "Image-to-image generation",
-        queued_summary,
+        SubmitSpec {
+            tool_name: "image_gen:img2img",
+            label,
+            queued_header: "Image-to-image generation",
+            queued_summary,
+            completion_notice: "The generated image will appear in chat automatically once rendering finishes.",
+            output_dir,
+            output_keys: IMAGE_OUTPUT_KEYS,
+            media_noun: "image",
+            record_last_image: true,
+        },
         move |base, saved| format_txt2img_result(base, &params, saved),
     )
     .await
@@ -1840,99 +1005,13 @@ async fn run_img2img(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
 
 /// Inspect currently active background `image_gen` jobs.
 fn run_status(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
-    let Some(spawner) = ctx.bg_tasks.as_ref() else {
-        return Ok(
-            "No active background image_gen tasks (background execution is disabled in this mode)."
-                .to_string(),
-        );
-    };
-    let tasks: Vec<_> = spawner
-        .snapshot()
-        .into_iter()
-        .filter(|t| t.tool_name.starts_with("image_gen:"))
-        .collect();
-    let requested = args.job_id.trim();
-    if !requested.is_empty() {
-        let matched: Vec<_> = tasks.into_iter().filter(|t| t.id == requested).collect();
-        if matched.is_empty() {
-            return Ok(format!(
-                "No active background image_gen job with id '{requested}' (it may have already finished or been cancelled)."
-            ));
-        }
-        return Ok(format_background_task_list(&matched));
-    }
-    if tasks.is_empty() {
-        return Ok("No active background image_gen tasks.".to_string());
-    }
-    Ok(format_background_task_list(&tasks))
+    run_bg_status("image_gen:", "image_gen", &args.job_id, ctx)
 }
 
 /// Cancel one or all running background `image_gen` jobs (also triggering
 /// best-effort ComfyUI `/queue` removal or `/interrupt`).
 fn run_cancel(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
-    let Some(spawner) = ctx.bg_tasks.as_ref() else {
-        return Ok("No active background image_gen tasks to cancel.".to_string());
-    };
-    let tasks: Vec<_> = spawner
-        .snapshot()
-        .into_iter()
-        .filter(|t| t.tool_name.starts_with("image_gen:"))
-        .collect();
-    let requested = args.job_id.trim();
-
-    if requested.eq_ignore_ascii_case("all") {
-        if tasks.is_empty() {
-            return Ok("No active background image_gen tasks to cancel.".to_string());
-        }
-        let mut cancelled = Vec::new();
-        for t in tasks {
-            if spawner.cancel(&t.id) {
-                cancelled.push(t.id);
-            }
-        }
-        return Ok(format!(
-            "Cancelled {} image_gen background job(s): {}.",
-            cancelled.len(),
-            cancelled.join(", ")
-        ));
-    }
-
-    if !requested.is_empty() {
-        if !tasks.iter().any(|t| t.id == requested) {
-            let active: Vec<&str> = tasks.iter().map(|t| t.id.as_str()).collect();
-            if active.is_empty() {
-                return Ok(format!(
-                    "No active background image_gen job with id '{requested}' (no image_gen jobs are currently running)."
-                ));
-            }
-            bail!(
-                "No active background image_gen job with id '{requested}'. Running image_gen job(s): {}.",
-                active.join(", ")
-            );
-        }
-        spawner.cancel(requested);
-        return Ok(format!(
-            "Cancelled image_gen background job {requested} (sent ComfyUI cancellation request)."
-        ));
-    }
-
-    match tasks.as_slice() {
-        [] => Ok("No active background image_gen tasks to cancel.".to_string()),
-        [only] => {
-            spawner.cancel(&only.id);
-            Ok(format!(
-                "Cancelled image_gen background job {} (sent ComfyUI cancellation request).",
-                only.id
-            ))
-        }
-        many => {
-            let ids: Vec<&str> = many.iter().map(|t| t.id.as_str()).collect();
-            bail!(
-                "Multiple image_gen jobs are running ({}). Specify `job_id` or `job_id=\"all\"`.",
-                ids.join(", ")
-            );
-        }
-    }
+    run_bg_cancel("image_gen:", "image_gen", &args.job_id, ctx)
 }
 
 fn format_edit_inputs(out: &mut String, images: &[String]) {
@@ -1985,7 +1064,7 @@ fn format_txt2img_queued(p: &ResolvedTxt2Img) -> String {
     out.trim_end().to_string()
 }
 
-fn format_saved_images(out: &mut String, base: &Url, images: &[SavedImage]) {
+fn format_saved_images(out: &mut String, base: &Url, images: &[SavedMedia]) {
     for img in images {
         if let Some(local) = &img.local_path {
             // Saved to the configured image output directory — the TUI detects
@@ -2008,7 +1087,7 @@ fn format_saved_images(out: &mut String, base: &Url, images: &[SavedImage]) {
 }
 
 /// Format the result of a txt2img / img2img generation for display.
-fn format_txt2img_result(base: &Url, p: &ResolvedTxt2Img, images: &[SavedImage]) -> String {
+fn format_txt2img_result(base: &Url, p: &ResolvedTxt2Img, images: &[SavedMedia]) -> String {
     let mut out = String::new();
     if p.input_image.is_some() {
         let _ = writeln!(out, "Re-rendered {} image(s) (img2img).", images.len());
@@ -2056,7 +1135,7 @@ fn format_txt2img_result(base: &Url, p: &ResolvedTxt2Img, images: &[SavedImage])
 }
 
 /// Format the result of an edit operation for display.
-fn format_edit_result(base: &Url, p: &ResolvedEdit, images: &[SavedImage]) -> String {
+fn format_edit_result(base: &Url, p: &ResolvedEdit, images: &[SavedMedia]) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -2086,140 +1165,15 @@ fn format_edit_result(base: &Url, p: &ResolvedEdit, images: &[SavedImage]) -> St
     out.trim_end().to_string()
 }
 
-/// Pull `(filename, subfolder, type)` tuples out of a ComfyUI `/history` outputs object.
+#[cfg(test)]
 fn extract_images(outputs: &Value) -> Vec<(String, String, String)> {
-    let mut out = Vec::new();
-    if let Some(nodes) = outputs.as_object() {
-        for node in nodes.values() {
-            if let Some(images) = node.get("images").and_then(Value::as_array) {
-                for img in images {
-                    let filename = img
-                        .get("filename")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
-                    if filename.is_empty() {
-                        continue;
-                    }
-                    let subfolder = img
-                        .get("subfolder")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string();
-                    let typ = img
-                        .get("type")
-                        .and_then(Value::as_str)
-                        .unwrap_or("output")
-                        .to_string();
-                    out.push((filename.to_string(), subfolder, typ));
-                }
-            }
-        }
-    }
-    out
-}
-
-/// Build a ComfyUI `/view` URL for a saved image.
-fn view_url(base: &Url, filename: &str, subfolder: &str, typ: &str) -> String {
-    let mut url = match base.join("view") {
-        Ok(u) => u,
-        Err(_) => return format!("{base}/view?filename={filename}&type={typ}"),
-    };
-    {
-        let mut q = url.query_pairs_mut();
-        q.append_pair("filename", filename);
-        if !subfolder.is_empty() {
-            q.append_pair("subfolder", subfolder);
-        }
-        q.append_pair("type", typ);
-    }
-    url.to_string()
-}
-
-/// Resolve a destination path inside `root` for a downloaded image, rejecting
-/// absolute paths and any `..` traversal so an LLM- or server-supplied filename
-/// cannot write outside the target directory. Pure and unit-testable.
-fn dest_path(root: &Path, filename: &str) -> Result<PathBuf> {
-    let name = filename.trim();
-    if name.is_empty() || Path::new(name).is_absolute() {
-        bail!("Refusing to write image outside the target directory: '{name}'");
-    }
-    if Path::new(name)
-        .components()
-        .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
-        bail!("Refusing to write image outside the target directory (traversal): '{name}'");
-    }
-    Ok(root.join(name))
-}
-
-/// Download a generated image from ComfyUI's `/view` endpoint and write it into
-/// the configured output directory (`root`) so the TUI can embed it directly in
-/// the conversation window instead of relying on a browser. Returns a specific,
-/// human-readable error on any failure so callers can report *why* the download
-/// failed rather than silently falling back to the remote `/view` URL.
-async fn download_and_save(
-    client: &Client,
-    base: &Url,
-    filename: &str,
-    subfolder: &str,
-    typ: &str,
-    root: &Path,
-    request_timeout_secs: u64,
-) -> Result<PathBuf> {
-    let url = view_url(base, filename, subfolder, typ);
-    let resp = client
-        .get(url)
-        .timeout(Duration::from_secs(request_timeout_secs))
-        .send()
-        .await
-        .with_context(|| format!("network request to ComfyUI /view failed for '{filename}'"))?;
-    let status = resp.status();
-    if !status.is_success() {
-        bail!("ComfyUI /view returned HTTP {status} for '{filename}'");
-    }
-    let bytes = resp.bytes().await.with_context(|| {
-        format!("failed to read image body from ComfyUI /view for '{filename}'")
-    })?;
-    if bytes.is_empty() {
-        bail!("ComfyUI /view returned an empty body for '{filename}'");
-    }
-    let dest = dest_path(root, filename)?;
-    if let Some(parent) = dest.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .with_context(|| format!("failed to create directory {}", parent.display()))?;
-    }
-    tokio::fs::write(&dest, &bytes)
-        .await
-        .with_context(|| format!("failed to write image to {}", dest.display()))?;
-    Ok(dest)
+    extract_outputs(outputs, IMAGE_OUTPUT_KEYS)
+        .into_iter()
+        .map(|o| (o.filename, o.subfolder, o.typ))
+        .collect()
 }
 
 // ── Tool wiring ──────────────────────────────────────────────────────────────
-
-fn format_prompt_label_str(action: &str, prompt: &str) -> String {
-    let prompt = prompt.trim();
-    if prompt.is_empty() {
-        action.to_string()
-    } else {
-        // Truncate long prompts by Unicode scalar value count.
-        let short: String = prompt.chars().take(40).collect();
-        let truncated = prompt.chars().nth(40).is_some();
-        format!(
-            "{action} [{}]",
-            if truncated {
-                format!("{short}…")
-            } else {
-                short
-            }
-        )
-    }
-}
-
-fn format_prompt_label(action: &str, args: &Value) -> String {
-    let prompt = args.get("prompt").and_then(Value::as_str).unwrap_or("");
-    format_prompt_label_str(action, prompt)
-}
 
 pub struct Tool;
 
@@ -2562,7 +1516,7 @@ mod tests {
     #[test]
     fn format_saved_images_reports_download_failure_reason() {
         let base = Url::parse("http://localhost:8188").unwrap();
-        let img = SavedImage {
+        let img = SavedMedia {
             filename: "Krea2_turbo_00001_.png".to_string(),
             subfolder: String::new(),
             typ: "output".to_string(),
@@ -2570,6 +1524,7 @@ mod tests {
             download_error: Some(
                 "ComfyUI /view returned HTTP 404 for 'Krea2_turbo_00001_.png'".to_string(),
             ),
+            metadata: None,
         };
         let mut out = String::new();
         format_saved_images(&mut out, &base, &[img]);
@@ -2587,12 +1542,13 @@ mod tests {
         );
 
         // When no reason is recorded, the generic line appears without a reason line.
-        let img_noreason = SavedImage {
+        let img_noreason = SavedMedia {
             filename: "x.png".to_string(),
             subfolder: String::new(),
             typ: "output".to_string(),
             local_path: None,
             download_error: None,
+            metadata: None,
         };
         let mut out2 = String::new();
         format_saved_images(&mut out2, &base, &[img_noreason]);
@@ -2883,12 +1839,13 @@ mod tests {
     #[test]
     fn format_edit_queued_and_result_handle_single_multi_and_empty_images() {
         let base = Url::parse("http://localhost:8188").unwrap();
-        let img = SavedImage {
+        let img = SavedMedia {
             filename: "out.png".to_string(),
             subfolder: String::new(),
             typ: "output".to_string(),
             local_path: Some(PathBuf::from("/tmp/out.png")),
             download_error: None,
+            metadata: None,
         };
 
         // Single image: plain `input_image:`.
@@ -3221,12 +2178,13 @@ mod tests {
     fn format_edit_result_reports_auto_vs_custom_size_and_negative_prompt() {
         let base = Url::parse("http://localhost:8188").unwrap();
         let mut p = resolved_edit("input.png", "change shirt to blue");
-        let img = SavedImage {
+        let img = SavedMedia {
             filename: "image_edit_00001_.png".to_string(),
             subfolder: String::new(),
             typ: "output".to_string(),
             local_path: Some(PathBuf::from("/tmp/image_edit_00001_.png")),
             download_error: None,
+            metadata: None,
         };
         let out_auto = format_edit_result(&base, &p, std::slice::from_ref(&img));
         assert!(
@@ -3764,12 +2722,13 @@ mod tests {
     #[test]
     fn format_txt2img_result_shows_negative_prompt_only_in_encode_mode() {
         let base = Url::parse("http://localhost:8188").unwrap();
-        let img = SavedImage {
+        let img = SavedMedia {
             filename: "out.png".to_string(),
             subfolder: String::new(),
             typ: "output".to_string(),
             local_path: Some(PathBuf::from("/tmp/out.png")),
             download_error: None,
+            metadata: None,
         };
 
         let mut p_zero = resolved_txt2img("a lantern");
@@ -3975,12 +2934,13 @@ mod tests {
             strength: 0.8,
             trigger: KREA2_DEFAULT_LORA_TRIGGER.to_string(),
         }];
-        let img = SavedImage {
+        let img = SavedMedia {
             filename: "Krea2_turbo_00001_.png".to_string(),
             subfolder: String::new(),
             typ: "output".to_string(),
             local_path: Some(PathBuf::from("/tmp/Krea2_turbo_00001_.png")),
             download_error: None,
+            metadata: None,
         };
         let out = format_txt2img_result(&base, &p, &[img]);
         assert!(out.contains("Generated"), "unexpected: {out}");
@@ -4011,12 +2971,13 @@ mod tests {
                 trigger: "char_meriel".to_string(),
             },
         ];
-        let img = SavedImage {
+        let img = SavedMedia {
             filename: "Krea2_turbo_00001_.png".to_string(),
             subfolder: String::new(),
             typ: "output".to_string(),
             local_path: Some(PathBuf::from("/tmp/Krea2_turbo_00001_.png")),
             download_error: None,
+            metadata: None,
         };
         let out = format_txt2img_result(&base, &p, &[img]);
         assert!(out.contains("loras (2):"), "unexpected: {out}");
@@ -4707,12 +3668,13 @@ mod tests {
         // 10. Empty image falls back to most recently generated image in this session.
         record_generated_images(
             Some(&session_id),
-            &[SavedImage {
+            &[SavedMedia {
                 filename: tmp_name.clone(),
                 subfolder: String::new(),
                 typ: "output".into(),
                 local_path: Some(tmp_img.clone()),
                 download_error: None,
+                metadata: None,
             }],
         );
         let got_last = resolve_input_image("", &ctx).await.unwrap();
@@ -4891,12 +3853,13 @@ mod tests {
         // 1. No attachments yet → `attachment` fails fast (does NOT fall back to last_generated).
         record_generated_images(
             Some(&session_id),
-            &[SavedImage {
+            &[SavedMedia {
                 filename: "gen.png".into(),
                 subfolder: String::new(),
                 typ: "output".into(),
                 local_path: Some(src_png.clone()),
                 download_error: None,
+                metadata: None,
             }],
         );
         let err = resolve_input_image("attachment", &ctx)

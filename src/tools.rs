@@ -2,6 +2,7 @@ pub(crate) mod ask_user;
 pub(crate) mod browser;
 mod cargo;
 mod coerce;
+mod comfyui;
 mod create_file;
 mod curl;
 pub mod display;
@@ -35,6 +36,7 @@ mod subagent;
 mod system;
 pub mod tasks;
 pub mod todo;
+mod video_gen;
 
 pub use executor::approval::format_approval;
 pub use executor::groups::{
@@ -1418,6 +1420,7 @@ register_tools! {
     async: subagent,
     async: system,
     blocking: todo,
+    async: video_gen,
 }
 
 #[derive(Debug, Clone)]

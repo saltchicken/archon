@@ -193,10 +193,12 @@ impl Default for BrowserSettings {
 pub const DEFAULT_COMFYUI_URL: &str = "http://localhost:8188";
 pub const DEFAULT_COMFYUI_REQUEST_TIMEOUT_SECS: u64 = 30;
 pub const DEFAULT_COMFYUI_POLL_TIMEOUT_SECS: u64 = 180;
+pub const DEFAULT_COMFYUI_VIDEO_POLL_TIMEOUT_SECS: u64 = 900;
 pub const DEFAULT_COMFYUI_POLL_INTERVAL_MS: u64 = 1000;
 const MIN_COMFYUI_POLL_INTERVAL_MS: u64 = 50;
 
-/// Settings for connecting `image_gen` to a local or remote ComfyUI instance.
+/// Settings for connecting `image_gen` and `video_gen` to a local or remote
+/// ComfyUI instance.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ComfyUiSettings {
@@ -211,11 +213,11 @@ pub struct ComfyUiSettings {
     /// when `headers` already specifies a non-blank `Authorization` header
     /// (case-insensitive).
     pub api_key: String,
-    /// When `true`, allows `image_gen` to connect to private, loopback, and
-    /// reserved IP addresses (e.g. `127.0.0.1`, `192.168.x.x`, Tailscale
-    /// `100.64.0.0/10`) for the configured ComfyUI origin without enabling
-    /// `app.http_allow_private` globally for `curl` and `fetch_url`. Default is
-    /// `false`.
+    /// When `true`, allows `image_gen` and `video_gen` to connect to private,
+    /// loopback, and reserved IP addresses (e.g. `127.0.0.1`, `192.168.x.x`,
+    /// Tailscale `100.64.0.0/10`) for the configured ComfyUI origin without
+    /// enabling `app.http_allow_private` globally for `curl` and `fetch_url`.
+    /// Default is `false`.
     pub allow_private: bool,
     /// Per-request HTTP timeout in seconds for `/upload/image`, `/prompt`,
     /// `/history/{id}`, and `/view`. `0` falls back to
@@ -225,6 +227,10 @@ pub struct ComfyUiSettings {
     /// omitted from an `image_gen` call. `0` falls back to
     /// [`DEFAULT_COMFYUI_POLL_TIMEOUT_SECS`]. Default is `180`.
     pub poll_timeout_secs: u64,
+    /// Default generation polling timeout in seconds when `timeout_secs` is
+    /// omitted from a `video_gen` call. `0` falls back to
+    /// [`DEFAULT_COMFYUI_VIDEO_POLL_TIMEOUT_SECS`]. Default is `900`.
+    pub video_poll_timeout_secs: u64,
     /// Interval in milliseconds between `/history/{id}` poll requests. `0`
     /// falls back to [`DEFAULT_COMFYUI_POLL_INTERVAL_MS`]; non-zero values are
     /// clamped to at least 50 ms. Default is `1000`.
@@ -234,6 +240,11 @@ pub struct ComfyUiSettings {
     /// `~/...` and `$VAR` expansion; relative paths are resolved against the
     /// active workspace root.
     pub output_dir: String,
+    /// Directory where generated videos are saved. Blank (default) resolves to
+    /// `$XDG_CACHE_HOME/archon/videos` or `~/.cache/archon/videos`. Supports
+    /// `~/...` and `$VAR` expansion; relative paths are resolved against the
+    /// active workspace root.
+    pub video_output_dir: String,
     /// Optional extra HTTP headers sent on every ComfyUI request (e.g. reverse
     /// proxy headers such as `CF-Access-Client-Id`, `X-API-Key`, or a custom
     /// `Authorization` scheme). Blank header values are ignored. Kept last so
@@ -261,8 +272,10 @@ impl std::fmt::Debug for ComfyUiSettings {
             .field("allow_private", &self.allow_private)
             .field("request_timeout_secs", &self.request_timeout_secs)
             .field("poll_timeout_secs", &self.poll_timeout_secs)
+            .field("video_poll_timeout_secs", &self.video_poll_timeout_secs)
             .field("poll_interval_ms", &self.poll_interval_ms)
             .field("output_dir", &self.output_dir)
+            .field("video_output_dir", &self.video_output_dir)
             .field("headers", &redacted_headers)
             .finish()
     }
@@ -319,8 +332,10 @@ impl Default for ComfyUiSettings {
             allow_private: false,
             request_timeout_secs: DEFAULT_COMFYUI_REQUEST_TIMEOUT_SECS,
             poll_timeout_secs: DEFAULT_COMFYUI_POLL_TIMEOUT_SECS,
+            video_poll_timeout_secs: DEFAULT_COMFYUI_VIDEO_POLL_TIMEOUT_SECS,
             poll_interval_ms: DEFAULT_COMFYUI_POLL_INTERVAL_MS,
             output_dir: String::new(),
+            video_output_dir: String::new(),
         }
     }
 }
@@ -371,6 +386,15 @@ impl ComfyUiSettings {
             DEFAULT_COMFYUI_POLL_TIMEOUT_SECS
         } else {
             self.poll_timeout_secs
+        }
+    }
+
+    /// Effective video generation poll timeout in seconds (`0` falls back to default).
+    pub fn resolved_video_poll_timeout_secs(&self) -> u64 {
+        if self.video_poll_timeout_secs == 0 {
+            DEFAULT_COMFYUI_VIDEO_POLL_TIMEOUT_SECS
+        } else {
+            self.video_poll_timeout_secs
         }
     }
 
@@ -2460,8 +2484,13 @@ collections = ["coder"]
             DEFAULT_COMFYUI_REQUEST_TIMEOUT_SECS
         );
         assert_eq!(def.poll_timeout_secs, DEFAULT_COMFYUI_POLL_TIMEOUT_SECS);
+        assert_eq!(
+            def.video_poll_timeout_secs,
+            DEFAULT_COMFYUI_VIDEO_POLL_TIMEOUT_SECS
+        );
         assert_eq!(def.poll_interval_ms, DEFAULT_COMFYUI_POLL_INTERVAL_MS);
         assert!(def.output_dir.is_empty());
+        assert!(def.video_output_dir.is_empty());
         assert_eq!(def.resolve_api_key_with(|_| None), None);
         assert_eq!(
             def.resolve_api_key_with(|k| (k == "COMFYUI_PASSWORD").then(|| "  from-pw  ".into())),
@@ -2501,9 +2530,14 @@ CF-Access-Client-Id = "abc"
         assert!(partial.comfyui.allow_private);
         assert_eq!(partial.comfyui.request_timeout_secs, 30);
         assert_eq!(partial.comfyui.poll_timeout_secs, 180);
+        assert_eq!(
+            partial.comfyui.video_poll_timeout_secs,
+            DEFAULT_COMFYUI_VIDEO_POLL_TIMEOUT_SECS
+        );
         // Non-zero poll_interval_ms is clamped to at least 50 ms.
         assert_eq!(partial.comfyui.resolved_poll_interval_ms(), 50);
         assert_eq!(partial.comfyui.output_dir, "~/Pictures/comfy");
+        assert!(partial.comfyui.video_output_dir.is_empty());
         assert_eq!(
             partial.comfyui.headers.get("CF-Access-Client-Id"),
             Some(&"abc".to_string())
@@ -2517,9 +2551,15 @@ CF-Access-Client-Id = "abc"
             allow_private: false,
             request_timeout_secs: 0,
             poll_timeout_secs: 0,
+            video_poll_timeout_secs: 0,
             poll_interval_ms: 0,
             output_dir: String::new(),
+            video_output_dir: String::new(),
         };
+        assert_eq!(
+            blank.resolved_video_poll_timeout_secs(),
+            DEFAULT_COMFYUI_VIDEO_POLL_TIMEOUT_SECS
+        );
         assert_eq!(blank.resolved_server_url(), DEFAULT_COMFYUI_URL);
         assert_eq!(blank.resolve_api_key_with(|_| None), None);
         let with_explicit_key = ComfyUiSettings {
