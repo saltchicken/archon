@@ -515,13 +515,21 @@ fn find_media_in_token(token: &str, pred: impl Fn(&str) -> bool) -> Option<(usiz
         0
     };
 
-    while start < token.len()
-        && matches!(
-            token.as_bytes()[start],
+    while start < token.len() {
+        let rest = &token.as_bytes()[start..];
+        // Consume `~~` strikethrough markers, but preserve a leading `~/` home-dir prefix.
+        if rest.starts_with(b"~~") {
+            start += 2;
+        } else if rest.starts_with(b"~/") {
+            break;
+        } else if matches!(
+            rest[0],
             b'"' | b'\'' | b'`' | b'(' | b'[' | b'{' | b'*' | b'~'
-        )
-    {
-        start += 1;
+        ) {
+            start += 1;
+        } else {
+            break;
+        }
     }
 
     let mut end = token.len();
@@ -2689,6 +2697,56 @@ mod tests {
             ]
         );
         assert!(rendered.images.is_empty());
+    }
+
+    #[test]
+    fn video_tilde_path_and_underscored_tool_output_are_preserved() {
+        let opts = textwrap::Options::new(120);
+        // Inline-code home-relative path must keep its `~/` prefix (not become `/.cache/...`).
+        let r1 = render_markdown_with_links(
+            "- **File:** `~/.cache/archon/videos/MiniMax_H3_00046_.mp4`",
+            &opts,
+        );
+        assert_eq!(r1.links.len(), 1, "got: {:?}", r1.links);
+        assert_eq!(
+            r1.links[0].target,
+            LinkTarget::LocalFile("~/.cache/archon/videos/MiniMax_H3_00046_.mp4".into())
+        );
+        assert!(
+            r1.lines[0]
+                .spans
+                .iter()
+                .any(|s| s.style.fg == Some(theme::HYPERLINK)
+                    && s.style.add_modifier.contains(Modifier::UNDERLINED))
+        );
+
+        // Unclosed strikethrough marker before an absolute path is still stripped.
+        let r2 = render_markdown_with_links("~~/tmp/clip.mp4~~", &opts);
+        assert_eq!(r2.links.len(), 1, "got: {:?}", r2.links);
+        assert_eq!(
+            r2.links[0].target,
+            LinkTarget::LocalFile("/tmp/clip.mp4".into())
+        );
+
+        // Indented video_gen tool output with underscores is styled as a hyperlink.
+        let r3 = render_markdown_with_links(
+            "  video: /home/saltchicken/.cache/archon/videos/MiniMax_H3_00046_.mp4",
+            &opts,
+        );
+        assert_eq!(r3.links.len(), 1, "got: {:?}", r3.links);
+        assert_eq!(
+            r3.links[0].target,
+            LinkTarget::LocalFile(
+                "/home/saltchicken/.cache/archon/videos/MiniMax_H3_00046_.mp4".into()
+            )
+        );
+        assert!(
+            r3.lines[0]
+                .spans
+                .iter()
+                .any(|s| s.style.fg == Some(theme::HYPERLINK)
+                    && s.style.add_modifier.contains(Modifier::UNDERLINED))
+        );
     }
 
     #[test]
