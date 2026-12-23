@@ -205,7 +205,7 @@ pub enum KnowledgeAction {
     Query,
     /// Read a knowledge source verbatim by `id` (or `collection` + `title`), optionally filtered to a Markdown `section` heading or 1-based line range (`start_line`/`end_line`).
     Get,
-    /// Store a note, lesson, or pinned playbook directly into a collection.
+    /// Store a note, lesson, or document directly into a collection (set `pinned: true` for tool playbooks).
     Add,
     /// Partially update an existing knowledge source in place by `id` (toggling `pinned`, renaming `title`, changing `kind`, `collection`, or `scope`, or replacing `content` with automatic re-indexing). Only provided fields are modified.
     Update,
@@ -275,13 +275,13 @@ pub struct KnowledgeArgs {
     /// Scope: `global` or `workspace`. For `query`, `get`, `list`, and `remove`, omitting targets both global and the current workspace. For `add` and `ingest`, defaults to `global`. For `update`, optionally moves the source between `global` and `workspace` (omit to leave unchanged).
     #[serde(default)]
     pub scope: Option<KnowledgeScope>,
-    /// Source kind: `note` (default for `add`), `lesson` (prioritized gotcha/fix), or `doc` (default for `ingest`). Also accepted as an optional filter for `query` and `list`, or as an updated kind for `update`.
+    /// Source kind (only `note`, `lesson`, or `doc`): `note` (default for `add`; combine with `pinned: true` for tool playbooks), `lesson` (prioritized gotcha/fix), or `doc` (default for `ingest`). Also accepted as an optional filter for `query` and `list`, or as an updated kind for `update`.
     #[serde(default)]
     pub kind: Option<KnowledgeKind>,
-    /// Pin this source so it always surfaces in tool working-knowledge playbooks/briefs and receives a ranking boost in error hints (for `add` or `ingest`, default `false`; for `update`, set `true` or `false` to pin/unpin).
+    /// Pin this source so it surfaces as a tool working-knowledge playbook/brief and receives a ranking boost in error hints. Leave `false` (default for `add`/`ingest`) unless the user explicitly asks to pin it or it is truly essential always-loaded guidance (for `update`, set `true` or `false` to pin/unpin).
     #[serde(default)]
     pub pinned: Option<bool>,
-    /// Note, lesson, or playbook body text (required for `add`; optional replacement body for `update`).
+    /// Entry body text (required for `add`; optional replacement body for `update`).
     #[serde(default)]
     pub content: Option<String>,
     /// Optional title for `add` or `ingest` (defaults to heading, page title, filename, or first line), exact title lookup for `get`, or updated title for `update`.
@@ -4048,7 +4048,7 @@ fn run_update(args: KnowledgeArgs, ctx: &ToolContext, workspace_key: &str) -> Re
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "knowledge";
-    const DESCRIPTION: &'static str = "Search, read, store, update, ingest, list, or remove local knowledge in a dedicated SQLite FTS5 BM25 database (`knowledge.db`, configurable via `knowledge.db_path`). For lookups, call `query` directly — do NOT call `list` before or alongside `query`. Use `get` to read a specific source (or Markdown `section` / line range) verbatim by `id` or `collection` + `title`. Use `update` with `id` to partially modify an existing source in place (toggle `pinned`, rename `title`, change `kind`/`collection`/`scope`, or replace `content`). Use `list` only for explicit inventory, curation, or finding IDs to `update` or `remove` (without `collection`, it returns a compact collection summary; pass `collection` to list individual sources). Supports collections, global or workspace scoping, direct note/playbook storage (`add`), and Markdown-aware indexing of local files, directories, or HTTP(S) URLs (`ingest`).";
+    const DESCRIPTION: &'static str = "Search, read, store, update, ingest, list, or remove local knowledge in a dedicated SQLite FTS5 BM25 database (`knowledge.db`, configurable via `knowledge.db_path`). For lookups, call `query` directly — do NOT call `list` before or alongside `query`. Use `get` to read a specific source (or Markdown `section` / line range) verbatim by `id` or `collection` + `title`. Use `update` with `id` to partially modify an existing source in place (toggle `pinned`, rename `title`, change `kind`/`collection`/`scope`, or replace `content`). Use `list` only for explicit inventory, curation, or finding IDs to `update` or `remove` (without `collection`, it returns a compact collection summary; pass `collection` to list individual sources). Supports collections, global or workspace scoping, direct note/lesson storage (`add`, with `pinned: true` for tool playbooks), and Markdown-aware indexing of local files, directories, or HTTP(S) URLs (`ingest`).";
     const SUBACTIONS: &'static [&'static str] =
         &["query", "get", "add", "update", "ingest", "list", "remove"];
     const DEFAULT_ACTION: Option<&'static str> = Some("list");
