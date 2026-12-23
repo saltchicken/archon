@@ -222,8 +222,12 @@ impl CoreEngine {
             return;
         };
         let (index, total) = self.tool_batch_progress();
-        let formatted_preview =
-            tools::format_approval(call, &self.config, self.active_turn_skill());
+        let formatted_preview = tools::format_approval(
+            call,
+            &self.config,
+            self.active_turn_skill(),
+            Some(self.model.as_str()),
+        );
         let _ = self.tx.send(EngineEvent::ToolApprovalRequested {
             formatted_preview,
             index,

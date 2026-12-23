@@ -356,27 +356,38 @@ impl Provider {
         }
     }
 
-    pub async fn complete_oneshot(
+    fn build_oneshot_payload(
+        &self,
+        model: &str,
+        config: &Config,
+        num_ctx: u32,
+        system_prompt: &str,
+        messages: &[ChatMessage],
+    ) -> Value {
+        match self {
+            Self::Ollama => ollama::build_payload(
+                model,
+                messages,
+                system_prompt,
+                num_ctx,
+                config.find_model(model),
+                None,
+            ),
+            Self::Gemini => gemini::build_payload(messages, system_prompt, None),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn complete_oneshot_messages(
         &self,
         client: Client,
         model: String,
         config: Config,
         num_ctx: u32,
         system_prompt: &str,
-        user_prompt: String,
+        messages: &[ChatMessage],
     ) -> std::result::Result<(String, u64, u64), String> {
-        let messages = vec![ChatMessage::new("user", user_prompt)];
-        let payload = match self {
-            Self::Ollama => ollama::build_payload(
-                &model,
-                &messages,
-                system_prompt,
-                num_ctx,
-                config.find_model(&model),
-                None,
-            ),
-            Self::Gemini => gemini::build_payload(&messages, system_prompt, None),
-        };
+        let payload = self.build_oneshot_payload(&model, &config, num_ctx, system_prompt, messages);
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         self.stream_payload(client, model, config, payload, tx)
@@ -402,6 +413,43 @@ impl Provider {
             }
         }
         Ok((text, prompt_tokens, eval_tokens))
+    }
+
+    pub async fn complete_oneshot(
+        &self,
+        client: Client,
+        model: String,
+        config: Config,
+        num_ctx: u32,
+        system_prompt: &str,
+        user_prompt: String,
+    ) -> std::result::Result<(String, u64, u64), String> {
+        let messages = [ChatMessage::new("user", user_prompt)];
+        self.complete_oneshot_messages(client, model, config, num_ctx, system_prompt, &messages)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn complete_oneshot_with_image(
+        &self,
+        client: Client,
+        model: String,
+        config: Config,
+        num_ctx: u32,
+        system_prompt: &str,
+        user_prompt: String,
+        images_b64: Vec<String>,
+    ) -> std::result::Result<(String, u64, u64), String> {
+        let images: Vec<String> = images_b64
+            .into_iter()
+            .filter(|img| !img.is_empty())
+            .collect();
+        let messages = [ChatMessage {
+            images: (!images.is_empty()).then_some(images),
+            ..ChatMessage::new("user", user_prompt)
+        }];
+        self.complete_oneshot_messages(client, model, config, num_ctx, system_prompt, &messages)
+            .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1592,5 +1640,120 @@ mod tests {
                 .is_none(),
             "turn with session-disabled `plan` must not inject <plan>"
         );
+    }
+
+    #[tokio::test]
+    async fn complete_oneshot_with_image_filters_empty_and_sends_images() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let jpg_b64 = STANDARD.encode([0xFF, 0xD8, 0xFF, 0xE0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let cfg = Config::default();
+
+        // Verify Gemini payload construction with sniffed MIME type.
+        let gemini_msgs = [ChatMessage {
+            images: Some(vec![jpg_b64.clone()]),
+            ..ChatMessage::new("user", "what is this?")
+        }];
+        let gemini_payload = Provider::Gemini.build_oneshot_payload(
+            "gemini-2.0-flash",
+            &cfg,
+            32_768,
+            "be terse",
+            &gemini_msgs,
+        );
+        assert_eq!(
+            gemini_payload["contents"][0]["parts"][1]["inlineData"]["mimeType"],
+            json!("image/jpeg")
+        );
+        assert_eq!(
+            gemini_payload["contents"][0]["parts"][1]["inlineData"]["data"],
+            json!(jpg_b64)
+        );
+        assert_eq!(
+            gemini_payload["systemInstruction"]["parts"][0]["text"],
+            json!("be terse")
+        );
+
+        // Verify Ollama end-to-end streaming + empty-image filtering over loopback.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = std::sync::Arc::new(tokio::sync::Mutex::new(String::new()));
+        let captured_srv = std::sync::Arc::clone(&captured);
+
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let header_end;
+            loop {
+                let n = sock.read(&mut chunk).await.unwrap();
+                assert!(n > 0);
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = pos + 4;
+                    break;
+                }
+            }
+            let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+            let content_len: usize = headers
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            while buf.len() - header_end < content_len {
+                let n = sock.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            *captured_srv.lock().await =
+                String::from_utf8_lossy(&buf[header_end..header_end + content_len]).to_string();
+
+            let body = concat!(
+                r#"{"message":{"role":"assistant","content":"A small "},"done":false}"#,
+                "\n",
+                r#"{"message":{"role":"assistant","content":"test image."},"done":true,"prompt_eval_count":12,"eval_count":5}"#,
+                "\n"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let mut ollama_cfg = Config::default();
+        ollama_cfg.ollama.base_url = format!("http://{addr}");
+        let client = Provider::Ollama.build_client(&ollama_cfg).unwrap();
+
+        let (text, pt, et) = Provider::Ollama
+            .complete_oneshot_with_image(
+                client,
+                "llava:7b".into(),
+                ollama_cfg,
+                8192,
+                "concise",
+                "describe".into(),
+                vec![String::new(), jpg_b64.clone(), String::new()],
+            )
+            .await
+            .unwrap();
+        srv.await.unwrap();
+
+        assert_eq!(text, "A small test image.");
+        assert_eq!((pt, et), (12, 5));
+
+        let req_json: Value = serde_json::from_str(&captured.lock().await).unwrap();
+        assert_eq!(req_json["model"], json!("llava:7b"));
+        assert_eq!(req_json["messages"][0]["role"], json!("system"));
+        assert_eq!(req_json["messages"][1]["role"], json!("user"));
+        assert_eq!(req_json["messages"][1]["images"], json!([jpg_b64]));
     }
 }

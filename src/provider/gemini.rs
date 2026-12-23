@@ -64,6 +64,33 @@ fn sanitize_schema_for_gemini(val: &mut Value) {
     super::flatten_tool_schema(val, GEMINI_STRIP_KEYS, true);
 }
 
+/// Sniff the MIME type of a base64-encoded image from its leading magic bytes.
+/// Falls back to `"image/png"` when the header is unrecognized or truncated.
+fn sniff_image_mime_type(b64: &str) -> &'static str {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let raw = b64.trim().as_bytes();
+    let sample_len = raw.len().min(16);
+    // Decode up to 12 bytes; `STANDARD.decode` rejects non-multiples of 4 so we
+    // truncate to a 4-byte boundary (16 chars -> 12 bytes, enough for RIFF/WEBP).
+    let aligned_len = sample_len - (sample_len % 4);
+    let Ok(bytes) = STANDARD.decode(&raw[..aligned_len]) else {
+        return "image/png";
+    };
+
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        "image/png"
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "image/jpeg"
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        "image/gif"
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else {
+        "image/png"
+    }
+}
+
 pub fn build_payload(
     messages: &[ChatMessage],
     system_prompt: &str,
@@ -82,7 +109,8 @@ pub fn build_payload(
                     parts.push(json!({ "text": m.content }));
                 }
                 for b64 in m.images.iter().flatten().filter(|b| !b.is_empty()) {
-                    parts.push(json!({ "inlineData": { "mimeType": "image/png", "data": b64 } }));
+                    let mime = sniff_image_mime_type(b64);
+                    parts.push(json!({ "inlineData": { "mimeType": mime, "data": b64 } }));
                 }
                 if !parts.is_empty() {
                     let can_merge = contents.last().is_some_and(|last| {
@@ -588,5 +616,42 @@ mod tests {
         assert_eq!(status["nullable"], json!(true));
         assert!(status.get("oneOf").is_none());
         assert!(status.get("anyOf").is_none());
+    }
+
+    #[test]
+    fn sniff_image_mime_type_detects_common_formats() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+        let png = STANDARD.encode([0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0]);
+        let jpg = STANDARD.encode([0xFF, 0xD8, 0xFF, 0xE0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let gif = STANDARD.encode(b"GIF89a\x01\x00\x01\x00\x00\x00");
+        let webp = STANDARD.encode(b"RIFF\x24\x00\x00\x00WEBP");
+        let wav = STANDARD.encode(b"RIFF\x24\x00\x00\x00WAVE");
+        let unknown = STANDARD.encode(b"not an image");
+
+        assert_eq!(sniff_image_mime_type(&png), "image/png");
+        assert_eq!(sniff_image_mime_type(&jpg), "image/jpeg");
+        assert_eq!(sniff_image_mime_type(&gif), "image/gif");
+        assert_eq!(sniff_image_mime_type(&webp), "image/webp");
+        // Non-WEBP RIFF falls back to PNG instead of misclassifying as WebP.
+        assert_eq!(sniff_image_mime_type(&wav), "image/png");
+        assert_eq!(sniff_image_mime_type(&unknown), "image/png");
+        assert_eq!(sniff_image_mime_type(""), "image/png");
+        // Non-ASCII multi-byte UTF-8 straddling byte 16 or 4-byte boundaries
+        // must never panic and must fall back cleanly to PNG.
+        assert_eq!(sniff_image_mime_type(&"é".repeat(10)), "image/png");
+        assert_eq!(sniff_image_mime_type(&"🦀".repeat(6)), "image/png");
+        assert_eq!(sniff_image_mime_type("aaaébbbb"), "image/png");
+
+        // Verify `build_payload` emits the detected MIME type.
+        let msgs = vec![ChatMessage {
+            images: Some(vec![jpg]),
+            ..ChatMessage::new("user", "describe")
+        }];
+        let payload = build_payload(&msgs, "", None);
+        assert_eq!(
+            payload["contents"][0]["parts"][1]["inlineData"]["mimeType"],
+            json!("image/jpeg")
+        );
     }
 }

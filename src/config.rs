@@ -880,6 +880,12 @@ pub struct AppSettings {
     /// When `true` (default), the `<memory>` block includes a "Current date" line.
     /// Set to `false` to omit the date from the system prompt.
     pub memory_include_date: bool,
+    /// Optional default model for the `image_analyze` tool (must be
+    /// vision-capable, e.g. `"gemini-2.0-flash"` or a local Ollama VLM).
+    /// When `None` or empty, falls back to the active session model, then
+    /// `default_model`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision_model: Option<String>,
     /// Settings for the `subagent` tool (isolated agent loop).
     #[serde(default)]
     pub subagents: SubAgentSettings,
@@ -1107,6 +1113,7 @@ impl Default for AppSettings {
             workflow_max_iterations: 5,
             plan_show_all: false,
             memory_include_date: true,
+            vision_model: None,
             subagents: SubAgentSettings::default(),
         }
     }
@@ -3196,5 +3203,25 @@ default_timeout_secs = 30
         assert!(!toml_str.contains("provider"));
         let deserialized: ModelPreset = toml::from_str(&toml_str).unwrap();
         assert_eq!(deserialized.provider, None);
+    }
+
+    #[test]
+    fn vision_model_serde_round_trip_and_skip_none() {
+        let default_app = AppSettings::default();
+        assert_eq!(default_app.vision_model, None);
+        let default_toml = toml::to_string(&default_app).unwrap();
+        assert!(!default_toml.contains("vision_model"));
+
+        let configured = AppSettings {
+            vision_model: Some("gemini-2.0-flash".into()),
+            ..AppSettings::default()
+        };
+        let configured_toml = toml::to_string(&configured).unwrap();
+        assert!(configured_toml.contains(r#"vision_model = "gemini-2.0-flash""#));
+        let round_tripped: AppSettings = toml::from_str(&configured_toml).unwrap();
+        assert_eq!(
+            round_tripped.vision_model.as_deref(),
+            Some("gemini-2.0-flash")
+        );
     }
 }

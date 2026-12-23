@@ -15,6 +15,7 @@ pub mod fs;
 mod git;
 mod github_issues;
 mod github_repo;
+mod image_analyze;
 mod image_gen;
 mod image_ops;
 pub mod knowledge;
@@ -1422,6 +1423,7 @@ register_tools! {
     async: git,
     async: github_repo,
     async: github_issues,
+    async: image_analyze,
     async: image_gen,
     blocking: image_ops,
     async: knowledge,

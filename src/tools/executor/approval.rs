@@ -71,7 +71,12 @@ pub(crate) fn format_generic_approval(out: &mut String, obj: &Map<String, Value>
     }
 }
 
-pub fn format_approval(call: &ToolCall, config: &Config, active_skill: Option<&str>) -> String {
+pub fn format_approval(
+    call: &ToolCall,
+    config: &Config,
+    active_skill: Option<&str>,
+    active_model: Option<&str>,
+) -> String {
     let name = &call.function.name;
     let args = &call.function.arguments;
     let sig = crate::tools::call_signature(call);
@@ -84,7 +89,15 @@ pub fn format_approval(call: &ToolCall, config: &Config, active_skill: Option<&s
     };
 
     let mut out = format!("Tool: {name} (Rule: {sig})\n");
-    crate::tools::format_tool_approval_body(name, &mut out, args, obj, config, active_skill);
+    let mut format_body = || {
+        crate::tools::format_tool_approval_body(name, &mut out, args, obj, config, active_skill);
+    };
+    if let Some(model) = active_model.map(str::trim).filter(|m| !m.is_empty()) {
+        crate::tools::executor::progress::TOOL_ACTIVE_MODEL
+            .sync_scope(model.to_string(), format_body);
+    } else {
+        format_body();
+    }
 
     out.trim_end().to_string()
 }

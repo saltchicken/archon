@@ -157,7 +157,7 @@ fn attachments(ctx: &ToolContext) -> Vec<PathBuf> {
 /// Accepts an attachment selector (`"attachment"`, `"attachment:N"`), a local
 /// path under the workspace / `read_roots` / system temp dir, or (when empty)
 /// falls back to the most recent staged attachment.
-fn resolve_input_image(raw: &str, ctx: &ToolContext) -> Result<PathBuf> {
+pub(super) fn resolve_input_image(raw: &str, ctx: &ToolContext) -> Result<PathBuf> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return attachments(ctx).into_iter().last().ok_or_else(|| {

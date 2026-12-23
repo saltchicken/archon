@@ -85,7 +85,8 @@ impl<'de> Deserialize<'de> for ReadFileArgs {
             _ => Value::Null,
         };
 
-        let files = parse_file_requests_value(files_value, None).map_err(serde::de::Error::custom)?;
+        let files =
+            parse_file_requests_value(files_value, None).map_err(serde::de::Error::custom)?;
         if files.is_empty() {
             return Err(serde::de::Error::custom(
                 "`files` must contain at least one file request",
@@ -490,8 +491,7 @@ fn append_positional_to_files(token: &str, map: &mut Map<String, Value>) {
 impl ToolMeta for Tool {
     const NAME: &'static str = "read_file";
     const DESCRIPTION: &'static str = "Read the contents of one or more files in the workspace, inside an active skill directory (e.g. SKILL.md), or under a configured `app.read_roots` directory, optionally restricted to 1-based line ranges `[start_line, end_line]`. Returns verbatim code by default (with range metadata in the header/footer); set `line_numbers: true` on a file request only when explicit per-line numbers are needed. Batch multiple small files or targeted line ranges into a single `read_file` call via `files` — all entries in one call share a single output budget, so for large files pass `start_line`/`end_line` (or use `repo_map` `definition` / `search` first) instead of batching multiple full large files together.";
-    const PARAM_HINT: &'static str =
-        "<files=[path, ...]> or <path> [start_line=N end_line=M]";
+    const PARAM_HINT: &'static str = "<files=[path, ...]> or <path> [start_line=N end_line=M]";
     const SHORT_SUMMARY: &'static str = "Read one or more workspace, active-skill, or read_roots files with optional 1-based line ranges.";
     type Args = ReadFileArgs;
 

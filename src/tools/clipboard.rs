@@ -290,7 +290,10 @@ impl ToolMeta for Tool {
     }
 
     fn apply_positional_arg(token: &str, map: &mut serde_json::Map<String, Value>) {
-        if let Some(&k) = Self::positional_keys(token, map).iter().find(|&&k| !map.contains_key(k)) {
+        if let Some(&k) = Self::positional_keys(token, map)
+            .iter()
+            .find(|&&k| !map.contains_key(k))
+        {
             map.insert(k.into(), coerce_positional_value(token));
         }
     }

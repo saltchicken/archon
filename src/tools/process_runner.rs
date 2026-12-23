@@ -1032,7 +1032,7 @@ mod tests {
             },
             thought_signature: None,
         };
-        let preview = crate::tools::format_approval(&call, &cfg, None);
+        let preview = crate::tools::format_approval(&call, &cfg, None, None);
         assert!(preview.contains("Rule: process_runner:run"), "{preview}");
         assert!(preview.contains("command: fish"), "{preview}");
         assert!(preview.contains("WARNING"), "{preview}");
