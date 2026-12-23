@@ -1,6 +1,6 @@
 use super::{
-    ActiveModal, CodeCopyButton, ForkButton, Link, MsgUiState, PreserveButton, SlashCommand,
-    TuiApp, images,
+    ActiveModal, CodeCopyButton, ForkButton, Link, LinkTarget, MsgUiState, PreserveButton,
+    SlashCommand, TuiApp, images,
     markdown::{
         RenderedMarkdown, extract_code_block_from, is_opening_code_fence,
         render_markdown_with_links, spans_display_width,
@@ -643,10 +643,21 @@ impl TuiApp {
                     && styled_links[link_cursor].line_idx == content_idx
                 {
                     let link = &styled_links[link_cursor];
+                    // Resolve local media file links (e.g. generated videos) to an
+                    // absolute path against the workspace root / $HOME so the OS
+                    // handler can open them regardless of the TUI's current CWD.
+                    let target = match &link.target {
+                        LinkTarget::LocalFile(raw) => {
+                            images::resolve_local_image_path(raw, workspace_root)
+                                .map(|p| LinkTarget::LocalFile(p.to_string_lossy().into_owned()))
+                                .unwrap_or_else(|| link.target.clone())
+                        }
+                        other => other.clone(),
+                    };
                     self.links.push(Link {
                         visual_y,
                         x_range: link.x_range.clone(),
-                        target: link.target.clone(),
+                        target,
                     });
                     link_cursor += 1;
                 }

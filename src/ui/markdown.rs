@@ -381,12 +381,28 @@ fn push_merged_segment(
 enum LinkKind {
     Url,
     Image,
+    Video,
 }
 
 /// True if `t` looks like a local raster image file reference (a path or bare
 /// filename ending in a known raster image extension with a real filename stem).
 fn is_image_ref(t: &str) -> bool {
     const EXTS: [&str; 6] = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"];
+    let Some(ext) = EXTS.iter().find(|&&ext| {
+        t.len() > ext.len()
+            && t.as_bytes()[t.len() - ext.len()..].eq_ignore_ascii_case(ext.as_bytes())
+    }) else {
+        return false;
+    };
+    let stem = &t[..t.len() - ext.len()];
+    let filename_stem = stem.rsplit('/').next().unwrap_or(stem);
+    !stem.contains('*') && filename_stem.chars().any(char::is_alphanumeric)
+}
+
+/// True if `t` looks like a local video file reference (a path or bare filename
+/// ending in a known video extension with a real filename stem).
+fn is_video_ref(t: &str) -> bool {
+    const EXTS: [&str; 5] = [".mp4", ".mov", ".webm", ".m4v", ".mkv"];
     let Some(ext) = EXTS.iter().find(|&&ext| {
         t.len() > ext.len()
             && t.as_bytes()[t.len() - ext.len()..].eq_ignore_ascii_case(ext.as_bytes())
@@ -534,6 +550,32 @@ fn find_image_in_token(token: &str) -> Option<(usize, usize)> {
     (end > start && is_image_ref(&token[start..end])).then_some((start, end))
 }
 
+/// Locate a local video file reference inside a single whitespace-delimited
+/// token so the returned range is the clean path. Trims surrounding quotes,
+/// brackets, emphasis delimiters, and trailing sentence punctuation.
+fn find_video_in_token(token: &str) -> Option<(usize, usize)> {
+    const LEAD: [u8; 8] = [b'"', b'`', b'(', b'[', b'{', b'*', b'~', 0x27];
+    const TRAIL: [u8; 14] = [
+        b'"', b'`', b'.', b',', b';', b':', b'!', b'?', b')', b']', b'}', b'*', b'~', 0x27,
+    ];
+
+    let mut start = if let Some(idx) = token.find(")(") {
+        idx + 2
+    } else {
+        0
+    };
+    while start < token.len() && LEAD.contains(&token.as_bytes()[start]) {
+        start += 1;
+    }
+
+    let mut end = token.len();
+    while end > start && TRAIL.contains(&token.as_bytes()[end - 1]) {
+        end -= 1;
+    }
+
+    (end > start && is_video_ref(&token[start..end])).then_some((start, end))
+}
+
 /// Find clickable references (URLs and local image file references) in inline
 /// text, returning sorted non-overlapping `(start, end, kind)` byte ranges.
 /// Runs on prose and inline code spans (never on fenced code blocks, diffs, or
@@ -558,10 +600,10 @@ fn find_link_ranges(text: &str) -> Vec<(usize, usize, LinkKind)> {
         let token = &text[s..e];
         if let Some((rel_s, rel_e)) = find_url_in_token(token) {
             ranges.push((s + rel_s, s + rel_e, LinkKind::Url));
-            continue;
-        }
-        if let Some((rel_s, rel_e)) = find_image_in_token(token) {
+        } else if let Some((rel_s, rel_e)) = find_image_in_token(token) {
             ranges.push((s + rel_s, s + rel_e, LinkKind::Image));
+        } else if let Some((rel_s, rel_e)) = find_video_in_token(token) {
+            ranges.push((s + rel_s, s + rel_e, LinkKind::Video));
         }
     }
     ranges
@@ -661,6 +703,16 @@ fn restyle_links(spans: Vec<Span<'static>>) -> Vec<StyledSegment> {
                         .fg(theme::HYPERLINK)
                         .add_modifier(Modifier::UNDERLINED);
                     let target = LinkTarget::Url(full_target.to_string());
+                    push_merged_segment(&mut out, &full[s..e], link_style, Some(&target), None);
+                }
+                LinkKind::Video => {
+                    // Local video files are clickable links that open in the OS
+                    // default handler (e.g. mpv) rather than being embedded inline.
+                    let link_style = span
+                        .style
+                        .fg(theme::HYPERLINK)
+                        .add_modifier(Modifier::UNDERLINED);
+                    let target = LinkTarget::LocalFile(full_target.to_string());
                     push_merged_segment(&mut out, &full[s..e], link_style, Some(&target), None);
                 }
                 LinkKind::Image => {
@@ -2563,6 +2615,90 @@ mod tests {
         );
         assert!(rendered.links.is_empty(), "got: {:?}", rendered.links);
         assert!(rendered.images.is_empty(), "got: {:?}", rendered.images);
+    }
+
+    #[test]
+    fn video_path_is_detected_as_clickable_link() {
+        let opts = textwrap::Options::new(80);
+        let rendered = render_markdown_with_links("video: /tmp/output/clip.mp4", &opts);
+        assert_eq!(rendered.links.len(), 1, "got: {:?}", rendered.links);
+        assert_eq!(
+            rendered.links[0].target,
+            LinkTarget::LocalFile("/tmp/output/clip.mp4".into())
+        );
+        // Styled as hyperlink (underlined + HYPERLINK fg).
+        assert!(
+            rendered.lines[0]
+                .spans
+                .iter()
+                .any(|s| s.style.fg == Some(theme::HYPERLINK)
+                    && s.style.add_modifier.contains(Modifier::UNDERLINED))
+        );
+        // Must NOT be treated as an inline image.
+        assert!(rendered.images.is_empty());
+    }
+
+    #[test]
+    fn video_extensions_all_detected() {
+        let opts = textwrap::Options::new(120);
+        for ext in [".mp4", ".mov", ".webm", ".m4v", ".mkv"] {
+            let path = format!("/tmp/test{}", ext);
+            let rendered = render_markdown_with_links(&format!("video: {}", path), &opts);
+            assert_eq!(
+                rendered.links.len(),
+                1,
+                "expected link for {}, got {:?}",
+                path,
+                rendered.links
+            );
+            assert!(
+                rendered.images.is_empty(),
+                "{} should not be an image",
+                path
+            );
+        }
+    }
+
+    #[test]
+    fn non_video_extensions_are_not_links() {
+        let opts = textwrap::Options::new(80);
+        for ext in [".png", ".jpg", ".txt", ".rs", ".html"] {
+            let path = format!("/tmp/file{}", ext);
+            let rendered = render_markdown_with_links(&format!("see {}", path), &opts);
+            // Image extensions should be images, not links.
+            if matches!(ext, ".png" | ".jpg") {
+                assert!(
+                    rendered.links.is_empty(),
+                    "{} should be image not link",
+                    path
+                );
+                assert_eq!(rendered.images.len(), 1);
+            } else {
+                assert!(
+                    rendered.links.is_empty(),
+                    "{} should not be a link, got {:?}",
+                    path,
+                    rendered.links
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn video_path_in_inline_code_is_detected() {
+        let opts = textwrap::Options::new(80);
+        let rendered = render_markdown_with_links("saved to `clip.mp4` in /tmp", &opts);
+        assert_eq!(rendered.links.len(), 1, "got: {:?}", rendered.links);
+        assert!(rendered.images.is_empty());
+    }
+
+    #[test]
+    fn bare_video_extension_not_matched() {
+        let opts = textwrap::Options::new(80);
+        // Bare extension without a stem should not match.
+        let rendered = render_markdown_with_links("formats: .mp4, .webm, .mkv", &opts);
+        assert!(rendered.links.is_empty(), "got: {:?}", rendered.links);
+        assert!(rendered.images.is_empty());
     }
 
     #[test]

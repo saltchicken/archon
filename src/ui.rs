@@ -156,10 +156,15 @@ pub(super) struct PreserveButton {
     pub x_range: std::ops::Range<usize>,
 }
 
-/// A clickable URL reference detected in rendered message content (opens in the browser).
+/// A clickable reference detected in rendered message content.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum LinkTarget {
+    /// An HTTP/HTTPS URL (opens in the browser).
     Url(String),
+    /// A local media file path (e.g. a generated video). Stored as a raw path
+    /// string and resolved to an absolute path at render time; opened via the
+    /// OS default handler (e.g. mpv on Linux, QuickTime on macOS).
+    LocalFile(String),
 }
 
 pub(super) struct Link {

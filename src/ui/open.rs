@@ -1,7 +1,8 @@
-//! Opens HTTP/HTTPS URLs from clickable TUI links via the OS default browser
-//! handler (`xdg-open` on Linux, `open` on macOS). Local images are embedded
-//! directly into the conversation window (see `ui/images.rs`) rather than
-//! launched in an external viewer.
+//! Opens clickable TUI link targets via the OS default handler (`xdg-open` on
+//! Linux, `open` on macOS): HTTP/HTTPS URLs open in the browser, and local media
+//! files (e.g. generated videos) open in the system's default application (mpv
+//! for video on a typical Linux setup). Local raster images are instead embedded
+//! directly into the conversation window (see `ui/images.rs`).
 
 use super::LinkTarget;
 use anyhow::{Context, Result};
@@ -60,6 +61,10 @@ fn resolve_launch_command(target: &LinkTarget) -> Option<(&'static str, Vec<Stri
             let url = normalize_url(raw)?;
             Some((browser_opener(), vec![url]))
         }
+        LinkTarget::LocalFile(path) => {
+            let p = path.trim();
+            (!p.is_empty()).then(|| (browser_opener(), vec![p.to_string()]))
+        }
     }
 }
 
@@ -117,5 +122,24 @@ mod tests {
     #[test]
     fn non_ascii_url_prefix_does_not_panic() {
         assert!(resolve_launch_command(&LinkTarget::Url("日本語テスト".into())).is_none());
+    }
+
+    #[test]
+    fn local_file_resolves_to_os_opener() {
+        let (prog, args) =
+            resolve_launch_command(&LinkTarget::LocalFile("/home/u/videos/clip.mp4".into()))
+                .unwrap();
+        assert_eq!(prog, browser_opener());
+        assert_eq!(args, vec!["/home/u/videos/clip.mp4"]);
+
+        // Surrounding whitespace is trimmed.
+        let (prog, args) =
+            resolve_launch_command(&LinkTarget::LocalFile("  /tmp/clip.mov  ".into())).unwrap();
+        assert_eq!(prog, browser_opener());
+        assert_eq!(args, vec!["/tmp/clip.mov"]);
+
+        // Blank paths are rejected (nothing to open).
+        assert!(resolve_launch_command(&LinkTarget::LocalFile("   ".into())).is_none());
+        assert!(resolve_launch_command(&LinkTarget::LocalFile(String::new())).is_none());
     }
 }
