@@ -76,6 +76,7 @@ use executor::utils::{
     },
 };
 use std::{
+    collections::HashSet,
     ffi::OsStr,
     fmt::Write as _,
     path::{Path, PathBuf},
@@ -1343,8 +1344,26 @@ macro_rules! register_tools {
             )?
             .with_attachments(env.attachments.cloned())
             .with_bg_tasks(env.bg_tasks.cloned());
+            if name == LOAD_TOOLS_NAME {
+                let parsed: load_tools::LoadToolsArgs = parse_args(args, LOAD_TOOLS_NAME)?;
+                let injected = env.injected_knowledge_sources.cloned();
+                return tokio::task::spawn_blocking(move || {
+                    load_tools::execute_with_injected_sources(parsed, &ctx, injected.as_ref())
+                })
+                .await
+                .map_err(|e| anyhow::anyhow!("Tool task panicked: {e}"))?;
+            }
+            if name == knowledge::Tool::NAME {
+                let parsed: knowledge::KnowledgeArgs =
+                    parse_args(args, knowledge::Tool::NAME)?;
+                return knowledge::execute_with_injected_sources(
+                    parsed,
+                    &ctx,
+                    env.injected_knowledge_sources,
+                )
+                .await;
+            }
             match name {
-                LOAD_TOOLS_NAME => register_tools!(@run blocking, load_tools::Tool, args, ctx),
                 $( $mod::Tool::NAME => register_tools!(@run $kind, $mod::Tool, args, ctx), )*
                 _ => bail!("Unknown tool: '{name}'"),
             }
@@ -1522,6 +1541,7 @@ pub struct ToolExecEnv<'a> {
     pub full_cap: usize,
     pub attachments: Option<&'a Arc<ImageStaging>>,
     pub bg_tasks: Option<&'a BackgroundTaskSpawner>,
+    pub injected_knowledge_sources: Option<&'a HashSet<String>>,
 }
 
 impl<'a> ToolExecEnv<'a> {
@@ -1535,6 +1555,7 @@ impl<'a> ToolExecEnv<'a> {
             full_cap,
             attachments: None,
             bg_tasks: None,
+            injected_knowledge_sources: None,
         }
     }
 
@@ -1560,6 +1581,14 @@ impl<'a> ToolExecEnv<'a> {
 
     pub fn with_bg_tasks(mut self, bg_tasks: Option<&'a BackgroundTaskSpawner>) -> Self {
         self.bg_tasks = bg_tasks;
+        self
+    }
+
+    pub fn with_injected_knowledge_sources(
+        mut self,
+        injected_knowledge_sources: Option<&'a HashSet<String>>,
+    ) -> Self {
+        self.injected_knowledge_sources = injected_knowledge_sources;
         self
     }
 }
@@ -3021,5 +3050,149 @@ mod tests {
                 .contains("Working knowledge for `cargo`")
         );
         assert!(res.truncated_output.contains("Working knowledge for `git`"));
+    }
+
+    #[tokio::test]
+    async fn load_tools_deduplicates_shared_and_already_inlined_pinned_playbooks() {
+        use super::{AsyncTool, LOAD_TOOLS_NAME, ToolCall, ToolFunction, knowledge};
+        use crate::config::ToolKnowledgeConfig;
+        use std::collections::HashSet;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config {
+            workspace: Some(tmp.path().to_string_lossy().into_owned()),
+            ..Config::default()
+        };
+        cfg.knowledge.db_path = tmp
+            .path()
+            .join("knowledge.db")
+            .to_string_lossy()
+            .into_owned();
+        cfg.app.enabled_tools = vec![
+            "read_file".into(),
+            "cargo".into(),
+            "git".into(),
+            "knowledge".into(),
+        ];
+        cfg.app.core_tools = vec!["read_file".into()];
+        // Both `cargo` and `git` bind to the same `shared` collection.
+        cfg.knowledge.tools.insert(
+            "cargo".into(),
+            ToolKnowledgeConfig {
+                collections: vec!["shared".into()],
+                ..ToolKnowledgeConfig::default()
+            },
+        );
+        cfg.knowledge.tools.insert(
+            "git".into(),
+            ToolKnowledgeConfig {
+                collections: vec!["shared".into()],
+                ..ToolKnowledgeConfig::default()
+            },
+        );
+
+        let kb_ctx = test_tool_ctx(&cfg);
+        let add_out = <knowledge::Tool as AsyncTool>::execute(
+            knowledge::KnowledgeArgs {
+                action: knowledge::KnowledgeAction::Add,
+                collection: Some("shared".into()),
+                scope: Some(knowledge::KnowledgeScope::Global),
+                title: Some("Shared Playbook".into()),
+                content: Some("UNIQUE_SHARED_BODY_MARKER: always verify before pushing.".into()),
+                pinned: Some(true),
+                ..Default::default()
+            },
+            &kb_ctx,
+        )
+        .await
+        .unwrap();
+        let shared_id = add_out
+            .split("note '")
+            .nth(1)
+            .and_then(|s| s.split('\'').next())
+            .unwrap()
+            .to_string();
+
+        // 1. Loading both tools in one `load_tools` call inlines the shared playbook ONCE.
+        let call = ToolCall {
+            function: ToolFunction {
+                name: LOAD_TOOLS_NAME.into(),
+                arguments: serde_json::json!({ "names": ["cargo", "git"] }),
+            },
+            thought_signature: None,
+        };
+        let res = super::execute(&call, super::ToolExecEnv::new(&cfg, 16_384, 32_768)).await;
+        assert!(!res.is_error, "load_tools failed: {}", res.truncated_output);
+        assert_eq!(
+            res.truncated_output
+                .matches("UNIQUE_SHARED_BODY_MARKER")
+                .count(),
+            1,
+            "shared pinned playbook must only be inlined once across tools in the same batch:\n{}",
+            res.truncated_output
+        );
+        assert!(
+            res.truncated_output
+                .contains("Already inlined earlier in this session"),
+            "second tool should get compact pointer instead of duplicate body:\n{}",
+            res.truncated_output
+        );
+
+        // 2. When the playbook is already in `injected_knowledge_sources`, neither tool re-inlines it.
+        let injected = HashSet::from([shared_id]);
+        let res_pre = super::execute(
+            &call,
+            super::ToolExecEnv::new(&cfg, 16_384, 32_768)
+                .with_injected_knowledge_sources(Some(&injected)),
+        )
+        .await;
+        assert!(!res_pre.is_error);
+        assert_eq!(
+            res_pre
+                .truncated_output
+                .matches("UNIQUE_SHARED_BODY_MARKER")
+                .count(),
+            0,
+            "already-inlined playbook must not be re-inlined:\n{}",
+            res_pre.truncated_output
+        );
+
+        // 3. `<knowledge>` prompt block includes the `load_tools` auto-brief note when
+        //    bound tools exist, and omits it when none are bound.
+        cfg.reload_knowledge_collections();
+        let empty = std::collections::BTreeMap::new();
+        let st = SessionToolState::default();
+        let sys_bound = crate::skills::compose_system_prompt_for_turn(
+            "Base.",
+            None,
+            None,
+            None,
+            &empty,
+            &cfg,
+            true,
+            &st,
+            &[],
+        );
+        assert!(
+            sys_bound.contains("wait for the brief instead of calling `knowledge(action: \"query\")` alongside `load_tools`"),
+            "expected auto-brief guidance when bound tools exist:\n{sys_bound}"
+        );
+
+        cfg.knowledge.tools.clear();
+        let sys_unbound = crate::skills::compose_system_prompt_for_turn(
+            "Base.",
+            None,
+            None,
+            None,
+            &empty,
+            &cfg,
+            true,
+            &st,
+            &[],
+        );
+        assert!(
+            !sys_unbound.contains("alongside `load_tools`"),
+            "note should be omitted when no collections have bound tools:\n{sys_unbound}"
+        );
     }
 }

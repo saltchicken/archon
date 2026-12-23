@@ -279,9 +279,48 @@ impl CoreEngine {
         res.newly_loaded
     }
 
+    /// Pre-marks tools and full-inlined source IDs already surfaced before
+    /// turn 1 via `<tool_playbooks>` in the system prompt so `load_tools`,
+    /// `brief_on_use`, `lookup_on_use`, and `knowledge:query` never duplicate
+    /// them (metadata-only, no XML build).
+    fn ensure_prompt_playbooks_recorded(&mut self) {
+        if !self.turn.enable_tools
+            || self.config.tool_playbooks.is_empty()
+            || !tools::is_tool_enabled_for_turn(
+                <tools::knowledge::Tool as tools::ToolMeta>::NAME,
+                &self.config,
+                &self.session.tools,
+                self.turn.skill.name.as_deref(),
+            )
+        {
+            return;
+        }
+        let core_tools = tools::TurnToolSet::new(
+            &self.config,
+            &self.session.tools,
+            self.turn.skill.name.as_deref(),
+        )
+        .core();
+        let prompt_budget = self
+            .config
+            .active_tool_playbook_budget
+            .unwrap_or(self.config.knowledge.max_pinned_brief_bytes);
+        let (covered_tools, prompt_inlined_ids) = tools::knowledge::prompt_tool_playbook_coverage(
+            &self.config.knowledge,
+            &self.config.tool_playbooks,
+            &core_tools,
+            prompt_budget,
+        );
+        self.session.briefed_knowledge_tools.extend(covered_tools);
+        self.session
+            .injected_knowledge_sources
+            .extend(prompt_inlined_ids);
+    }
+
     /// Marks tools whose `load_tools` call already surfaced a working-knowledge
     /// brief in context so `brief_on_use` never duplicates it, and records any
-    /// pinned source IDs whose full bodies were inlined for `lookup_on_use` dedup.
+    /// pinned source IDs whose full bodies were inlined for session-wide dedup
+    /// across `load_tools`, `lookup_on_use`, and `knowledge:query`.
     async fn record_load_tools_briefed(&mut self, newly_loaded: &[String], truncated: bool) {
         if truncated
             || newly_loaded.is_empty()
@@ -294,8 +333,8 @@ impl CoreEngine {
         {
             return;
         }
+        self.ensure_prompt_playbooks_recorded();
         let mut inline_tools = Vec::new();
-        let mut any_lookup_on_use = false;
         for tool_name in newly_loaded {
             if let Some(cfg) = self.config.knowledge.tool_config(tool_name)
                 && cfg.brief_on_load
@@ -305,23 +344,24 @@ impl CoreEngine {
                     .insert(tool_name.clone());
                 if cfg.inline_pinned {
                     inline_tools.push(tool_name.clone());
-                    any_lookup_on_use |= cfg.lookup_on_use;
                 }
             }
         }
-        if any_lookup_on_use && !inline_tools.is_empty() {
+        if !inline_tools.is_empty() {
             let settings = self.config.knowledge.clone();
             let ws_key = self.config.workspace_key();
             let shared_budget = tools::knowledge::effective_pinned_brief_budget(
                 settings.max_pinned_brief_bytes,
                 Some(self.active_max_tool_output_size),
             );
+            let already_inlined = self.session.injected_knowledge_sources.clone();
             if let Ok(ids) = tokio::task::spawn_blocking(move || {
-                tools::knowledge::pinned_brief_inlined_source_ids_for_load(
+                tools::knowledge::pinned_brief_inlined_source_ids_for_load_excluding(
                     &settings,
                     &ws_key,
                     &inline_tools,
                     shared_budget,
+                    &already_inlined,
                 )
             })
             .await
@@ -398,6 +438,14 @@ impl CoreEngine {
                     .await;
             }
         }
+        if tool_name == <tools::knowledge::Tool as tools::ToolMeta>::NAME
+            && !is_error
+            && include_in_context
+            && let Some(id) =
+                tools::knowledge::extract_full_get_source_id(arguments, output, truncated)
+        {
+            self.session.injected_knowledge_sources.insert(id);
+        }
         self.maybe_attach_browser_screenshot(tool_name, arguments, output, is_error)
             .await;
         self.maybe_emit_plan_update(tool_name, arguments, output, is_error)
@@ -426,38 +474,8 @@ impl CoreEngine {
             return;
         };
 
-        // Pre-mark tools and full-inlined source IDs already surfaced before
-        // turn 1 via `<tool_playbooks>` in the system prompt so `brief_on_use`
-        // and `lookup_on_use` never duplicate them (metadata-only, no XML build).
-        if self.turn.enable_tools
-            && !self.config.tool_playbooks.is_empty()
-            && (!self.session.briefed_knowledge_tools.contains(tool_name) || cfg.lookup_on_use)
-        {
-            let core_tools = tools::TurnToolSet::new(
-                &self.config,
-                &self.session.tools,
-                self.turn.skill.name.as_deref(),
-            )
-            .core();
-            let prompt_budget = self
-                .config
-                .active_tool_playbook_budget
-                .unwrap_or(self.config.knowledge.max_pinned_brief_bytes);
-            let (covered_tools, prompt_inlined_ids) =
-                tools::knowledge::prompt_tool_playbook_coverage(
-                    &self.config.knowledge,
-                    &self.config.tool_playbooks,
-                    &core_tools,
-                    prompt_budget,
-                );
-            if covered_tools.iter().any(|t| t == tool_name) {
-                self.session
-                    .briefed_knowledge_tools
-                    .insert(tool_name.to_string());
-            }
-            self.session
-                .injected_knowledge_sources
-                .extend(prompt_inlined_ids);
+        if !self.session.briefed_knowledge_tools.contains(tool_name) || cfg.lookup_on_use {
+            self.ensure_prompt_playbooks_recorded();
         }
 
         // 1. First-use brief fallback (deduplicated per session with
@@ -476,12 +494,14 @@ impl CoreEngine {
                 settings.max_pinned_brief_bytes,
                 Some(self.active_max_tool_output_size),
             );
+            let already_inlined = self.session.injected_knowledge_sources.clone();
             if let Ok(Some(brief)) = tokio::task::spawn_blocking(move || {
-                tools::knowledge::format_tool_use_brief_with_budget(
+                tools::knowledge::format_tool_use_brief_with_budget_and_excluded(
                     &settings,
                     &ws_key,
                     &tool,
                     max_pinned_bytes,
+                    &already_inlined,
                 )
             })
             .await
@@ -754,6 +774,13 @@ impl CoreEngine {
             total,
         });
 
+        let needs_injected_knowledge = call.function.name == tools::LOAD_TOOLS_NAME
+            || call.function.name == <tools::knowledge::Tool as tools::ToolMeta>::NAME;
+        if needs_injected_knowledge {
+            self.ensure_prompt_playbooks_recorded();
+        }
+        let injected_knowledge =
+            needs_injected_knowledge.then(|| self.session.injected_knowledge_sources.clone());
         let cfg = self.config.clone();
         let active_skill = self.active_turn_skill().map(String::from);
         let session_id = self.session.id.clone();
@@ -776,7 +803,8 @@ impl CoreEngine {
                     .with_session_id(Some(session_id.as_str()))
                     .with_session_tools(&session_tools)
                     .with_attachments(Some(&attachments))
-                    .with_bg_tasks(bg_tasks.as_ref()),
+                    .with_bg_tasks(bg_tasks.as_ref())
+                    .with_injected_knowledge_sources(injected_knowledge.as_ref()),
             )
             .await;
             if let Some(fb) = feedback.filter(|s| !s.is_empty()) {
@@ -2613,6 +2641,153 @@ Coder."#,
         assert!(
             !engine.session.injected_knowledge_sources.contains(&ig_id),
             "outlined image_gen playbook (budget spent by earlier cargo tool) must NOT be excluded from lookup_on_use"
+        );
+    }
+
+    #[tokio::test]
+    async fn load_tools_and_full_get_record_injected_sources_for_session_dedup() {
+        use crate::tools::{AsyncTool, SessionToolState, ToolContext, knowledge};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = config::Config::default();
+        cfg.app.history_dir = tmp.path().join("sessions").to_string_lossy().into_owned();
+        cfg.workspace = Some(tmp.path().to_string_lossy().into_owned());
+        cfg.knowledge.db_path = tmp
+            .path()
+            .join("knowledge.db")
+            .to_string_lossy()
+            .into_owned();
+        // `lookup_on_use = false` on `cargo` — `load_tools` must STILL record its
+        // full-inlined pinned source ID so subsequent `knowledge:query` calls dedup it.
+        cfg.knowledge.tools.insert(
+            "cargo".into(),
+            config::ToolKnowledgeConfig {
+                collections: vec!["cargo".into()],
+                lookup_on_use: false,
+                ..config::ToolKnowledgeConfig::default()
+            },
+        );
+
+        let kb_ctx = ToolContext {
+            root: tmp.path().to_path_buf(),
+            max_output_size: 16_384,
+            active_skill: None,
+            session_id: None,
+            session_tools: SessionToolState::default(),
+            config: cfg.clone(),
+            attachments: None,
+            bg_tasks: None,
+        };
+        let add_cargo = <knowledge::Tool as AsyncTool>::execute(
+            knowledge::KnowledgeArgs {
+                action: knowledge::KnowledgeAction::Add,
+                collection: Some("cargo".into()),
+                scope: Some(knowledge::KnowledgeScope::Global),
+                title: Some("Cargo Playbook".into()),
+                content: Some("Run fmt, clippy, test, build.".into()),
+                pinned: Some(true),
+                ..Default::default()
+            },
+            &kb_ctx,
+        )
+        .await
+        .unwrap();
+        let cargo_id = add_cargo
+            .split("note '")
+            .nth(1)
+            .and_then(|s| s.split('\'').next())
+            .unwrap()
+            .to_string();
+
+        let add_doc = <knowledge::Tool as AsyncTool>::execute(
+            knowledge::KnowledgeArgs {
+                action: knowledge::KnowledgeAction::Add,
+                collection: Some("cargo".into()),
+                scope: Some(knowledge::KnowledgeScope::Global),
+                title: Some("Extra Doc".into()),
+                content: Some("# Intro\nHello.\n\n## Details\nMore details.".into()),
+                pinned: Some(false),
+                ..Default::default()
+            },
+            &kb_ctx,
+        )
+        .await
+        .unwrap();
+        let doc_id = add_doc
+            .split("note '")
+            .nth(1)
+            .and_then(|s| s.split('\'').next())
+            .unwrap()
+            .to_string();
+
+        let (tx, _rx) = unbounded_channel();
+        let mut engine = CoreEngine::new("test-model".to_string(), cfg, tx).unwrap();
+        engine.set_save_session(false);
+
+        // 1. `load_tools(["cargo"])` records `cargo_id` even though `lookup_on_use = false`.
+        engine
+            .complete_tool_exec(
+                ToolExecSource::Model {
+                    tool_name: tools::LOAD_TOOLS_NAME.into(),
+                    summary: "load_tools cargo".into(),
+                    arguments: json!({"names": ["cargo"]}),
+                },
+                "Activated tool schema(s) for next turn: cargo.".into(),
+                false,
+                false,
+                Some(false),
+            )
+            .await;
+        assert!(
+            engine
+                .session
+                .injected_knowledge_sources
+                .contains(&cargo_id),
+            "load_tools should record inlined pinned source IDs even when lookup_on_use is false"
+        );
+
+        // 2. Section-filtered `knowledge(get, ...)` does NOT mark the entire source as injected.
+        let section_get_out = format!(
+            "[cargo | global] \"Extra Doc\" (id: {doc_id} | locator: note:extra-doc | section: \"Details\")\n\n## Details\nMore details."
+        );
+        engine
+            .complete_tool_exec(
+                ToolExecSource::Model {
+                    tool_name: "knowledge".into(),
+                    summary: "knowledge get".into(),
+                    arguments: json!({"action": "get", "id": doc_id, "section": "Details"}),
+                },
+                section_get_out,
+                false,
+                false,
+                Some(false),
+            )
+            .await;
+        assert!(
+            !engine.session.injected_knowledge_sources.contains(&doc_id),
+            "section-only get must not exclude the entire source"
+        );
+
+        // 3. Full `knowledge(get, ...)` DOES record `doc_id` in `injected_knowledge_sources`.
+        let full_get_out = format!(
+            "[cargo | global] \"Extra Doc\" (id: {doc_id} | locator: note:extra-doc)\n\n# Intro\nHello.\n\n## Details\nMore details."
+        );
+        engine
+            .complete_tool_exec(
+                ToolExecSource::Model {
+                    tool_name: "knowledge".into(),
+                    summary: "knowledge get".into(),
+                    arguments: json!({"action": "get", "id": doc_id}),
+                },
+                full_get_out,
+                false,
+                false,
+                Some(false),
+            )
+            .await;
+        assert!(
+            engine.session.injected_knowledge_sources.contains(&doc_id),
+            "full verbatim knowledge:get should record its source ID for session dedup"
         );
     }
 }

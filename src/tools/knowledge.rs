@@ -21,6 +21,13 @@ use std::{
 
 const DEFAULT_QUERY_LIMIT: usize = 6;
 const MAX_QUERY_LIMIT: usize = 20;
+/// Maximum number of chunks returned from any single knowledge source in an
+/// explicit `knowledge:query` call so one large document cannot crowd out other
+/// matching sources.
+const MAX_QUERY_CHUNKS_PER_SOURCE: usize = 2;
+/// Maximum number of already-inlined source pointers returned when an explicit
+/// `knowledge:query` matches only sources already inlined earlier in the session.
+const MAX_INLINED_FALLBACK_POINTERS: usize = 4;
 const MAX_FILE_BYTES: u64 = 1_048_576; // 1 MiB
 const MAX_DIR_FILES: usize = 200;
 const MAX_AUTO_TITLE_CHARS: usize = 80;
@@ -57,6 +64,16 @@ const MAX_ARG_SCAN_BYTES: usize = 4096;
 /// Individual JSON string values longer than this are skipped by `lookup_on_use`
 /// (e.g. large file bodies in `create_file`/`edit_file`).
 const MAX_ARG_STRING_BYTES: usize = 2048;
+
+/// Conversational English filler words stripped from user/model `knowledge:query`
+/// FTS5 `OR` expressions when more distinctive terms are present (falling back
+/// to the full token list if every token in the query is a stop word).
+const QUERY_STOP_WORDS: &[&str] = &[
+    "a", "about", "an", "are", "as", "at", "be", "been", "by", "can", "could", "did", "do", "does",
+    "for", "from", "has", "have", "how", "in", "into", "is", "it", "its", "my", "of", "on",
+    "should", "that", "the", "their", "there", "these", "they", "this", "those", "to", "was", "we",
+    "were", "what", "when", "where", "which", "who", "why", "with", "would", "you", "your",
+];
 
 /// High-frequency English and generic CLI/error words stripped from automated
 /// error-triggered FTS5 queries so `OR` lookups don't produce noisy matches.
@@ -727,36 +744,50 @@ fn upsert_source(
 // ---------------------------------------------------------------------------
 
 /// Sanitizes a user search string into a safe FTS5 `MATCH` expression by
-/// extracting alphanumeric/underscore tokens, quoting each token, and joining
+/// extracting alphanumeric/underscore tokens, stripping conversational stop
+/// words when more specific tokens remain, quoting each token, and joining
 /// them with `OR` so arbitrary punctuation or operators never cause FTS5
 /// syntax errors.
 pub(crate) fn sanitize_fts_query(raw: &str) -> Option<String> {
-    let mut quoted = Vec::new();
+    let mut all_quoted = Vec::new();
+    let mut filtered_quoted = Vec::new();
     let mut seen = HashSet::new();
     let mut current = String::new();
+
+    let mut push_token = |tok: &mut String| {
+        if tok.is_empty() {
+            return;
+        }
+        let key = tok.to_lowercase();
+        if seen.insert(key.clone()) {
+            let quoted = format!("\"{tok}\"");
+            if !QUERY_STOP_WORDS.contains(&key.as_str()) {
+                filtered_quoted.push(quoted.clone());
+            }
+            all_quoted.push(quoted);
+        }
+        tok.clear();
+    };
 
     for ch in raw.chars() {
         if ch.is_alphanumeric() || ch == '_' {
             current.push(ch);
-        } else if !current.is_empty() {
-            let key = current.to_lowercase();
-            if seen.insert(key) {
-                quoted.push(format!("\"{current}\""));
-            }
-            current.clear();
+        } else {
+            push_token(&mut current);
         }
     }
-    if !current.is_empty() {
-        let key = current.to_lowercase();
-        if seen.insert(key) {
-            quoted.push(format!("\"{current}\""));
-        }
-    }
+    push_token(&mut current);
 
-    if quoted.is_empty() {
+    let chosen = if filtered_quoted.is_empty() {
+        all_quoted
+    } else {
+        filtered_quoted
+    };
+
+    if chosen.is_empty() {
         None
     } else {
-        Some(quoted.join(" OR "))
+        Some(chosen.join(" OR "))
     }
 }
 
@@ -768,6 +799,19 @@ fn scope_filter_mode(scope: Option<KnowledgeScope>) -> &'static str {
     }
 }
 
+#[derive(Clone, Copy)]
+enum SourceIdFilter<'a> {
+    /// Exclude these source IDs (`AND s.id NOT IN (...)`); empty means no filter.
+    Exclude(&'a HashSet<String>),
+    /// Restrict strictly to these source IDs (`AND s.id IN (...)`); empty returns no hits.
+    Only(&'a HashSet<String>),
+}
+
+/// Searches indexed knowledge chunks with FTS5 BM25 ranking, enforcing the
+/// per-source chunk cap inside SQLite via `ROW_NUMBER() OVER (PARTITION BY ...)`
+/// *before* `LIMIT` so a single large matching document can never starve other
+/// matching sources.
+#[allow(clippy::too_many_arguments)]
 fn query_chunks(
     conn: &Connection,
     fts_expr: &str,
@@ -775,71 +819,157 @@ fn query_chunks(
     scope: Option<KnowledgeScope>,
     kind: Option<KnowledgeKind>,
     workspace_key: &str,
+    source_filter: SourceIdFilter<'_>,
+    max_per_source: usize,
     limit: usize,
 ) -> Result<Vec<QueryHit>> {
+    if limit == 0 || max_per_source == 0 {
+        return Ok(Vec::new());
+    }
     let collection_filter = collection.unwrap_or("");
     let scope_mode = scope_filter_mode(scope);
     let kind_filter = kind.map_or("", KnowledgeKind::as_str);
 
-    let mut stmt = conn.prepare(
-        "SELECT
-             s.id,
-             s.collection,
-             s.title,
-             c.heading,
-             s.locator,
-             c.content,
-             bm25(knowledge_fts, 2.0, 1.0) AS score,
-             s.kind,
-             s.pinned
-         FROM knowledge_fts
-         JOIN knowledge_chunks c ON c.id = knowledge_fts.rowid
-         JOIN knowledge_sources s ON s.id = c.source_id
-         WHERE knowledge_fts MATCH ?1
-           AND (?2 = '' OR s.collection = ?2)
-           AND (
-               (?3 = 'both' AND s.scope IN ('', ?4))
-               OR (?3 = 'global' AND s.scope = '')
-               OR (?3 = 'workspace' AND s.scope = ?4)
-           )
-           AND (?5 = '' OR s.kind = ?5)
-         ORDER BY
-             (score
-              - CASE WHEN s.pinned != 0 THEN 1.5 ELSE 0.0 END
-              - CASE WHEN s.kind = 'lesson' THEN 0.75 ELSE 0.0 END) ASC,
-             c.id ASC
-         LIMIT ?6",
-    )?;
+    let (source_op, raw_ids) = match source_filter {
+        SourceIdFilter::Exclude(ids) => ("NOT IN", ids),
+        SourceIdFilter::Only(ids) => {
+            if ids.is_empty() {
+                return Ok(Vec::new());
+            }
+            ("IN", ids)
+        }
+    };
 
+    let mut filter_ids: Vec<&str> = raw_ids.iter().map(String::as_str).collect();
+    filter_ids.sort_unstable();
+    filter_ids.truncate(MAX_SQL_EXCLUDE_SOURCE_IDS);
+
+    let source_clause = if filter_ids.is_empty() {
+        String::new()
+    } else {
+        let placeholders = (0..filter_ids.len())
+            .map(|i| format!("?{}", 6 + i))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("\n              AND s.id {source_op} ({placeholders})")
+    };
+    let max_per_source_idx = 6 + filter_ids.len();
+    let limit_idx = max_per_source_idx + 1;
+
+    // Explicit `knowledge:query` keeps the modest `-0.75` boost for distilled
+    // `lesson` entries, but intentionally omits the pinned boost because pinned
+    // playbooks are already surfaced via `<tool_playbooks>` and `load_tools`
+    // briefs (and biasing explicit queries toward pinned docs repeats them).
+    let sql = format!(
+        "WITH matched AS (
+             SELECT
+                 s.id AS source_id,
+                 s.collection,
+                 s.title,
+                 c.heading,
+                 s.locator,
+                 c.content,
+                 bm25(knowledge_fts, 2.0, 1.0) AS score,
+                 s.kind,
+                 s.pinned,
+                 (bm25(knowledge_fts, 2.0, 1.0)
+                  - CASE WHEN s.kind = 'lesson' THEN 0.75 ELSE 0.0 END) AS rank_score,
+                 c.id AS chunk_id
+             FROM knowledge_fts
+             JOIN knowledge_chunks c ON c.id = knowledge_fts.rowid
+             JOIN knowledge_sources s ON s.id = c.source_id
+             WHERE knowledge_fts MATCH ?1
+               AND (?2 = '' OR s.collection = ?2)
+               AND (
+                   (?3 = 'both' AND s.scope IN ('', ?4))
+                   OR (?3 = 'global' AND s.scope = '')
+                   OR (?3 = 'workspace' AND s.scope = ?4)
+               )
+               AND (?5 = '' OR s.kind = ?5){source_clause}
+         ),
+         ranked AS (
+             SELECT
+                 source_id,
+                 collection,
+                 title,
+                 heading,
+                 locator,
+                 content,
+                 score,
+                 kind,
+                 pinned,
+                 rank_score,
+                 chunk_id,
+                 ROW_NUMBER() OVER (
+                     PARTITION BY source_id
+                     ORDER BY rank_score ASC, chunk_id ASC
+                 ) AS source_rank
+             FROM matched
+         )
+         SELECT
+             source_id,
+             collection,
+             title,
+             heading,
+             locator,
+             content,
+             score,
+             kind,
+             pinned
+         FROM ranked
+         WHERE source_rank <= ?{max_per_source_idx}
+         ORDER BY rank_score ASC, chunk_id ASC
+         LIMIT ?{limit_idx}"
+    );
+
+    let mut bound: Vec<SqlValue> = Vec::with_capacity(7 + filter_ids.len());
+    bound.push(SqlValue::from(fts_expr.to_string()));
+    bound.push(SqlValue::from(collection_filter.to_string()));
+    bound.push(SqlValue::from(scope_mode.to_string()));
+    bound.push(SqlValue::from(workspace_key.to_string()));
+    bound.push(SqlValue::from(kind_filter.to_string()));
+    for id in filter_ids {
+        bound.push(SqlValue::from(id.to_string()));
+    }
+    bound.push(SqlValue::from(max_per_source as i64));
+    bound.push(SqlValue::from(limit as i64));
+
+    let mut stmt = conn.prepare(&sql)?;
     let hits = stmt
-        .query_map(
-            params![
-                fts_expr,
-                collection_filter,
-                scope_mode,
-                workspace_key,
-                kind_filter,
-                limit as i64
-            ],
-            |row| {
-                let kind_raw: String = row.get(7)?;
-                let pinned_int: i64 = row.get(8)?;
-                Ok(QueryHit {
-                    source_id: row.get(0)?,
-                    collection: row.get(1)?,
-                    title: row.get(2)?,
-                    heading: row.get(3)?,
-                    locator: row.get(4)?,
-                    content: row.get(5)?,
-                    score: row.get(6)?,
-                    kind: KnowledgeKind::from_db(&kind_raw),
-                    pinned: pinned_int != 0,
-                })
-            },
-        )?
+        .query_map(params_from_iter(bound), |row| {
+            let kind_raw: String = row.get(7)?;
+            let pinned_int: i64 = row.get(8)?;
+            Ok(QueryHit {
+                source_id: row.get(0)?,
+                collection: row.get(1)?,
+                title: row.get(2)?,
+                heading: row.get(3)?,
+                locator: row.get(4)?,
+                content: row.get(5)?,
+                score: row.get(6)?,
+                kind: KnowledgeKind::from_db(&kind_raw),
+                pinned: pinned_int != 0,
+            })
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
     Ok(hits)
+}
+
+fn format_inlined_only_query_pointers(hits: &[QueryHit]) -> String {
+    let mut out = String::from(
+        "No new knowledge chunks found. Matching source(s) already inlined earlier in this session:\n",
+    );
+    for hit in hits {
+        let header = format_hit_header(hit);
+        let meta_tag = format_source_meta_tag(hit.kind, hit.pinned);
+        let _ = writeln!(
+            out,
+            "- {} (id: {}{meta_tag}) — refer to the earlier brief/playbook or call `knowledge(action: \"get\", id: \"{}\")` to re-read.",
+            header, hit.source_id, hit.source_id
+        );
+    }
+    out.trim_end().to_string()
 }
 
 fn list_sources(
@@ -1697,6 +1827,7 @@ fn format_tool_brief_inner(
     tool_name: &str,
     inline_pinned: bool,
     max_pinned_bytes: usize,
+    already_inlined: &HashSet<String>,
 ) -> Option<ToolBriefOutput> {
     let collections = settings.resolved_tool_collections(tool_name);
     if collections.is_empty() {
@@ -1739,21 +1870,27 @@ fn format_tool_brief_inner(
             "- [{} | {}{meta_tag}] \"{}\" (id: {})",
             row.collection, scope_label, row.title, row.id
         );
-        if inline_pinned
-            && row.pinned
-            && inlined_count < MAX_TOOL_BRIEF_PINNED_SOURCES
-            && inlined_bytes < max_pinned_bytes
-        {
-            let remaining = max_pinned_bytes - inlined_bytes;
-            if remaining >= 40
-                && let Ok(Some(body)) = load_source_body(&conn, &row.id)
-                && let Some(rendered) = render_pinned_body_or_outline(&row.id, &body, remaining)
+        if inline_pinned && row.pinned {
+            if already_inlined.contains(&row.id) {
+                let _ = writeln!(
+                    out,
+                    "  [Already inlined earlier in this session — call `knowledge(action: \"get\", id: \"{}\")` to re-read.]",
+                    row.id
+                );
+            } else if inlined_count < MAX_TOOL_BRIEF_PINNED_SOURCES
+                && inlined_bytes < max_pinned_bytes
             {
-                append_indented_excerpt(&mut out, rendered.as_str());
-                inlined_bytes = inlined_bytes.saturating_add(rendered.as_str().len());
-                inlined_count += 1;
-                if rendered.is_full() {
-                    inlined_source_ids.push(row.id.clone());
+                let remaining = max_pinned_bytes - inlined_bytes;
+                if remaining >= 40
+                    && let Ok(Some(body)) = load_source_body(&conn, &row.id)
+                    && let Some(rendered) = render_pinned_body_or_outline(&row.id, &body, remaining)
+                {
+                    append_indented_excerpt(&mut out, rendered.as_str());
+                    inlined_bytes = inlined_bytes.saturating_add(rendered.as_str().len());
+                    inlined_count += 1;
+                    if rendered.is_full() {
+                        inlined_source_ids.push(row.id.clone());
+                    }
                 }
             }
         }
@@ -1992,14 +2129,15 @@ pub fn format_tool_playbooks_for_prompt(
 }
 
 /// Formats a read-only working-knowledge brief for `tool_name` when it is newly
-/// activated via `load_tools`, bounded by `max_pinned_bytes`, returning both
-/// the rendered text and any pinned source IDs whose full bodies were inlined.
+/// activated via `load_tools`, bounded by `max_pinned_bytes` and skipping full
+/// re-inlining for any pinned source IDs in `already_inlined`.
 #[must_use]
-pub fn format_tool_load_brief_with_budget(
+pub fn format_tool_load_brief_with_budget_and_excluded(
     settings: &KnowledgeSettings,
     workspace_key: &str,
     tool_name: &str,
     max_pinned_bytes: usize,
+    already_inlined: &HashSet<String>,
 ) -> Option<ToolBriefOutput> {
     let cfg = settings.tool_config(tool_name)?;
     if !cfg.brief_on_load {
@@ -2011,6 +2149,26 @@ pub fn format_tool_load_brief_with_budget(
         tool_name,
         cfg.inline_pinned,
         max_pinned_bytes,
+        already_inlined,
+    )
+}
+
+/// Formats a read-only working-knowledge brief for `tool_name` when it is newly
+/// activated via `load_tools`, bounded by `max_pinned_bytes`, returning both
+/// the rendered text and any pinned source IDs whose full bodies were inlined.
+#[must_use]
+pub fn format_tool_load_brief_with_budget(
+    settings: &KnowledgeSettings,
+    workspace_key: &str,
+    tool_name: &str,
+    max_pinned_bytes: usize,
+) -> Option<ToolBriefOutput> {
+    format_tool_load_brief_with_budget_and_excluded(
+        settings,
+        workspace_key,
+        tool_name,
+        max_pinned_bytes,
+        &HashSet::new(),
     )
 }
 
@@ -2049,15 +2207,16 @@ pub fn format_tool_load_brief(
     format_tool_load_brief_with_ids(settings, workspace_key, tool_name).map(|b| b.text)
 }
 
-/// Lightweight ID-only counterpart to [`format_tool_load_brief_with_budget`]
+/// Lightweight ID-only counterpart to [`format_tool_load_brief_with_budget_and_excluded`]
 /// for recording session dedup state in `CoreEngine` without re-reading and
 /// formatting multi-kilobyte playbook bodies from SQLite.
 #[must_use]
-pub fn pinned_brief_inlined_source_ids_for_load(
+pub fn pinned_brief_inlined_source_ids_for_load_excluding(
     settings: &KnowledgeSettings,
     workspace_key: &str,
     tool_names: &[String],
     total_pinned_budget: usize,
+    already_inlined: &HashSet<String>,
 ) -> Vec<String> {
     if !settings.tool_knowledge || tool_names.is_empty() || total_pinned_budget == 0 {
         return Vec::new();
@@ -2066,6 +2225,7 @@ pub fn pinned_brief_inlined_source_ids_for_load(
         return Vec::new();
     };
     let mut remaining_shared = total_pinned_budget;
+    let mut seen_inlined = already_inlined.clone();
     let mut out = Vec::new();
 
     for tool_name in tool_names {
@@ -2087,10 +2247,13 @@ pub fn pinned_brief_inlined_source_ids_for_load(
         let mut inlined_count = 0usize;
         let mut tool_used = 0usize;
         for row in rows {
-            if !row.pinned
-                || inlined_count >= MAX_TOOL_BRIEF_PINNED_SOURCES
-                || tool_used >= remaining_shared
-            {
+            if !row.pinned {
+                break;
+            }
+            if seen_inlined.contains(&row.id) {
+                continue;
+            }
+            if inlined_count >= MAX_TOOL_BRIEF_PINNED_SOURCES || tool_used >= remaining_shared {
                 break;
             }
             let remaining = remaining_shared - tool_used;
@@ -2118,6 +2281,7 @@ pub fn pinned_brief_inlined_source_ids_for_load(
             {
                 tool_used = tool_used.saturating_add(len);
                 inlined_count += 1;
+                seen_inlined.insert(row.id.clone());
                 out.push(row.id);
                 continue;
             }
@@ -2129,6 +2293,7 @@ pub fn pinned_brief_inlined_source_ids_for_load(
                 tool_used = tool_used.saturating_add(rendered.as_str().len());
                 inlined_count += 1;
                 if rendered.is_full() {
+                    seen_inlined.insert(row.id.clone());
                     out.push(row.id);
                 }
             }
@@ -2142,15 +2307,36 @@ pub fn pinned_brief_inlined_source_ids_for_load(
     out
 }
 
+/// Lightweight ID-only counterpart to [`format_tool_load_brief_with_budget`]
+/// for recording session dedup state in `CoreEngine` without re-reading and
+/// formatting multi-kilobyte playbook bodies from SQLite.
+#[must_use]
+pub fn pinned_brief_inlined_source_ids_for_load(
+    settings: &KnowledgeSettings,
+    workspace_key: &str,
+    tool_names: &[String],
+    total_pinned_budget: usize,
+) -> Vec<String> {
+    pinned_brief_inlined_source_ids_for_load_excluding(
+        settings,
+        workspace_key,
+        tool_names,
+        total_pinned_budget,
+        &HashSet::new(),
+    )
+}
+
 /// Formats a read-only working-knowledge brief for `tool_name` on its first
 /// model invocation in a session (fallback when not already surfaced via
-/// `<tool_playbooks>` or `load_tools`), bounded by `max_pinned_bytes`.
+/// `<tool_playbooks>` or `load_tools`), bounded by `max_pinned_bytes` and
+/// skipping full re-inlining for any source IDs in `already_inlined`.
 #[must_use]
-pub fn format_tool_use_brief_with_budget(
+pub fn format_tool_use_brief_with_budget_and_excluded(
     settings: &KnowledgeSettings,
     workspace_key: &str,
     tool_name: &str,
     max_pinned_bytes: usize,
+    already_inlined: &HashSet<String>,
 ) -> Option<ToolBriefOutput> {
     let cfg = settings.tool_config(tool_name)?;
     if !cfg.brief_on_use {
@@ -2162,6 +2348,26 @@ pub fn format_tool_use_brief_with_budget(
         tool_name,
         cfg.inline_pinned,
         max_pinned_bytes,
+        already_inlined,
+    )
+}
+
+/// Formats a read-only working-knowledge brief for `tool_name` on its first
+/// model invocation in a session (fallback when not already surfaced via
+/// `<tool_playbooks>` or `load_tools`), bounded by `max_pinned_bytes`.
+#[must_use]
+pub fn format_tool_use_brief_with_budget(
+    settings: &KnowledgeSettings,
+    workspace_key: &str,
+    tool_name: &str,
+    max_pinned_bytes: usize,
+) -> Option<ToolBriefOutput> {
+    format_tool_use_brief_with_budget_and_excluded(
+        settings,
+        workspace_key,
+        tool_name,
+        max_pinned_bytes,
+        &HashSet::new(),
     )
 }
 
@@ -3485,167 +3691,237 @@ impl ToolMeta for Tool {
     }
 }
 
-impl AsyncTool for Tool {
-    async fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {
-        let workspace_key = ctx.config.workspace_key();
+/// If a completed `knowledge(action: "get", ...)` call returned the entire
+/// verbatim source (no `section` filter, no `start_line`/`end_line`, not
+/// paginated, and not truncated), extracts its canonical source ID from the
+/// rendered header so `CoreEngine` can record it for session deduplication.
+#[must_use]
+pub fn extract_full_get_source_id(
+    arguments: &serde_json::Value,
+    output: &str,
+    truncated: bool,
+) -> Option<String> {
+    if truncated {
+        return None;
+    }
+    if arguments.get("action").and_then(serde_json::Value::as_str) != Some("get") {
+        return None;
+    }
+    if arguments
+        .get("section")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return None;
+    }
+    if arguments.get("start_line").is_some_and(|v| !v.is_null())
+        || arguments.get("end_line").is_some_and(|v| !v.is_null())
+    {
+        return None;
+    }
+    let body = match output.rfind("\n\n[User attached a message]: ") {
+        Some(idx) => &output[..idx],
+        None => output,
+    };
+    if body
+        .rsplit_once("\n\n")
+        .is_some_and(|(_, tail)| tail.starts_with("[Showing lines "))
+    {
+        return None;
+    }
+    let first_line = body.lines().next()?;
+    let (_, rest) = first_line.rsplit_once("\" (id: ")?;
+    let (id, _) = rest.split_once(" | locator:")?;
+    let id = id.trim();
+    (!id.is_empty()).then(|| id.to_string())
+}
 
-        match args.action {
-            KnowledgeAction::Query => {
-                let raw_query = args
-                    .query
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| anyhow::anyhow!("'query' is required for knowledge:query."))?;
-                let Some(fts_expr) = sanitize_fts_query(raw_query) else {
-                    bail!("Query '{raw_query}' contains no searchable alphanumeric tokens.");
-                };
-                let collection = args
-                    .collection
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                let limit = args
-                    .limit
-                    .unwrap_or(DEFAULT_QUERY_LIMIT)
-                    .clamp(1, MAX_QUERY_LIMIT);
+pub(crate) async fn execute_with_injected_sources(
+    args: KnowledgeArgs,
+    ctx: &ToolContext,
+    injected_sources: Option<&HashSet<String>>,
+) -> Result<String> {
+    let workspace_key = ctx.config.workspace_key();
 
-                let conn = open_knowledge_db(&ctx.config.knowledge)?;
-                let hits = query_chunks(
+    match args.action {
+        KnowledgeAction::Query => {
+            let raw_query = args
+                .query
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("'query' is required for knowledge:query."))?;
+            let Some(fts_expr) = sanitize_fts_query(raw_query) else {
+                bail!("Query '{raw_query}' contains no searchable alphanumeric tokens.");
+            };
+            let collection = args
+                .collection
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let limit = args
+                .limit
+                .unwrap_or(DEFAULT_QUERY_LIMIT)
+                .clamp(1, MAX_QUERY_LIMIT);
+            let empty_set = HashSet::new();
+            let excluded = injected_sources.unwrap_or(&empty_set);
+
+            let conn = open_knowledge_db(&ctx.config.knowledge)?;
+            let hits = query_chunks(
+                &conn,
+                &fts_expr,
+                collection,
+                args.scope,
+                args.kind,
+                &workspace_key,
+                SourceIdFilter::Exclude(excluded),
+                MAX_QUERY_CHUNKS_PER_SOURCE,
+                limit,
+            )?;
+            if hits.is_empty() && !excluded.is_empty() {
+                let inlined_matches = query_chunks(
                     &conn,
                     &fts_expr,
                     collection,
                     args.scope,
                     args.kind,
                     &workspace_key,
-                    limit,
+                    SourceIdFilter::Only(excluded),
+                    1,
+                    MAX_INLINED_FALLBACK_POINTERS,
                 )?;
-                Ok(format_query_results(&hits))
-            }
-
-            KnowledgeAction::Get => run_get(args, ctx, &workspace_key),
-
-            KnowledgeAction::Add => {
-                let collection = args
-                    .collection
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("'collection' is required for knowledge:add.")
-                    })?;
-                let content = args
-                    .content
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| anyhow::anyhow!("'content' is required for knowledge:add."))?;
-                let title = args
-                    .title
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(String::from)
-                    .unwrap_or_else(|| derive_note_title(content));
-
-                let mut slug = slugify(&title);
-                if slug.is_empty() {
-                    slug = sha256_hex(content.as_bytes())[..12].to_string();
-                }
-                let locator = format!("note:{slug}");
-                let (scope_val, scope_label) = scope_to_db_value(args.scope, &workspace_key);
-                let id = deterministic_source_id(collection, &scope_val, &locator);
-
-                let mut conn = open_knowledge_db(&ctx.config.knowledge)?;
-                let outcome = upsert_source(
-                    &mut conn,
-                    &id,
-                    collection,
-                    &scope_val,
-                    &title,
-                    &locator,
-                    content,
-                    args.kind,
-                    KnowledgeKind::Note,
-                    args.pinned,
-                    ctx.config.knowledge.chunk_chars,
-                    ctx.config.knowledge.chunk_overlap,
-                )?;
-                Ok(match outcome {
-                    UpsertOutcome::Unchanged => format!(
-                        "Knowledge note '{id}' in '{collection}' (scope: {scope_label}) is unchanged (skipped re-indexing; locator: {locator})."
-                    ),
-                    UpsertOutcome::MetadataUpdated { kind, pinned } => format!(
-                        "Updated metadata for knowledge note '{id}' in '{collection}' (scope: {scope_label}, kind: {}, pinned: {pinned}, title: \"{title}\", locator: {locator}).",
-                        kind.as_str()
-                    ),
-                    UpsertOutcome::Indexed {
-                        chunks: n,
-                        kind,
-                        pinned,
-                    } => format!(
-                        "Stored knowledge note '{id}' in '{collection}' (scope: {scope_label}, kind: {}, pinned: {pinned}, {n} chunk(s), title: \"{title}\", locator: {locator}).",
-                        kind.as_str()
-                    ),
-                })
-            }
-
-            KnowledgeAction::Ingest => run_ingest(args, ctx).await,
-
-            KnowledgeAction::List => {
-                let collection = args
-                    .collection
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                let conn = open_knowledge_db(&ctx.config.knowledge)?;
-                if collection.is_some() || args.kind.is_some() {
-                    let sources =
-                        list_sources(&conn, collection, args.scope, args.kind, &workspace_key)?;
-                    Ok(format_source_list(&sources, &workspace_key))
-                } else {
-                    let collections = list_collections(&conn, args.scope, &workspace_key)?;
-                    Ok(format_collection_summary(&collections, &workspace_key))
+                if !inlined_matches.is_empty() {
+                    return Ok(format_inlined_only_query_pointers(&inlined_matches));
                 }
             }
+            Ok(format_query_results(&hits))
+        }
 
-            KnowledgeAction::Remove => {
-                let id = args.id.as_deref().map(str::trim).filter(|s| !s.is_empty());
-                let collection = args
-                    .collection
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
+        KnowledgeAction::Get => run_get(args, ctx, &workspace_key),
 
-                let conn = open_knowledge_db(&ctx.config.knowledge)?;
-                if let Some(id) = id {
-                    let deleted = delete_by_id(&conn, id, args.scope, &workspace_key)?;
-                    if deleted == 0 {
-                        bail!("No knowledge source found with id '{id}'.");
-                    }
-                    Ok(format!("Removed knowledge source '{id}'."))
-                } else if let Some(collection) = collection {
-                    let deleted =
-                        delete_by_collection(&conn, collection, args.scope, &workspace_key)?;
-                    let scope_label = match args.scope {
-                        None => "global + workspace",
-                        Some(KnowledgeScope::Global) => "global",
-                        Some(KnowledgeScope::Workspace) => "workspace",
-                    };
-                    if deleted == 0 {
-                        Ok(format!(
-                            "No knowledge sources found in collection '{collection}' (scope: {scope_label})."
-                        ))
-                    } else {
-                        Ok(format!(
-                            "Removed {deleted} knowledge source(s) from collection '{collection}' (scope: {scope_label})."
-                        ))
-                    }
-                } else {
-                    bail!("Either 'id' or 'collection' is required for knowledge:remove.");
-                }
+        KnowledgeAction::Add => {
+            let collection = args
+                .collection
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("'collection' is required for knowledge:add."))?;
+            let content = args
+                .content
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("'content' is required for knowledge:add."))?;
+            let title = args
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| derive_note_title(content));
+
+            let mut slug = slugify(&title);
+            if slug.is_empty() {
+                slug = sha256_hex(content.as_bytes())[..12].to_string();
+            }
+            let locator = format!("note:{slug}");
+            let (scope_val, scope_label) = scope_to_db_value(args.scope, &workspace_key);
+            let id = deterministic_source_id(collection, &scope_val, &locator);
+
+            let mut conn = open_knowledge_db(&ctx.config.knowledge)?;
+            let outcome = upsert_source(
+                &mut conn,
+                &id,
+                collection,
+                &scope_val,
+                &title,
+                &locator,
+                content,
+                args.kind,
+                KnowledgeKind::Note,
+                args.pinned,
+                ctx.config.knowledge.chunk_chars,
+                ctx.config.knowledge.chunk_overlap,
+            )?;
+            Ok(match outcome {
+                UpsertOutcome::Unchanged => format!(
+                    "Knowledge note '{id}' in '{collection}' (scope: {scope_label}) is unchanged (skipped re-indexing; locator: {locator})."
+                ),
+                UpsertOutcome::MetadataUpdated { kind, pinned } => format!(
+                    "Updated metadata for knowledge note '{id}' in '{collection}' (scope: {scope_label}, kind: {}, pinned: {pinned}, title: \"{title}\", locator: {locator}).",
+                    kind.as_str()
+                ),
+                UpsertOutcome::Indexed {
+                    chunks: n,
+                    kind,
+                    pinned,
+                } => format!(
+                    "Stored knowledge note '{id}' in '{collection}' (scope: {scope_label}, kind: {}, pinned: {pinned}, {n} chunk(s), title: \"{title}\", locator: {locator}).",
+                    kind.as_str()
+                ),
+            })
+        }
+
+        KnowledgeAction::Ingest => run_ingest(args, ctx).await,
+
+        KnowledgeAction::List => {
+            let collection = args
+                .collection
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let conn = open_knowledge_db(&ctx.config.knowledge)?;
+            if collection.is_some() || args.kind.is_some() {
+                let sources =
+                    list_sources(&conn, collection, args.scope, args.kind, &workspace_key)?;
+                Ok(format_source_list(&sources, &workspace_key))
+            } else {
+                let collections = list_collections(&conn, args.scope, &workspace_key)?;
+                Ok(format_collection_summary(&collections, &workspace_key))
             }
         }
+
+        KnowledgeAction::Remove => {
+            let id = args.id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let collection = args
+                .collection
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            let conn = open_knowledge_db(&ctx.config.knowledge)?;
+            if let Some(id) = id {
+                let deleted = delete_by_id(&conn, id, args.scope, &workspace_key)?;
+                if deleted == 0 {
+                    bail!("No knowledge source found with id '{id}'.");
+                }
+                Ok(format!("Removed knowledge source '{id}'."))
+            } else if let Some(collection) = collection {
+                let deleted = delete_by_collection(&conn, collection, args.scope, &workspace_key)?;
+                let scope_label = match args.scope {
+                    None => "global + workspace",
+                    Some(KnowledgeScope::Global) => "global",
+                    Some(KnowledgeScope::Workspace) => "workspace",
+                };
+                if deleted == 0 {
+                    Ok(format!(
+                        "No knowledge sources found in collection '{collection}' (scope: {scope_label})."
+                    ))
+                } else {
+                    Ok(format!(
+                        "Removed {deleted} knowledge source(s) from collection '{collection}' (scope: {scope_label})."
+                    ))
+                }
+            } else {
+                bail!("Either 'id' or 'collection' is required for knowledge:remove.");
+            }
+        }
+    }
+}
+
+impl AsyncTool for Tool {
+    async fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {
+        execute_with_injected_sources(args, ctx, None).await
     }
 }
 
@@ -5513,6 +5789,273 @@ Fix line C.";
         assert!(
             !out.contains("start_line: 1"),
             "must not suggest re-requesting the same start_line:\n{out}"
+        );
+    }
+
+    #[test]
+    fn sanitize_fts_query_strips_stop_words_with_all_stop_word_fallback() {
+        assert_eq!(
+            sanitize_fts_query("how to generate a video with txt2vid prompt tips"),
+            Some("\"generate\" OR \"video\" OR \"txt2vid\" OR \"prompt\" OR \"tips\"".into())
+        );
+        // If every token is a conversational stop word, fall back to keeping them
+        // instead of failing the search.
+        assert_eq!(
+            sanitize_fts_query("what is it"),
+            Some("\"what\" OR \"is\" OR \"it\"".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn query_caps_chunks_per_source_and_deduplicates_injected_sources() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut ctx = test_ctx(&tmp);
+        ctx.config.knowledge.chunk_chars = 140;
+        ctx.config.knowledge.chunk_overlap = 0;
+
+        // Multi-section pinned doc with 25 distinct chunks all matching `minimax_prompt`
+        // in both heading and body (far exceeding any heuristic `limit * 3` / `limit * 4`
+        // candidate window) to verify SQL `ROW_NUMBER()` prevents multi-chunk starvation.
+        let big_pinned = (1..=25)
+            .map(|i| {
+                format!(
+                    "## minimax_prompt Ref Section {i}\n\nDetailed minimax_prompt reference rule {i} with extra words to split cleanly."
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let add_a = <Tool as AsyncTool>::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Add,
+                collection: Some("video_gen".into()),
+                scope: Some(KnowledgeScope::Global),
+                title: Some("Full Reference Guide".into()),
+                content: Some(big_pinned),
+                kind: Some(KnowledgeKind::Doc),
+                pinned: Some(true),
+                ..Default::default()
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+        let id_a = add_a
+            .split("note '")
+            .nth(1)
+            .and_then(|s| s.split('\'').next())
+            .unwrap()
+            .to_string();
+
+        // Second unpinned doc with 2 chunks matching `minimax_prompt`.
+        let add_b = <Tool as AsyncTool>::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Add,
+                collection: Some("video_gen".into()),
+                scope: Some(KnowledgeScope::Global),
+                title: Some("Base T2VA Guide".into()),
+                content: Some(
+                    "## T2VA Case\n\nUse minimax_prompt with integrated_multimodal_description for txt2vid.\n\n## Soundscape\n\nDescribe minimax_prompt ambient soundscape cleanly.".into(),
+                ),
+                kind: Some(KnowledgeKind::Doc),
+                pinned: Some(false),
+                ..Default::default()
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+        let id_b = add_b
+            .split("note '")
+            .nth(1)
+            .and_then(|s| s.split('\'').next())
+            .unwrap()
+            .to_string();
+
+        // 1. Without injected exclusions: Source A is capped at MAX_QUERY_CHUNKS_PER_SOURCE (2),
+        //    so Source B surfaces instead of being crowded out by A's 5 chunks.
+        let unfiltered = execute_with_injected_sources(
+            KnowledgeArgs {
+                action: KnowledgeAction::Query,
+                collection: Some("video_gen".into()),
+                query: Some("minimax_prompt".into()),
+                limit: Some(6),
+                ..Default::default()
+            },
+            &ctx,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            unfiltered.matches("Full Reference Guide").count(),
+            MAX_QUERY_CHUNKS_PER_SOURCE,
+            "expected per-source cap of {MAX_QUERY_CHUNKS_PER_SOURCE} for Source A:\n{unfiltered}"
+        );
+        assert!(
+            unfiltered.contains("Base T2VA Guide"),
+            "Source B should surface alongside capped Source A:\n{unfiltered}"
+        );
+
+        // 2. With Source A already inlined in session: Source A is skipped completely,
+        //    returning only Source B's unseen chunks.
+        let mut injected = HashSet::from([id_a.clone()]);
+        let deduped = execute_with_injected_sources(
+            KnowledgeArgs {
+                action: KnowledgeAction::Query,
+                collection: Some("video_gen".into()),
+                query: Some("minimax_prompt".into()),
+                limit: Some(6),
+                ..Default::default()
+            },
+            &ctx,
+            Some(&injected),
+        )
+        .await
+        .unwrap();
+        assert!(
+            !deduped.contains("Full Reference Guide"),
+            "already-inlined Source A must not be duplicated:\n{deduped}"
+        );
+        assert!(deduped.contains("Base T2VA Guide"), "{deduped}");
+
+        // 3. With BOTH Source A and Source B already inlined: returns compact 1-line
+        //    pointers instead of duplicating chunk bodies or reporting zero matches.
+        injected.insert(id_b.clone());
+        let all_inlined = execute_with_injected_sources(
+            KnowledgeArgs {
+                action: KnowledgeAction::Query,
+                collection: Some("video_gen".into()),
+                query: Some("minimax_prompt".into()),
+                limit: Some(6),
+                ..Default::default()
+            },
+            &ctx,
+            Some(&injected),
+        )
+        .await
+        .unwrap();
+        assert!(
+            all_inlined.contains("already inlined earlier in this session"),
+            "expected compact pointer notice:\n{all_inlined}"
+        );
+        assert!(all_inlined.contains(&id_a), "{all_inlined}");
+        assert!(all_inlined.contains(&id_b), "{all_inlined}");
+        assert!(
+            !all_inlined.contains("integrated_multimodal_description"),
+            "fallback pointers must not duplicate chunk body text:\n{all_inlined}"
+        );
+    }
+
+    #[test]
+    fn extract_full_get_source_id_distinguishes_full_vs_partial_reads() {
+        let full_output = "[video_gen | global | pinned, doc] \"Base Guide\" (id: 9f9b6f29daf9477b | locator: https://example.com)\n\n# Guide\nBody text.";
+        assert_eq!(
+            extract_full_get_source_id(
+                &serde_json::json!({"action": "get", "id": "9f9b6f29daf9477b"}),
+                full_output,
+                false,
+            ),
+            Some("9f9b6f29daf9477b".to_string())
+        );
+        // Title-based full `get` also resolves canonical ID from header.
+        assert_eq!(
+            extract_full_get_source_id(
+                &serde_json::json!({"action": "get", "collection": "video_gen", "title": "Base Guide"}),
+                full_output,
+                false,
+            ),
+            Some("9f9b6f29daf9477b".to_string())
+        );
+        // Section-filtered, line-range, paginated, truncated, or non-get calls return None.
+        assert_eq!(
+            extract_full_get_source_id(
+                &serde_json::json!({"action": "get", "id": "9f9b6f29daf9477b", "section": "Case 1"}),
+                full_output,
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            extract_full_get_source_id(
+                &serde_json::json!({"action": "get", "id": "9f9b6f29daf9477b", "start_line": 1}),
+                full_output,
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            extract_full_get_source_id(
+                &serde_json::json!({"action": "get", "id": "9f9b6f29daf9477b"}),
+                &format!(
+                    "{full_output}\n\n[Showing lines 1..10 of 40. Call `knowledge(...)` to read more.]"
+                ),
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            extract_full_get_source_id(
+                &serde_json::json!({"action": "get", "id": "9f9b6f29daf9477b"}),
+                full_output,
+                true,
+            ),
+            None
+        );
+        assert_eq!(
+            extract_full_get_source_id(
+                &serde_json::json!({"action": "query", "query": "test"}),
+                full_output,
+                false,
+            ),
+            None
+        );
+        // Title containing `(id: ...)` must still extract the canonical header ID.
+        let tricky_title = "[docs | global] \"Lookup by (id: fake)\" (id: 9f9b6f29daf9477b | locator: note:lookup)\n\nBody.";
+        assert_eq!(
+            extract_full_get_source_id(
+                &serde_json::json!({"action": "get", "collection": "docs", "title": "Lookup by (id: fake)"}),
+                tricky_title,
+                false,
+            ),
+            Some("9f9b6f29daf9477b".to_string())
+        );
+        // Missing ` | locator:` delimiter must not yield a bogus ID.
+        assert_eq!(
+            extract_full_get_source_id(
+                &serde_json::json!({"action": "get", "id": "abc"}),
+                "[docs | global] \"Title\" (id: abc)\n\nBody.",
+                false,
+            ),
+            None
+        );
+        // Body mentioning `[Showing lines ` in the middle of the document is NOT pagination.
+        let body_mentions_footer = "[docs | global] \"Pagination Docs\" (id: 9f9b6f29daf9477b | locator: note:pag)\n\nExample footer:\n\n[Showing lines 1..10 of 40.]\n\nEnd of note.";
+        assert_eq!(
+            extract_full_get_source_id(
+                &serde_json::json!({"action": "get", "id": "9f9b6f29daf9477b"}),
+                body_mentions_footer,
+                false,
+            ),
+            Some("9f9b6f29daf9477b".to_string())
+        );
+        // Trailing user feedback suffix does not mask either full or paginated reads.
+        assert_eq!(
+            extract_full_get_source_id(
+                &serde_json::json!({"action": "get", "id": "9f9b6f29daf9477b"}),
+                &format!("{full_output}\n\n[User attached a message]: looks good"),
+                false,
+            ),
+            Some("9f9b6f29daf9477b".to_string())
+        );
+        assert_eq!(
+            extract_full_get_source_id(
+                &serde_json::json!({"action": "get", "id": "9f9b6f29daf9477b"}),
+                &format!(
+                    "{full_output}\n\n[Showing lines 1..10 of 40. Call `knowledge(...)` to read more.]\n\n[User attached a message]: continue"
+                ),
+                false,
+            ),
+            None
         );
     }
 }

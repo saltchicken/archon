@@ -9,6 +9,7 @@ use anyhow::{Result, bail};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
+use std::collections::HashSet;
 
 pub struct Tool;
 
@@ -221,7 +222,7 @@ pub fn resolve_load_tools_request(
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "load_tools";
-    const DESCRIPTION: &'static str = "Activate one or more deferred tools (or `@group` names) so their full JSON schemas become available on the next turn.";
+    const DESCRIPTION: &'static str = "Activate one or more deferred tools (or `@group` names) so their full JSON schemas become available on the next turn. Automatically returns any bound working-knowledge briefs/playbooks for newly loaded tools.";
     const PARAM_HINT: &'static str = "<tool|@group> [tool|@group ...]";
     const SHORT_SUMMARY: &'static str = "Activate deferred tools or @groups on demand so their full schemas are loaded on the next turn.";
     type Args = LoadToolsArgs;
@@ -252,106 +253,121 @@ impl ToolMeta for Tool {
     }
 }
 
-impl BlockingTool for Tool {
-    fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {
-        let res = resolve_load_tools_request(
-            &args.names,
+pub(crate) fn execute_with_injected_sources(
+    args: LoadToolsArgs,
+    ctx: &ToolContext,
+    injected_sources: Option<&HashSet<String>>,
+) -> Result<String> {
+    let res = resolve_load_tools_request(
+        &args.names,
+        &ctx.config,
+        &ctx.session_tools,
+        ctx.active_skill.as_deref(),
+    )?;
+
+    let mut parts = Vec::new();
+    if !res.newly_loaded.is_empty() {
+        parts.push(format!(
+            "Activated tool schema(s) for next turn: {}.",
+            res.newly_loaded.join(", ")
+        ));
+    }
+    if !res.already_active.is_empty() {
+        parts.push(format!(
+            "Already active: {}.",
+            res.already_active.join(", ")
+        ));
+    }
+    if !res.skipped_disabled.is_empty() {
+        parts.push(format!(
+            "Skipped disabled group member(s): {}.",
+            res.skipped_disabled.join(", ")
+        ));
+    }
+    if !res.evicted.is_empty() {
+        parts.push(format!(
+            "Evicted oldest loaded tool(s) to stay within max_loaded_tools={}: {}.",
+            ctx.config.app.max_loaded_tools,
+            res.evicted.join(", ")
+        ));
+    }
+
+    let summary = if parts.is_empty() {
+        "No tools needed to be loaded.".to_string()
+    } else {
+        parts.join(" ")
+    };
+
+    // Surface read-only working-knowledge briefs once per newly activated
+    // tool when the `knowledge` tool is enabled for this turn, sharing a
+    // single `max_output_size`-aware budget across all loaded tools so
+    // `load_tools` never trips the truncation modal, and skipping full
+    // re-inlining for any pinned sources already inlined earlier in the
+    // session or by an earlier tool in this same batch.
+    let mut briefs = Vec::new();
+    if !res.newly_loaded.is_empty()
+        && crate::tools::is_tool_enabled_for_turn(
+            crate::tools::knowledge::Tool::NAME,
             &ctx.config,
             &ctx.session_tools,
             ctx.active_skill.as_deref(),
-        )?;
-
-        let mut parts = Vec::new();
-        if !res.newly_loaded.is_empty() {
-            parts.push(format!(
-                "Activated tool schema(s) for next turn: {}.",
-                res.newly_loaded.join(", ")
-            ));
-        }
-        if !res.already_active.is_empty() {
-            parts.push(format!(
-                "Already active: {}.",
-                res.already_active.join(", ")
-            ));
-        }
-        if !res.skipped_disabled.is_empty() {
-            parts.push(format!(
-                "Skipped disabled group member(s): {}.",
-                res.skipped_disabled.join(", ")
-            ));
-        }
-        if !res.evicted.is_empty() {
-            parts.push(format!(
-                "Evicted oldest loaded tool(s) to stay within max_loaded_tools={}: {}.",
-                ctx.config.app.max_loaded_tools,
-                res.evicted.join(", ")
-            ));
-        }
-
-        let summary = if parts.is_empty() {
-            "No tools needed to be loaded.".to_string()
-        } else {
-            parts.join(" ")
-        };
-
-        // Surface read-only working-knowledge briefs once per newly activated
-        // tool when the `knowledge` tool is enabled for this turn, sharing a
-        // single `max_output_size`-aware budget across all loaded tools so
-        // `load_tools` never trips the truncation modal.
-        let mut briefs = Vec::new();
-        if !res.newly_loaded.is_empty()
-            && crate::tools::is_tool_enabled_for_turn(
-                crate::tools::knowledge::Tool::NAME,
-                &ctx.config,
-                &ctx.session_tools,
-                ctx.active_skill.as_deref(),
-            )
-        {
-            let ws_key = ctx.config.workspace_key();
-            let mut remaining_output = ctx.max_output_size.saturating_sub(summary.len() + 64);
-            let mut remaining_pinned = crate::tools::knowledge::effective_pinned_brief_budget(
-                ctx.config.knowledge.max_pinned_brief_bytes,
-                Some(ctx.max_output_size),
-            );
-            for tool_name in &res.newly_loaded {
-                // Keep enough output headroom for brief headers/footers and
-                // indentation overhead so the rendered text fits cleanly.
-                let output_pinned_cap = remaining_output.saturating_sub(256);
-                let tool_pinned_budget = remaining_pinned.min(output_pinned_cap);
-                if let Some(brief) = crate::tools::knowledge::format_tool_load_brief_with_budget(
+        )
+    {
+        let ws_key = ctx.config.workspace_key();
+        let mut remaining_output = ctx.max_output_size.saturating_sub(summary.len() + 64);
+        let mut remaining_pinned = crate::tools::knowledge::effective_pinned_brief_budget(
+            ctx.config.knowledge.max_pinned_brief_bytes,
+            Some(ctx.max_output_size),
+        );
+        let mut seen_inlined = injected_sources.cloned().unwrap_or_default();
+        for tool_name in &res.newly_loaded {
+            // Keep enough output headroom for brief headers/footers and
+            // indentation overhead so the rendered text fits cleanly.
+            let output_pinned_cap = remaining_output.saturating_sub(256);
+            let tool_pinned_budget = remaining_pinned.min(output_pinned_cap);
+            if let Some(brief) =
+                crate::tools::knowledge::format_tool_load_brief_with_budget_and_excluded(
                     &ctx.config.knowledge,
                     &ws_key,
                     tool_name,
                     tool_pinned_budget,
-                ) {
-                    let needed = brief.text.len().saturating_add(2);
-                    if needed <= remaining_output {
-                        remaining_output = remaining_output.saturating_sub(needed);
-                        remaining_pinned = remaining_pinned.saturating_sub(brief.inlined_bytes);
-                        briefs.push(brief.text);
-                    } else if tool_pinned_budget > 0
-                        && let Some(titles_brief) =
-                            crate::tools::knowledge::format_tool_load_brief_with_budget(
-                                &ctx.config.knowledge,
-                                &ws_key,
-                                tool_name,
-                                0,
-                            )
-                        && titles_brief.text.len().saturating_add(2) <= remaining_output
-                    {
-                        remaining_output =
-                            remaining_output.saturating_sub(titles_brief.text.len() + 2);
-                        remaining_pinned = 0;
-                        briefs.push(titles_brief.text);
-                    }
+                    &seen_inlined,
+                )
+            {
+                let needed = brief.text.len().saturating_add(2);
+                if needed <= remaining_output {
+                    remaining_output = remaining_output.saturating_sub(needed);
+                    remaining_pinned = remaining_pinned.saturating_sub(brief.inlined_bytes);
+                    seen_inlined.extend(brief.inlined_source_ids);
+                    briefs.push(brief.text);
+                } else if tool_pinned_budget > 0
+                    && let Some(titles_brief) =
+                        crate::tools::knowledge::format_tool_load_brief_with_budget_and_excluded(
+                            &ctx.config.knowledge,
+                            &ws_key,
+                            tool_name,
+                            0,
+                            &seen_inlined,
+                        )
+                    && titles_brief.text.len().saturating_add(2) <= remaining_output
+                {
+                    remaining_output = remaining_output.saturating_sub(titles_brief.text.len() + 2);
+                    remaining_pinned = 0;
+                    briefs.push(titles_brief.text);
                 }
             }
         }
+    }
 
-        if briefs.is_empty() {
-            Ok(summary)
-        } else {
-            Ok(format!("{summary}\n\n{}", briefs.join("\n\n")))
-        }
+    if briefs.is_empty() {
+        Ok(summary)
+    } else {
+        Ok(format!("{summary}\n\n{}", briefs.join("\n\n")))
+    }
+}
+
+impl BlockingTool for Tool {
+    fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {
+        execute_with_injected_sources(args, ctx, None)
     }
 }

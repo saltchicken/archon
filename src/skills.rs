@@ -130,16 +130,16 @@ where
         return None;
     }
 
-    let mut out = String::from(
-        "<knowledge>\nAvailable knowledge collections (search with `knowledge(action: \"query\", collection: \"...\")`; omit `collection` to search all):\n",
-    );
+    let mut has_bound_tools = false;
+    let mut body = String::new();
     for entry in collections.iter().take(MAX_PROMPT_KNOWLEDGE_COLLECTIONS) {
         let tools = bound_tools(&entry.name);
         if tools.is_empty() {
-            let _ = writeln!(out, "- {} ({})", entry.name, entry.scope_label());
+            let _ = writeln!(body, "- {} ({})", entry.name, entry.scope_label());
         } else {
+            has_bound_tools = true;
             let _ = writeln!(
-                out,
+                body,
                 "- {} ({}; tools: {})",
                 entry.name,
                 entry.scope_label(),
@@ -147,6 +147,10 @@ where
             );
         }
     }
+    let mut out = String::from(
+        "<knowledge>\nAvailable knowledge collections (search with `knowledge(action: \"query\", collection: \"...\")`; omit `collection` to search all):\n",
+    );
+    out.push_str(&body);
     let omitted = collections
         .len()
         .saturating_sub(MAX_PROMPT_KNOWLEDGE_COLLECTIONS);
@@ -154,6 +158,11 @@ where
         let _ = writeln!(
             out,
             "... and {omitted} more (use `knowledge(action: \"list\")` to view all)"
+        );
+    }
+    if has_bound_tools {
+        out.push_str(
+            "Note: collections tagged `tools: ...` automatically surface their working-knowledge briefs/playbooks when you activate those tools via `load_tools` — wait for the brief instead of calling `knowledge(action: \"query\")` alongside `load_tools`.\n",
         );
     }
     out.push_str("</knowledge>");
