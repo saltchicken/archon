@@ -207,9 +207,11 @@ pub enum KnowledgeAction {
     Get,
     /// Store a note, lesson, or pinned playbook directly into a collection.
     Add,
+    /// Partially update an existing knowledge source in place by `id` (toggling `pinned`, renaming `title`, changing `kind`, `collection`, or `scope`, or replacing `content` with automatic re-indexing). Only provided fields are modified.
+    Update,
     /// Index a local file, directory, or HTTP(S) URL into a collection.
     Ingest,
-    /// Only for explicit inventory, curation, or finding IDs to `remove` (not for lookups). Without `collection`, returns a compact per-collection summary; pass `collection` to list its individual sources.
+    /// Only for explicit inventory, curation, or finding IDs to `update` or `remove` (not for lookups). Without `collection`, returns a compact per-collection summary; pass `collection` to list its individual sources.
     #[default]
     List,
     /// Remove a source by ID, or remove all sources in a collection.
@@ -262,33 +264,33 @@ impl KnowledgeKind {
 
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct KnowledgeArgs {
-    /// Operation to perform: `query`, `get`, `add`, `ingest`, `list`, or `remove`. Use `query` directly for lookups and `get` to read a specific source verbatim; reserve `list` for explicit inventory, curation, or finding IDs to `remove`.
+    /// Operation to perform: `query`, `get`, `add`, `update`, `ingest`, `list`, or `remove`. Use `query` directly for lookups, `get` to read a specific source verbatim, and `update` to modify an existing source by `id` in place; reserve `list` for explicit inventory, curation, or finding IDs to `update` or `remove`.
     pub action: KnowledgeAction,
     /// Search query string (required for `query`).
     #[serde(default)]
     pub query: Option<String>,
-    /// Collection name (required for `add` and `ingest`; optional filter for `query`, `get`, and `remove`; for `list`, omit for a compact collection summary or specify to list individual sources in that collection).
+    /// Collection name (required for `add` and `ingest`; optional filter for `query`, `get`, and `remove`; optional new collection for `update`; for `list`, omit for a compact collection summary or specify to list individual sources in that collection).
     #[serde(default)]
     pub collection: Option<String>,
-    /// Scope: `global` or `workspace`. For `query`, `get`, `list`, and `remove`, omitting targets both global and the current workspace. For `add` and `ingest`, defaults to `global`.
+    /// Scope: `global` or `workspace`. For `query`, `get`, `list`, and `remove`, omitting targets both global and the current workspace. For `add` and `ingest`, defaults to `global`. For `update`, optionally moves the source between `global` and `workspace` (omit to leave unchanged).
     #[serde(default)]
     pub scope: Option<KnowledgeScope>,
-    /// Source kind: `note` (default for `add`), `lesson` (prioritized gotcha/fix), or `doc` (default for `ingest`). Also accepted as an optional filter for `query` and `list`.
+    /// Source kind: `note` (default for `add`), `lesson` (prioritized gotcha/fix), or `doc` (default for `ingest`). Also accepted as an optional filter for `query` and `list`, or as an updated kind for `update`.
     #[serde(default)]
     pub kind: Option<KnowledgeKind>,
-    /// Pin this source so it always surfaces in tool working-knowledge playbooks/briefs and receives a ranking boost in error hints (for `add` or `ingest`; default `false`).
+    /// Pin this source so it always surfaces in tool working-knowledge playbooks/briefs and receives a ranking boost in error hints (for `add` or `ingest`, default `false`; for `update`, set `true` or `false` to pin/unpin).
     #[serde(default)]
     pub pinned: Option<bool>,
-    /// Note, lesson, or playbook body text (required for `add`).
+    /// Note, lesson, or playbook body text (required for `add`; optional replacement body for `update`).
     #[serde(default)]
     pub content: Option<String>,
-    /// Optional title for `add` or `ingest` (defaults to heading, page title, filename, or first line), or exact title lookup for `get`.
+    /// Optional title for `add` or `ingest` (defaults to heading, page title, filename, or first line), exact title lookup for `get`, or updated title for `update`.
     #[serde(default)]
     pub title: Option<String>,
     /// Local file path, directory path, or HTTP(S) URL to index (required for `ingest`).
     #[serde(default, alias = "path", alias = "url", alias = "source")]
     pub target: Option<String>,
-    /// Source ID to read (`get`) or delete (`remove`).
+    /// Source ID to read (`get`), update (`update`), or delete (`remove`).
     #[serde(default)]
     pub id: Option<String>,
     /// Optional Markdown heading filter for `get` (e.g. `"Prompting"` or `"## Prompting"`). Returns that section through the next equal-or-higher heading.
@@ -3656,15 +3658,402 @@ fn run_get(args: KnowledgeArgs, ctx: &ToolContext, workspace_key: &str) -> Resul
     Ok(out)
 }
 
+#[derive(Debug, Clone)]
+struct UpdatedSourceInfo {
+    id: String,
+    previous_id: Option<String>,
+    collection: String,
+    scope: String,
+    title: String,
+    locator: String,
+    kind: KnowledgeKind,
+    pinned: bool,
+}
+
+#[derive(Debug, Clone)]
+enum UpdateOutcome {
+    Reindexed {
+        info: UpdatedSourceInfo,
+        chunks: usize,
+    },
+    MetadataUpdated {
+        info: UpdatedSourceInfo,
+    },
+    Unchanged {
+        info: UpdatedSourceInfo,
+    },
+}
+
+struct SourcePatch<'a> {
+    collection: Option<&'a str>,
+    scope: Option<&'a str>,
+    title: Option<&'a str>,
+    kind: Option<KnowledgeKind>,
+    pinned: Option<bool>,
+    content: Option<&'a str>,
+}
+
+struct ExistingSourceRow {
+    collection: String,
+    scope: String,
+    title: String,
+    locator: String,
+    content_hash: String,
+    kind: KnowledgeKind,
+    pinned: bool,
+    raw_content: String,
+}
+
+fn update_source(
+    conn: &mut Connection,
+    id: &str,
+    workspace_key: &str,
+    patch: SourcePatch<'_>,
+    chunk_chars: usize,
+    chunk_overlap: usize,
+) -> Result<Option<UpdateOutcome>> {
+    let tx = conn.transaction()?;
+
+    let existing: Option<ExistingSourceRow> = tx
+        .query_row(
+            "SELECT collection, scope, title, locator, content_hash, kind, pinned, raw_content
+             FROM knowledge_sources
+             WHERE id = ?1 AND scope IN ('', ?2)",
+            params![id, workspace_key],
+            |row| {
+                let kind_raw: String = row.get(5)?;
+                let pinned_int: i64 = row.get(6)?;
+                Ok(ExistingSourceRow {
+                    collection: row.get(0)?,
+                    scope: row.get(1)?,
+                    title: row.get(2)?,
+                    locator: row.get(3)?,
+                    content_hash: row.get(4)?,
+                    kind: KnowledgeKind::from_db(&kind_raw),
+                    pinned: pinned_int != 0,
+                    raw_content: row.get(7)?,
+                })
+            },
+        )
+        .optional()?;
+
+    let Some(existing) = existing else {
+        return Ok(None);
+    };
+
+    let eff_collection = patch.collection.unwrap_or(&existing.collection).to_string();
+    let eff_scope = patch.scope.unwrap_or(&existing.scope).to_string();
+    let eff_title = patch.title.unwrap_or(&existing.title).to_string();
+    let eff_kind = patch.kind.unwrap_or(existing.kind);
+    let eff_pinned = patch.pinned.unwrap_or(existing.pinned);
+
+    let content_update = patch.content.and_then(|c| {
+        let h = sha256_hex(c.as_bytes());
+        (h != existing.content_hash).then_some((c, h))
+    });
+    let location_changed = eff_collection != existing.collection || eff_scope != existing.scope;
+    let metadata_changed = location_changed
+        || eff_title != existing.title
+        || eff_kind != existing.kind
+        || eff_pinned != existing.pinned;
+
+    // Keep the deterministic `(collection, scope, locator) -> id` invariant intact
+    // whenever collection or scope changes so future `add`/`ingest` upserts cannot
+    // collide with or silently overwrite a moved source.
+    let target_id = if location_changed {
+        deterministic_source_id(&eff_collection, &eff_scope, &existing.locator)
+    } else {
+        id.to_string()
+    };
+    let id_changed = target_id != id;
+
+    let info = UpdatedSourceInfo {
+        id: target_id,
+        previous_id: id_changed.then(|| id.to_string()),
+        collection: eff_collection,
+        scope: eff_scope,
+        title: eff_title,
+        locator: existing.locator,
+        kind: eff_kind,
+        pinned: eff_pinned,
+    };
+
+    if content_update.is_none() && !metadata_changed {
+        return Ok(Some(UpdateOutcome::Unchanged { info }));
+    }
+
+    if id_changed {
+        let conflict: Option<String> = tx
+            .query_row(
+                "SELECT title FROM knowledge_sources WHERE id = ?1",
+                params![&info.id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(existing_dest_title) = conflict {
+            let dest_scope = format_scope_label(&info.scope, workspace_key);
+            bail!(
+                "Cannot move knowledge source '{id}' to collection '{}' (scope: {dest_scope}): destination id '{}' (locator: {}) already exists (title: \"{existing_dest_title}\").",
+                info.collection,
+                info.id,
+                info.locator
+            );
+        }
+    }
+
+    let now = Utc::now().to_rfc3339();
+    let kind_str = info.kind.as_str();
+    let pinned_int = i64::from(info.pinned);
+
+    if let Some((content, content_hash)) = content_update {
+        let chunks = chunk_markdown(content, chunk_chars, chunk_overlap);
+
+        if id_changed {
+            tx.execute(
+                "INSERT INTO knowledge_sources
+                     (id, collection, scope, title, locator, content_hash, updated_at, kind, pinned, raw_content)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    &info.id,
+                    &info.collection,
+                    &info.scope,
+                    &info.title,
+                    &info.locator,
+                    &content_hash,
+                    &now,
+                    kind_str,
+                    pinned_int,
+                    content
+                ],
+            )?;
+            {
+                let mut stmt = tx.prepare(
+                    "INSERT INTO knowledge_chunks (source_id, chunk_index, heading, content)
+                     VALUES (?1, ?2, ?3, ?4)",
+                )?;
+                for (idx, chunk) in chunks.iter().enumerate() {
+                    stmt.execute(params![&info.id, idx as i64, chunk.heading, chunk.content])?;
+                }
+            }
+            // Cascades to old knowledge_chunks and removes their FTS5 entries via trigger.
+            tx.execute("DELETE FROM knowledge_sources WHERE id = ?1", params![id])?;
+        } else {
+            tx.execute(
+                "DELETE FROM knowledge_chunks WHERE source_id = ?1",
+                params![id],
+            )?;
+            tx.execute(
+                "UPDATE knowledge_sources
+                 SET collection = ?1,
+                     scope = ?2,
+                     title = ?3,
+                     content_hash = ?4,
+                     updated_at = ?5,
+                     kind = ?6,
+                     pinned = ?7,
+                     raw_content = ?8
+                 WHERE id = ?9",
+                params![
+                    &info.collection,
+                    &info.scope,
+                    &info.title,
+                    &content_hash,
+                    &now,
+                    kind_str,
+                    pinned_int,
+                    content,
+                    id
+                ],
+            )?;
+            {
+                let mut stmt = tx.prepare(
+                    "INSERT INTO knowledge_chunks (source_id, chunk_index, heading, content)
+                     VALUES (?1, ?2, ?3, ?4)",
+                )?;
+                for (idx, chunk) in chunks.iter().enumerate() {
+                    stmt.execute(params![id, idx as i64, chunk.heading, chunk.content])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(Some(UpdateOutcome::Reindexed {
+            info,
+            chunks: chunks.len(),
+        }))
+    } else {
+        if id_changed {
+            tx.execute(
+                "INSERT INTO knowledge_sources
+                     (id, collection, scope, title, locator, content_hash, updated_at, kind, pinned, raw_content)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    &info.id,
+                    &info.collection,
+                    &info.scope,
+                    &info.title,
+                    &info.locator,
+                    &existing.content_hash,
+                    &now,
+                    kind_str,
+                    pinned_int,
+                    &existing.raw_content
+                ],
+            )?;
+            // Re-point chunks to the new parent row while keeping chunk rowids and FTS5 intact.
+            tx.execute(
+                "UPDATE knowledge_chunks SET source_id = ?1 WHERE source_id = ?2",
+                params![&info.id, id],
+            )?;
+            tx.execute("DELETE FROM knowledge_sources WHERE id = ?1", params![id])?;
+        } else {
+            tx.execute(
+                "UPDATE knowledge_sources
+                 SET collection = ?1,
+                     scope = ?2,
+                     title = ?3,
+                     updated_at = ?4,
+                     kind = ?5,
+                     pinned = ?6
+                 WHERE id = ?7",
+                params![
+                    &info.collection,
+                    &info.scope,
+                    &info.title,
+                    &now,
+                    kind_str,
+                    pinned_int,
+                    id
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(Some(UpdateOutcome::MetadataUpdated { info }))
+    }
+}
+
+fn validate_optional_non_empty<'a>(
+    value: Option<&'a str>,
+    field_name: &str,
+) -> Result<Option<&'a str>> {
+    match value {
+        None => Ok(None),
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                bail!("'{field_name}' cannot be empty for knowledge:update.");
+            }
+            Ok(Some(trimmed))
+        }
+    }
+}
+
+fn run_update(args: KnowledgeArgs, ctx: &ToolContext, workspace_key: &str) -> Result<String> {
+    let id = args
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("'id' is required for knowledge:update."))?;
+
+    let collection = validate_optional_non_empty(args.collection.as_deref(), "collection")?;
+    let title = validate_optional_non_empty(args.title.as_deref(), "title")?;
+    let content = validate_optional_non_empty(args.content.as_deref(), "content")?;
+    let scope = args.scope.map(|s| match s {
+        KnowledgeScope::Global => "",
+        KnowledgeScope::Workspace => workspace_key,
+    });
+
+    if collection.is_none()
+        && scope.is_none()
+        && title.is_none()
+        && args.kind.is_none()
+        && args.pinned.is_none()
+        && content.is_none()
+    {
+        bail!(
+            "At least one field ('pinned', 'title', 'content', 'collection', 'kind', or 'scope') is required for knowledge:update."
+        );
+    }
+
+    let mut conn = open_knowledge_db(&ctx.config.knowledge)?;
+    let patch = SourcePatch {
+        collection,
+        scope,
+        title,
+        kind: args.kind,
+        pinned: args.pinned,
+        content,
+    };
+    let Some(outcome) = update_source(
+        &mut conn,
+        id,
+        workspace_key,
+        patch,
+        ctx.config.knowledge.chunk_chars,
+        ctx.config.knowledge.chunk_overlap,
+    )?
+    else {
+        bail!("No knowledge source found with id '{id}'.");
+    };
+
+    Ok(match outcome {
+        UpdateOutcome::Unchanged { info } => {
+            let scope_label = format_scope_label(&info.scope, workspace_key);
+            format!(
+                "Knowledge source '{}' in '{}' (scope: {scope_label}, kind: {}, pinned: {}, title: \"{}\", locator: {}) is unchanged.",
+                info.id,
+                info.collection,
+                info.kind.as_str(),
+                info.pinned,
+                info.title,
+                info.locator
+            )
+        }
+        UpdateOutcome::MetadataUpdated { info } => {
+            let scope_label = format_scope_label(&info.scope, workspace_key);
+            let moved_note = info
+                .previous_id
+                .as_deref()
+                .map(|prev| format!(" (moved from '{prev}')"))
+                .unwrap_or_default();
+            format!(
+                "Updated metadata for knowledge source '{}'{moved_note} in '{}' (scope: {scope_label}, kind: {}, pinned: {}, title: \"{}\", locator: {}).",
+                info.id,
+                info.collection,
+                info.kind.as_str(),
+                info.pinned,
+                info.title,
+                info.locator
+            )
+        }
+        UpdateOutcome::Reindexed { info, chunks } => {
+            let scope_label = format_scope_label(&info.scope, workspace_key);
+            let moved_note = info
+                .previous_id
+                .as_deref()
+                .map(|prev| format!(" (moved from '{prev}')"))
+                .unwrap_or_default();
+            format!(
+                "Updated knowledge source '{}'{moved_note} in '{}' (scope: {scope_label}, kind: {}, pinned: {}, {chunks} chunk(s), title: \"{}\", locator: {}).",
+                info.id,
+                info.collection,
+                info.kind.as_str(),
+                info.pinned,
+                info.title,
+                info.locator
+            )
+        }
+    })
+}
+
 impl ToolMeta for Tool {
     const NAME: &'static str = "knowledge";
-    const DESCRIPTION: &'static str = "Search, read, store, ingest, list, or remove local knowledge in a dedicated SQLite FTS5 BM25 database (`knowledge.db`, configurable via `knowledge.db_path`). For lookups, call `query` directly — do NOT call `list` before or alongside `query`. Use `get` to read a specific source (or Markdown `section` / line range) verbatim by `id` or `collection` + `title`. Use `list` only for explicit inventory, curation, or finding IDs to `remove` (without `collection`, it returns a compact collection summary; pass `collection` to list individual sources). Supports collections, global or workspace scoping, direct note/playbook storage (`add`), and Markdown-aware indexing of local files, directories, or HTTP(S) URLs (`ingest`).";
+    const DESCRIPTION: &'static str = "Search, read, store, update, ingest, list, or remove local knowledge in a dedicated SQLite FTS5 BM25 database (`knowledge.db`, configurable via `knowledge.db_path`). For lookups, call `query` directly — do NOT call `list` before or alongside `query`. Use `get` to read a specific source (or Markdown `section` / line range) verbatim by `id` or `collection` + `title`. Use `update` with `id` to partially modify an existing source in place (toggle `pinned`, rename `title`, change `kind`/`collection`/`scope`, or replace `content`). Use `list` only for explicit inventory, curation, or finding IDs to `update` or `remove` (without `collection`, it returns a compact collection summary; pass `collection` to list individual sources). Supports collections, global or workspace scoping, direct note/playbook storage (`add`), and Markdown-aware indexing of local files, directories, or HTTP(S) URLs (`ingest`).";
     const SUBACTIONS: &'static [&'static str] =
-        &["query", "get", "add", "ingest", "list", "remove"];
+        &["query", "get", "add", "update", "ingest", "list", "remove"];
     const DEFAULT_ACTION: Option<&'static str> = Some("list");
-    const PARAM_HINT: &'static str =
-        "<query|get|add|ingest|list|remove> [args...] [collection=...] [scope=global|workspace]";
-    const SHORT_SUMMARY: &'static str = "Search, read (`get`), add, ingest, list, or remove local knowledge via SQLite FTS5 BM25 (use `query` directly for lookups).";
+    const PARAM_HINT: &'static str = "<query|get|add|update|ingest|list|remove> [args...] [collection=...] [scope=global|workspace]";
+    const SHORT_SUMMARY: &'static str = "Search, read (`get`), add, update, ingest, list, or remove local knowledge via SQLite FTS5 BM25 (use `query` directly for lookups).";
     type Args = KnowledgeArgs;
 
     fn positional_keys(
@@ -3682,6 +4071,7 @@ impl ToolMeta for Tool {
                 "query" => &["query", "collection"],
                 "get" => &["id", "section"],
                 "add" => &["collection", "content", "title"],
+                "update" => &["id"],
                 "ingest" => &["collection", "target", "title"],
                 "list" => &["collection"],
                 "remove" => &["id"],
@@ -3861,6 +4251,8 @@ pub(crate) async fn execute_with_injected_sources(
                 ),
             })
         }
+
+        KnowledgeAction::Update => run_update(args, ctx, &workspace_key),
 
         KnowledgeAction::Ingest => run_ingest(args, ctx).await,
 
@@ -4552,6 +4944,15 @@ SSRF checks run before requests.
         assert_eq!(call.function.arguments["action"], "ingest");
         assert_eq!(call.function.arguments["collection"], "docs");
         assert_eq!(call.function.arguments["target"], "README.md");
+
+        let (call, _) = crate::tools::parse_manual_tool_call(
+            "knowledge update f2d26838243bee79 pinned=false title=\"Updated\"",
+        )
+        .unwrap();
+        assert_eq!(call.function.arguments["action"], "update");
+        assert_eq!(call.function.arguments["id"], "f2d26838243bee79");
+        assert_eq!(call.function.arguments["pinned"], false);
+        assert_eq!(call.function.arguments["title"], "Updated");
 
         let (call, _) = crate::tools::parse_manual_tool_call("knowledge").unwrap();
         assert_eq!(call.function.arguments["action"], "list");
@@ -6057,5 +6458,561 @@ Fix line C.";
             ),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn knowledge_update_modifies_metadata_and_reindexes_content() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut ctx = test_ctx(&tmp);
+        ctx.config.knowledge.tools.insert(
+            "video_gen".into(),
+            crate::config::ToolKnowledgeConfig {
+                collections: vec!["video_gen".into()],
+                ..crate::config::ToolKnowledgeConfig::default()
+            },
+        );
+
+        let added = Tool::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Add,
+                collection: Some("video_gen".into()),
+                scope: Some(KnowledgeScope::Global),
+                kind: Some(KnowledgeKind::Doc),
+                pinned: Some(true),
+                title: Some("Full-Reference Guide".into()),
+                content: Some("# Guide\n\nOriginal alpha_token guidance.".into()),
+                ..Default::default()
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+        let id = added
+            .split('\'')
+            .nth(1)
+            .expect("add response should contain quoted source id")
+            .to_string();
+        let ws_key = ctx.config.workspace_key();
+
+        // Pinned source is present in the tool playbook snapshot before unpinning.
+        let snap_before = load_tool_playbooks_snapshot(&ctx.config.knowledge, &ws_key);
+        assert!(
+            snap_before
+                .get("video_gen")
+                .is_some_and(|docs| docs.iter().any(|d| d.id == id)),
+            "expected pinned source in video_gen playbook snapshot: {snap_before:?}"
+        );
+
+        // 1. Unpin in place without changing content or ID.
+        let unpinned = Tool::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Update,
+                id: Some(id.clone()),
+                pinned: Some(false),
+                ..Default::default()
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(unpinned.contains("Updated metadata"), "{unpinned}");
+        assert!(unpinned.contains("pinned: false"), "{unpinned}");
+        assert!(unpinned.contains(&id), "{unpinned}");
+
+        let snap_after = load_tool_playbooks_snapshot(&ctx.config.knowledge, &ws_key);
+        assert!(
+            !snap_after
+                .get("video_gen")
+                .is_some_and(|docs| docs.iter().any(|d| d.id == id)),
+            "unpinned source should no longer appear in playbook snapshot: {snap_after:?}"
+        );
+
+        let got = Tool::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Get,
+                id: Some(id.clone()),
+                ..Default::default()
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(!got.contains("pinned"), "{got}");
+        assert!(got.contains("Original alpha_token guidance."), "{got}");
+
+        // 2. Repeating the same pin state is a no-op.
+        let unchanged = Tool::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Update,
+                id: Some(id.clone()),
+                pinned: Some(false),
+                ..Default::default()
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(unchanged.contains("is unchanged"), "{unchanged}");
+
+        // 3. Update title, kind, collection, and scope together (recomputes deterministic ID).
+        let moved = Tool::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Update,
+                id: Some(id.clone()),
+                collection: Some("coder".into()),
+                scope: Some(KnowledgeScope::Workspace),
+                kind: Some(KnowledgeKind::Lesson),
+                title: Some("Refined Lesson".into()),
+                ..Default::default()
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+        let moved_id = deterministic_source_id("coder", &ws_key, "note:full-reference-guide");
+        assert_ne!(moved_id, id);
+        assert!(moved.contains("Updated metadata"), "{moved}");
+        assert!(moved.contains(&moved_id), "{moved}");
+        assert!(moved.contains(&format!("(moved from '{id}')")), "{moved}");
+        assert!(moved.contains("in 'coder'"), "{moved}");
+        assert!(moved.contains("scope: workspace"), "{moved}");
+        assert!(moved.contains("kind: lesson"), "{moved}");
+        assert!(moved.contains("title: \"Refined Lesson\""), "{moved}");
+
+        // FTS5 search still finds the original content under the migrated ID.
+        let migrated_query = Tool::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Query,
+                collection: Some("coder".into()),
+                query: Some("alpha_token".into()),
+                ..Default::default()
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(
+            migrated_query.contains("Refined Lesson"),
+            "{migrated_query}"
+        );
+        assert!(migrated_query.contains("alpha_token"), "{migrated_query}");
+
+        let old_list = Tool::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::List,
+                collection: Some("video_gen".into()),
+                ..Default::default()
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(!old_list.contains(&id), "{old_list}");
+
+        let new_list = Tool::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::List,
+                collection: Some("coder".into()),
+                scope: Some(KnowledgeScope::Workspace),
+                ..Default::default()
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(new_list.contains(&moved_id), "{new_list}");
+        assert!(new_list.contains("Refined Lesson"), "{new_list}");
+        assert!(new_list.contains("lesson"), "{new_list}");
+
+        // 4. Replace content and verify FTS5 re-indexing + verbatim `get`.
+        let reindexed = Tool::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Update,
+                id: Some(moved_id.clone()),
+                content: Some("# Updated\n\nReplacement beta_token instructions.".into()),
+                pinned: Some(true),
+                ..Default::default()
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(
+            reindexed.contains("Updated knowledge source"),
+            "{reindexed}"
+        );
+        assert!(reindexed.contains("chunk(s)"), "{reindexed}");
+        assert!(reindexed.contains("pinned: true"), "{reindexed}");
+
+        let old_query = Tool::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Query,
+                query: Some("alpha_token".into()),
+                ..Default::default()
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(old_query.contains("No matching knowledge"), "{old_query}");
+
+        let new_query = Tool::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Query,
+                query: Some("beta_token".into()),
+                ..Default::default()
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(new_query.contains("Refined Lesson"), "{new_query}");
+        assert!(new_query.contains("beta_token"), "{new_query}");
+
+        let got_after = Tool::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Get,
+                id: Some(moved_id.clone()),
+                ..Default::default()
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(
+            got_after.contains("Replacement beta_token instructions."),
+            "{got_after}"
+        );
+        assert!(got_after.contains("pinned, lesson"), "{got_after}");
+
+        // 5. Re-submitting identical content with no metadata changes reports unchanged.
+        let same_content = Tool::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Update,
+                id: Some(moved_id),
+                content: Some("# Updated\n\nReplacement beta_token instructions.".into()),
+                ..Default::default()
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(same_content.contains("is unchanged"), "{same_content}");
+    }
+
+    #[tokio::test]
+    async fn knowledge_update_move_recomputes_id_avoids_upsert_collision_and_rejects_conflicts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = test_ctx(&tmp);
+        let ws_key = ctx.config.workspace_key();
+
+        // Add original note in `notes` (workspace).
+        let orig_added = Tool::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Add,
+                collection: Some("notes".into()),
+                scope: Some(KnowledgeScope::Workspace),
+                title: Some("Shared Rule".into()),
+                content: Some("Original moved_rule_v1 content.".into()),
+                ..Default::default()
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+        let orig_id = orig_added.split('\'').nth(1).unwrap().to_string();
+
+        // Move to `coder` (global) while also updating content in one call.
+        let moved = Tool::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Update,
+                id: Some(orig_id.clone()),
+                collection: Some("coder".into()),
+                scope: Some(KnowledgeScope::Global),
+                content: Some("Promoted moved_rule_v2 content.".into()),
+                ..Default::default()
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+        let promoted_id = deterministic_source_id("coder", "", "note:shared-rule");
+        assert!(moved.contains(&promoted_id), "{moved}");
+        assert!(
+            moved.contains(&format!("(moved from '{orig_id}')")),
+            "{moved}"
+        );
+
+        // Old ID no longer exists; old content token is purged from FTS5.
+        let old_get = Tool::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Get,
+                id: Some(orig_id.clone()),
+                ..Default::default()
+            },
+            &ctx,
+        )
+        .await;
+        assert!(old_get.is_err());
+        let old_q = Tool::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Query,
+                query: Some("moved_rule_v1".into()),
+                ..Default::default()
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(old_q.contains("No matching knowledge"), "{old_q}");
+
+        // Re-adding at the OLD (collection, scope, title) creates a fresh note without
+        // overwriting or moving the promoted global record.
+        let readded = Tool::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Add,
+                collection: Some("notes".into()),
+                scope: Some(KnowledgeScope::Workspace),
+                title: Some("Shared Rule".into()),
+                content: Some("Fresh workspace_replacement_v3 content.".into()),
+                ..Default::default()
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(readded.contains(&orig_id), "{readded}");
+
+        let promoted_still_intact = Tool::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Get,
+                id: Some(promoted_id.clone()),
+                ..Default::default()
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(
+            promoted_still_intact.contains("Promoted moved_rule_v2 content."),
+            "{promoted_still_intact}"
+        );
+        assert!(
+            promoted_still_intact.contains("[coder | global]"),
+            "{promoted_still_intact}"
+        );
+
+        // Moving the workspace note onto the already-occupied `(coder, global, note:shared-rule)`
+        // fails with a clear conflict error and leaves both sources untouched.
+        let conflict = Tool::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Update,
+                id: Some(orig_id.clone()),
+                collection: Some("coder".into()),
+                scope: Some(KnowledgeScope::Global),
+                ..Default::default()
+            },
+            &ctx,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            conflict.to_string().contains("already exists"),
+            "expected conflict error, got: {conflict}"
+        );
+
+        let ws_note_intact = Tool::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Get,
+                id: Some(orig_id),
+                ..Default::default()
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(
+            ws_note_intact.contains("Fresh workspace_replacement_v3 content."),
+            "{ws_note_intact}"
+        );
+        let expected_ws_id = deterministic_source_id("notes", &ws_key, "note:shared-rule");
+        assert!(ws_note_intact.contains(&expected_ws_id), "{ws_note_intact}");
+
+        // Re-adding at the NEW (coder, global, Shared Rule) upserts the promoted source cleanly
+        // without creating a duplicate.
+        let upserted = Tool::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Add,
+                collection: Some("coder".into()),
+                scope: Some(KnowledgeScope::Global),
+                title: Some("Shared Rule".into()),
+                content: Some("Upserted moved_rule_v4 content.".into()),
+                ..Default::default()
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(upserted.contains(&promoted_id), "{upserted}");
+
+        let coder_list = Tool::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::List,
+                collection: Some("coder".into()),
+                ..Default::default()
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            coder_list.matches("Shared Rule").count(),
+            1,
+            "expected upsert to avoid duplicates:\n{coder_list}"
+        );
+    }
+
+    #[tokio::test]
+    async fn knowledge_update_validates_inputs_and_enforces_workspace_isolation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_a = tmp.path().join("ws_a");
+        let ws_b = tmp.path().join("ws_b");
+        std::fs::create_dir_all(&ws_a).unwrap();
+        std::fs::create_dir_all(&ws_b).unwrap();
+
+        let mut ctx_a = test_ctx(&tmp);
+        ctx_a.root = ws_a.clone();
+        ctx_a.config.workspace = Some(ws_a.to_string_lossy().into_owned());
+
+        let mut ctx_b = test_ctx(&tmp);
+        ctx_b.root = ws_b.clone();
+        ctx_b.config.workspace = Some(ws_b.to_string_lossy().into_owned());
+
+        // Missing id
+        let err = Tool::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Update,
+                pinned: Some(false),
+                ..Default::default()
+            },
+            &ctx_a,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("'id' is required"), "{err}");
+
+        // No fields supplied
+        let err = Tool::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Update,
+                id: Some("deadbeef".into()),
+                ..Default::default()
+            },
+            &ctx_a,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("At least one field"), "{err}");
+
+        // Empty string fields are rejected rather than silently ignored
+        for (label, args) in [
+            (
+                "collection",
+                KnowledgeArgs {
+                    action: KnowledgeAction::Update,
+                    id: Some("deadbeef".into()),
+                    collection: Some("   ".into()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "title",
+                KnowledgeArgs {
+                    action: KnowledgeAction::Update,
+                    id: Some("deadbeef".into()),
+                    title: Some("".into()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "content",
+                KnowledgeArgs {
+                    action: KnowledgeAction::Update,
+                    id: Some("deadbeef".into()),
+                    content: Some(" \n\t ".into()),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let err = Tool::execute(args, &ctx_a).await.unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains(&format!("'{label}' cannot be empty")),
+                "expected empty error for {label}, got: {err}"
+            );
+        }
+
+        // Unknown ID
+        let err = Tool::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Update,
+                id: Some("nonexistent123456".into()),
+                pinned: Some(true),
+                ..Default::default()
+            },
+            &ctx_a,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("No knowledge source found"),
+            "{err}"
+        );
+
+        // Workspace isolation: a note stored in ws_b cannot be updated from ws_a
+        let ws_b_added = Tool::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Add,
+                collection: Some("notes".into()),
+                scope: Some(KnowledgeScope::Workspace),
+                title: Some("Workspace B Private".into()),
+                content: Some("Private to workspace B.".into()),
+                ..Default::default()
+            },
+            &ctx_b,
+        )
+        .await
+        .unwrap();
+        let ws_b_id = ws_b_added.split('\'').nth(1).unwrap().to_string();
+
+        let err = Tool::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Update,
+                id: Some(ws_b_id.clone()),
+                pinned: Some(true),
+                ..Default::default()
+            },
+            &ctx_a,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("No knowledge source found"),
+            "{err}"
+        );
+
+        // Updating it from ws_b succeeds.
+        let ok = Tool::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Update,
+                id: Some(ws_b_id),
+                pinned: Some(true),
+                ..Default::default()
+            },
+            &ctx_b,
+        )
+        .await
+        .unwrap();
+        assert!(ok.contains("pinned: true"), "{ok}");
     }
 }
