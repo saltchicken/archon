@@ -10,10 +10,11 @@
 use super::{
     AsyncTool, ToolContext, ToolMeta,
     comfyui::{
-        ComfyTimeouts, InputImageSource, LoraSpec, ResolvedLora, SavedMedia, SubmitSpec,
-        build_client, format_prompt_label, format_prompt_label_str, parse_aspect_ratio,
-        random_seed, resolve_input_image, resolve_video_output_dir, run_bg_cancel, run_bg_status,
-        snap_dim, submit_with_bg_support, upload_image, view_url,
+        ComfyTimeouts, LoraSpec, ResolvedLora, SavedMedia, SubmitSpec, append_lora_triggers,
+        build_client, chain_loras, format_prompt_label, format_prompt_label_str,
+        format_saved_media, parse_aspect_ratio, random_seed, resolve_input_image,
+        resolve_lora_specs, resolve_video_output_dir, run_bg_cancel, run_bg_status, snap_dim,
+        str_or_default, submit_with_bg_support, upload_source,
     },
 };
 use anyhow::{Result, bail};
@@ -327,16 +328,7 @@ struct ResolvedVideo {
 
 fn resolve_user_loras(args: &VideoGenArgs) -> Vec<ResolvedLora> {
     if !args.loras.is_empty() {
-        return args
-            .loras
-            .iter()
-            .filter(|l| !l.name.trim().is_empty())
-            .map(|l| ResolvedLora {
-                name: l.name.trim().to_string(),
-                strength: l.strength.unwrap_or(DEFAULT_LORA_STRENGTH),
-                trigger: l.trigger.trim().to_string(),
-            })
-            .collect();
+        return resolve_lora_specs(&args.loras, DEFAULT_LORA_STRENGTH);
     }
 
     let requested = args.lora_name.trim();
@@ -365,11 +357,7 @@ fn resolve_video_params(args: &VideoGenArgs) -> Result<ResolvedVideo> {
     let (length, effective_duration) = resolve_frame_length(args.length, args.duration, fps)?;
 
     let turbo = args.turbo.unwrap_or(false);
-    let turbo_lora_name = if args.turbo_lora_name.trim().is_empty() {
-        DEFAULT_TURBO_LORA.to_string()
-    } else {
-        args.turbo_lora_name.trim().to_string()
-    };
+    let turbo_lora_name = str_or_default(&args.turbo_lora_name, DEFAULT_TURBO_LORA);
     let turbo_strength = args.turbo_strength.unwrap_or(DEFAULT_TURBO_STRENGTH);
     let default_steps = if turbo {
         DEFAULT_TURBO_STEPS
@@ -387,31 +375,11 @@ fn resolve_video_params(args: &VideoGenArgs) -> Result<ResolvedVideo> {
     }
 
     Ok(ResolvedVideo {
-        unet_name: if args.unet_name.trim().is_empty() {
-            DEFAULT_UNET.to_string()
-        } else {
-            args.unet_name.trim().to_string()
-        },
-        clip_name: if args.clip_name.trim().is_empty() {
-            DEFAULT_CLIP.to_string()
-        } else {
-            args.clip_name.trim().to_string()
-        },
-        clip_type: if args.clip_type.trim().is_empty() {
-            DEFAULT_CLIP_TYPE.to_string()
-        } else {
-            args.clip_type.trim().to_string()
-        },
-        video_vae_name: if args.vae_name.trim().is_empty() {
-            DEFAULT_VIDEO_VAE.to_string()
-        } else {
-            args.vae_name.trim().to_string()
-        },
-        audio_vae_name: if args.audio_vae_name.trim().is_empty() {
-            DEFAULT_AUDIO_VAE.to_string()
-        } else {
-            args.audio_vae_name.trim().to_string()
-        },
+        unet_name: str_or_default(&args.unet_name, DEFAULT_UNET),
+        clip_name: str_or_default(&args.clip_name, DEFAULT_CLIP),
+        clip_type: str_or_default(&args.clip_type, DEFAULT_CLIP_TYPE),
+        video_vae_name: str_or_default(&args.vae_name, DEFAULT_VIDEO_VAE),
+        audio_vae_name: str_or_default(&args.audio_vae_name, DEFAULT_AUDIO_VAE),
         prompt: args.prompt.trim().to_string(),
         first_frame: None,
         last_frame: None,
@@ -423,26 +391,14 @@ fn resolve_video_params(args: &VideoGenArgs) -> Result<ResolvedVideo> {
         effective_duration,
         seed: args.seed.unwrap_or_else(random_seed),
         steps,
-        sampler_name: if args.sampler_name.trim().is_empty() {
-            DEFAULT_SAMPLER.to_string()
-        } else {
-            args.sampler_name.trim().to_string()
-        },
-        scheduler: if args.scheduler.trim().is_empty() {
-            DEFAULT_SCHEDULER.to_string()
-        } else {
-            args.scheduler.trim().to_string()
-        },
+        sampler_name: str_or_default(&args.sampler_name, DEFAULT_SAMPLER),
+        scheduler: str_or_default(&args.scheduler, DEFAULT_SCHEDULER),
         denoise,
         turbo,
         turbo_lora_name,
         turbo_strength,
         loras: resolve_user_loras(args),
-        filename_prefix: if args.filename_prefix.trim().is_empty() {
-            DEFAULT_FILENAME_PREFIX.to_string()
-        } else {
-            args.filename_prefix.trim().to_string()
-        },
+        filename_prefix: str_or_default(&args.filename_prefix, DEFAULT_FILENAME_PREFIX),
     })
 }
 
@@ -508,46 +464,17 @@ fn build_minimax_h3_graph(p: &ResolvedVideo) -> Value {
     );
 
     // Model chain: optional turbo LoRA followed by any user LoRAs.
-    let mut model_out = json!([unet_id, 0]);
+    let mut lora_pairs: Vec<(String, f64)> = Vec::new();
     if p.turbo {
-        let turbo_id = new_id();
-        graph.insert(
-            turbo_id.clone(),
-            json!({
-                "class_type": "LoraLoaderModelOnly",
-                "inputs": {
-                    "lora_name": p.turbo_lora_name,
-                    "strength_model": p.turbo_strength,
-                    "model": model_out
-                }
-            }),
-        );
-        model_out = json!([turbo_id, 0]);
+        lora_pairs.push((p.turbo_lora_name.clone(), p.turbo_strength));
     }
     for lora in &p.loras {
-        let lora_id = new_id();
-        graph.insert(
-            lora_id.clone(),
-            json!({
-                "class_type": "LoraLoaderModelOnly",
-                "inputs": {
-                    "lora_name": lora.name,
-                    "strength_model": lora.strength,
-                    "model": model_out
-                }
-            }),
-        );
-        model_out = json!([lora_id, 0]);
+        lora_pairs.push((lora.name.clone(), lora.strength));
     }
+    let model_out = chain_loras(&mut graph, &mut new_id, json!([unet_id, 0]), &lora_pairs);
 
     // Append any non-empty LoRA trigger phrases onto the prompt.
-    let mut prompt_text = p.prompt.clone();
-    for lora in &p.loras {
-        if !lora.trigger.is_empty() {
-            prompt_text.push_str(", ");
-            prompt_text.push_str(&lora.trigger);
-        }
-    }
+    let prompt_text = append_lora_triggers(&p.prompt, &p.loras);
 
     // Keyframe loading & target size wiring.
     let load_first_id = p.first_frame.as_ref().map(|fname| {
@@ -819,20 +746,10 @@ async fn run_img2vid(args: &VideoGenArgs, ctx: &ToolContext) -> Result<String> {
     let (client, base) = build_client(&args.server_url, ctx).await?;
 
     if let Some(src) = first_source {
-        params.first_frame = Some(match src {
-            InputImageSource::LocalUpload(path) => {
-                upload_image(&client, &base, &path, timeouts.request_secs).await?
-            }
-            InputImageSource::ServerFilename(name) => name,
-        });
+        params.first_frame = Some(upload_source(&client, &base, src, timeouts.request_secs).await?);
     }
     if let Some(src) = last_source {
-        params.last_frame = Some(match src {
-            InputImageSource::LocalUpload(path) => {
-                upload_image(&client, &base, &path, timeouts.request_secs).await?
-            }
-            InputImageSource::ServerFilename(name) => name,
-        });
+        params.last_frame = Some(upload_source(&client, &base, src, timeouts.request_secs).await?);
     }
 
     let graph = build_minimax_h3_graph(&params);
@@ -908,46 +825,6 @@ fn format_video_queued(p: &ResolvedVideo) -> String {
     out.trim_end().to_string()
 }
 
-fn format_saved_videos(out: &mut String, base: &Url, videos: &[SavedMedia]) {
-    for vid in videos {
-        if let Some(local) = &vid.local_path {
-            let _ = writeln!(out, "  video: {}", local.display());
-        } else {
-            let url = view_url(base, &vid.filename, &vid.subfolder, &vid.typ);
-            let _ = writeln!(out, "  video: {}", vid.filename);
-            let _ = writeln!(out, "    view: {url}");
-            let _ = writeln!(
-                out,
-                "    (could not download locally — open the URL in a browser)"
-            );
-            if let Some(reason) = &vid.download_error {
-                let _ = writeln!(out, "    reason: {reason}");
-            }
-        }
-        if let Some(meta) = &vid.metadata {
-            let mut parts = Vec::new();
-            if let (Some(w), Some(h)) = (meta.width, meta.height) {
-                parts.push(format!("{w}x{h}"));
-            }
-            if let Some(dur) = meta.duration {
-                parts.push(format!("{dur:.2}s"));
-            }
-            if let Some(frames) = meta.frame_count {
-                if let Some(fps) = meta.fps {
-                    parts.push(format!("{frames} frames @ {fps}fps"));
-                } else {
-                    parts.push(format!("{frames} frames"));
-                }
-            } else if let Some(fps) = meta.fps {
-                parts.push(format!("{fps}fps"));
-            }
-            if !parts.is_empty() {
-                let _ = writeln!(out, "    metadata: {}", parts.join(", "));
-            }
-        }
-    }
-}
-
 fn format_video_result(base: &Url, p: &ResolvedVideo, videos: &[SavedMedia]) -> String {
     let mut out = String::new();
     let mode = if p.first_frame.is_some() || p.last_frame.is_some() {
@@ -1008,7 +885,7 @@ fn format_video_result(base: &Url, p: &ResolvedVideo, videos: &[SavedMedia]) -> 
     let _ = writeln!(out, "  prompt: {}", p.prompt);
     let _ = writeln!(out, "  filename_prefix: {}", p.filename_prefix);
     out.push('\n');
-    format_saved_videos(&mut out, base, videos);
+    format_saved_media(&mut out, base, videos, "video", true);
     out.trim_end().to_string()
 }
 

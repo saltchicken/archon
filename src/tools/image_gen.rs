@@ -20,10 +20,10 @@ use super::executor::progress::TOOL_PROGRESS_TX;
 use super::{
     AsyncTool, ToolContext, ToolMeta,
     comfyui::{
-        ComfyTimeouts, InputImageSource, ResolvedLora, SavedMedia, SubmitSpec, build_client,
-        format_prompt_label, format_prompt_label_str, parse_aspect_ratio, random_seed,
-        resolve_input_image, run_bg_cancel, run_bg_status, snap_dim, submit_with_bg_support,
-        upload_image, view_url,
+        ComfyTimeouts, ResolvedLora, SavedMedia, SubmitSpec, append_lora_triggers, build_client,
+        chain_loras, format_prompt_label, format_prompt_label_str, format_saved_media,
+        parse_aspect_ratio, random_seed, resolve_input_image, resolve_lora_specs, run_bg_cancel,
+        run_bg_status, snap_dim, str_or_default, submit_with_bg_support, upload_source,
     },
 };
 #[cfg(test)]
@@ -316,21 +316,9 @@ fn resolve_edit_params(args: &ImageGenArgs) -> Result<ResolvedEdit> {
         || args.height.is_some()
         || parse_aspect_ratio(&args.aspect_ratio).is_some();
     Ok(ResolvedEdit {
-        unet_name: if args.unet_name.trim().is_empty() {
-            EDIT_DEFAULT_UNET.to_string()
-        } else {
-            args.unet_name.trim().to_string()
-        },
-        clip_name: if args.clip_name.trim().is_empty() {
-            EDIT_DEFAULT_CLIP.to_string()
-        } else {
-            args.clip_name.trim().to_string()
-        },
-        vae_name: if args.vae_name.trim().is_empty() {
-            EDIT_DEFAULT_VAE.to_string()
-        } else {
-            args.vae_name.trim().to_string()
-        },
+        unet_name: str_or_default(&args.unet_name, EDIT_DEFAULT_UNET),
+        clip_name: str_or_default(&args.clip_name, EDIT_DEFAULT_CLIP),
+        vae_name: str_or_default(&args.vae_name, EDIT_DEFAULT_VAE),
         images: Vec::new(), // filled in at runtime after upload
         prompt: args.prompt.trim().to_string(),
         negative_prompt: args.negative_prompt.trim().to_string(),
@@ -340,22 +328,10 @@ fn resolve_edit_params(args: &ImageGenArgs) -> Result<ResolvedEdit> {
         seed: args.seed.unwrap_or_else(random_seed),
         steps: args.steps.unwrap_or(EDIT_DEFAULT_STEPS),
         cfg: args.cfg.unwrap_or(EDIT_DEFAULT_CFG),
-        sampler_name: if args.sampler_name.trim().is_empty() {
-            EDIT_DEFAULT_SAMPLER.to_string()
-        } else {
-            args.sampler_name.trim().to_string()
-        },
-        scheduler: if args.scheduler.trim().is_empty() {
-            EDIT_DEFAULT_SCHEDULER.to_string()
-        } else {
-            args.scheduler.trim().to_string()
-        },
+        sampler_name: str_or_default(&args.sampler_name, EDIT_DEFAULT_SAMPLER),
+        scheduler: str_or_default(&args.scheduler, EDIT_DEFAULT_SCHEDULER),
         denoise: args.denoise.unwrap_or(EDIT_DEFAULT_DENOISE),
-        filename_prefix: if args.filename_prefix.trim().is_empty() {
-            "image_edit".to_string()
-        } else {
-            args.filename_prefix.trim().to_string()
-        },
+        filename_prefix: str_or_default(&args.filename_prefix, "image_edit"),
     })
 }
 
@@ -399,16 +375,7 @@ struct ResolvedTxt2Img {
 fn resolve_loras(args: &ImageGenArgs) -> Vec<ResolvedLora> {
     // Multi-LoRA takes precedence when provided (skip blank names).
     if !args.loras.is_empty() {
-        return args
-            .loras
-            .iter()
-            .filter(|l| !l.name.trim().is_empty())
-            .map(|l| ResolvedLora {
-                name: l.name.trim().to_string(),
-                strength: l.strength.unwrap_or(KREA2_DEFAULT_LORA_STRENGTH),
-                trigger: l.trigger.trim().to_string(),
-            })
-            .collect();
+        return resolve_lora_specs(&args.loras, KREA2_DEFAULT_LORA_STRENGTH);
     }
 
     // Fall back to the single-LoRA fields.
@@ -454,26 +421,10 @@ fn resolve_txt2img_params(args: &ImageGenArgs) -> Result<ResolvedTxt2Img> {
         }
     };
     Ok(ResolvedTxt2Img {
-        unet_name: if args.unet_name.trim().is_empty() {
-            KREA2_DEFAULT_UNET.to_string()
-        } else {
-            args.unet_name.trim().to_string()
-        },
-        clip_name: if args.clip_name.trim().is_empty() {
-            KREA2_DEFAULT_CLIP.to_string()
-        } else {
-            args.clip_name.trim().to_string()
-        },
-        clip_type: if args.clip_type.trim().is_empty() {
-            "krea2".to_string()
-        } else {
-            args.clip_type.trim().to_string()
-        },
-        vae_name: if args.vae_name.trim().is_empty() {
-            KREA2_DEFAULT_VAE.to_string()
-        } else {
-            args.vae_name.trim().to_string()
-        },
+        unet_name: str_or_default(&args.unet_name, KREA2_DEFAULT_UNET),
+        clip_name: str_or_default(&args.clip_name, KREA2_DEFAULT_CLIP),
+        clip_type: str_or_default(&args.clip_type, "krea2"),
+        vae_name: str_or_default(&args.vae_name, KREA2_DEFAULT_VAE),
         prompt: args.prompt.trim().to_string(),
         negative_prompt: args.negative_prompt.trim().to_string(),
         negative_mode,
@@ -484,22 +435,10 @@ fn resolve_txt2img_params(args: &ImageGenArgs) -> Result<ResolvedTxt2Img> {
         seed: args.seed.unwrap_or_else(random_seed),
         steps: args.steps.unwrap_or(KREA2_DEFAULT_STEPS),
         cfg: args.cfg.unwrap_or(KREA2_DEFAULT_CFG),
-        sampler_name: if args.sampler_name.trim().is_empty() {
-            KREA2_DEFAULT_SAMPLER.to_string()
-        } else {
-            args.sampler_name.trim().to_string()
-        },
-        scheduler: if args.scheduler.trim().is_empty() {
-            KREA2_DEFAULT_SCHEDULER.to_string()
-        } else {
-            args.scheduler.trim().to_string()
-        },
+        sampler_name: str_or_default(&args.sampler_name, KREA2_DEFAULT_SAMPLER),
+        scheduler: str_or_default(&args.scheduler, KREA2_DEFAULT_SCHEDULER),
         denoise: args.denoise.unwrap_or(KREA2_DEFAULT_DENOISE),
-        filename_prefix: if args.filename_prefix.trim().is_empty() {
-            KREA2_DEFAULT_FILENAME_PREFIX.to_string()
-        } else {
-            args.filename_prefix.trim().to_string()
-        },
+        filename_prefix: str_or_default(&args.filename_prefix, KREA2_DEFAULT_FILENAME_PREFIX),
     })
 }
 
@@ -711,31 +650,15 @@ fn build_txt2img_graph(p: &ResolvedTxt2Img) -> Value {
     );
 
     // LoRA chain: each node feeds the next; the final output is the model input.
-    let mut model_out = json!([unet_id, 0]);
-    for lora in &p.loras {
-        let lora_id = new_id();
-        graph.insert(
-            lora_id.clone(),
-            json!({
-                "class_type": "LoraLoaderModelOnly",
-                "inputs": {
-                    "lora_name": lora.name,
-                    "strength_model": lora.strength,
-                    "model": model_out
-                }
-            }),
-        );
-        model_out = json!([lora_id, 0]);
-    }
+    let lora_pairs: Vec<(String, f64)> = p
+        .loras
+        .iter()
+        .map(|l| (l.name.clone(), l.strength))
+        .collect();
+    let model_out = chain_loras(&mut graph, &mut new_id, json!([unet_id, 0]), &lora_pairs);
 
     // Concatenate any non-empty trigger phrases onto the base prompt.
-    let mut prompt_text = p.prompt.clone();
-    for lora in &p.loras {
-        if !lora.trigger.is_empty() {
-            prompt_text.push_str(", ");
-            prompt_text.push_str(&lora.trigger);
-        }
-    }
+    let prompt_text = append_lora_triggers(&p.prompt, &p.loras);
 
     let text_id = new_id();
     graph.insert(
@@ -878,12 +801,9 @@ async fn run_edit(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
 
     // Upload local files (canvas → `images.image_1`, refs → `image_2`, ...).
     for source in sources {
-        params.images.push(match source {
-            InputImageSource::LocalUpload(path) => {
-                upload_image(&client, &base, &path, timeouts.request_secs).await?
-            }
-            InputImageSource::ServerFilename(name) => name,
-        });
+        params
+            .images
+            .push(upload_source(&client, &base, source, timeouts.request_secs).await?);
     }
 
     let graph = build_edit_graph(&params)?;
@@ -969,12 +889,7 @@ async fn run_img2img(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
 
     let timeouts = ComfyTimeouts::for_images(args.timeout_secs, &ctx.config.comfyui);
     let (client, base) = build_client(&args.server_url, ctx).await?;
-    params.input_image = Some(match source {
-        InputImageSource::LocalUpload(path) => {
-            upload_image(&client, &base, &path, timeouts.request_secs).await?
-        }
-        InputImageSource::ServerFilename(name) => name,
-    });
+    params.input_image = Some(upload_source(&client, &base, source, timeouts.request_secs).await?);
 
     let graph = build_txt2img_graph(&params);
     let label = format_prompt_label_str("img2img", &params.prompt);
@@ -1064,28 +979,6 @@ fn format_txt2img_queued(p: &ResolvedTxt2Img) -> String {
     out.trim_end().to_string()
 }
 
-fn format_saved_images(out: &mut String, base: &Url, images: &[SavedMedia]) {
-    for img in images {
-        if let Some(local) = &img.local_path {
-            // Saved to the configured image output directory — the TUI detects
-            // the image path and embeds the image inline in the conversation
-            // window (see ui/images.rs).
-            let _ = writeln!(out, "  image: {}", local.display());
-        } else {
-            let url = view_url(base, &img.filename, &img.subfolder, &img.typ);
-            let _ = writeln!(out, "  image: {}", img.filename);
-            let _ = writeln!(out, "    view: {url}");
-            let _ = writeln!(
-                out,
-                "    (could not download locally — open the URL in a browser)"
-            );
-            if let Some(reason) = &img.download_error {
-                let _ = writeln!(out, "    reason: {reason}");
-            }
-        }
-    }
-}
-
 /// Format the result of a txt2img / img2img generation for display.
 fn format_txt2img_result(base: &Url, p: &ResolvedTxt2Img, images: &[SavedMedia]) -> String {
     let mut out = String::new();
@@ -1130,7 +1023,7 @@ fn format_txt2img_result(base: &Url, p: &ResolvedTxt2Img, images: &[SavedMedia])
     }
     let _ = writeln!(out, "  filename_prefix: {}", p.filename_prefix);
     out.push('\n');
-    format_saved_images(&mut out, base, images);
+    format_saved_media(&mut out, base, images, "image", false);
     out.trim_end().to_string()
 }
 
@@ -1161,7 +1054,7 @@ fn format_edit_result(base: &Url, p: &ResolvedEdit, images: &[SavedMedia]) -> St
         let _ = writeln!(out, "  negative: {}", p.negative_prompt);
     }
     out.push('\n');
-    format_saved_images(&mut out, base, images);
+    format_saved_media(&mut out, base, images, "image", false);
     out.trim_end().to_string()
 }
 
@@ -1246,6 +1139,7 @@ impl AsyncTool for Tool {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
+    use crate::tools::comfyui::{InputImageSource, upload_image, view_url};
 
     #[test]
     fn resolve_image_output_dir_defaults_to_xdg_cache() {
@@ -1527,7 +1421,7 @@ mod tests {
             metadata: None,
         };
         let mut out = String::new();
-        format_saved_images(&mut out, &base, &[img]);
+        format_saved_media(&mut out, &base, &[img], "image", false);
         assert!(
             out.contains("could not download locally"),
             "unexpected: {out}"
@@ -1551,7 +1445,7 @@ mod tests {
             metadata: None,
         };
         let mut out2 = String::new();
-        format_saved_images(&mut out2, &base, &[img_noreason]);
+        format_saved_media(&mut out2, &base, &[img_noreason], "image", false);
         assert!(
             out2.contains("could not download locally"),
             "unexpected: {out2}"

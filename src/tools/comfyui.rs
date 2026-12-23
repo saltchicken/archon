@@ -18,6 +18,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1280,4 +1281,142 @@ pub(super) fn format_prompt_label_str(action: &str, prompt: &str) -> String {
 pub(super) fn format_prompt_label(action: &str, args: &Value) -> String {
     let prompt = args.get("prompt").and_then(Value::as_str).unwrap_or("");
     format_prompt_label_str(action, prompt)
+}
+
+// ── Shared LoRA / media formatting helpers (image_gen & video_gen) ──────────
+
+/// Return `raw` trimmed, or `default` when `raw` is blank. Collapses the repeated
+/// `if args.X.trim().is_empty() { DEFAULT } else { ... }` idiom in the per-tool
+/// parameter resolvers.
+pub(super) fn str_or_default(raw: &str, default: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        default.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Resolve a multi-LoRA `loras` array into ordered [`ResolvedLora`] entries,
+/// skipping blank names and applying `default_strength` where omitted. Shared by
+/// `image_gen` and `video_gen` (their single-LoRA fallbacks differ and stay local).
+pub(super) fn resolve_lora_specs(loras: &[LoraSpec], default_strength: f64) -> Vec<ResolvedLora> {
+    loras
+        .iter()
+        .filter(|l| !l.name.trim().is_empty())
+        .map(|l| ResolvedLora {
+            name: l.name.trim().to_string(),
+            strength: l.strength.unwrap_or(default_strength),
+            trigger: l.trigger.trim().to_string(),
+        })
+        .collect()
+}
+
+/// Append each LoRA's non-empty `trigger` phrase to `prompt`, comma-separated.
+pub(super) fn append_lora_triggers(prompt: &str, loras: &[ResolvedLora]) -> String {
+    let mut out = prompt.to_string();
+    for lora in loras {
+        if !lora.trigger.is_empty() {
+            out.push_str(", ");
+            out.push_str(&lora.trigger);
+        }
+    }
+    out
+}
+
+/// Chain `LoraLoaderModelOnly` nodes (in order) onto `model_in`, inserting each
+/// into `graph` with a fresh id from `new_id`. Returns the final model reference
+/// (or `model_in` unchanged when `loras` is empty).
+pub(super) fn chain_loras<F>(
+    graph: &mut serde_json::Map<String, Value>,
+    new_id: &mut F,
+    model_in: Value,
+    loras: &[(String, f64)],
+) -> Value
+where
+    F: FnMut() -> String,
+{
+    let mut model_out = model_in;
+    for (name, strength) in loras {
+        let id = new_id();
+        graph.insert(
+            id.clone(),
+            json!({
+                "class_type": "LoraLoaderModelOnly",
+                "inputs": {
+                    "lora_name": name,
+                    "strength_model": strength,
+                    "model": model_out
+                }
+            }),
+        );
+        model_out = json!([id, 0]);
+    }
+    model_out
+}
+
+/// Resolve an [`InputImageSource`] to a ComfyUI server-side filename, uploading
+/// local files to `/upload/image` as needed. Collapses the repeated match in the
+/// `edit` / `img2img` / `img2vid` run paths.
+pub(super) async fn upload_source(
+    client: &Client,
+    base: &Url,
+    source: InputImageSource,
+    request_timeout_secs: u64,
+) -> Result<String> {
+    match source {
+        InputImageSource::LocalUpload(path) => {
+            upload_image(client, base, &path, request_timeout_secs).await
+        }
+        InputImageSource::ServerFilename(name) => Ok(name),
+    }
+}
+
+/// Format a list of downloaded [`SavedMedia`] for display. `noun` is the label
+/// prefix (`"image"` / `"video"`); `include_metadata` additionally prints the
+/// ComfyUI-reported metadata block (used by `video_gen`).
+pub(super) fn format_saved_media(
+    out: &mut String,
+    base: &Url,
+    media: &[SavedMedia],
+    noun: &str,
+    include_metadata: bool,
+) {
+    for item in media {
+        if let Some(local) = &item.local_path {
+            let _ = writeln!(out, "  {noun}: {}", local.display());
+        } else {
+            let url = view_url(base, &item.filename, &item.subfolder, &item.typ);
+            let _ = writeln!(out, "  {noun}: {}", item.filename);
+            let _ = writeln!(out, "    view: {url}");
+            let _ = writeln!(
+                out,
+                "    (could not download locally — open the URL in a browser)"
+            );
+            if let Some(reason) = &item.download_error {
+                let _ = writeln!(out, "    reason: {reason}");
+            }
+        }
+        if include_metadata && let Some(meta) = &item.metadata {
+            let mut parts = Vec::new();
+            if let (Some(w), Some(h)) = (meta.width, meta.height) {
+                parts.push(format!("{w}x{h}"));
+            }
+            if let Some(dur) = meta.duration {
+                parts.push(format!("{dur:.2}s"));
+            }
+            if let Some(frames) = meta.frame_count {
+                if let Some(fps) = meta.fps {
+                    parts.push(format!("{frames} frames @ {fps}fps"));
+                } else {
+                    parts.push(format!("{frames} frames"));
+                }
+            } else if let Some(fps) = meta.fps {
+                parts.push(format!("{fps}fps"));
+            }
+            if !parts.is_empty() {
+                let _ = writeln!(out, "    metadata: {}", parts.join(", "));
+            }
+        }
+    }
 }
