@@ -648,7 +648,7 @@ impl TuiApp {
                     // handler can open them regardless of the TUI's current CWD.
                     let target = match &link.target {
                         LinkTarget::LocalFile(raw) => {
-                            images::resolve_local_image_path(raw, workspace_root)
+                            images::resolve_local_media_path(raw, workspace_root)
                                 .map(|p| LinkTarget::LocalFile(p.to_string_lossy().into_owned()))
                                 .unwrap_or_else(|| link.target.clone())
                         }
@@ -702,7 +702,7 @@ impl TuiApp {
                 {
                     let raw_path = &styled_images[img_cursor].raw_path;
                     img_cursor += 1;
-                    let Some(resolved) = images::resolve_local_image_path(raw_path, workspace_root)
+                    let Some(resolved) = images::resolve_local_media_path(raw_path, workspace_root)
                     else {
                         continue;
                     };
@@ -1565,5 +1565,76 @@ mod tests {
             active_text.contains("sampling... 5s elapsed"),
             "{active_text}"
         );
+    }
+
+    #[test]
+    fn render_message_block_resolves_local_video_file_links_against_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let mut app = TuiApp::new("test-model".into(), Config::default(), cmd_tx);
+        app.msg_states.push(MsgUiState::default());
+
+        let md = "Relative: out/clip.mp4\nAbsolute: /tmp/abs.mov\nMarkdown: [watch video](nested/demo.webm)";
+        let opts = textwrap::Options::new(80).break_words(true);
+        let rendered = render_markdown_with_links(md, &opts);
+
+        let mut lines = Vec::new();
+        let bounds = Size::new(80, 20);
+        app.render_message_block(
+            0,
+            vec![Span::raw("▸ ARCHON ")],
+            false,
+            &rendered,
+            &mut lines,
+            false,
+            bounds,
+            dir.path(),
+        );
+
+        assert_eq!(
+            app.links.len(),
+            3,
+            "got: {:?}",
+            app.links.iter().map(|l| &l.target).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            app.links[0].target,
+            LinkTarget::LocalFile(
+                dir.path()
+                    .join("out/clip.mp4")
+                    .to_string_lossy()
+                    .into_owned()
+            )
+        );
+        assert_eq!(
+            app.links[1].target,
+            LinkTarget::LocalFile("/tmp/abs.mov".into())
+        );
+        assert_eq!(
+            app.links[2].target,
+            LinkTarget::LocalFile(
+                dir.path()
+                    .join("nested/demo.webm")
+                    .to_string_lossy()
+                    .into_owned()
+            )
+        );
+        assert!(app.embedded_images.is_empty());
+
+        // Collapsing the message suppresses local video links as well.
+        app.links.clear();
+        app.msg_states[0].collapsed = true;
+        let mut collapsed_lines = Vec::new();
+        app.render_message_block(
+            0,
+            vec![Span::raw("▸ ARCHON ")],
+            false,
+            &rendered,
+            &mut collapsed_lines,
+            false,
+            bounds,
+            dir.path(),
+        );
+        assert!(app.links.is_empty());
     }
 }

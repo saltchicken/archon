@@ -167,14 +167,14 @@ fn expand_tilde_with_home(path: &str, home: Option<&str>) -> String {
     path.to_string()
 }
 
-/// Resolve a raw image path extracted from message text against `$HOME` (for
-/// `~/...`) or `workspace_root` (for relative paths).
-pub(super) fn resolve_local_image_path(raw: &str, workspace_root: &Path) -> Option<PathBuf> {
+/// Resolve a raw local media path (image or video) extracted from message text
+/// against `$HOME` (for `~/...`) or `workspace_root` (for relative paths).
+pub(super) fn resolve_local_media_path(raw: &str, workspace_root: &Path) -> Option<PathBuf> {
     let home = std::env::var("HOME").ok();
-    resolve_local_image_path_with_home(raw, workspace_root, home.as_deref())
+    resolve_local_media_path_with_home(raw, workspace_root, home.as_deref())
 }
 
-fn resolve_local_image_path_with_home(
+fn resolve_local_media_path_with_home(
     raw: &str,
     workspace_root: &Path,
     home: Option<&str>,
@@ -200,7 +200,7 @@ fn resolve_local_image_path_with_home(
 pub(super) fn text_has_existing_local_image(text: &str, workspace_root: &Path) -> bool {
     super::markdown::extract_image_refs(text)
         .into_iter()
-        .filter_map(|raw| resolve_local_image_path(&raw, workspace_root))
+        .filter_map(|raw| resolve_local_media_path(&raw, workspace_root))
         .any(|p| std::fs::metadata(&p).is_ok_and(|m| m.is_file() && m.len() > 0))
 }
 
@@ -861,21 +861,21 @@ mod tests {
     }
 
     #[test]
-    fn resolve_local_image_path_expands_tilde_and_resolves_relative() {
+    fn resolve_local_media_path_expands_tilde_and_resolves_relative() {
         let ws = Path::new("/work/repo");
         assert_eq!(
-            resolve_local_image_path_with_home("~/Pictures/shot.png", ws, Some("/home/tester/")),
+            resolve_local_media_path_with_home("~/Pictures/shot.png", ws, Some("/home/tester/")),
             Some(PathBuf::from("/home/tester/Pictures/shot.png"))
         );
         assert_eq!(
-            resolve_local_image_path_with_home("assets/logo.png", ws, None),
+            resolve_local_media_path_with_home("assets/logo.png", ws, None),
             Some(PathBuf::from("/work/repo/assets/logo.png"))
         );
         assert_eq!(
-            resolve_local_image_path_with_home("`/tmp/image_gen_00001_.png`", ws, None),
+            resolve_local_media_path_with_home("`/tmp/image_gen_00001_.png`", ws, None),
             Some(PathBuf::from("/tmp/image_gen_00001_.png"))
         );
-        assert_eq!(resolve_local_image_path_with_home("   ", ws, None), None);
+        assert_eq!(resolve_local_media_path_with_home("   ", ws, None), None);
     }
 
     #[test]

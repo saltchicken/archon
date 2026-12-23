@@ -384,11 +384,10 @@ enum LinkKind {
     Video,
 }
 
-/// True if `t` looks like a local raster image file reference (a path or bare
-/// filename ending in a known raster image extension with a real filename stem).
-fn is_image_ref(t: &str) -> bool {
-    const EXTS: [&str; 6] = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"];
-    let Some(ext) = EXTS.iter().find(|&&ext| {
+/// True if `t` looks like a local media file reference ending in one of `exts`
+/// (case-insensitive ASCII) with a real alphanumeric filename stem and no globs.
+fn is_media_ref(t: &str, exts: &[&str]) -> bool {
+    let Some(&ext) = exts.iter().find(|&&ext| {
         t.len() > ext.len()
             && t.as_bytes()[t.len() - ext.len()..].eq_ignore_ascii_case(ext.as_bytes())
     }) else {
@@ -399,19 +398,18 @@ fn is_image_ref(t: &str) -> bool {
     !stem.contains('*') && filename_stem.chars().any(char::is_alphanumeric)
 }
 
+/// True if `t` looks like a local raster image file reference (a path or bare
+/// filename ending in a known raster image extension with a real filename stem).
+fn is_image_ref(t: &str) -> bool {
+    const EXTS: [&str; 6] = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"];
+    is_media_ref(t, &EXTS)
+}
+
 /// True if `t` looks like a local video file reference (a path or bare filename
 /// ending in a known video extension with a real filename stem).
 fn is_video_ref(t: &str) -> bool {
     const EXTS: [&str; 5] = [".mp4", ".mov", ".webm", ".m4v", ".mkv"];
-    let Some(ext) = EXTS.iter().find(|&&ext| {
-        t.len() > ext.len()
-            && t.as_bytes()[t.len() - ext.len()..].eq_ignore_ascii_case(ext.as_bytes())
-    }) else {
-        return false;
-    };
-    let stem = &t[..t.len() - ext.len()];
-    let filename_stem = stem.rsplit('/').next().unwrap_or(stem);
-    !stem.contains('*') && filename_stem.chars().any(char::is_alphanumeric)
+    is_media_ref(t, &EXTS)
 }
 
 /// Find the earliest occurrence of `needle` inside `haystack` where the byte
@@ -504,12 +502,13 @@ fn find_url_in_token(token: &str) -> Option<(usize, usize)> {
     Some((scheme_pos, end))
 }
 
-/// Locate a local image file reference inside a single whitespace-delimited
-/// token, trimming surrounding quotes, brackets, emphasis delimiters, and
-/// trailing sentence punctuation so the returned range is the clean path.
-fn find_image_in_token(token: &str) -> Option<(usize, usize)> {
+/// Locate a local media file reference matching `pred` inside a single
+/// whitespace-delimited token, trimming markdown link prefixes (`[label](path)`),
+/// surrounding quotes, brackets, emphasis delimiters, and trailing sentence
+/// punctuation so the returned range is the clean path.
+fn find_media_in_token(token: &str, pred: impl Fn(&str) -> bool) -> Option<(usize, usize)> {
     // Handle inline markdown image/link syntax such as `![alt](shot.png)`,
-    // `[img](a/b.png)`, or the tail token of `![alt with spaces](a/b.png)`.
+    // `[clip](a/b.mp4)`, or the tail token of `[watch video](a/b.mp4)`.
     let mut start = if let Some(idx) = token.find("](") {
         idx + 2
     } else {
@@ -547,39 +546,13 @@ fn find_image_in_token(token: &str) -> Option<(usize, usize)> {
         end -= 1;
     }
 
-    (end > start && is_image_ref(&token[start..end])).then_some((start, end))
+    (end > start && pred(&token[start..end])).then_some((start, end))
 }
 
-/// Locate a local video file reference inside a single whitespace-delimited
-/// token so the returned range is the clean path. Trims surrounding quotes,
-/// brackets, emphasis delimiters, and trailing sentence punctuation.
-fn find_video_in_token(token: &str) -> Option<(usize, usize)> {
-    const LEAD: [u8; 8] = [b'"', b'`', b'(', b'[', b'{', b'*', b'~', 0x27];
-    const TRAIL: [u8; 14] = [
-        b'"', b'`', b'.', b',', b';', b':', b'!', b'?', b')', b']', b'}', b'*', b'~', 0x27,
-    ];
-
-    let mut start = if let Some(idx) = token.find(")(") {
-        idx + 2
-    } else {
-        0
-    };
-    while start < token.len() && LEAD.contains(&token.as_bytes()[start]) {
-        start += 1;
-    }
-
-    let mut end = token.len();
-    while end > start && TRAIL.contains(&token.as_bytes()[end - 1]) {
-        end -= 1;
-    }
-
-    (end > start && is_video_ref(&token[start..end])).then_some((start, end))
-}
-
-/// Find clickable references (URLs and local image file references) in inline
-/// text, returning sorted non-overlapping `(start, end, kind)` byte ranges.
-/// Runs on prose and inline code spans (never on fenced code blocks, diffs, or
-/// raw tool parameter lines).
+/// Find clickable references (URLs, local image refs, and local video file
+/// refs) in inline text, returning sorted non-overlapping `(start, end, kind)`
+/// byte ranges. Runs on prose and inline code spans (never on fenced code
+/// blocks, diffs, or raw tool parameter lines).
 fn find_link_ranges(text: &str) -> Vec<(usize, usize, LinkKind)> {
     let mut tokens: Vec<(usize, usize)> = Vec::new();
     let mut start = 0usize;
@@ -600,9 +573,9 @@ fn find_link_ranges(text: &str) -> Vec<(usize, usize, LinkKind)> {
         let token = &text[s..e];
         if let Some((rel_s, rel_e)) = find_url_in_token(token) {
             ranges.push((s + rel_s, s + rel_e, LinkKind::Url));
-        } else if let Some((rel_s, rel_e)) = find_image_in_token(token) {
+        } else if let Some((rel_s, rel_e)) = find_media_in_token(token, is_image_ref) {
             ranges.push((s + rel_s, s + rel_e, LinkKind::Image));
-        } else if let Some((rel_s, rel_e)) = find_video_in_token(token) {
+        } else if let Some((rel_s, rel_e)) = find_media_in_token(token, is_video_ref) {
             ranges.push((s + rel_s, s + rel_e, LinkKind::Video));
         }
     }
@@ -662,9 +635,10 @@ pub(super) fn extract_image_refs(text: &str) -> Vec<String> {
     out
 }
 
-/// Re-style any URL substrings in an already-built span sequence and attach
-/// clickable [`LinkTarget`]s (for URLs) or embedded image paths (for local
-/// raster images) to each matching segment so targets survive line wrapping.
+/// Re-style URL and local video substrings in an already-built span sequence
+/// and attach clickable [`LinkTarget`]s (for URLs and local video files) or
+/// embedded image paths (for local raster images) to each matching segment so
+/// targets survive line wrapping.
 fn restyle_links(spans: Vec<Span<'static>>) -> Vec<StyledSegment> {
     let full: String = spans.iter().map(|s| s.content.as_ref()).collect();
     let ranges = find_link_ranges(&full);
@@ -2689,6 +2663,31 @@ mod tests {
         let opts = textwrap::Options::new(80);
         let rendered = render_markdown_with_links("saved to `clip.mp4` in /tmp", &opts);
         assert_eq!(rendered.links.len(), 1, "got: {:?}", rendered.links);
+        assert_eq!(
+            rendered.links[0].target,
+            LinkTarget::LocalFile("clip.mp4".into())
+        );
+        assert!(rendered.images.is_empty());
+    }
+
+    #[test]
+    fn video_markdown_links_and_punctuation_strip_delimiters() {
+        let opts = textwrap::Options::new(160);
+        let rendered = render_markdown_with_links(
+            "See [clip](/tmp/clip.mp4), [watch video](out/demo.mp4)!, (/tmp/a.mov), **b.webm**, and foo)(bar.mkv.",
+            &opts,
+        );
+        let targets: Vec<&LinkTarget> = rendered.links.iter().map(|l| &l.target).collect();
+        assert_eq!(
+            targets,
+            vec![
+                &LinkTarget::LocalFile("/tmp/clip.mp4".into()),
+                &LinkTarget::LocalFile("out/demo.mp4".into()),
+                &LinkTarget::LocalFile("/tmp/a.mov".into()),
+                &LinkTarget::LocalFile("b.webm".into()),
+                &LinkTarget::LocalFile("foo)(bar.mkv".into()),
+            ]
+        );
         assert!(rendered.images.is_empty());
     }
 

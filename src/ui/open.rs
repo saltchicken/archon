@@ -73,6 +73,9 @@ pub(super) fn open_link(target: &LinkTarget) -> Result<()> {
     let Some((program, args)) = resolve_launch_command(target) else {
         return Ok(());
     };
+    if let LinkTarget::LocalFile(_) = target {
+        tracing::info!(program, path = %args[0], "Opening local file link");
+    }
     spawn_app(program, &args)
 }
 
