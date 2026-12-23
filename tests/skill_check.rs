@@ -697,7 +697,6 @@ gate_model = "known-model"
     );
 }
 
-/*
 #[test]
 fn skill_check_and_resolve_support_knowledge_frontmatter() {
     let tmp = tempfile::tempdir().unwrap();
@@ -761,4 +760,3 @@ fn skill_check_and_resolve_support_knowledge_frontmatter() {
         no_kb_res.diagnostics
     );
 }
-*/

@@ -1481,7 +1481,6 @@ mod tests {
         );
     }
 
-    /*
     #[test]
     fn format_bg_tasks_badge_handles_empty_single_and_multiple_tasks() {
         assert_eq!(format_bg_tasks_badge(&[]), None);
@@ -1638,5 +1637,4 @@ mod tests {
         );
         assert!(app.links.is_empty());
     }
-    */
 }

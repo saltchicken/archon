@@ -322,7 +322,6 @@ mod tests {
         );
     }
 
-    /*
     #[test]
     fn stops_scanning_remaining_files_after_hitting_limit() {
         let dir = TempDir::new().unwrap();
@@ -362,5 +361,4 @@ mod tests {
             "should report early stop without scanning remaining files: {out}"
         );
     }
-    */
 }

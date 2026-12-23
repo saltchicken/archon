@@ -2599,7 +2599,6 @@ mod tests {
         assert!(rendered.images.is_empty(), "got: {:?}", rendered.images);
     }
 
-    /*
     #[test]
     fn video_path_is_detected_as_clickable_link() {
         let opts = textwrap::Options::new(80);
@@ -2758,7 +2757,6 @@ mod tests {
         assert!(rendered.links.is_empty(), "got: {:?}", rendered.links);
         assert!(rendered.images.is_empty());
     }
-    */
 
     #[test]
     fn url_detection_handles_scheme_precedence_case_boundaries_and_parens() {

@@ -954,7 +954,6 @@ mod tests {
         assert_eq!(tasks[1].title, "Beta");
     }
 
-    /*
     #[tokio::test]
     async fn handle_manage_knowledge_toggles_updates_reloads_and_resets() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1112,5 +1111,4 @@ mod tests {
         assert!(status.contains("nudge-recovery"), "{status}");
         assert!(status.contains("nudge-use(>=3)"), "{status}");
     }
-    */
 }

@@ -1214,7 +1214,6 @@ mod tests {
         );
     }
 
-    /*
     #[test]
     fn jobs_slash_command_dispatches_list_cancel_and_clear() {
         let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1312,5 +1311,4 @@ mod tests {
         assert!(parse_knowledge_slash_args("+cargo=").is_err());
         assert!(parse_knowledge_slash_args("-").is_err());
     }
-    */
 }

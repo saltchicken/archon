@@ -420,7 +420,6 @@ fn ipc_settings_defaults_and_toml_overrides() {
     assert_eq!(proj_cfg.ipc.port, 48999);
 }
 
-/*
 #[test]
 fn comfyui_settings_defaults_and_workspace_overrides() {
     use archon::config::{
@@ -589,7 +588,6 @@ X-Workspace = "true"
         Some(&"1".to_string())
     );
 }
-*/
 
 #[test]
 fn profile_name_validation_and_path_resolution() {

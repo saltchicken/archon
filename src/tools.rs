@@ -2175,7 +2175,6 @@ mod tests {
         assert_eq!(sys3, sys1);
     }
 
-    /*
     #[test]
     fn knowledge_collections_catalog_respects_gating_stability_and_cap() {
         use crate::tools::knowledge::KnowledgeCollectionEntry;
@@ -2387,7 +2386,6 @@ mod tests {
         assert!(sys_tagged.contains("- coder (global, workspace; tools: git)"));
         assert!(!sys_tagged.contains("browser"));
     }
-    */
 
     #[tokio::test]
     async fn load_tools_rejects_disabled_and_unknown_and_activates_enabled_with_fifo_eviction() {
@@ -2625,7 +2623,6 @@ mod tests {
         assert_eq!(st.loaded, vec!["git", "cargo", "browser"]);
     }
 
-    /*
     #[tokio::test]
     async fn load_tools_surfaces_brief_once_and_gates_on_knowledge() {
         use super::{AsyncTool, LOAD_TOOLS_NAME, ToolCall, ToolFunction, ToolMeta, knowledge};
@@ -3200,5 +3197,4 @@ mod tests {
             "note should be omitted when no collections have bound tools:\n{sys_unbound}"
         );
     }
-    */
 }

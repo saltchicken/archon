@@ -610,7 +610,6 @@ mod tests {
         );
     }
 
-    /*
     #[test]
     fn background_tasks_updated_does_not_clobber_active_stream() {
         use crate::engine::BackgroundTaskSnapshot;
@@ -689,5 +688,4 @@ mod tests {
             "scroll position must be preserved while reading earlier content"
         );
     }
-    */
 }

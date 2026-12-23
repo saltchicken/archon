@@ -105,6 +105,25 @@ fn truncate_clipboard_text(text: &str, cap: usize) -> String {
     out
 }
 
+/// Coerce a positional token to its natural JSON type (number/boolean) so that
+/// `#clipboard read_text 500` yields `max_chars: 500`, matching the named-arg path
+/// (`parse_manual_arg_value`) instead of the trait default's string coercion.
+fn coerce_positional_value(raw: &str) -> Value {
+    match raw {
+        "true" => Value::Bool(true),
+        "false" => Value::Bool(false),
+        _ => {
+            if let Ok(n) = raw.parse::<i64>() {
+                return Value::Number(n.into());
+            }
+            if let Ok(n) = raw.parse::<u64>() {
+                return Value::Number(n.into());
+            }
+            Value::String(raw.to_string())
+        }
+    }
+}
+
 /// Resolve the image source for `copy_image`: an attachment selector
 /// (`"attachment"`, `"attachment:N"`) or a local path under the workspace /
 /// configured `read_roots`. Mirrors [`super::image_ops`] input resolution.
@@ -267,6 +286,12 @@ impl ToolMeta for Tool {
             Some("read_text") => &["max_chars"],
             Some("read_image") => &[],
             _ => &["text"],
+        }
+    }
+
+    fn apply_positional_arg(token: &str, map: &mut serde_json::Map<String, Value>) {
+        if let Some(&k) = Self::positional_keys(token, map).iter().find(|&&k| !map.contains_key(k)) {
+            map.insert(k.into(), coerce_positional_value(token));
         }
     }
 
