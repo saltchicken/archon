@@ -204,8 +204,8 @@ pub const DEFAULT_COMFYUI_VIDEO_POLL_TIMEOUT_SECS: u64 = 900;
 pub const DEFAULT_COMFYUI_POLL_INTERVAL_MS: u64 = 1000;
 const MIN_COMFYUI_POLL_INTERVAL_MS: u64 = 50;
 
-/// Settings for connecting `image_gen` and `video_gen` to a local or remote
-/// ComfyUI instance.
+/// Settings for connecting `comfyui`, `image_gen`, and `video_gen` to a local
+/// or remote ComfyUI instance.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ComfyUiSettings {
@@ -1093,6 +1093,10 @@ impl Default for AppSettings {
                 "cargo:fmt_check",
                 "cargo:metadata",
                 "cargo:build",
+                "comfyui:history",
+                "comfyui:queue",
+                "comfyui:models",
+                "comfyui:system_stats",
                 "lua:lint",
                 "lua:fmt_check",
                 "lua:test",

@@ -2,7 +2,7 @@
 //! input-image resolution, and background job helpers used by `image_gen` and
 //! `video_gen`.
 
-use super::{
+use crate::tools::{
     ToolContext,
     executor::progress::TOOL_PROGRESS_TX,
     executor::utils::http::{SsrfPolicy, build_pinned_client_with_headers, validate_public_url},
@@ -23,7 +23,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub(super) const CLIENT_ID: &str = "archon";
+pub(in crate::tools) const CLIENT_ID: &str = "archon";
 
 // ── Output directory resolution ──────────────────────────────────────────────
 
@@ -90,7 +90,7 @@ pub struct LoraSpec {
 
 /// A fully-resolved LoRA entry ready for graph construction.
 #[derive(Debug, Clone)]
-pub(super) struct ResolvedLora {
+pub(in crate::tools) struct ResolvedLora {
     pub name: String,
     pub strength: f64,
     pub trigger: String,
@@ -100,7 +100,7 @@ pub(super) struct ResolvedLora {
 
 /// Optional media metadata reported by ComfyUI nodes (e.g. `SaveVideo`).
 #[derive(Debug, Clone, Default, PartialEq)]
-pub(super) struct MediaMetadata {
+pub(in crate::tools) struct MediaMetadata {
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub fps: Option<f64>,
@@ -110,7 +110,7 @@ pub(super) struct MediaMetadata {
 
 /// A single output entry extracted from ComfyUI `/history/{prompt_id}`.
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct OutputItem {
+pub(in crate::tools) struct OutputItem {
     pub node_id: String,
     pub filename: String,
     pub subfolder: String,
@@ -120,7 +120,7 @@ pub(super) struct OutputItem {
 
 /// A single generated image or video plus where (if anywhere) it was saved locally.
 #[derive(Debug)]
-pub(super) struct SavedMedia {
+pub(in crate::tools) struct SavedMedia {
     pub node_id: String,
     pub filename: String,
     pub subfolder: String,
@@ -148,7 +148,7 @@ const MAX_ASPECT_RATIO: f64 = 64.0;
 /// Accepts `"16:9"`, `"4:3"`, `"1:1"`, `"21:9"` (also `"16x9"` / `"16-9"`), or a
 /// bare number like `"1.78"`. Returns `None` when the value is blank, non-finite,
 /// non-positive, out of bounds (`1:64..=64:1`), or otherwise invalid.
-pub(super) fn parse_aspect_ratio(value: &str) -> Option<f64> {
+pub(in crate::tools) fn parse_aspect_ratio(value: &str) -> Option<f64> {
     let s = value.trim();
     if s.is_empty() {
         return None;
@@ -176,7 +176,7 @@ pub(super) fn parse_aspect_ratio(value: &str) -> Option<f64> {
 
 /// Snap a pixel dimension to the nearest multiple of `multiple` (VAE-friendly),
 /// clamped to at least `multiple`.
-pub(super) fn snap_dim(value: f64, multiple: u32) -> u32 {
+pub(in crate::tools) fn snap_dim(value: f64, multiple: u32) -> u32 {
     let m = multiple as f64;
     let snapped = (value / m).round() * m;
     (snapped as u32).max(multiple)
@@ -186,7 +186,7 @@ pub(super) fn snap_dim(value: f64, multiple: u32) -> u32 {
 
 /// Resolved per-call ComfyUI timeout and polling cadence.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct ComfyTimeouts {
+pub(in crate::tools) struct ComfyTimeouts {
     pub request_secs: u64,
     pub download_secs: u64,
     pub poll_secs: u64,
@@ -194,7 +194,7 @@ pub(super) struct ComfyTimeouts {
 }
 
 impl ComfyTimeouts {
-    pub(super) fn for_images(timeout_secs: Option<u64>, settings: &ComfyUiSettings) -> Self {
+    pub(in crate::tools) fn for_images(timeout_secs: Option<u64>, settings: &ComfyUiSettings) -> Self {
         let request_secs = settings.resolved_request_timeout_secs();
         let poll_secs = timeout_secs
             .filter(|&t| t > 0)
@@ -207,7 +207,7 @@ impl ComfyTimeouts {
         }
     }
 
-    pub(super) fn for_videos(timeout_secs: Option<u64>, settings: &ComfyUiSettings) -> Self {
+    pub(in crate::tools) fn for_videos(timeout_secs: Option<u64>, settings: &ComfyUiSettings) -> Self {
         let request_secs = settings.resolved_request_timeout_secs();
         let poll_secs = timeout_secs
             .filter(|&t| t > 0)
@@ -224,7 +224,7 @@ impl ComfyTimeouts {
 
 /// Resolve the ComfyUI server base URL from an optional per-call override or
 /// `[comfyui] server_url` in config.
-pub(super) fn resolve_server_url<'a>(arg_url: &'a str, settings: &'a ComfyUiSettings) -> &'a str {
+pub(in crate::tools) fn resolve_server_url<'a>(arg_url: &'a str, settings: &'a ComfyUiSettings) -> &'a str {
     let trimmed = arg_url.trim();
     if trimmed.is_empty() {
         settings.resolved_server_url()
@@ -234,7 +234,7 @@ pub(super) fn resolve_server_url<'a>(arg_url: &'a str, settings: &'a ComfyUiSett
 }
 
 /// Returns `true` when `a` and `b` share the same scheme, host, and effective port.
-pub(super) fn same_origin(a: &Url, b: &Url) -> bool {
+pub(in crate::tools) fn same_origin(a: &Url, b: &Url) -> bool {
     same_origin_url(a, b)
 }
 
@@ -242,7 +242,7 @@ pub(super) fn same_origin(a: &Url, b: &Url) -> bool {
 /// `[comfyui]` settings. Blank header values are ignored so a placeholder
 /// like `Authorization = ""` does not suppress `api_key`. Error messages
 /// intentionally omit header/key values.
-pub(super) fn build_comfy_headers(settings: &ComfyUiSettings) -> Result<HeaderMap> {
+pub(in crate::tools) fn build_comfy_headers(settings: &ComfyUiSettings) -> Result<HeaderMap> {
     let mut headers = HeaderMap::new();
     let mut has_auth = false;
 
@@ -290,7 +290,7 @@ fn comfy_ssrf_policy(ctx: &ToolContext, is_configured_origin: bool) -> SsrfPolic
 }
 
 /// Resolve the ComfyUI base URL and build an SSRF-checked, IP-pinned client.
-pub(super) async fn build_client(server_url: &str, ctx: &ToolContext) -> Result<(Client, Url)> {
+pub(in crate::tools) async fn build_client(server_url: &str, ctx: &ToolContext) -> Result<(Client, Url)> {
     let settings = &ctx.config.comfyui;
     let base_raw = resolve_server_url(server_url, settings);
     let mut base = Url::parse(base_raw)
@@ -327,7 +327,7 @@ pub(super) async fn build_client(server_url: &str, ctx: &ToolContext) -> Result<
 
 /// Produce a pseudo-random seed from wall-clock nanos mixed with the process id.
 /// Sufficient entropy for generation seeds without pulling in `rand`.
-pub(super) fn random_seed() -> u64 {
+pub(in crate::tools) fn random_seed() -> u64 {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -339,7 +339,7 @@ pub(super) fn random_seed() -> u64 {
 ///
 /// No-ops when no task-local progress channel is scoped (e.g. in tests or when
 /// run outside an engine-spawned tool task), mirroring `subagent::emit_progress`.
-pub(super) fn emit_progress(summary: String) {
+pub(in crate::tools) fn emit_progress(summary: String) {
     let _ = TOOL_PROGRESS_TX.try_with(|tx| {
         let _ = tx.send(EngineEvent::ToolStarted {
             summary,
@@ -352,7 +352,7 @@ pub(super) fn emit_progress(summary: String) {
 
 /// Upload a local image file to ComfyUI's `/upload/image` endpoint and return
 /// the server-side filename that can be referenced in a `LoadImage` node.
-pub(super) async fn upload_image(
+pub(in crate::tools) async fn upload_image(
     client: &Client,
     base: &Url,
     local_path: &Path,
@@ -394,7 +394,7 @@ pub(super) async fn upload_image(
 /// `/history` status object. Prefers the `execution_error` entry's
 /// `exception_message` (e.g. "Model not found: ..."), falling back to the raw
 /// JSON so no diagnostic detail is lost when the shape is unexpected.
-pub(super) fn comfy_status_error_detail(status: &Value) -> String {
+pub(in crate::tools) fn comfy_status_error_detail(status: &Value) -> String {
     if let Some(messages) = status.get("messages").and_then(Value::as_array) {
         // Scan newest-first so the terminal error wins over earlier lifecycle events.
         for msg in messages.iter().rev() {
@@ -417,7 +417,7 @@ pub(super) fn comfy_status_error_detail(status: &Value) -> String {
 /// Running submission synchronously before handing off polling ensures that
 /// connectivity, SSRF, and ComfyUI validation errors fail fast as direct tool
 /// errors even for backgrounded generations.
-pub(super) async fn submit_prompt(
+pub(in crate::tools) async fn submit_prompt(
     client: &Client,
     base: &Url,
     graph: Value,
@@ -454,7 +454,7 @@ pub(super) async fn submit_prompt(
 /// Pull output items from a ComfyUI `/history` `outputs` object across the
 /// given array field names (e.g. `&["images"]` for images, or
 /// `&["images", "videos", "gifs"]` for video nodes).
-pub(super) fn extract_outputs(outputs: &Value, keys: &[&str]) -> Vec<OutputItem> {
+pub(in crate::tools) fn extract_outputs(outputs: &Value, keys: &[&str]) -> Vec<OutputItem> {
     let mut out = Vec::new();
     let Some(nodes) = outputs.as_object() else {
         return out;
@@ -519,7 +519,7 @@ pub(super) fn extract_outputs(outputs: &Value, keys: &[&str]) -> Vec<OutputItem>
 /// to `TOOL_PROGRESS_TX` for synchronous calls or `BackgroundProgress` for
 /// background tasks).
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn poll_and_download<F>(
+pub(in crate::tools) async fn poll_and_download<F>(
     client: &Client,
     base: &Url,
     prompt_id: &str,
@@ -626,7 +626,7 @@ where
 
 /// Submit a workflow graph to ComfyUI, poll until completion, and download all
 /// outputs synchronously.
-pub(super) async fn submit_and_collect(
+pub(in crate::tools) async fn submit_and_collect(
     client: &Client,
     base: &Url,
     graph: Value,
@@ -657,7 +657,7 @@ pub(super) async fn submit_and_collect(
 /// 2. Queries `GET /queue` and, only if `prompt_id` is currently executing in
 ///    `queue_running`, posts `{"prompt_id": prompt_id}` to `/interrupt` so we
 ///    never accidentally interrupt a different generation.
-pub(super) async fn cancel_comfy_prompt(client: Client, base: Url, prompt_id: String) {
+pub(in crate::tools) async fn cancel_comfy_prompt(client: Client, base: Url, prompt_id: String) {
     const CANCEL_REQ_TIMEOUT_SECS: u64 = 3;
 
     if let Ok(queue_url) = base.join("queue") {
@@ -696,7 +696,7 @@ pub(super) async fn cancel_comfy_prompt(client: Client, base: Url, prompt_id: St
 
 /// Returns `true` if a ComfyUI `GET /queue` payload lists `prompt_id` in its
 /// `queue_running` array (where each item is `[number, prompt_id, ...]`).
-fn comfy_queue_contains_running(queue_json: &Value, prompt_id: &str) -> bool {
+pub(super) fn comfy_queue_contains_running(queue_json: &Value, prompt_id: &str) -> bool {
     queue_json
         .get("queue_running")
         .and_then(Value::as_array)
@@ -709,7 +709,7 @@ fn comfy_queue_contains_running(queue_json: &Value, prompt_id: &str) -> bool {
 
 /// Parameters controlling how [`submit_with_bg_support`] polls, saves, and
 /// announces a ComfyUI workflow.
-pub(super) struct SubmitSpec<'a> {
+pub(in crate::tools) struct SubmitSpec<'a> {
     pub tool_name: &'a str,
     pub label: String,
     pub queued_header: &'a str,
@@ -728,7 +728,7 @@ pub(super) struct SubmitSpec<'a> {
 /// and `wait != Some(true)`, hands off polling/download to a background task
 /// wired with a ComfyUI cancellation hook.
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn submit_with_bg_support<F>(
+pub(in crate::tools) async fn submit_with_bg_support<F>(
     client: Client,
     base: Url,
     graph: Value,
@@ -813,7 +813,7 @@ where
 
 /// Inspect currently active background jobs matching `tool_prefix` (e.g.
 /// `"image_gen:"` or `"video_gen:"`).
-pub(super) fn run_bg_status(
+pub(in crate::tools) fn run_bg_status(
     tool_prefix: &str,
     tool_display: &str,
     job_id: &str,
@@ -847,7 +847,7 @@ pub(super) fn run_bg_status(
 
 /// Cancel one or all running background jobs matching `tool_prefix` (also
 /// triggering best-effort ComfyUI `/queue` removal or `/interrupt`).
-pub(super) fn run_bg_cancel(
+pub(in crate::tools) fn run_bg_cancel(
     tool_prefix: &str,
     tool_display: &str,
     job_id: &str,
@@ -933,7 +933,7 @@ pub(super) fn run_bg_cancel(
 static LAST_GENERATED_IMAGES: OnceLock<Mutex<HashMap<String, PathBuf>>> = OnceLock::new();
 const MAX_TRACKED_SESSIONS: usize = 64;
 
-pub(super) fn record_generated_image_path(session_id: Option<&str>, path: PathBuf) {
+pub(in crate::tools) fn record_generated_image_path(session_id: Option<&str>, path: PathBuf) {
     let Some(sid) = session_id else {
         return;
     };
@@ -946,14 +946,14 @@ pub(super) fn record_generated_image_path(session_id: Option<&str>, path: PathBu
     }
 }
 
-pub(super) fn record_generated_images(session_id: Option<&str>, saved: &[SavedMedia]) {
+pub(in crate::tools) fn record_generated_images(session_id: Option<&str>, saved: &[SavedMedia]) {
     let Some(path) = saved.iter().rev().find_map(|img| img.local_path.as_ref()) else {
         return;
     };
     record_generated_image_path(session_id, path.clone());
 }
 
-pub(super) fn last_generated_image(session_id: &str) -> Option<PathBuf> {
+pub(in crate::tools) fn last_generated_image(session_id: &str) -> Option<PathBuf> {
     let map = LAST_GENERATED_IMAGES.get()?;
     let guard = map.lock().ok()?;
     let path = guard.get(session_id)?.clone();
@@ -965,7 +965,7 @@ pub(super) fn last_generated_image(session_id: &str) -> Option<PathBuf> {
 /// directly from `"last_video"`, extract arbitrary frames, or stitch clips
 /// together without resolution drift.
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct LastGeneratedVideo {
+pub(in crate::tools) struct LastGeneratedVideo {
     pub video_path: Option<PathBuf>,
     pub last_frame_path: Option<PathBuf>,
     pub width: Option<u32>,
@@ -977,7 +977,7 @@ static LAST_GENERATED_VIDEOS: OnceLock<Mutex<HashMap<String, Vec<LastGeneratedVi
     OnceLock::new();
 const MAX_VIDEOS_PER_SESSION: usize = 32;
 
-pub(super) fn record_generated_video(session_id: Option<&str>, entry: LastGeneratedVideo) {
+pub(in crate::tools) fn record_generated_video(session_id: Option<&str>, entry: LastGeneratedVideo) {
     let Some(sid) = session_id else {
         return;
     };
@@ -999,7 +999,7 @@ pub(super) fn record_generated_video(session_id: Option<&str>, entry: LastGenera
 
 /// Return the most recent generated video in `session_id` that has an existing
 /// captured final-frame PNG (used by `"last_video"` image selectors).
-pub(super) fn last_generated_video(session_id: &str) -> Option<LastGeneratedVideo> {
+pub(in crate::tools) fn last_generated_video(session_id: &str) -> Option<LastGeneratedVideo> {
     let map = LAST_GENERATED_VIDEOS.get()?;
     let guard = map.lock().ok()?;
     let history = guard.get(session_id)?;
@@ -1012,7 +1012,7 @@ pub(super) fn last_generated_video(session_id: &str) -> Option<LastGeneratedVide
 
 /// Return the local video file path for the most recently generated video in
 /// `session_id` (used by `extract_frame` / `stitch` `"last_video"` selectors).
-pub(super) fn last_generated_video_file(session_id: &str) -> Option<PathBuf> {
+pub(in crate::tools) fn last_generated_video_file(session_id: &str) -> Option<PathBuf> {
     let map = LAST_GENERATED_VIDEOS.get()?;
     let guard = map.lock().ok()?;
     let history = guard.get(session_id)?;
@@ -1024,7 +1024,7 @@ pub(super) fn last_generated_video_file(session_id: &str) -> Option<PathBuf> {
 
 /// Return all existing generated video file paths recorded for `session_id` in
 /// chronological (oldest-first) order.
-pub(super) fn session_generated_video_files(session_id: &str) -> Vec<PathBuf> {
+pub(in crate::tools) fn session_generated_video_files(session_id: &str) -> Vec<PathBuf> {
     let Some(map) = LAST_GENERATED_VIDEOS.get() else {
         return Vec::new();
     };
@@ -1042,7 +1042,7 @@ pub(super) fn session_generated_video_files(session_id: &str) -> Vec<PathBuf> {
 
 /// Look up the recorded [`LastGeneratedVideo`] metadata matching `video_path`
 /// in `session_id`, if any.
-pub(super) fn last_generated_video_entry_for_path(
+pub(in crate::tools) fn last_generated_video_entry_for_path(
     session_id: &str,
     video_path: &Path,
 ) -> Option<LastGeneratedVideo> {
@@ -1066,20 +1066,20 @@ pub(super) fn last_generated_video_entry_for_path(
 
 /// Returns `true` if `raw` is a `"last_video"` / `"last_video:last_frame"`
 /// session selector (with optional leading `@`, case-insensitive).
-pub(super) fn is_last_video_selector(raw: &str) -> bool {
+pub(in crate::tools) fn is_last_video_selector(raw: &str) -> bool {
     let token = raw.trim().strip_prefix('@').unwrap_or(raw.trim());
     token.eq_ignore_ascii_case("last_video") || token.eq_ignore_ascii_case("last_video:last_frame")
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum InputImageSource {
+pub(in crate::tools) enum InputImageSource {
     /// Local image file that must be uploaded to ComfyUI's `/upload/image`.
     LocalUpload(PathBuf),
     /// Server-side filename already in ComfyUI's `input/` directory.
     ServerFilename(String),
 }
 
-pub(super) fn has_image_extension(path: &Path) -> bool {
+pub(in crate::tools) fn has_image_extension(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|ext| {
@@ -1090,7 +1090,7 @@ pub(super) fn has_image_extension(path: &Path) -> bool {
         })
 }
 
-pub(super) fn has_video_extension(path: &Path) -> bool {
+pub(in crate::tools) fn has_video_extension(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|ext| {
@@ -1103,7 +1103,7 @@ pub(super) fn has_video_extension(path: &Path) -> bool {
 
 /// Extensions accepted by ComfyUI's `LoadAudio` node (PyAV decodes both audio
 /// containers and audio tracks inside video containers).
-pub(super) fn has_audio_extension(path: &Path) -> bool {
+pub(in crate::tools) fn has_audio_extension(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|ext| {
@@ -1145,7 +1145,7 @@ fn is_explicit_local_path(s: &str) -> bool {
         || Path::new(s).is_absolute()
 }
 
-pub(super) fn canonical_if_under_root(path: &Path, root: &Path) -> Option<PathBuf> {
+pub(in crate::tools) fn canonical_if_under_root(path: &Path, root: &Path) -> Option<PathBuf> {
     if !path.is_file() {
         return None;
     }
@@ -1157,7 +1157,7 @@ pub(super) fn canonical_if_under_root(path: &Path, root: &Path) -> Option<PathBu
 /// Check whether `path` is an existing file under either the configured image
 /// output directory or the system temp dir (for backward compatibility with
 /// images generated before the `output_dir` config was introduced).
-pub(super) fn canonical_if_under_image_dirs(path: &Path, output_dir: &Path) -> Option<PathBuf> {
+pub(in crate::tools) fn canonical_if_under_image_dirs(path: &Path, output_dir: &Path) -> Option<PathBuf> {
     if let Some(canon) = canonical_if_under_root(path, output_dir) {
         return Some(canon);
     }
@@ -1253,7 +1253,7 @@ async fn resolve_special_image_token(
 /// - When `raw_image` is a local path under the image/video output dir, temp
 ///   dir, workspace, or configured `read_roots`: validates it is an image file
 ///   and auto-uploads.
-pub(super) async fn resolve_input_image(
+pub(in crate::tools) async fn resolve_input_image(
     raw_image: &str,
     ctx: &ToolContext,
 ) -> Result<InputImageSource> {
@@ -1505,7 +1505,7 @@ fn resolve_local_or_server_media(
 
 /// Resolve a local input video reference for local `video_gen` actions
 /// (`extract_frame`, `stitch`).
-pub(super) fn resolve_input_video(raw_video: &str, ctx: &ToolContext) -> Result<PathBuf> {
+pub(in crate::tools) fn resolve_input_video(raw_video: &str, ctx: &ToolContext) -> Result<PathBuf> {
     let trimmed = raw_video.trim();
     if let Some(resolved) = resolve_session_video_token(trimmed, ctx) {
         return resolved;
@@ -1519,7 +1519,7 @@ pub(super) fn resolve_input_video(raw_video: &str, ctx: &ToolContext) -> Result<
 /// Resolve a reference video for ComfyUI `LoadVideo` (`ref2vid`), accepting
 /// session selectors (`"last_video"`, `"video:N"`), local video paths, or
 /// filenames already present in ComfyUI's `input/` directory.
-pub(super) fn resolve_input_video_or_server(
+pub(in crate::tools) fn resolve_input_video_or_server(
     raw_video: &str,
     ctx: &ToolContext,
 ) -> Result<InputImageSource> {
@@ -1537,7 +1537,7 @@ pub(super) fn resolve_input_video_or_server(
 /// accepting audio files, video files (whose audio track PyAV extracts), session
 /// video selectors (`"last_video"`, `"video:N"`), or filenames already in
 /// ComfyUI's `input/` directory.
-pub(super) fn resolve_input_audio_or_server(
+pub(in crate::tools) fn resolve_input_audio_or_server(
     raw_audio: &str,
     ctx: &ToolContext,
 ) -> Result<InputImageSource> {
@@ -1554,7 +1554,7 @@ pub(super) fn resolve_input_audio_or_server(
 // ── Download / view URL helpers ──────────────────────────────────────────────
 
 /// Build a ComfyUI `/view` URL for a saved output file.
-pub(super) fn view_url(base: &Url, filename: &str, subfolder: &str, typ: &str) -> String {
+pub(in crate::tools) fn view_url(base: &Url, filename: &str, subfolder: &str, typ: &str) -> String {
     let mut url = match base.join("view") {
         Ok(u) => u,
         Err(_) => return format!("{base}/view?filename={filename}&type={typ}"),
@@ -1573,7 +1573,7 @@ pub(super) fn view_url(base: &Url, filename: &str, subfolder: &str, typ: &str) -
 /// Resolve a destination path inside `root` for a downloaded file, rejecting
 /// absolute paths and any `..` traversal so an LLM- or server-supplied filename
 /// cannot write outside the target directory. Pure and unit-testable.
-pub(super) fn dest_path(root: &Path, filename: &str) -> Result<PathBuf> {
+pub(in crate::tools) fn dest_path(root: &Path, filename: &str) -> Result<PathBuf> {
     let name = filename.trim();
     if name.is_empty() || Path::new(name).is_absolute() {
         bail!("Refusing to write output outside the target directory: '{name}'");
@@ -1591,7 +1591,7 @@ pub(super) fn dest_path(root: &Path, filename: &str) -> Result<PathBuf> {
 /// the configured output directory (`root`). Returns a specific, human-readable
 /// error on any failure so callers can report *why* the download failed rather
 /// than silently falling back to the remote `/view` URL.
-pub(super) async fn download_and_save(
+pub(in crate::tools) async fn download_and_save(
     client: &Client,
     base: &Url,
     filename: &str,
@@ -1632,7 +1632,7 @@ pub(super) async fn download_and_save(
 
 // ── Label formatting helpers ─────────────────────────────────────────────────
 
-pub(super) fn format_prompt_label_str(action: &str, prompt: &str) -> String {
+pub(in crate::tools) fn format_prompt_label_str(action: &str, prompt: &str) -> String {
     let prompt = prompt.trim();
     if prompt.is_empty() {
         action.to_string()
@@ -1651,7 +1651,7 @@ pub(super) fn format_prompt_label_str(action: &str, prompt: &str) -> String {
     }
 }
 
-pub(super) fn format_prompt_label(action: &str, args: &Value) -> String {
+pub(in crate::tools) fn format_prompt_label(action: &str, args: &Value) -> String {
     let prompt = args.get("prompt").and_then(Value::as_str).unwrap_or("");
     format_prompt_label_str(action, prompt)
 }
@@ -1661,7 +1661,7 @@ pub(super) fn format_prompt_label(action: &str, args: &Value) -> String {
 /// Return `raw` trimmed, or `default` when `raw` is blank. Collapses the repeated
 /// `if args.X.trim().is_empty() { DEFAULT } else { ... }` idiom in the per-tool
 /// parameter resolvers.
-pub(super) fn str_or_default(raw: &str, default: &str) -> String {
+pub(in crate::tools) fn str_or_default(raw: &str, default: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         default.to_string()
@@ -1673,7 +1673,7 @@ pub(super) fn str_or_default(raw: &str, default: &str) -> String {
 /// Resolve a multi-LoRA `loras` array into ordered [`ResolvedLora`] entries,
 /// skipping blank names and applying `default_strength` where omitted. Shared by
 /// `image_gen` and `video_gen` (their single-LoRA fallbacks differ and stay local).
-pub(super) fn resolve_lora_specs(loras: &[LoraSpec], default_strength: f64) -> Vec<ResolvedLora> {
+pub(in crate::tools) fn resolve_lora_specs(loras: &[LoraSpec], default_strength: f64) -> Vec<ResolvedLora> {
     loras
         .iter()
         .filter(|l| !l.name.trim().is_empty())
@@ -1686,7 +1686,7 @@ pub(super) fn resolve_lora_specs(loras: &[LoraSpec], default_strength: f64) -> V
 }
 
 /// Append each LoRA's non-empty `trigger` phrase to `prompt`, comma-separated.
-pub(super) fn append_lora_triggers(prompt: &str, loras: &[ResolvedLora]) -> String {
+pub(in crate::tools) fn append_lora_triggers(prompt: &str, loras: &[ResolvedLora]) -> String {
     let mut out = prompt.to_string();
     for lora in loras {
         if !lora.trigger.is_empty() {
@@ -1700,7 +1700,7 @@ pub(super) fn append_lora_triggers(prompt: &str, loras: &[ResolvedLora]) -> Stri
 /// Chain `LoraLoaderModelOnly` nodes (in order) onto `model_in`, inserting each
 /// into `graph` with a fresh id from `new_id`. Returns the final model reference
 /// (or `model_in` unchanged when `loras` is empty).
-pub(super) fn chain_loras<F>(
+pub(in crate::tools) fn chain_loras<F>(
     graph: &mut serde_json::Map<String, Value>,
     new_id: &mut F,
     model_in: Value,
@@ -1731,7 +1731,7 @@ where
 /// Resolve an [`InputImageSource`] to a ComfyUI server-side filename, uploading
 /// local files to `/upload/image` as needed. Collapses the repeated match in the
 /// `edit` / `img2img` / `img2vid` run paths.
-pub(super) async fn upload_source(
+pub(in crate::tools) async fn upload_source(
     client: &Client,
     base: &Url,
     source: InputImageSource,
@@ -1748,7 +1748,7 @@ pub(super) async fn upload_source(
 /// Format a list of downloaded [`SavedMedia`] for display. `noun` is the label
 /// prefix (`"image"` / `"video"`); `include_metadata` additionally prints the
 /// ComfyUI-reported metadata block (used by `video_gen`).
-pub(super) fn format_saved_media(
+pub(in crate::tools) fn format_saved_media(
     out: &mut String,
     base: &Url,
     media: &[SavedMedia],

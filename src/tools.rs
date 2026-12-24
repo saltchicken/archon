@@ -1414,6 +1414,7 @@ register_tools! {
     async: browser,
     async: cargo,
     blocking: clipboard,
+    async: comfyui,
     blocking: create_file,
     blocking: dotfiles,
     blocking: edit_file,
