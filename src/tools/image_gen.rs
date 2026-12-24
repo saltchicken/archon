@@ -79,9 +79,9 @@ const KREA2_DEFAULT_FILENAME_PREFIX: &str = "Krea2_turbo";
 const KREA2_IMG2IMG_DEFAULT_DENOISE: f64 = 0.75;
 
 // ── MOSS-Image SFT preset defaults ───────────────────────────────────────────
-const MOSS_DEFAULT_UNET: &str = "moss_image_sft_int8_convrot.safetensors";
-const MOSS_DEFAULT_CLIP: &str = "qwen3.5_9b_w4a8_gptq.safetensors";
-const MOSS_DEFAULT_VAE: &str = "flux2-vae_small.safetensors";
+const MOSS_DEFAULT_UNET: &str = "moss_image/moss_image_sft_int8_convrot.safetensors";
+const MOSS_DEFAULT_CLIP: &str = "moss_image/qwen3.5_9b_w4a8_gptq.safetensors";
+const MOSS_DEFAULT_VAE: &str = "moss_image/flux2-vae_small.safetensors";
 const MOSS_DEFAULT_NEGATIVE_PROMPT: &str =
     "nsfw, worst quality, bad anatomy, watermark, jpeg artifact";
 const MOSS_DEFAULT_STEPS: u32 = 25;
