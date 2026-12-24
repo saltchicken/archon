@@ -252,6 +252,18 @@ pub struct ComfyUiSettings {
     /// `~/...` and `$VAR` expansion; relative paths are resolved against the
     /// active workspace root.
     pub video_output_dir: String,
+    /// Optional default MiniMax H3 Full-Reference (`ref2va`) UNET filename for
+    /// `video_gen ref2vid` (e.g. `"minimax_h3/10Eros_Max_raw_v1.0_ref2va_int8.safetensors"`).
+    /// When blank (default), `video_gen ref2vid` auto-discovers a `*ref2va*`
+    /// UNET from ComfyUI's live `/object_info/UNETLoader` endpoint (overridable
+    /// per call via `unet_name=`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ref_unet_name: String,
+    /// When non-empty, `video_gen list_models` only shows model entries whose
+    /// name starts with one of these prefixes (e.g. `["minimax_h3/"]`).
+    /// Empty (default) shows all models reported by ComfyUI.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub video_model_prefixes: Vec<String>,
     /// Optional extra HTTP headers sent on every ComfyUI request (e.g. reverse
     /// proxy headers such as `CF-Access-Client-Id`, `X-API-Key`, or a custom
     /// `Authorization` scheme). Blank header values are ignored. Kept last so
@@ -259,11 +271,6 @@ pub struct ComfyUiSettings {
     /// subtable.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub headers: BTreeMap<String, String>,
-    /// When non-empty, `video_gen list_models` only shows model entries whose
-    /// name starts with one of these prefixes (e.g. `["minimax_h3/"]`).
-    /// Empty (default) shows all models reported by ComfyUI.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub video_model_prefixes: Vec<String>,
 }
 
 impl std::fmt::Debug for ComfyUiSettings {
@@ -288,6 +295,7 @@ impl std::fmt::Debug for ComfyUiSettings {
             .field("poll_interval_ms", &self.poll_interval_ms)
             .field("output_dir", &self.output_dir)
             .field("video_output_dir", &self.video_output_dir)
+            .field("ref_unet_name", &self.ref_unet_name)
             .field("video_model_prefixes", &self.video_model_prefixes)
             .field("headers", &redacted_headers)
             .finish()
@@ -349,6 +357,7 @@ impl Default for ComfyUiSettings {
             poll_interval_ms: DEFAULT_COMFYUI_POLL_INTERVAL_MS,
             output_dir: String::new(),
             video_output_dir: String::new(),
+            ref_unet_name: String::new(),
             video_model_prefixes: Vec::new(),
         }
     }
@@ -2579,6 +2588,7 @@ CF-Access-Client-Id = "abc"
             poll_interval_ms: 0,
             output_dir: String::new(),
             video_output_dir: String::new(),
+            ref_unet_name: String::new(),
             video_model_prefixes: Vec::new(),
         };
         assert_eq!(

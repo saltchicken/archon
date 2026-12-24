@@ -364,14 +364,14 @@ pub(super) async fn upload_image(
     let form = reqwest::multipart::Form::new()
         .file("image", local_path)
         .await
-        .with_context(|| format!("Failed to read local image file: {}", local_path.display()))?;
+        .with_context(|| format!("Failed to read local media file: {}", local_path.display()))?;
     let resp = client
         .post(url)
         .multipart(form)
         .timeout(Duration::from_secs(request_timeout_secs))
         .send()
         .await
-        .with_context(|| "Failed to POST image to ComfyUI /upload/image")?;
+        .with_context(|| "Failed to POST file to ComfyUI /upload/image")?;
     let status = resp.status();
     let text = resp
         .text()
@@ -1040,6 +1040,30 @@ pub(super) fn session_generated_video_files(session_id: &str) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Look up the recorded [`LastGeneratedVideo`] metadata matching `video_path`
+/// in `session_id`, if any.
+pub(super) fn last_generated_video_entry_for_path(
+    session_id: &str,
+    video_path: &Path,
+) -> Option<LastGeneratedVideo> {
+    let map = LAST_GENERATED_VIDEOS.get()?;
+    let guard = map.lock().ok()?;
+    let history = guard.get(session_id)?;
+    let target_canon = dunce::canonicalize(video_path).ok();
+    history
+        .iter()
+        .rev()
+        .find(|e| {
+            e.video_path.as_deref().is_some_and(|p| {
+                p == video_path
+                    || target_canon
+                        .as_deref()
+                        .is_some_and(|tc| dunce::canonicalize(p).ok().as_deref() == Some(tc))
+            })
+        })
+        .cloned()
+}
+
 /// Returns `true` if `raw` is a `"last_video"` / `"last_video:last_frame"`
 /// session selector (with optional leading `@`, case-insensitive).
 pub(super) fn is_last_video_selector(raw: &str) -> bool {
@@ -1073,6 +1097,33 @@ pub(super) fn has_video_extension(path: &Path) -> bool {
             matches!(
                 ext.to_ascii_lowercase().as_str(),
                 "mp4" | "webm" | "mkv" | "mov" | "avi" | "m4v" | "gif"
+            )
+        })
+}
+
+/// Extensions accepted by ComfyUI's `LoadAudio` node (PyAV decodes both audio
+/// containers and audio tracks inside video containers).
+pub(super) fn has_audio_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "wav"
+                    | "mp3"
+                    | "flac"
+                    | "ogg"
+                    | "oga"
+                    | "opus"
+                    | "m4a"
+                    | "aac"
+                    | "wma"
+                    | "aiff"
+                    | "aif"
+                    | "mp4"
+                    | "webm"
+                    | "mkv"
+                    | "mov"
             )
         })
 }
@@ -1317,38 +1368,26 @@ pub(super) async fn resolve_input_image(
     Ok(InputImageSource::ServerFilename(trimmed.to_string()))
 }
 
-/// Resolve a local input video reference for local `video_gen` actions
-/// (`extract_frame`, `stitch`).
-///
-/// - Empty string or `"last_video"` / `"video:last"` (with optional `@`):
-///   resolves the most recently generated video file in this session.
-/// - `"video:N"` (1-based index, oldest-first, optional `@`): resolves the N-th
-///   generated video file in this session.
-/// - Bare filename (e.g. `"MiniMax_H3_00001_.mp4"`): checks the configured
-///   video output directory, system temp dir, and workspace.
-/// - Local path under the video output directory, temp dir (for absolute paths),
-///   workspace, or configured `read_roots`: validates it is an existing video
-///   file.
-pub(super) fn resolve_input_video(raw_video: &str, ctx: &ToolContext) -> Result<PathBuf> {
-    let trimmed = raw_video.trim();
+fn resolve_session_video_token(trimmed: &str, ctx: &ToolContext) -> Option<Result<PathBuf>> {
     let token = trimmed.strip_prefix('@').unwrap_or(trimmed);
     let lower = token.to_ascii_lowercase();
 
     if trimmed.is_empty() || lower == "last_video" || lower == "video:last" {
-        return ctx
-            .session_id
-            .as_deref()
-            .and_then(last_generated_video_file)
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "No previously generated video found in this session. Generate a video with `video_gen` first, or pass a local video path."
-                )
-            });
+        return Some(
+            ctx.session_id
+                .as_deref()
+                .and_then(last_generated_video_file)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "No previously generated video found in this session. Generate a video with `video_gen` first, or pass a local video path."
+                    )
+                }),
+        );
     }
 
     if let Some(idx_str) = lower.strip_prefix("video:") {
         let parsed = idx_str.parse::<usize>().ok().filter(|&n| n >= 1);
-        return match parsed {
+        return Some(match parsed {
             Some(n) => {
                 let videos = ctx
                     .session_id
@@ -1361,45 +1400,63 @@ pub(super) fn resolve_input_video(raw_video: &str, ctx: &ToolContext) -> Result<
                     )
                 })
             }
-            None => bail!(
+            None => Err(anyhow::anyhow!(
                 "Invalid video selector `{trimmed}`. Use `last_video` (latest) or a 1-based index like `video:1`, `video:2` (oldest-first)."
-            ),
-        };
+            )),
+        });
     }
 
+    None
+}
+
+fn resolve_local_or_server_media(
+    trimmed: &str,
+    ctx: &ToolContext,
+    noun: &str,
+    has_ext: fn(&Path) -> bool,
+    allow_server_fallback: bool,
+) -> Result<InputImageSource> {
     let video_output_dir = resolve_video_output_dir(&ctx.config.comfyui, &ctx.root);
 
     if is_single_normal_filename(trimmed) {
         let vid_candidate = video_output_dir.join(trimmed);
         if let Some(canon) = canonical_if_under_root(&vid_candidate, &video_output_dir) {
-            if !has_video_extension(&canon) {
-                bail!("Not a supported video file: {}", canon.display());
+            if !has_ext(&canon) {
+                bail!("Not a supported {noun} file: {}", canon.display());
             }
-            return Ok(canon);
+            return Ok(InputImageSource::LocalUpload(canon));
         }
         let tmp_candidate = std::env::temp_dir().join(trimmed);
         if let Some(canon) = canonical_if_under_root(&tmp_candidate, &std::env::temp_dir()) {
-            if !has_video_extension(&canon) {
-                bail!("Not a supported video file: {}", canon.display());
+            if !has_ext(&canon) {
+                bail!("Not a supported {noun} file: {}", canon.display());
             }
-            return Ok(canon);
+            return Ok(InputImageSource::LocalUpload(canon));
         }
         if let Ok(local) = ctx.resolve_readable_path(trimmed)
             && local.is_file()
         {
-            if !has_video_extension(&local) {
-                bail!("Not a supported video file: {}", local.display());
+            if !has_ext(&local) {
+                bail!("Not a supported {noun} file: {}", local.display());
             }
-            return Ok(local);
+            return Ok(InputImageSource::LocalUpload(local));
+        }
+        if allow_server_fallback {
+            return Ok(InputImageSource::ServerFilename(trimmed.to_string()));
         }
         bail!(
-            "Video file not found: '{trimmed}' (checked {}, temp dir, and workspace).",
+            "{} file not found: '{trimmed}' (checked {}, temp dir, and workspace).",
+            noun.chars()
+                .next()
+                .map(|c| format!("{}{}", c.to_ascii_uppercase(), &noun[c.len_utf8()..]))
+                .unwrap_or_else(|| noun.to_string()),
             video_output_dir.display()
         );
     }
 
     let expanded = shellexpand::tilde(trimmed);
     let candidate = Path::new(expanded.as_ref());
+    let is_explicit = is_explicit_local_path(trimmed) || candidate.is_absolute();
 
     let allowed_video_dir_path = if candidate.is_absolute() {
         canonical_if_under_root(candidate, &video_output_dir)
@@ -1408,39 +1465,90 @@ pub(super) fn resolve_input_video(raw_video: &str, ctx: &ToolContext) -> Result<
         canonical_if_under_root(&ctx.root.join(candidate), &video_output_dir)
     };
     if let Some(canon) = allowed_video_dir_path {
-        if !has_video_extension(&canon) {
-            bail!("Not a supported video file: {}", canon.display());
+        if !has_ext(&canon) {
+            bail!("Not a supported {noun} file: {}", canon.display());
         }
-        return Ok(canon);
+        return Ok(InputImageSource::LocalUpload(canon));
     }
 
     match ctx.resolve_readable_path(expanded.as_ref()) {
         Ok(local) if local.is_file() => {
-            if !has_video_extension(&local) {
-                bail!("Not a supported video file: {}", local.display());
+            if !has_ext(&local) {
+                bail!("Not a supported {noun} file: {}", local.display());
             }
-            Ok(local)
+            Ok(InputImageSource::LocalUpload(local))
         }
-        Ok(_) => bail!("Video path is not a file: {trimmed}"),
-        Err(err) => {
+        Ok(_) if is_explicit || !allow_server_fallback => {
+            bail!("Local {noun} path is not a file: {trimmed}");
+        }
+        Err(err) if is_explicit || !allow_server_fallback => {
             let check_path = if candidate.is_absolute() {
                 candidate.to_path_buf()
             } else {
                 ctx.root.join(candidate)
             };
             if !check_path.exists() {
-                bail!("Local video file not found: {trimmed}");
+                bail!("Local {noun} file not found: {trimmed}");
             }
             if check_path.is_dir() {
-                bail!("Video path is not a file: {trimmed}");
+                bail!("Local {noun} path is not a file: {trimmed}");
             }
             Err(err).with_context(|| {
                 format!(
-                    "Local video path '{trimmed}' is not readable (must be inside the workspace, configured video output directory, temp directory, or configured read_roots)"
+                    "Local {noun} path '{trimmed}' is not readable (must be inside the workspace, configured video output directory, temp directory, or configured read_roots)"
                 )
             })
         }
+        Ok(_) | Err(_) => Ok(InputImageSource::ServerFilename(trimmed.to_string())),
     }
+}
+
+/// Resolve a local input video reference for local `video_gen` actions
+/// (`extract_frame`, `stitch`).
+pub(super) fn resolve_input_video(raw_video: &str, ctx: &ToolContext) -> Result<PathBuf> {
+    let trimmed = raw_video.trim();
+    if let Some(resolved) = resolve_session_video_token(trimmed, ctx) {
+        return resolved;
+    }
+    match resolve_local_or_server_media(trimmed, ctx, "video", has_video_extension, false)? {
+        InputImageSource::LocalUpload(path) => Ok(path),
+        InputImageSource::ServerFilename(name) => bail!("Local video file not found: {name}"),
+    }
+}
+
+/// Resolve a reference video for ComfyUI `LoadVideo` (`ref2vid`), accepting
+/// session selectors (`"last_video"`, `"video:N"`), local video paths, or
+/// filenames already present in ComfyUI's `input/` directory.
+pub(super) fn resolve_input_video_or_server(
+    raw_video: &str,
+    ctx: &ToolContext,
+) -> Result<InputImageSource> {
+    let trimmed = raw_video.trim();
+    if trimmed.is_empty() {
+        bail!("Empty entry in `ref_videos`. Pass a video path, ComfyUI filename, or `last_video` / `video:N`.");
+    }
+    if let Some(resolved) = resolve_session_video_token(trimmed, ctx) {
+        return resolved.map(InputImageSource::LocalUpload);
+    }
+    resolve_local_or_server_media(trimmed, ctx, "video", has_video_extension, true)
+}
+
+/// Resolve a standalone reference audio file for ComfyUI `LoadAudio` (`ref2vid`),
+/// accepting audio files, video files (whose audio track PyAV extracts), session
+/// video selectors (`"last_video"`, `"video:N"`), or filenames already in
+/// ComfyUI's `input/` directory.
+pub(super) fn resolve_input_audio_or_server(
+    raw_audio: &str,
+    ctx: &ToolContext,
+) -> Result<InputImageSource> {
+    let trimmed = raw_audio.trim();
+    if trimmed.is_empty() {
+        bail!("Empty entry in `ref_audios`. Pass an audio/video path, ComfyUI filename, or `last_video` / `video:N`.");
+    }
+    if let Some(resolved) = resolve_session_video_token(trimmed, ctx) {
+        return resolved.map(InputImageSource::LocalUpload);
+    }
+    resolve_local_or_server_media(trimmed, ctx, "audio", has_audio_extension, true)
 }
 
 // ── Download / view URL helpers ──────────────────────────────────────────────
