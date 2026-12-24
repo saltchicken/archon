@@ -17,7 +17,7 @@ use super::{
         str_or_default, submit_with_bg_support, upload_source,
     },
 };
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use reqwest::Url;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -69,6 +69,11 @@ enum VideoGenAction {
     Status,
     /// Cancel a running background `video_gen` job (`job_id` or `"all"`).
     Cancel,
+    /// Query ComfyUI's live `/object_info` endpoint and report every available
+    /// model (grouped by UNET / CLIP / VAE / LoRA) so the tool knows what is
+    /// actually installed rather than relying only on hardcoded defaults.
+    #[serde(rename = "list_models")]
+    ListModels,
 }
 
 // ── Args ─────────────────────────────────────────────────────────────────────
@@ -788,6 +793,91 @@ fn run_cancel(args: &VideoGenArgs, ctx: &ToolContext) -> Result<String> {
     run_bg_cancel("video_gen:", "video_gen", &args.job_id, ctx)
 }
 
+/// Query ComfyUI's live `/object_info` endpoint and report every available
+/// model-file option exposed by the loader nodes used in the MiniMax H3
+/// pipeline (UNET / CLIP / VAE / LoRA). This lets the tool discover what is
+/// actually installed on the server instead of relying only on the hardcoded
+/// `DEFAULT_*` filenames.
+async fn run_list_models(args: &VideoGenArgs, ctx: &ToolContext) -> Result<String> {
+    let timeouts = ComfyTimeouts::for_videos(args.timeout_secs, &ctx.config.comfyui);
+    let (client, base) = build_client(&args.server_url, ctx).await?;
+
+    let url = base.join("object_info").map_err(|e| {
+        anyhow::anyhow!("Failed to build ComfyUI /object_info URL: {e}")
+    })?;
+    let resp = client
+        .get(url)
+        .timeout(std::time::Duration::from_secs(timeouts.request_secs))
+        .send()
+        .await
+        .with_context(|| "Failed to GET ComfyUI /object_info")?;
+    let status = resp.status();
+    let text = resp
+        .text()
+        .await
+        .with_context(|| "Failed to read ComfyUI /object_info body")?;
+    if !status.is_success() {
+        bail!("ComfyUI /object_info returned HTTP {status}: {text}");
+    }
+    let info: Value = serde_json::from_str(&text)
+        .with_context(|| "Invalid JSON from ComfyUI /object_info")?;
+
+    format_object_info(&info)
+}
+
+/// Render the `/object_info` payload into a human-readable report of every
+/// available model-file option exposed by the MiniMax H3 loader nodes.
+fn format_object_info(info: &Value) -> Result<String> {
+    // Loader node classes that expose model-file pickers, in display order.
+    const LOADER_NODES: &[&str] =
+        &["UNETLoader", "CLIPLoader", "VAELoader", "LoraLoaderModelOnly"];
+
+    let mut out = String::new();
+    writeln!(out, "Available ComfyUI models (from /object_info):")?;
+    writeln!(out)?;
+
+    for node in LOADER_NODES {
+        let Some(node_info) = info.get(node) else {
+            continue;
+        };
+        writeln!(out, "### {node}")?;
+        let mut found_any = false;
+        for section in ["required", "optional"] {
+            let Some(params) = node_info
+                .get("input")
+                .and_then(|i| i.get(section))
+                .and_then(Value::as_object)
+            else {
+                continue;
+            };
+            for (param, spec) in params {
+                // A model picker looks like: [ [ "a.safetensors", ... ], {...} ]
+                if let Some(list) = spec.get(0).and_then(Value::as_array)
+                    && !list.is_empty()
+                    && list.iter().all(Value::is_string)
+                {
+                    found_any = true;
+                    writeln!(out, "  {param}:")?;
+                    for item in list {
+                        if let Some(s) = item.as_str() {
+                            writeln!(out, "    - {s}")?;
+                        }
+                    }
+                } else if let Some(scalar) = spec.get(0).and_then(Value::as_str) {
+                    found_any = true;
+                    writeln!(out, "  {param}: {scalar}")?;
+                }
+            }
+        }
+        if !found_any {
+            writeln!(out, "  (no model options reported)")?;
+        }
+        writeln!(out)?;
+    }
+
+    Ok(out)
+}
+
 // ── Output formatting ────────────────────────────────────────────────────────
 
 fn format_video_size(p: &ResolvedVideo) -> String {
@@ -895,11 +985,11 @@ pub struct Tool;
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "video_gen";
-    const DESCRIPTION: &'static str = "Generate videos with native stereo audio via a local or remote ComfyUI server using MiniMax H3 (configured under `[comfyui]` in config). Actions: `txt2vid` (text-to-video with audio, t2va; default 1344x768, 5s @ 24fps), `img2vid` (first-frame and/or last-frame image-to-video with audio, fl2va; pass `first_frame=` and/or `last_frame=` — accepts local paths, ComfyUI filenames, or session selectors `attachment`, `attachment:1`, `last_generated`; omitting both uses the latest TUI/Web attachment or last generated image; auto-matches the input aspect ratio at ~0.9 MP unless `width`/`height`/`aspect_ratio` are specified), `status` (list active background video_gen jobs), `cancel` (cancel a running background job by `job_id` or `\"all\"`, also signalling ComfyUI to stop). Set `turbo=true` to enable the 8-step turbo LoRA (default `false`, 20 steps), and stack additional LoRAs via `lora_name` or `loras=[...]`. In interactive sessions, generation submits immediately and polls/downloads asynchronously in the background (pass `wait=true` to block until completion).";
-    const SUBACTIONS: &'static [&'static str] = &["txt2vid", "img2vid", "status", "cancel"];
+    const DESCRIPTION: &'static str = "Generate videos with native stereo audio via a local or remote ComfyUI server using MiniMax H3 (configured under `[comfyui]` in config). Actions: `txt2vid` (text-to-video with audio, t2va; default 1344x768, 5s @ 24fps), `img2vid` (first-frame and/or last-frame image-to-video with audio, fl2va; pass `first_frame=` and/or `last_frame=` — accepts local paths, ComfyUI filenames, or session selectors `attachment`, `attachment:1`, `last_generated`; omitting both uses the latest TUI/Web attachment or last generated image; auto-matches the input aspect ratio at ~0.9 MP unless `width`/`height`/`aspect_ratio` are specified), `status` (list active background video_gen jobs), `cancel` (cancel a running background job by `job_id` or `\"all\"`, also signalling ComfyUI to stop), `list_models` (query ComfyUI's live `/object_info` endpoint and report every available model grouped by UNET / CLIP / VAE / LoRA). Set `turbo=true` to enable the 8-step turbo LoRA (default `false`, 20 steps), and stack additional LoRAs via `lora_name` or `loras=[...]`. In interactive sessions, generation submits immediately and polls/downloads asynchronously in the background (pass `wait=true` to block until completion).";
+    const SUBACTIONS: &'static [&'static str] = &["txt2vid", "img2vid", "status", "cancel", "list_models"];
     const DEFAULT_ACTION: Option<&'static str> = None;
-    const PARAM_HINT: &'static str = "<txt2vid|img2vid|status|cancel> [prompt=...|job_id=...] [first_frame=...] [last_frame=...] [duration=5.0] [width=..] [height=..] [aspect_ratio=16:9] [turbo=true|false] [steps=..] [seed=..] [lora_name=.. | loras=[{name,strength,trigger},...]]";
-    const SHORT_SUMMARY: &'static str = "Generate videos with native audio via ComfyUI MiniMax H3 (txt2vid, img2vid, status, cancel).";
+    const PARAM_HINT: &'static str = "<txt2vid|img2vid|status|cancel|list_models> [prompt=...|job_id=...] [first_frame=...] [last_frame=...] [duration=5.0] [width=..] [height=..] [aspect_ratio=16:9] [turbo=true|false] [steps=..] [seed=..] [lora_name=.. | loras=[{name,strength,trigger},...]]";
+    const SHORT_SUMMARY: &'static str = "Generate videos with native audio via ComfyUI MiniMax H3 (txt2vid, img2vid, status, cancel, list_models).";
     type Args = VideoGenArgs;
 
     fn positional_keys(
@@ -913,6 +1003,7 @@ impl ToolMeta for Tool {
             "txt2vid" => &["prompt"],
             "img2vid" => &["prompt", "first_frame", "last_frame"],
             "status" | "cancel" => &["job_id"],
+            "list_models" => &[],
             _ => &["prompt"],
         }
     }
@@ -934,6 +1025,7 @@ impl ToolMeta for Tool {
                     Some(format!("{action} {id}"))
                 }
             }
+            "list_models" => Some("list_models".to_string()),
             _ => Some(action.to_string()),
         }
     }
@@ -950,6 +1042,7 @@ impl AsyncTool for Tool {
             VideoGenAction::Img2Vid => run_img2vid(&args, ctx).await,
             VideoGenAction::Status => run_status(&args, ctx),
             VideoGenAction::Cancel => run_cancel(&args, ctx),
+            VideoGenAction::ListModels => run_list_models(&args, ctx).await,
         }
     }
 }
@@ -1332,6 +1425,61 @@ mod tests {
             Tool::header_label(&json!({ "action": "cancel", "job_id": "bg-2" })).as_deref(),
             Some("cancel bg-2")
         );
+    }
+
+    #[test]
+    fn list_models_metadata_works() {
+        // `list_models` is a recognized subaction with no positional args.
+        let mut map = serde_json::Map::new();
+        assert_eq!(Tool::positional_keys("list_models", &map), &["action"]);
+        map.insert("action".into(), json!("list_models"));
+        assert_eq!(Tool::positional_keys("anything", &map), &[] as &[&str]);
+        assert_eq!(
+            Tool::header_label(&json!({ "action": "list_models" })).as_deref(),
+            Some("list_models")
+        );
+        // And it deserializes from JSON.
+        let args: VideoGenArgs =
+            crate::tools::parse_args(&json!({ "action": "list_models" }), Tool::NAME).unwrap();
+        assert_eq!(args.action, VideoGenAction::ListModels);
+    }
+
+    #[test]
+    fn format_object_info_reports_loader_options() {
+        let info = json!({
+            "UNETLoader": { "input": { "required": { "unet_name": [ ["a.safetensors", "b.safetensors"], {}] } } },
+            "CLIPLoader": { "input": { "required": {
+                "clip_name1": [ ["clip1.safetensors"], {} ],
+                "type": [ ["minimax", "sdxl"], {} ]
+            } } },
+            "VAELoader": { "input": { "required": { "vae_name": [ ["vae.safetensors"], {}] } } },
+            "LoraLoaderModelOnly": { "input": { "required": { "name": [ ["lora1.safetensors", "lora2.safetensors"], {}] } } },
+            "SomeOtherNode": { "input": { "required": { "foo": [ ["ignored"], {}] } } }
+        });
+        let out = format_object_info(&info).unwrap();
+        assert!(out.contains("### UNETLoader"));
+        assert!(out.contains("unet_name:"));
+        assert!(out.contains("- a.safetensors"));
+        assert!(out.contains("- b.safetensors"));
+        assert!(out.contains("### CLIPLoader"));
+        assert!(out.contains("clip_name1:"));
+        assert!(out.contains("type:"));
+        assert!(out.contains("- minimax"));
+        assert!(out.contains("### VAELoader"));
+        assert!(out.contains("- vae.safetensors"));
+        assert!(out.contains("### LoraLoaderModelOnly"));
+        assert!(out.contains("- lora1.safetensors"));
+        // Non-loader nodes are not reported.
+        assert!(!out.contains("SomeOtherNode"));
+        assert!(!out.contains("ignored"));
+    }
+
+    #[test]
+    fn format_object_info_handles_missing_nodes() {
+        let out = format_object_info(&json!({})).unwrap();
+        // Header is still emitted; no loader sections appear.
+        assert!(out.contains("Available ComfyUI models"));
+        assert!(!out.contains("### "));
     }
 
     fn test_video_ctx(
