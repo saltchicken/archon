@@ -933,11 +933,8 @@ pub(super) fn run_bg_cancel(
 static LAST_GENERATED_IMAGES: OnceLock<Mutex<HashMap<String, PathBuf>>> = OnceLock::new();
 const MAX_TRACKED_SESSIONS: usize = 64;
 
-pub(super) fn record_generated_images(session_id: Option<&str>, saved: &[SavedMedia]) {
+pub(super) fn record_generated_image_path(session_id: Option<&str>, path: PathBuf) {
     let Some(sid) = session_id else {
-        return;
-    };
-    let Some(path) = saved.iter().rev().find_map(|img| img.local_path.as_ref()) else {
         return;
     };
     let map = LAST_GENERATED_IMAGES.get_or_init(|| Mutex::new(HashMap::new()));
@@ -945,8 +942,15 @@ pub(super) fn record_generated_images(session_id: Option<&str>, saved: &[SavedMe
         if guard.len() >= MAX_TRACKED_SESSIONS && !guard.contains_key(sid) {
             guard.clear();
         }
-        guard.insert(sid.to_string(), path.clone());
+        guard.insert(sid.to_string(), path);
     }
+}
+
+pub(super) fn record_generated_images(session_id: Option<&str>, saved: &[SavedMedia]) {
+    let Some(path) = saved.iter().rev().find_map(|img| img.local_path.as_ref()) else {
+        return;
+    };
+    record_generated_image_path(session_id, path.clone());
 }
 
 pub(super) fn last_generated_image(session_id: &str) -> Option<PathBuf> {
@@ -956,39 +960,84 @@ pub(super) fn last_generated_image(session_id: &str) -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
-/// Metadata for the most recently generated video in a session, including its
-/// lossless captured final frame PNG and pixel dimensions so `video_gen img2vid`
-/// can continue directly from `"last_video"` without resolution drift.
+/// Metadata for a generated video in a session, including its optional lossless
+/// captured final-frame PNG and pixel dimensions so `video_gen` can continue
+/// directly from `"last_video"`, extract arbitrary frames, or stitch clips
+/// together without resolution drift.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct LastGeneratedVideo {
     pub video_path: Option<PathBuf>,
-    pub last_frame_path: PathBuf,
+    pub last_frame_path: Option<PathBuf>,
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub fps: Option<f64>,
 }
 
-static LAST_GENERATED_VIDEOS: OnceLock<Mutex<HashMap<String, LastGeneratedVideo>>> =
+static LAST_GENERATED_VIDEOS: OnceLock<Mutex<HashMap<String, Vec<LastGeneratedVideo>>>> =
     OnceLock::new();
+const MAX_VIDEOS_PER_SESSION: usize = 32;
 
 pub(super) fn record_generated_video(session_id: Option<&str>, entry: LastGeneratedVideo) {
     let Some(sid) = session_id else {
         return;
     };
+    if entry.video_path.is_none() && entry.last_frame_path.is_none() {
+        return;
+    }
     let map = LAST_GENERATED_VIDEOS.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(mut guard) = map.lock() {
         if guard.len() >= MAX_TRACKED_SESSIONS && !guard.contains_key(sid) {
             guard.clear();
         }
-        guard.insert(sid.to_string(), entry);
+        let history = guard.entry(sid.to_string()).or_default();
+        if history.len() >= MAX_VIDEOS_PER_SESSION {
+            history.remove(0);
+        }
+        history.push(entry);
     }
 }
 
+/// Return the most recent generated video in `session_id` that has an existing
+/// captured final-frame PNG (used by `"last_video"` image selectors).
 pub(super) fn last_generated_video(session_id: &str) -> Option<LastGeneratedVideo> {
     let map = LAST_GENERATED_VIDEOS.get()?;
     let guard = map.lock().ok()?;
-    let entry = guard.get(session_id)?.clone();
-    entry.last_frame_path.is_file().then_some(entry)
+    let history = guard.get(session_id)?;
+    history
+        .iter()
+        .rev()
+        .find(|e| e.last_frame_path.as_ref().is_some_and(|p| p.is_file()))
+        .cloned()
+}
+
+/// Return the local video file path for the most recently generated video in
+/// `session_id` (used by `extract_frame` / `stitch` `"last_video"` selectors).
+pub(super) fn last_generated_video_file(session_id: &str) -> Option<PathBuf> {
+    let map = LAST_GENERATED_VIDEOS.get()?;
+    let guard = map.lock().ok()?;
+    let history = guard.get(session_id)?;
+    history
+        .iter()
+        .rev()
+        .find_map(|e| e.video_path.as_ref().filter(|p| p.is_file()).cloned())
+}
+
+/// Return all existing generated video file paths recorded for `session_id` in
+/// chronological (oldest-first) order.
+pub(super) fn session_generated_video_files(session_id: &str) -> Vec<PathBuf> {
+    let Some(map) = LAST_GENERATED_VIDEOS.get() else {
+        return Vec::new();
+    };
+    let Ok(guard) = map.lock() else {
+        return Vec::new();
+    };
+    let Some(history) = guard.get(session_id) else {
+        return Vec::new();
+    };
+    history
+        .iter()
+        .filter_map(|e| e.video_path.as_ref().filter(|p| p.is_file()).cloned())
+        .collect()
 }
 
 /// Returns `true` if `raw` is a `"last_video"` / `"last_video:last_frame"`
@@ -1013,6 +1062,17 @@ pub(super) fn has_image_extension(path: &Path) -> bool {
             matches!(
                 ext.to_ascii_lowercase().as_str(),
                 "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" | "tif" | "tiff"
+            )
+        })
+}
+
+pub(super) fn has_video_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "mp4" | "webm" | "mkv" | "mov" | "avi" | "m4v" | "gif"
             )
         })
 }
@@ -1105,8 +1165,13 @@ async fn resolve_special_image_token(
 
     if lower == "last_video" || lower == "last_video:last_frame" {
         return Some(
-            match ctx.session_id.as_deref().and_then(last_generated_video) {
-                Some(entry) => Ok(InputImageSource::LocalUpload(entry.last_frame_path)),
+            match ctx
+                .session_id
+                .as_deref()
+                .and_then(last_generated_video)
+                .and_then(|entry| entry.last_frame_path)
+            {
+                Some(path) => Ok(InputImageSource::LocalUpload(path)),
                 None => Err(anyhow::anyhow!(
                     "No previously generated video with a captured final frame found in this session for `{trimmed}`. Generate a video with `video_gen` first, or pass a local image path."
                 )),
@@ -1250,6 +1315,132 @@ pub(super) async fn resolve_input_image(
     }
 
     Ok(InputImageSource::ServerFilename(trimmed.to_string()))
+}
+
+/// Resolve a local input video reference for local `video_gen` actions
+/// (`extract_frame`, `stitch`).
+///
+/// - Empty string or `"last_video"` / `"video:last"` (with optional `@`):
+///   resolves the most recently generated video file in this session.
+/// - `"video:N"` (1-based index, oldest-first, optional `@`): resolves the N-th
+///   generated video file in this session.
+/// - Bare filename (e.g. `"MiniMax_H3_00001_.mp4"`): checks the configured
+///   video output directory, system temp dir, and workspace.
+/// - Local path under the video output directory, temp dir (for absolute paths),
+///   workspace, or configured `read_roots`: validates it is an existing video
+///   file.
+pub(super) fn resolve_input_video(raw_video: &str, ctx: &ToolContext) -> Result<PathBuf> {
+    let trimmed = raw_video.trim();
+    let token = trimmed.strip_prefix('@').unwrap_or(trimmed);
+    let lower = token.to_ascii_lowercase();
+
+    if trimmed.is_empty() || lower == "last_video" || lower == "video:last" {
+        return ctx
+            .session_id
+            .as_deref()
+            .and_then(last_generated_video_file)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "No previously generated video found in this session. Generate a video with `video_gen` first, or pass a local video path."
+                )
+            });
+    }
+
+    if let Some(idx_str) = lower.strip_prefix("video:") {
+        let parsed = idx_str.parse::<usize>().ok().filter(|&n| n >= 1);
+        return match parsed {
+            Some(n) => {
+                let videos = ctx
+                    .session_id
+                    .as_deref()
+                    .map(session_generated_video_files)
+                    .unwrap_or_default();
+                videos.into_iter().nth(n - 1).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Video selector `{trimmed}` not found (1-based index out of range; this session currently has fewer than {n} generated video(s))."
+                    )
+                })
+            }
+            None => bail!(
+                "Invalid video selector `{trimmed}`. Use `last_video` (latest) or a 1-based index like `video:1`, `video:2` (oldest-first)."
+            ),
+        };
+    }
+
+    let video_output_dir = resolve_video_output_dir(&ctx.config.comfyui, &ctx.root);
+
+    if is_single_normal_filename(trimmed) {
+        let vid_candidate = video_output_dir.join(trimmed);
+        if let Some(canon) = canonical_if_under_root(&vid_candidate, &video_output_dir) {
+            if !has_video_extension(&canon) {
+                bail!("Not a supported video file: {}", canon.display());
+            }
+            return Ok(canon);
+        }
+        let tmp_candidate = std::env::temp_dir().join(trimmed);
+        if let Some(canon) = canonical_if_under_root(&tmp_candidate, &std::env::temp_dir()) {
+            if !has_video_extension(&canon) {
+                bail!("Not a supported video file: {}", canon.display());
+            }
+            return Ok(canon);
+        }
+        if let Ok(local) = ctx.resolve_readable_path(trimmed)
+            && local.is_file()
+        {
+            if !has_video_extension(&local) {
+                bail!("Not a supported video file: {}", local.display());
+            }
+            return Ok(local);
+        }
+        bail!(
+            "Video file not found: '{trimmed}' (checked {}, temp dir, and workspace).",
+            video_output_dir.display()
+        );
+    }
+
+    let expanded = shellexpand::tilde(trimmed);
+    let candidate = Path::new(expanded.as_ref());
+
+    let allowed_video_dir_path = if candidate.is_absolute() {
+        canonical_if_under_root(candidate, &video_output_dir)
+            .or_else(|| canonical_if_under_root(candidate, &std::env::temp_dir()))
+    } else {
+        canonical_if_under_root(&ctx.root.join(candidate), &video_output_dir)
+    };
+    if let Some(canon) = allowed_video_dir_path {
+        if !has_video_extension(&canon) {
+            bail!("Not a supported video file: {}", canon.display());
+        }
+        return Ok(canon);
+    }
+
+    match ctx.resolve_readable_path(expanded.as_ref()) {
+        Ok(local) if local.is_file() => {
+            if !has_video_extension(&local) {
+                bail!("Not a supported video file: {}", local.display());
+            }
+            Ok(local)
+        }
+        Ok(_) => bail!("Video path is not a file: {trimmed}"),
+        Err(err) => {
+            let check_path = if candidate.is_absolute() {
+                candidate.to_path_buf()
+            } else {
+                ctx.root.join(candidate)
+            };
+            if !check_path.exists() {
+                bail!("Local video file not found: {trimmed}");
+            }
+            if check_path.is_dir() {
+                bail!("Video path is not a file: {trimmed}");
+            }
+            Err(err).with_context(|| {
+                format!(
+                    "Local video path '{trimmed}' is not readable (must be inside the workspace, configured video output directory, temp directory, or configured read_roots)"
+                )
+            })
+        }
+    }
 }
 
 // ── Download / view URL helpers ──────────────────────────────────────────────

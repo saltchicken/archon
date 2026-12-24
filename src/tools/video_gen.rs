@@ -1,11 +1,14 @@
 //! `video_gen` — generate videos (with native stereo audio) via a local or
-//! remote ComfyUI server using MiniMax H3.
+//! remote ComfyUI server using MiniMax H3, plus local `ffmpeg` helpers for
+//! extracting arbitrary frames and stitching continuation clips cleanly.
 //!
-//! Encapsulates MiniMax H3 workflows:
-//! - `txt2vid` (t2va): text-to-video with joint stereo audio
+//! Encapsulates MiniMax H3 workflows & local video utilities:
+//! - `txt2vid` (t2va): text-to-video with joint stereo audio + lossless last-frame capture
 //! - `img2vid` (fl2va): first-frame and/or last-frame image-to-video with joint
-//!   stereo audio
-//! - `status` / `cancel`: inspect or cancel background video generation jobs
+//!   stereo audio + `"last_video"` continuation support
+//! - `extract_frame`: extract any frame (`last`, `first`, `-N`, index, or `timestamp`) from a local video via `ffmpeg`
+//! - `stitch`: join 2+ video clips into one `.mp4` with duplicate seam-frame trimming and sync-locked stereo audio crossfade via `ffmpeg`
+//! - `status` / `cancel` / `list_models`: inspect/cancel background jobs or list ComfyUI models
 
 use super::{
     AsyncTool, ToolContext, ToolMeta,
@@ -13,9 +16,10 @@ use super::{
         ComfyTimeouts, InputImageSource, LastGeneratedVideo, LoraSpec, ResolvedLora, SavedMedia,
         SubmitSpec, append_lora_triggers, build_client, chain_loras, format_prompt_label,
         format_prompt_label_str, format_saved_media, has_image_extension, is_last_video_selector,
-        last_generated_video, parse_aspect_ratio, random_seed, record_generated_video,
-        resolve_input_image, resolve_lora_specs, resolve_video_output_dir, run_bg_cancel,
-        run_bg_status, snap_dim, str_or_default, submit_with_bg_support, upload_source,
+        last_generated_video, parse_aspect_ratio, random_seed, record_generated_image_path,
+        record_generated_video, resolve_input_image, resolve_input_video, resolve_lora_specs,
+        resolve_video_output_dir, run_bg_cancel, run_bg_status, session_generated_video_files,
+        snap_dim, str_or_default, submit_with_bg_support, upload_source,
     },
 };
 use anyhow::{Context, Result, bail};
@@ -24,7 +28,10 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::process::Command;
 
 // ── MiniMax H3 defaults ──────────────────────────────────────────────────────
 const DEFAULT_UNET: &str = "minimax_h3/minimax_h3_fl2va_pruned_int8_convrot.safetensors";
@@ -55,6 +62,10 @@ const MIN_DIM: u32 = 64;
 const AUTO_SIZE_MEGAPIXELS: f64 = 0.9;
 const DEFAULT_FILENAME_PREFIX: &str = "video/MiniMax_H3";
 const VIDEO_OUTPUT_KEYS: &[&str] = &["images", "videos", "gifs"];
+const DEFAULT_FFMPEG_TIMEOUT_SECS: u64 = 180;
+const DEFAULT_TRIM_SEAM_FRAMES: u32 = 1;
+const MAX_AUDIO_CROSSFADE_MS: u32 = 2000;
+const MAX_STITCH_INPUTS: usize = 32;
 
 // ── Actions ──────────────────────────────────────────────────────────────────
 
@@ -67,6 +78,11 @@ enum VideoGenAction {
     /// Generate a video with native stereo audio from a first frame and/or last frame (MiniMax H3 fl2va).
     #[serde(rename = "img2vid")]
     Img2Vid,
+    /// Extract a frame (`last`, `first`, `-N` from end, 0-based index, or `timestamp`) from any local video as a PNG via `ffmpeg`.
+    #[serde(rename = "extract_frame")]
+    ExtractFrame,
+    /// Stitch 2 or more local video clips into a single continuous MP4 via `ffmpeg`, trimming duplicate seam frames and applying a sync-locked stereo audio crossfade.
+    Stitch,
     /// List active background `video_gen` jobs (or inspect a specific `job_id`).
     Status,
     /// Cancel a running background `video_gen` job (`job_id` or `"all"`).
@@ -83,7 +99,7 @@ enum VideoGenAction {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct VideoGenArgs {
-    /// The `video_gen` action to run (`txt2vid`, `img2vid`, `status`, or `cancel`).
+    /// The `video_gen` action to run (`txt2vid`, `img2vid`, `extract_frame`, `stitch`, `status`, `cancel`, or `list_models`).
     action: VideoGenAction,
     /// Text prompt describing shots, motion, camera movement, and accompanying
     /// audio (dialogue, sound effects, ambience, music). Required for `txt2vid`
@@ -213,6 +229,44 @@ pub struct VideoGenArgs {
     /// Background job ID for `status` or `cancel` (e.g. `"bg-1"`, or `"all"` for `cancel`).
     #[serde(default)]
     job_id: String,
+    /// Input video for `extract_frame`: a local path, a bare filename inside
+    /// `video_output_dir`, or a session selector (`"last_video"`, `"video:1"`,
+    /// `"video:last"`). Omitting defaults to `"last_video"`.
+    #[serde(default)]
+    video: String,
+    /// Ordered list of 2 or more input videos for `stitch` (paths, bare
+    /// filenames inside `video_output_dir`, or selectors like `"video:1"`,
+    /// `"video:2"`, `"last_video"`). Omitting stitches all clips generated in
+    /// the current session in chronological order.
+    #[serde(default)]
+    videos: Vec<String>,
+    /// Which frame to extract for `extract_frame`: `"last"` (default), `"first"`,
+    /// a negative offset from the end (e.g. `"-2"`, `"-3"` to skip motion-blurred
+    /// final frames), or a 0-based frame index (e.g. `"0"`, `"42"`). Mutually
+    /// exclusive with `timestamp`.
+    #[serde(default)]
+    frame: String,
+    /// Timestamp in seconds for `extract_frame` (non-negative from start, or
+    /// negative from end such as `-0.5`). Mutually exclusive with `frame`.
+    #[serde(default)]
+    timestamp: Option<f64>,
+    /// Leading frames to trim from each continuation clip (clips 2..N) during
+    /// `stitch` to eliminate the duplicate boundary frame stutter (default `1`;
+    /// set `0` for unrelated hard cuts).
+    #[serde(default)]
+    trim_seam_frames: Option<u32>,
+    /// Audio crossfade duration in milliseconds across each `stitch` seam
+    /// (`0..=2000`). When omitted and `trim_seam_frames >= 1`, defaults to the
+    /// exact duration of `trim_seam_frames` at the clip's fps (e.g. ~42ms for 1
+    /// frame @ 24fps) so video and audio stay in exact sync with zero drift.
+    /// Pass `0` for a hard audio concat.
+    #[serde(default)]
+    audio_crossfade_ms: Option<u32>,
+    /// Optional workspace-relative output path for `extract_frame` (`.png`) or
+    /// `stitch` (`.mp4`). When omitted, writes a timestamped file into
+    /// `comfyui.video_output_dir`.
+    #[serde(default)]
+    output: String,
 }
 
 // ── Frame length & dimension resolution ──────────────────────────────────────
@@ -780,7 +834,10 @@ fn matched_last_video(
     }
     let primary_src = first_source.or(last_source);
     if let Some(InputImageSource::LocalUpload(path)) = primary_src
-        && paths_match(path, &entry.last_frame_path)
+        && entry
+            .last_frame_path
+            .as_deref()
+            .is_some_and(|lf| paths_match(path, lf))
     {
         return Some(entry);
     }
@@ -856,29 +913,31 @@ fn record_video_outputs(
     videos: &[&SavedMedia],
     last_frames: &[&SavedMedia],
 ) {
-    let Some(last_frame_path) = last_frames
+    let last_frame_path = last_frames
         .iter()
         .rev()
         .find_map(|img| img.local_path.as_ref())
-        .cloned()
-    else {
-        return;
-    };
+        .cloned();
     let primary_video = videos.last().copied();
     let video_path = primary_video.and_then(|v| v.local_path.clone());
+    if video_path.is_none() && last_frame_path.is_none() {
+        return;
+    }
     let meta = primary_video.and_then(|v| v.metadata.as_ref());
 
     let (width, height) = match (meta.and_then(|m| m.width), meta.and_then(|m| m.height)) {
         (Some(w), Some(h)) => (Some(w), Some(h)),
-        _ => match image::image_dimensions(&last_frame_path) {
-            Ok((w, h)) => (Some(w), Some(h)),
-            Err(_)
-                if params.use_custom_size
-                    || (params.first_frame.is_none() && params.last_frame.is_none()) =>
+        _ => match last_frame_path
+            .as_deref()
+            .and_then(|p| image::image_dimensions(p).ok())
+        {
+            Some((w, h)) => (Some(w), Some(h)),
+            None if params.use_custom_size
+                || (params.first_frame.is_none() && params.last_frame.is_none()) =>
             {
                 (Some(params.width), Some(params.height))
             }
-            Err(_) => (None, None),
+            None => (None, None),
         },
     };
     let fps = meta.and_then(|m| m.fps).or(Some(params.fps));
@@ -893,6 +952,825 @@ fn record_video_outputs(
             fps,
         },
     );
+}
+
+// ── Local ffmpeg / ffprobe helpers (`extract_frame` & `stitch`) ──────────────
+
+/// Video & audio stream metadata probed from a local file via `ffprobe`.
+#[derive(Debug, Clone, PartialEq)]
+struct VideoProbeInfo {
+    width: Option<u32>,
+    height: Option<u32>,
+    fps: Option<f64>,
+    frame_count: Option<u64>,
+    duration: Option<f64>,
+    has_audio: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum FrameSelector {
+    First,
+    Last,
+    /// 0-based frame index from the start of the video.
+    Index(u64),
+    /// 1-based offset from the end of the video (`FromEnd(1)` == `Last`,
+    /// `FromEnd(2)` == 2nd-to-last frame, etc.).
+    FromEnd(u64),
+    /// Timestamp in seconds (non-negative from start; negative from end).
+    Timestamp(f64),
+}
+
+impl FrameSelector {
+    fn filename_tag(self) -> String {
+        match self {
+            Self::First => "first".to_string(),
+            Self::Last => "last".to_string(),
+            Self::Index(n) => format!("f{n}"),
+            Self::FromEnd(k) => format!("end{k}"),
+            Self::Timestamp(t) => {
+                let sign = if t < 0.0 { "m" } else { "" };
+                let ms = (t.abs() * 1000.0).round() as u64;
+                format!("t{sign}{ms}ms")
+            }
+        }
+    }
+
+    fn describe(self) -> String {
+        match self {
+            Self::First => "first frame (index 0)".to_string(),
+            Self::Last => "last frame".to_string(),
+            Self::Index(n) => format!("frame index {n}"),
+            Self::FromEnd(k) => format!("frame -{k} from end"),
+            Self::Timestamp(t) => format!("timestamp {t:.3}s"),
+        }
+    }
+}
+
+fn parse_frame_selector(frame: &str, timestamp: Option<f64>) -> Result<FrameSelector> {
+    let trimmed = frame.trim();
+    if let Some(ts) = timestamp {
+        if !trimmed.is_empty() {
+            bail!("Pass either `frame` or `timestamp` for `extract_frame`, not both.");
+        }
+        if !ts.is_finite() {
+            bail!("Invalid `timestamp`: {ts}. Expected a finite number of seconds.");
+        }
+        return Ok(FrameSelector::Timestamp(ts));
+    }
+
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("last") {
+        return Ok(FrameSelector::Last);
+    }
+    if trimmed.eq_ignore_ascii_case("first") {
+        return Ok(FrameSelector::First);
+    }
+    if let Ok(signed) = trimmed.parse::<i64>() {
+        if signed < 0 {
+            let from_end = signed.unsigned_abs();
+            return Ok(if from_end == 1 {
+                FrameSelector::Last
+            } else {
+                FrameSelector::FromEnd(from_end)
+            });
+        }
+        return Ok(if signed == 0 {
+            FrameSelector::First
+        } else {
+            FrameSelector::Index(signed as u64)
+        });
+    }
+
+    bail!(
+        "Invalid `frame` selector '{trimmed}'. Expected \"last\", \"first\", a negative offset from the end (e.g. \"-2\"), or a 0-based frame index (e.g. \"42\")."
+    );
+}
+
+fn parse_ffprobe_rate(raw: &str) -> Option<f64> {
+    let s = raw.trim();
+    if s.is_empty() || s == "0/0" {
+        return None;
+    }
+    if let Some((num, den)) = s.split_once('/') {
+        let n: f64 = num.trim().parse().ok()?;
+        let d: f64 = den.trim().parse().ok()?;
+        if d > 0.0 && n > 0.0 && (n / d).is_finite() {
+            return Some(n / d);
+        }
+        return None;
+    }
+    s.parse::<f64>()
+        .ok()
+        .filter(|&v| v.is_finite() && v > 0.0)
+}
+
+fn parse_ffprobe_json(raw: &str) -> Result<VideoProbeInfo> {
+    let parsed: Value = serde_json::from_str(raw)
+        .with_context(|| "Failed to parse JSON output from ffprobe")?;
+    let streams = parsed
+        .get("streams")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    let video_stream = streams
+        .iter()
+        .find(|s| s.get("codec_type").and_then(Value::as_str) == Some("video"));
+    let has_audio = streams
+        .iter()
+        .any(|s| s.get("codec_type").and_then(Value::as_str) == Some("audio"));
+
+    let width = video_stream
+        .and_then(|s| s.get("width"))
+        .and_then(Value::as_u64)
+        .map(|v| v as u32);
+    let height = video_stream
+        .and_then(|s| s.get("height"))
+        .and_then(Value::as_u64)
+        .map(|v| v as u32);
+    let fps = video_stream.and_then(|s| {
+        s.get("avg_frame_rate")
+            .and_then(Value::as_str)
+            .and_then(parse_ffprobe_rate)
+            .or_else(|| {
+                s.get("r_frame_rate")
+                    .and_then(Value::as_str)
+                    .and_then(parse_ffprobe_rate)
+            })
+    });
+    let frame_count = video_stream.and_then(|s| {
+        s.get("nb_frames")
+            .and_then(Value::as_str)
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&n| n > 0)
+    });
+    let stream_dur = video_stream
+        .and_then(|s| s.get("duration"))
+        .and_then(Value::as_str)
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|&d| d.is_finite() && d > 0.0);
+    let format_dur = parsed
+        .get("format")
+        .and_then(|f| f.get("duration"))
+        .and_then(Value::as_str)
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|&d| d.is_finite() && d > 0.0);
+
+    Ok(VideoProbeInfo {
+        width,
+        height,
+        fps,
+        frame_count,
+        duration: stream_dur.or(format_dur),
+        has_audio,
+    })
+}
+
+async fn run_media_process(
+    program: &str,
+    args: &[String],
+    timeout_secs: u64,
+    action_label: &str,
+) -> Result<std::process::Output> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let child = cmd.spawn().map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            anyhow::anyhow!(
+                "`{program}` is required for `video_gen {action_label}` but was not found on PATH. Install ffmpeg (e.g. `sudo pacman -S ffmpeg`) and retry."
+            )
+        } else {
+            anyhow::anyhow!("Failed to spawn `{program}` for `video_gen {action_label}`: {err}")
+        }
+    })?;
+
+    let output = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output())
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "`{program}` timed out after {timeout_secs}s during `video_gen {action_label}`."
+            )
+        })?
+        .with_context(|| format!("Failed waiting for `{program}` during `video_gen {action_label}`"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let detail = if stderr.is_empty() {
+            format!("exit status {}", output.status)
+        } else {
+            stderr
+        };
+        bail!("`{program}` failed during `video_gen {action_label}`: {detail}");
+    }
+
+    Ok(output)
+}
+
+async fn probe_video(path: &Path, timeout_secs: u64, action_label: &str) -> Result<VideoProbeInfo> {
+    let args = vec![
+        "-v".to_string(),
+        "error".to_string(),
+        "-print_format".to_string(),
+        "json".to_string(),
+        "-show_format".to_string(),
+        "-show_streams".to_string(),
+        path.to_string_lossy().into_owned(),
+    ];
+    let output = run_media_process("ffprobe", &args, timeout_secs, action_label).await?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_ffprobe_json(&stdout)
+}
+
+async fn count_video_frames(path: &Path, timeout_secs: u64) -> Result<u64> {
+    let args = vec![
+        "-v".to_string(),
+        "error".to_string(),
+        "-count_packets".to_string(),
+        "-select_streams".to_string(),
+        "v:0".to_string(),
+        "-show_entries".to_string(),
+        "stream=nb_read_packets".to_string(),
+        "-of".to_string(),
+        "csv=p=0".to_string(),
+        path.to_string_lossy().into_owned(),
+    ];
+    let output = run_media_process("ffprobe", &args, timeout_secs, "extract_frame").await?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    stdout
+        .trim()
+        .lines()
+        .next()
+        .and_then(|line| line.trim().parse::<u64>().ok())
+        .filter(|&n| n > 0)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Could not determine frame count for video '{}'.",
+                path.display()
+            )
+        })
+}
+
+fn unique_timestamp_micros() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_micros())
+        .unwrap_or(0)
+}
+
+fn resolve_local_output_path(
+    raw_output: &str,
+    default_filename: &str,
+    ctx: &ToolContext,
+) -> Result<PathBuf> {
+    let trimmed = raw_output.trim();
+    if !trimmed.is_empty() {
+        let (path, _) = ctx.resolve_writable_path(trimmed, true)?;
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("Cannot create output directory {}", parent.display()))?;
+        }
+        return Ok(path);
+    }
+
+    let out_dir = resolve_video_output_dir(&ctx.config.comfyui, &ctx.root);
+    std::fs::create_dir_all(&out_dir)
+        .with_context(|| format!("Cannot create video output directory {}", out_dir.display()))?;
+    Ok(out_dir.join(default_filename))
+}
+
+/// Build the `ffmpeg` CLI argument vector for `extract_frame`. Pure & testable.
+fn build_extract_frame_args(
+    video: &Path,
+    output: &Path,
+    selector: FrameSelector,
+    probe: &VideoProbeInfo,
+    exact_frame_count: Option<u64>,
+) -> Result<Vec<String>> {
+    let video_s = video.to_string_lossy().into_owned();
+    let out_s = output.to_string_lossy().into_owned();
+    let mut args = vec!["-y".to_string(), "-v".to_string(), "error".to_string()];
+
+    match selector {
+        FrameSelector::First => {
+            args.extend([
+                "-i".to_string(),
+                video_s,
+                "-frames:v".to_string(),
+                "1".to_string(),
+                "-update".to_string(),
+                "1".to_string(),
+                out_s,
+            ]);
+        }
+        FrameSelector::Last => {
+            // Seeking near EOF avoids decoding long videos from frame 0 while
+            // `-update 1` overwrites the PNG with each decoded frame until the
+            // true final frame (resilient even when container `nb_frames` is off).
+            if probe.duration.is_some_and(|d| d > 3.0) {
+                args.extend(["-sseof".to_string(), "-2".to_string()]);
+            }
+            args.extend([
+                "-i".to_string(),
+                video_s,
+                "-fps_mode".to_string(),
+                "passthrough".to_string(),
+                "-update".to_string(),
+                "1".to_string(),
+                out_s,
+            ]);
+        }
+        FrameSelector::Index(idx) => {
+            if let Some(total) = exact_frame_count.or(probe.frame_count)
+                && idx >= total
+            {
+                bail!(
+                    "Requested frame index {idx} is out of range for video '{}' (total frames: {total}, valid range: 0..={}).",
+                    video.display(),
+                    total.saturating_sub(1)
+                );
+            }
+            args.extend([
+                "-i".to_string(),
+                video_s,
+                "-vf".to_string(),
+                format!("select=eq(n\\,{idx})"),
+                "-fps_mode".to_string(),
+                "passthrough".to_string(),
+                "-frames:v".to_string(),
+                "1".to_string(),
+                "-update".to_string(),
+                "1".to_string(),
+                out_s,
+            ]);
+        }
+        FrameSelector::FromEnd(offset) => {
+            let total = exact_frame_count.or(probe.frame_count).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Cannot resolve frame offset `-{offset}`: total frame count unknown."
+                )
+            })?;
+            if offset > total {
+                bail!(
+                    "Requested frame offset `-{offset}` exceeds video length ({total} frame(s))."
+                );
+            }
+            let target_idx = total - offset;
+            args.extend([
+                "-i".to_string(),
+                video_s,
+                "-vf".to_string(),
+                format!("select=eq(n\\,{target_idx})"),
+                "-fps_mode".to_string(),
+                "passthrough".to_string(),
+                "-frames:v".to_string(),
+                "1".to_string(),
+                "-update".to_string(),
+                "1".to_string(),
+                out_s,
+            ]);
+        }
+        FrameSelector::Timestamp(ts) => {
+            if ts >= 0.0 {
+                if let Some(dur) = probe.duration
+                    && ts > dur + 0.05
+                {
+                    bail!(
+                        "Requested timestamp {ts:.3}s exceeds video duration ({dur:.3}s) for '{}'.",
+                        video.display()
+                    );
+                }
+                args.extend([
+                    "-ss".to_string(),
+                    format!("{ts:.6}"),
+                    "-i".to_string(),
+                    video_s,
+                    "-frames:v".to_string(),
+                    "1".to_string(),
+                    "-update".to_string(),
+                    "1".to_string(),
+                    out_s,
+                ]);
+            } else {
+                // Negative timestamp seeks backward from EOF; clamp to start if
+                // its magnitude exceeds the video's duration.
+                if probe.duration.is_some_and(|d| ts.abs() >= d) {
+                    args.extend(["-ss".to_string(), "0".to_string()]);
+                } else {
+                    args.extend(["-sseof".to_string(), format!("{ts:.6}")]);
+                }
+                args.extend([
+                    "-i".to_string(),
+                    video_s,
+                    "-frames:v".to_string(),
+                    "1".to_string(),
+                    "-update".to_string(),
+                    "1".to_string(),
+                    out_s,
+                ]);
+            }
+        }
+    }
+
+    Ok(args)
+}
+
+struct StitchPlan {
+    filter_complex: String,
+    has_audio: bool,
+    target_width: u32,
+    target_height: u32,
+    target_fps: f64,
+    trim_seam_frames: u32,
+    effective_crossfade_ms: f64,
+}
+
+/// Build the `ffmpeg` `filter_complex` for stitching 2+ clips cleanly with
+/// optional leading seam-frame trimming and sync-locked stereo audio crossfade.
+/// Pure and unit-testable.
+fn build_stitch_filter_complex(
+    probes: &[VideoProbeInfo],
+    trim_seam_frames: u32,
+    audio_crossfade_ms: Option<u32>,
+) -> Result<StitchPlan> {
+    if probes.len() < 2 {
+        bail!("`stitch` requires at least 2 input videos.");
+    }
+    if let Some(ms) = audio_crossfade_ms
+        && ms > MAX_AUDIO_CROSSFADE_MS
+    {
+        bail!(
+            "Invalid `audio_crossfade_ms`: {ms}. Expected between 0 and {MAX_AUDIO_CROSSFADE_MS} ms."
+        );
+    }
+
+    let target_width = probes[0].width.ok_or_else(|| {
+        anyhow::anyhow!("Could not determine width of first input video.")
+    })?;
+    let target_height = probes[0].height.ok_or_else(|| {
+        anyhow::anyhow!("Could not determine height of first input video.")
+    })?;
+    let target_fps = probes[0].fps.unwrap_or(DEFAULT_FPS);
+
+    // Validate seam trimming against known clip frame counts.
+    if trim_seam_frames > 0 {
+        for (i, probe) in probes.iter().enumerate().skip(1) {
+            if let Some(frames) = probe.frame_count
+                && u64::from(trim_seam_frames) >= frames
+            {
+                bail!(
+                    "Cannot trim {trim_seam_frames} seam frame(s) from clip {} (it only has {frames} frame(s)).",
+                    i + 1
+                );
+            }
+        }
+    }
+
+    let mut filters: Vec<String> = Vec::new();
+    let mut v_labels: Vec<String> = Vec::with_capacity(probes.len());
+
+    for (i, probe) in probes.iter().enumerate() {
+        let mut chain: Vec<String> = Vec::new();
+        if i > 0 && trim_seam_frames > 0 {
+            chain.push(format!("trim=start_frame={trim_seam_frames}"));
+        }
+        chain.push("setpts=PTS-STARTPTS".to_string());
+
+        let needs_scale = probe.width != Some(target_width) || probe.height != Some(target_height);
+        if needs_scale {
+            chain.push(format!(
+                "scale={target_width}:{target_height}:force_original_aspect_ratio=decrease"
+            ));
+            chain.push(format!(
+                "pad={target_width}:{target_height}:(ow-iw)/2:(oh-ih)/2"
+            ));
+        }
+
+        let clip_fps = probe.fps.unwrap_or(target_fps);
+        if (clip_fps - target_fps).abs() > 1e-3 {
+            chain.push(format!("fps={target_fps:.6}"));
+        }
+
+        chain.push("setsar=1".to_string());
+        chain.push("format=yuv420p".to_string());
+
+        let label = format!("[v{i}]");
+        filters.push(format!("[{i}:v]{}{label}", chain.join(",")));
+        v_labels.push(label);
+    }
+
+    filters.push(format!(
+        "{}concat=n={}:v=1:a=0[vout]",
+        v_labels.join(""),
+        probes.len()
+    ));
+
+    let any_audio = probes.iter().any(|p| p.has_audio);
+    let mut effective_crossfade_ms = 0.0;
+
+    if any_audio {
+        let min_dur = probes
+            .iter()
+            .filter_map(|p| p.duration)
+            .fold(f64::INFINITY, f64::min);
+        let max_safe_cf = if min_dur.is_finite() && min_dur > 0.0 {
+            (min_dur * 0.45).max(0.0)
+        } else {
+            MAX_AUDIO_CROSSFADE_MS as f64 / 1000.0
+        };
+
+        // When `audio_crossfade_ms` is omitted and `trim_seam_frames > 0`, match
+        // the crossfade overlap to the exact trimmed seam duration (`k / fps`)
+        // so audio and video remain in exact lockstep with zero A/V drift.
+        let default_seam_secs = if trim_seam_frames > 0 {
+            trim_seam_frames as f64 / target_fps
+        } else {
+            0.0
+        };
+        let requested_cf_secs = match audio_crossfade_ms {
+            Some(0) => 0.0,
+            Some(ms) => ms as f64 / 1000.0,
+            None => default_seam_secs,
+        };
+        let cf_secs = requested_cf_secs.min(max_safe_cf);
+        effective_crossfade_ms = cf_secs * 1000.0;
+
+        for (i, probe) in probes.iter().enumerate() {
+            let clip_fps = probe.fps.unwrap_or(target_fps);
+            let trim_secs = if i > 0 && trim_seam_frames > 0 {
+                trim_seam_frames as f64 / clip_fps
+            } else {
+                0.0
+            };
+            // Subtract the crossfade overlap from the leading audio trim so
+            // total audio consumed at each seam equals `trim_secs` whenever
+            // `cf_secs <= trim_secs` (zero A/V drift across arbitrary N clips).
+            let audio_trim_secs = if i > 0 {
+                (trim_secs - cf_secs).max(0.0)
+            } else {
+                0.0
+            };
+
+            if probe.has_audio {
+                let mut achain: Vec<String> = Vec::new();
+                if audio_trim_secs > 1e-6 {
+                    achain.push(format!("atrim=start={audio_trim_secs:.6}"));
+                }
+                achain.push("asetpts=PTS-STARTPTS".to_string());
+                achain.push(
+                    "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo"
+                        .to_string(),
+                );
+                filters.push(format!("[{i}:a]{}[a{i}]", achain.join(",")));
+            } else {
+                // Synthesize matching silence for any clip without an audio stream.
+                let base_dur = probe.duration.unwrap_or_else(|| {
+                    probe
+                        .frame_count
+                        .map(|n| n as f64 / clip_fps)
+                        .unwrap_or(1.0)
+                });
+                let sil_dur = (base_dur - audio_trim_secs).max(0.05);
+                filters.push(format!(
+                    "anullsrc=channel_layout=stereo:sample_rate=48000,atrim=duration={sil_dur:.6},asetpts=PTS-STARTPTS[a{i}]"
+                ));
+            }
+        }
+
+        if cf_secs > 1e-6 {
+            let n = probes.len();
+            for i in 1..n {
+                let prev = if i == 1 {
+                    "[a0]".to_string()
+                } else {
+                    format!("[am{}]", i - 1)
+                };
+                let next = if i == n - 1 {
+                    "[aout]".to_string()
+                } else {
+                    format!("[am{i}]")
+                };
+                filters.push(format!(
+                    "{prev}[a{i}]acrossfade=d={cf_secs:.6}:c1=tri:c2=tri{next}"
+                ));
+            }
+        } else {
+            let a_labels: String = (0..probes.len()).map(|i| format!("[a{i}]")).collect();
+            filters.push(format!("{a_labels}concat=n={}:v=0:a=1[aout]", probes.len()));
+        }
+    }
+
+    Ok(StitchPlan {
+        filter_complex: filters.join(";"),
+        has_audio: any_audio,
+        target_width,
+        target_height,
+        target_fps,
+        trim_seam_frames,
+        effective_crossfade_ms,
+    })
+}
+
+async fn run_extract_frame(args: &VideoGenArgs, ctx: &ToolContext) -> Result<String> {
+    let video_path = resolve_input_video(&args.video, ctx)?;
+    let selector = parse_frame_selector(&args.frame, args.timestamp)?;
+    let timeout_secs = args.timeout_secs.unwrap_or(DEFAULT_FFMPEG_TIMEOUT_SECS);
+
+    let probe = probe_video(&video_path, timeout_secs, "extract_frame").await?;
+    let exact_frame_count = match selector {
+        FrameSelector::FromEnd(_) if probe.frame_count.is_none() => {
+            Some(count_video_frames(&video_path, timeout_secs).await?)
+        }
+        _ => probe.frame_count,
+    };
+
+    let stem = video_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("video");
+    let default_name = format!(
+        "{stem}_frame_{}_{}.png",
+        selector.filename_tag(),
+        unique_timestamp_micros()
+    );
+    let out_path = resolve_local_output_path(&args.output, &default_name, ctx)?;
+
+    let ffmpeg_args =
+        build_extract_frame_args(&video_path, &out_path, selector, &probe, exact_frame_count)?;
+    run_media_process("ffmpeg", &ffmpeg_args, timeout_secs, "extract_frame").await?;
+
+    let meta = std::fs::metadata(&out_path).with_context(|| {
+        format!(
+            "ffmpeg did not produce output frame at '{}' (the requested frame or timestamp may be past EOF).",
+            out_path.display()
+        )
+    })?;
+    if meta.len() == 0 {
+        bail!(
+            "ffmpeg produced an empty frame file at '{}'.",
+            out_path.display()
+        );
+    }
+
+    let dims = image::image_dimensions(&out_path).ok();
+    record_generated_image_path(ctx.session_id.as_deref(), out_path.clone());
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Extracted {} from {}.",
+        selector.describe(),
+        video_path.display()
+    );
+    if let Some((w, h)) = dims {
+        let _ = writeln!(out, "  dimensions: {w}x{h}");
+    }
+    if let Some(total) = exact_frame_count {
+        if let Some(fps) = probe.fps {
+            let _ = writeln!(out, "  source: {total} frames @ {fps:.2}fps");
+        } else {
+            let _ = writeln!(out, "  source: {total} frames");
+        }
+    }
+    let _ = writeln!(out, "  image: {}", out_path.display());
+    Ok(out.trim_end().to_string())
+}
+
+async fn run_stitch(args: &VideoGenArgs, ctx: &ToolContext) -> Result<String> {
+    let input_paths: Vec<PathBuf> = if args.videos.is_empty() {
+        let session_clips = ctx
+            .session_id
+            .as_deref()
+            .map(session_generated_video_files)
+            .unwrap_or_default();
+        if session_clips.len() < 2 {
+            bail!(
+                "`stitch` requires at least 2 videos. Found {} generated video(s) in this session — generate another clip first, or pass explicit paths in `videos=[...]`.",
+                session_clips.len()
+            );
+        }
+        session_clips
+    } else {
+        if args.videos.len() < 2 {
+            bail!("`stitch` requires at least 2 videos in `videos=[...]`.");
+        }
+        if args.videos.len() > MAX_STITCH_INPUTS {
+            bail!(
+                "Too many videos for `stitch` ({}; maximum is {MAX_STITCH_INPUTS}).",
+                args.videos.len()
+            );
+        }
+        let mut resolved = Vec::with_capacity(args.videos.len());
+        for raw in &args.videos {
+            resolved.push(resolve_input_video(raw, ctx)?);
+        }
+        resolved
+    };
+
+    let timeout_secs = args.timeout_secs.unwrap_or(DEFAULT_FFMPEG_TIMEOUT_SECS);
+    let mut probes = Vec::with_capacity(input_paths.len());
+    for path in &input_paths {
+        probes.push(probe_video(path, timeout_secs, "stitch").await?);
+    }
+
+    let trim_seam_frames = args.trim_seam_frames.unwrap_or(DEFAULT_TRIM_SEAM_FRAMES);
+    let plan = build_stitch_filter_complex(&probes, trim_seam_frames, args.audio_crossfade_ms)?;
+
+    let default_name = format!("MiniMax_H3_stitched_{}.mp4", unique_timestamp_micros());
+    let out_path = resolve_local_output_path(&args.output, &default_name, ctx)?;
+
+    let mut ffmpeg_args = vec!["-y".to_string(), "-v".to_string(), "error".to_string()];
+    for path in &input_paths {
+        ffmpeg_args.push("-i".to_string());
+        ffmpeg_args.push(path.to_string_lossy().into_owned());
+    }
+    ffmpeg_args.extend([
+        "-filter_complex".to_string(),
+        plan.filter_complex.clone(),
+        "-map".to_string(),
+        "[vout]".to_string(),
+    ]);
+    if plan.has_audio {
+        ffmpeg_args.extend(["-map".to_string(), "[aout]".to_string()]);
+    }
+    ffmpeg_args.extend([
+        "-c:v".to_string(),
+        "libx264".to_string(),
+        "-preset".to_string(),
+        "medium".to_string(),
+        "-crf".to_string(),
+        "18".to_string(),
+        "-pix_fmt".to_string(),
+        "yuv420p".to_string(),
+    ]);
+    if plan.has_audio {
+        ffmpeg_args.extend([
+            "-c:a".to_string(),
+            "aac".to_string(),
+            "-b:a".to_string(),
+            "192k".to_string(),
+        ]);
+    }
+    ffmpeg_args.extend([
+        "-movflags".to_string(),
+        "+faststart".to_string(),
+        out_path.to_string_lossy().into_owned(),
+    ]);
+
+    run_media_process("ffmpeg", &ffmpeg_args, timeout_secs, "stitch").await?;
+
+    let meta = std::fs::metadata(&out_path)
+        .with_context(|| format!("ffmpeg did not produce stitched output '{}'", out_path.display()))?;
+    if meta.len() == 0 {
+        bail!("ffmpeg produced an empty stitched video '{}'.", out_path.display());
+    }
+
+    let out_probe = probe_video(&out_path, timeout_secs, "stitch").await.ok();
+
+    let mut out = String::new();
+    let _ = writeln!(out, "Stitched {} video(s) into a single MP4.", input_paths.len());
+    for (i, path) in input_paths.iter().enumerate() {
+        let _ = writeln!(out, "  clip {}: {}", i + 1, path.display());
+    }
+    let _ = writeln!(
+        out,
+        "  seam: trim_seam_frames={}  audio_crossfade={:.1}ms  audio={}",
+        plan.trim_seam_frames,
+        plan.effective_crossfade_ms,
+        if plan.has_audio { "stereo" } else { "none" }
+    );
+    let _ = writeln!(
+        out,
+        "  canvas: {}x{} @ {:.2}fps",
+        plan.target_width, plan.target_height, plan.target_fps
+    );
+    if let Some(p) = out_probe {
+        let mut parts = Vec::new();
+        if let (Some(w), Some(h)) = (p.width, p.height) {
+            parts.push(format!("{w}x{h}"));
+        }
+        if let Some(dur) = p.duration {
+            parts.push(format!("{dur:.2}s"));
+        }
+        if let Some(frames) = p.frame_count {
+            if let Some(fps) = p.fps {
+                parts.push(format!("{frames} frames @ {fps:.2}fps"));
+            } else {
+                parts.push(format!("{frames} frames"));
+            }
+        }
+        if !parts.is_empty() {
+            let _ = writeln!(out, "  output_metadata: {}", parts.join(", "));
+        }
+    }
+    let _ = writeln!(out, "  video: {}", out_path.display());
+    Ok(out.trim_end().to_string())
 }
 
 // ── Actions: txt2vid / img2vid / status / cancel ─────────────────────────────
@@ -1259,11 +2137,19 @@ pub struct Tool;
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "video_gen";
-    const DESCRIPTION: &'static str = "Generate videos with native stereo audio via a local or remote ComfyUI server using MiniMax H3 (configured under `[comfyui]` in config). Every `txt2vid` and `img2vid` run also captures a lossless PNG of the video's final frame so it can be inspected (e.g. with `image_analyze`) or used directly to continue the video. Actions: `txt2vid` (text-to-video with audio, t2va; default 1344x768, 5s @ 24fps), `img2vid` (first-frame and/or last-frame image-to-video with audio, fl2va; pass `first_frame=` and/or `last_frame=` — accepts local paths, ComfyUI filenames, or session selectors `attachment`, `attachment:1`, `last_generated`, `last_video` / `last_video:last_frame`; passing `last_video` continues from the previous video's captured final frame while preserving its exact dimensions and fps unless overridden; omitting both uses the latest TUI/Web attachment or last generated image; auto-matches the input aspect ratio at ~0.9 MP unless `width`/`height`/`aspect_ratio` are specified), `status` (list active background video_gen jobs), `cancel` (cancel a running background job by `job_id` or `\"all\"`, also signalling ComfyUI to stop), `list_models` (query ComfyUI's live `/object_info` endpoint and report every available model grouped by UNET / CLIP / VAE / LoRA). Set `turbo=true` to enable the 8-step turbo LoRA (default `false`, 20 steps), and stack additional LoRAs via `lora_name` or `loras=[...]`. In interactive sessions, generation submits immediately and polls/downloads asynchronously in the background (pass `wait=true` to block until completion).";
-    const SUBACTIONS: &'static [&'static str] = &["txt2vid", "img2vid", "status", "cancel", "list_models"];
+    const DESCRIPTION: &'static str = "Generate videos with native stereo audio via a local or remote ComfyUI server using MiniMax H3 (configured under `[comfyui]` in config), plus local `ffmpeg` helpers for frame extraction and stitching. Every `txt2vid` and `img2vid` run also captures a lossless PNG of the video's final frame so it can be inspected (e.g. with `image_analyze`) or used directly to continue the video. Actions: `txt2vid` (text-to-video with audio, t2va; default 1344x768, 5s @ 24fps), `img2vid` (first-frame and/or last-frame image-to-video with audio, fl2va; pass `first_frame=` and/or `last_frame=` — accepts local paths, ComfyUI filenames, or session selectors `attachment`, `attachment:1`, `last_generated`, `last_video` / `last_video:last_frame`; passing `last_video` continues from the previous video's captured final frame while preserving its exact dimensions and fps unless overridden; omitting both uses the latest TUI/Web attachment or last generated image; auto-matches the input aspect ratio at ~0.9 MP unless `width`/`height`/`aspect_ratio` are specified), `extract_frame` (extract `frame=\"last\"|\"first\"|\"-N\"|\"<index>\"` or `timestamp=<secs>` from any local video or `last_video`/`video:N` into a PNG via `ffmpeg`, e.g. to pick an unblurred frame or inspect an older video), `stitch` (concatenate 2+ clips from `videos=[...]` or all clips generated in this session into one MP4 via `ffmpeg`, trimming `trim_seam_frames` duplicate leading frames — default 1 — and applying a sync-locked stereo audio crossfade), `status` (list active background video_gen jobs), `cancel` (cancel a running background job by `job_id` or `\"all\"`, also signalling ComfyUI to stop), `list_models` (query ComfyUI's live `/object_info` endpoint and report every available model grouped by UNET / CLIP / VAE / LoRA). Set `turbo=true` to enable the 8-step turbo LoRA (default `false`, 20 steps), and stack additional LoRAs via `lora_name` or `loras=[...]`. In interactive sessions, generation submits immediately and polls/downloads asynchronously in the background (pass `wait=true` to block until completion).";
+    const SUBACTIONS: &'static [&'static str] = &[
+        "txt2vid",
+        "img2vid",
+        "extract_frame",
+        "stitch",
+        "status",
+        "cancel",
+        "list_models",
+    ];
     const DEFAULT_ACTION: Option<&'static str> = None;
-    const PARAM_HINT: &'static str = "<txt2vid|img2vid|status|cancel|list_models> [prompt=...|job_id=...] [first_frame=...] [last_frame=...] [duration=5.0] [width=..] [height=..] [aspect_ratio=16:9] [turbo=true|false] [steps=..] [seed=..] [lora_name=.. | loras=[{name,strength,trigger},...]]";
-    const SHORT_SUMMARY: &'static str = "Generate videos with native audio via ComfyUI MiniMax H3 (txt2vid, img2vid, status, cancel, list_models).";
+    const PARAM_HINT: &'static str = "<txt2vid|img2vid|extract_frame|stitch|status|cancel|list_models> [prompt=...|video=...|videos=[...]|job_id=...] [first_frame=...] [last_frame=...] [frame=last|-2|0|timestamp=..] [trim_seam_frames=1] [audio_crossfade_ms=..] [output=..] [duration=5.0] [width=..] [height=..] [aspect_ratio=16:9] [turbo=true|false]";
+    const SHORT_SUMMARY: &'static str = "Generate videos with native audio via ComfyUI MiniMax H3, extract frames, and stitch clips (txt2vid, img2vid, extract_frame, stitch, status, cancel, list_models).";
     type Args = VideoGenArgs;
 
     fn positional_keys(
@@ -1276,6 +2162,8 @@ impl ToolMeta for Tool {
         match map.get("action").and_then(Value::as_str).unwrap_or("") {
             "txt2vid" => &["prompt"],
             "img2vid" => &["prompt", "first_frame", "last_frame"],
+            "extract_frame" => &["video", "frame"],
+            "stitch" => &["output"],
             "status" | "cancel" => &["job_id"],
             "list_models" => &[],
             _ => &["prompt"],
@@ -1287,6 +2175,32 @@ impl ToolMeta for Tool {
         match action {
             "txt2vid" => Some(format_prompt_label("txt2vid", args)),
             "img2vid" => Some(format_prompt_label("img2vid", args)),
+            "extract_frame" => {
+                let frame = args
+                    .get("frame")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(ts) = args.get("timestamp").and_then(Value::as_f64) {
+                    Some(format!("extract_frame @{ts:.2}s"))
+                } else if let Some(f) = frame {
+                    Some(format!("extract_frame [{f}]"))
+                } else {
+                    Some("extract_frame [last]".to_string())
+                }
+            }
+            "stitch" => {
+                let count = args
+                    .get("videos")
+                    .and_then(Value::as_array)
+                    .map(Vec::len)
+                    .unwrap_or(0);
+                if count > 0 {
+                    Some(format!("stitch ({count} clips)"))
+                } else {
+                    Some("stitch".to_string())
+                }
+            }
             "status" | "cancel" => {
                 let id = args
                     .get("job_id")
@@ -1314,6 +2228,8 @@ impl AsyncTool for Tool {
         match args.action {
             VideoGenAction::Txt2Vid => run_txt2vid(&args, ctx).await,
             VideoGenAction::Img2Vid => run_img2vid(&args, ctx).await,
+            VideoGenAction::ExtractFrame => run_extract_frame(&args, ctx).await,
+            VideoGenAction::Stitch => run_stitch(&args, ctx).await,
             VideoGenAction::Status => run_status(&args, ctx),
             VideoGenAction::Cancel => run_cancel(&args, ctx),
             VideoGenAction::ListModels => run_list_models(&args, ctx).await,
@@ -2190,7 +3106,7 @@ mod tests {
             Some("sess-last-vid-sel"),
             LastGeneratedVideo {
                 video_path: Some(out_dir.path().join("MiniMax_H3_00001_.mp4")),
-                last_frame_path: frame_path.clone(),
+                last_frame_path: Some(frame_path.clone()),
                 width: Some(1344),
                 height: Some(768),
                 fps: Some(24.0),
@@ -2390,7 +3306,10 @@ mod tests {
 
         let recorded = last_generated_video("sess-chain-e2e").unwrap();
         assert_eq!(recorded.video_path.as_deref(), Some(clip1_vid.as_path()));
-        assert_eq!(recorded.last_frame_path, clip1_frame);
+        assert_eq!(
+            recorded.last_frame_path.as_deref(),
+            Some(clip1_frame.as_path())
+        );
         assert_eq!(recorded.width, Some(1344));
         assert_eq!(recorded.height, Some(768));
         assert_eq!(recorded.fps, Some(24.0));
@@ -2440,7 +3359,10 @@ mod tests {
 
         // Session now tracks clip 2's last frame for clip 3 chaining!
         let recorded2 = last_generated_video("sess-chain-e2e").unwrap();
-        assert_eq!(recorded2.last_frame_path, clip2_frame);
+        assert_eq!(
+            recorded2.last_frame_path.as_deref(),
+            Some(clip2_frame.as_path())
+        );
 
         server.abort();
     }
@@ -2449,7 +3371,7 @@ mod tests {
     fn inherit_last_video_settings_respects_explicit_overrides() {
         let prev = LastGeneratedVideo {
             video_path: None,
-            last_frame_path: PathBuf::from("/tmp/last.png"),
+            last_frame_path: Some(PathBuf::from("/tmp/last.png")),
             width: Some(1344),
             height: Some(768),
             fps: Some(30.0),
@@ -2487,5 +3409,409 @@ mod tests {
         assert_eq!(p_override.width, 832);
         assert_eq!(p_override.height, 1248);
         assert_eq!(p_override.fps, 24.0);
+    }
+
+    #[test]
+    fn parse_frame_selector_covers_keywords_offsets_indices_timestamps_and_errors() {
+        assert_eq!(parse_frame_selector("", None).unwrap(), FrameSelector::Last);
+        assert_eq!(
+            parse_frame_selector("last", None).unwrap(),
+            FrameSelector::Last
+        );
+        assert_eq!(
+            parse_frame_selector("-1", None).unwrap(),
+            FrameSelector::Last
+        );
+        assert_eq!(
+            parse_frame_selector("FIRST", None).unwrap(),
+            FrameSelector::First
+        );
+        assert_eq!(
+            parse_frame_selector("0", None).unwrap(),
+            FrameSelector::First
+        );
+        assert_eq!(
+            parse_frame_selector("-3", None).unwrap(),
+            FrameSelector::FromEnd(3)
+        );
+        assert_eq!(
+            parse_frame_selector("42", None).unwrap(),
+            FrameSelector::Index(42)
+        );
+        assert_eq!(
+            parse_frame_selector("", Some(2.5)).unwrap(),
+            FrameSelector::Timestamp(2.5)
+        );
+        assert_eq!(
+            parse_frame_selector("", Some(-0.5)).unwrap(),
+            FrameSelector::Timestamp(-0.5)
+        );
+
+        // Mutually exclusive `frame` + `timestamp`, non-finite timestamp, and garbage frame fail.
+        assert!(parse_frame_selector("last", Some(1.0)).is_err());
+        assert!(parse_frame_selector("", Some(f64::NAN)).is_err());
+        assert!(parse_frame_selector("middle", None).is_err());
+    }
+
+    #[test]
+    fn parse_ffprobe_json_extracts_video_and_audio_metadata() {
+        let payload = json!({
+            "streams": [
+                {
+                    "codec_type": "video",
+                    "width": 1344,
+                    "height": 768,
+                    "avg_frame_rate": "24/1",
+                    "r_frame_rate": "24/1",
+                    "nb_frames": "124",
+                    "duration": "5.166667"
+                },
+                {
+                    "codec_type": "audio",
+                    "sample_rate": "48000",
+                    "channels": 2
+                }
+            ],
+            "format": {
+                "duration": "5.170000"
+            }
+        });
+        let info = parse_ffprobe_json(&payload.to_string()).unwrap();
+        assert_eq!(info.width, Some(1344));
+        assert_eq!(info.height, Some(768));
+        assert_eq!(info.fps, Some(24.0));
+        assert_eq!(info.frame_count, Some(124));
+        assert!((info.duration.unwrap() - 5.166667).abs() < 1e-6);
+        assert!(info.has_audio);
+
+        // Video-only stream without nb_frames falls back to format duration.
+        let silent = json!({
+            "streams": [{
+                "codec_type": "video",
+                "width": 640,
+                "height": 360,
+                "avg_frame_rate": "30000/1001"
+            }],
+            "format": { "duration": "4.0" }
+        });
+        let info2 = parse_ffprobe_json(&silent.to_string()).unwrap();
+        assert!(!info2.has_audio);
+        assert_eq!(info2.frame_count, None);
+        assert_eq!(info2.duration, Some(4.0));
+        assert!((info2.fps.unwrap() - 29.97002997).abs() < 1e-4);
+    }
+
+    #[test]
+    fn build_extract_frame_args_handles_all_selector_modes() {
+        let probe = VideoProbeInfo {
+            width: Some(1344),
+            height: Some(768),
+            fps: Some(24.0),
+            frame_count: Some(124),
+            duration: Some(5.167),
+            has_audio: true,
+        };
+        let vid = Path::new("/tmp/clip.mp4");
+        let out = Path::new("/tmp/frame.png");
+
+        // Last frame on >3s clip seeks near EOF with `-sseof -2`.
+        let last_args =
+            build_extract_frame_args(vid, out, FrameSelector::Last, &probe, Some(124)).unwrap();
+        assert!(last_args.windows(2).any(|w| w == ["-sseof", "-2"]));
+        assert!(last_args.windows(2).any(|w| w == ["-update", "1"]));
+
+        // Negative offset `-3` resolves to frame index 124 - 3 = 121.
+        let end3_args =
+            build_extract_frame_args(vid, out, FrameSelector::FromEnd(3), &probe, Some(124))
+                .unwrap();
+        assert!(end3_args.iter().any(|a| a == "select=eq(n\\,121)"));
+
+        // Out-of-range index or timestamp fails cleanly.
+        assert!(
+            build_extract_frame_args(vid, out, FrameSelector::Index(124), &probe, Some(124))
+                .is_err()
+        );
+        assert!(
+            build_extract_frame_args(vid, out, FrameSelector::FromEnd(125), &probe, Some(124))
+                .is_err()
+        );
+        assert!(
+            build_extract_frame_args(vid, out, FrameSelector::Timestamp(9.0), &probe, Some(124))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn build_stitch_filter_complex_handles_sync_locked_crossfade_scale_and_mixed_audio() {
+        let clip1 = VideoProbeInfo {
+            width: Some(1344),
+            height: Some(768),
+            fps: Some(24.0),
+            frame_count: Some(124),
+            duration: Some(5.166667),
+            has_audio: true,
+        };
+        let clip2 = VideoProbeInfo {
+            width: Some(1280),
+            height: Some(704),
+            fps: Some(24.0),
+            frame_count: Some(124),
+            duration: Some(5.166667),
+            has_audio: true,
+        };
+
+        // Default seam trim = 1 frame, auto crossfade = 1/24s ≈ 41.67ms → zero audio pre-trim.
+        let plan = build_stitch_filter_complex(&[clip1.clone(), clip2.clone()], 1, None).unwrap();
+        assert!(plan.has_audio);
+        assert!((plan.effective_crossfade_ms - 1000.0 / 24.0).abs() < 1e-6);
+        assert!(plan.filter_complex.contains("[1:v]trim=start_frame=1,setpts=PTS-STARTPTS"));
+        // Clip 2 differs in resolution → auto-scaled & padded to Clip 1's 1344x768 canvas.
+        assert!(plan.filter_complex.contains("scale=1344:768:force_original_aspect_ratio=decrease"));
+        assert!(plan.filter_complex.contains("pad=1344:768:(ow-iw)/2:(oh-ih)/2"));
+        assert!(plan.filter_complex.contains("[v0][v1]concat=n=2:v=1:a=0[vout]"));
+        assert!(plan.filter_complex.contains("[a0][a1]acrossfade=d=0.041667:c1=tri:c2=tri[aout]"));
+        assert!(!plan.filter_complex.contains("atrim=start="));
+
+        // Hard cut (`audio_crossfade_ms = Some(0)`) trims audio by 1/24s to keep sync and uses concat.
+        let hard = build_stitch_filter_complex(&[clip1.clone(), clip2.clone()], 1, Some(0)).unwrap();
+        assert_eq!(hard.effective_crossfade_ms, 0.0);
+        assert!(hard.filter_complex.contains("atrim=start=0.041667"));
+        assert!(hard.filter_complex.contains("[a0][a1]concat=n=2:v=0:a=1[aout]"));
+
+        // Mixed audio + silent clip synthesizes silence for the silent clip.
+        let silent = VideoProbeInfo {
+            has_audio: false,
+            ..clip1.clone()
+        };
+        let mixed = build_stitch_filter_complex(&[clip1.clone(), silent], 1, None).unwrap();
+        assert!(mixed.has_audio);
+        assert!(mixed.filter_complex.contains("anullsrc=channel_layout=stereo:sample_rate=48000"));
+
+        // Video-only clips skip all audio filters.
+        let s1 = VideoProbeInfo {
+            has_audio: false,
+            ..clip1.clone()
+        };
+        let s2 = VideoProbeInfo {
+            has_audio: false,
+            ..clip1.clone()
+        };
+        let vid_only = build_stitch_filter_complex(&[s1, s2], 1, None).unwrap();
+        assert!(!vid_only.has_audio);
+        assert!(!vid_only.filter_complex.contains("[aout]"));
+
+        // Validation: <2 clips, crossfade > max, or trimming >= frame_count fails cleanly.
+        assert!(build_stitch_filter_complex(std::slice::from_ref(&clip1), 1, None).is_err());
+        assert!(build_stitch_filter_complex(&[clip1.clone(), clip2.clone()], 1, Some(5000)).is_err());
+        assert!(build_stitch_filter_complex(&[clip1, clip2], 124, None).is_err());
+    }
+
+    #[test]
+    fn resolve_input_video_handles_selectors_bare_names_and_paths() {
+        let out_dir = tempfile::tempdir().unwrap();
+        let ctx = test_video_ctx(Some("sess-vid-resolve"), None, out_dir.path());
+
+        assert!(resolve_input_video("", &ctx).is_err());
+        assert!(resolve_input_video("last_video", &ctx).is_err());
+
+        let v1 = out_dir.path().join("clip1.mp4");
+        let v2 = out_dir.path().join("clip2.mp4");
+        std::fs::write(&v1, b"mp4-1").unwrap();
+        std::fs::write(&v2, b"mp4-2").unwrap();
+
+        record_generated_video(
+            Some("sess-vid-resolve"),
+            LastGeneratedVideo {
+                video_path: Some(v1.clone()),
+                last_frame_path: None,
+                width: Some(640),
+                height: Some(360),
+                fps: Some(24.0),
+            },
+        );
+        record_generated_video(
+            Some("sess-vid-resolve"),
+            LastGeneratedVideo {
+                video_path: Some(v2.clone()),
+                last_frame_path: None,
+                width: Some(640),
+                height: Some(360),
+                fps: Some(24.0),
+            },
+        );
+
+        assert_eq!(resolve_input_video("", &ctx).unwrap(), v2);
+        assert_eq!(resolve_input_video("last_video", &ctx).unwrap(), v2);
+        assert_eq!(resolve_input_video("@video:last", &ctx).unwrap(), v2);
+        assert_eq!(resolve_input_video("video:1", &ctx).unwrap(), v1);
+        assert_eq!(resolve_input_video("video:2", &ctx).unwrap(), v2);
+        assert!(resolve_input_video("video:3", &ctx).is_err());
+        assert!(resolve_input_video("video:0", &ctx).is_err());
+
+        let canon_v1 = dunce::canonicalize(&v1).unwrap();
+        assert_eq!(resolve_input_video("clip1.mp4", &ctx).unwrap(), canon_v1);
+        assert_eq!(
+            resolve_input_video(&v1.to_string_lossy(), &ctx).unwrap(),
+            canon_v1
+        );
+
+        // Non-video extensions are rejected.
+        let txt = out_dir.path().join("notes.txt");
+        std::fs::write(&txt, b"hello").unwrap();
+        assert!(resolve_input_video("notes.txt", &ctx).is_err());
+    }
+
+    #[test]
+    fn extract_frame_and_stitch_metadata_and_positional_keys() {
+        let mut map = serde_json::Map::new();
+        assert_eq!(Tool::positional_keys("extract_frame", &map), &["action"]);
+        assert_eq!(Tool::positional_keys("stitch", &map), &["action"]);
+        map.insert("action".into(), json!("extract_frame"));
+        assert_eq!(Tool::positional_keys("clip.mp4", &map), &["video", "frame"]);
+
+        assert_eq!(
+            Tool::header_label(&json!({ "action": "extract_frame", "frame": "-2" })).as_deref(),
+            Some("extract_frame [-2]")
+        );
+        assert_eq!(
+            Tool::header_label(&json!({ "action": "extract_frame", "timestamp": 1.25 })).as_deref(),
+            Some("extract_frame @1.25s")
+        );
+        assert_eq!(
+            Tool::header_label(&json!({ "action": "stitch", "videos": ["a.mp4", "b.mp4"] }))
+                .as_deref(),
+            Some("stitch (2 clips)")
+        );
+    }
+
+    #[tokio::test]
+    async fn ffmpeg_extract_frame_and_stitch_end_to_end() {
+        // Verify ffmpeg & ffprobe are installed before running real media tests.
+        let has_ffmpeg = std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        let has_ffprobe = std::process::Command::new("ffprobe")
+            .arg("-version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !has_ffmpeg || !has_ffprobe {
+            return;
+        }
+
+        let out_dir = tempfile::tempdir().unwrap();
+        let clip1 = out_dir.path().join("clip1.mp4");
+        let clip2 = out_dir.path().join("clip2.mp4");
+
+        // Synthesize two 1.0s @ 24fps (24-frame) 160x128 clips with stereo audio:
+        // clip1 is solid red (440 Hz tone), clip2 is solid blue (550 Hz tone).
+        for (path, color, freq) in [
+            (&clip1, "red", "440"),
+            (&clip2, "blue", "550"),
+        ] {
+            let status = std::process::Command::new("ffmpeg")
+                .args([
+                    "-y",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("color=c={color}:s=160x128:r=24:d=1.0"),
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("sine=frequency={freq}:sample_rate=48000:duration=1.0"),
+                    "-c:v",
+                    "libx264",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-c:a",
+                    "aac",
+                    "-ac",
+                    "2",
+                    &path.to_string_lossy(),
+                ])
+                .status()
+                .unwrap();
+            assert!(status.success(), "failed to synthesize test clip");
+        }
+
+        let ctx = test_video_ctx(Some("sess-ffmpeg-e2e"), None, out_dir.path());
+        for path in [&clip1, &clip2] {
+            record_generated_video(
+                Some("sess-ffmpeg-e2e"),
+                LastGeneratedVideo {
+                    video_path: Some(path.clone()),
+                    last_frame_path: None,
+                    width: Some(160),
+                    height: Some(128),
+                    fps: Some(24.0),
+                },
+            );
+        }
+
+        // 1. Extract last frame of `last_video` (clip2, solid blue).
+        let ex_last_args: VideoGenArgs = serde_json::from_value(json!({
+            "action": "extract_frame",
+            "video": "last_video",
+            "frame": "last"
+        }))
+        .unwrap();
+        let ex_out = run_extract_frame(&ex_last_args, &ctx).await.unwrap();
+        assert!(ex_out.contains("dimensions: 160x128"), "{ex_out}");
+        let png_line = ex_out
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("image: "))
+            .expect("expected image: path");
+        let extracted = image::open(png_line).unwrap().to_rgb8();
+        assert_eq!(extracted.dimensions(), (160, 128));
+        // Solid blue pixel (allow minor YUV420p conversion variance).
+        let px = extracted.get_pixel(80, 64);
+        assert!(px[2] > 200 && px[0] < 40, "expected blue pixel, got {px:?}");
+
+        // 2. Extract `-3` frame from clip1 (`video:1`, solid red).
+        let ex_end3_args: VideoGenArgs = serde_json::from_value(json!({
+            "action": "extract_frame",
+            "video": "video:1",
+            "frame": "-3"
+        }))
+        .unwrap();
+        let ex_red_out = run_extract_frame(&ex_end3_args, &ctx).await.unwrap();
+        let red_png = ex_red_out
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("image: "))
+            .expect("expected image: path");
+        let red_img = image::open(red_png).unwrap().to_rgb8();
+        let rpx = red_img.get_pixel(80, 64);
+        assert!(rpx[0] > 200 && rpx[2] < 40, "expected red pixel, got {rpx:?}");
+
+        // 3. Stitch session videos (omitting `videos` auto-selects clip1 + clip2).
+        // Default `trim_seam_frames = 1` → 24 + (24 - 1) = 47 frames total!
+        let stitch_args: VideoGenArgs = serde_json::from_value(json!({
+            "action": "stitch"
+        }))
+        .unwrap();
+        let stitch_out = run_stitch(&stitch_args, &ctx).await.unwrap();
+        assert!(
+            stitch_out.contains("Stitched 2 video(s) into a single MP4."),
+            "{stitch_out}"
+        );
+        assert!(stitch_out.contains("trim_seam_frames=1"), "{stitch_out}");
+        assert!(stitch_out.contains("audio=stereo"), "{stitch_out}");
+
+        let stitched_path = stitch_out
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("video: "))
+            .expect("expected video: path");
+        let stitched_probe = probe_video(Path::new(stitched_path), 30, "test").await.unwrap();
+        assert_eq!(stitched_probe.width, Some(160));
+        assert_eq!(stitched_probe.height, Some(128));
+        assert_eq!(stitched_probe.frame_count, Some(47));
+        assert!(stitched_probe.has_audio);
     }
 }
