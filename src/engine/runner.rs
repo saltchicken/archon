@@ -147,7 +147,10 @@ impl CoreEngine {
         for name in unresolved_names {
             self.session
                 .messages
-                .push(ChatMessage::new_tool(name, message, false, false));
+                .push(ChatMessage {
+                    is_declined: true,
+                    ..ChatMessage::new_tool(name, message, false, false)
+                });
         }
         count
     }
@@ -1113,12 +1116,15 @@ impl CoreEngine {
                     " User provided this reason/message: {trimmed_fb}"
                 );
             }
-            self.session.messages.push(ChatMessage::new_tool(
-                call.function.name,
-                internal_out,
-                false,
-                false,
-            ));
+            self.session.messages.push(ChatMessage {
+                is_declined: true,
+                ..ChatMessage::new_tool(
+                    call.function.name,
+                    internal_out,
+                    false,
+                    false,
+                )
+            });
             self.save_and_emit_chat(Vec::new()).await;
             self.emit_estimated_token_usage();
             info!("Tool declination recorded to chat history.");

@@ -160,6 +160,8 @@ impl TuiApp {
                     .unwrap_or_else(|| "tool".to_string());
                 let (glyph, color) = if m.is_error {
                     ("⚠", theme::HEADER_ERROR)
+                } else if m.is_declined {
+                    ("⊘", theme::HEADER_TOOL_DECLINED)
                 } else {
                     ("⚙", theme::HEADER_TOOL)
                 };

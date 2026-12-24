@@ -12,6 +12,7 @@ pub const HEADER_USER: Color = Color::LightGreen;
 pub const HEADER_ASSISTANT: Color = Color::Green;
 pub const HEADER_QUEUED: Color = Color::LightCyan;
 pub const HEADER_TOOL: Color = Color::Yellow;
+pub const HEADER_TOOL_DECLINED: Color = Color::LightMagenta;
 pub const HEADER_HOOK: Color = Color::Yellow;
 pub const HEADER_LOCAL: Color = Color::Blue;
 pub const HEADER_ERROR: Color = Color::LightRed;

@@ -38,6 +38,9 @@ pub struct ChatMessage {
     pub truncated: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_error: bool,
+    /// Set when the user explicitly declined (or auto-declined) a tool call.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_declined: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub include_in_context: bool,
     /// When `true`, this message is preserved verbatim during auto-compaction
