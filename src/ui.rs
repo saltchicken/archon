@@ -7,6 +7,7 @@ mod modals;
 mod open;
 mod render;
 pub mod theme;
+mod video_preview;
 
 use commands::SlashCommand;
 
@@ -387,6 +388,9 @@ impl TuiApp {
         let global_memory_draft = config.global_memory.clone();
         let workspace_memory_draft = config.workspace_memory.clone();
 
+        let mut inline_images = images::InlineImageCache::default();
+        inline_images.set_video_preview(config.ui.video_preview.clone());
+
         Self {
             model,
             config,
@@ -436,7 +440,7 @@ impl TuiApp {
             preserve_buttons: Vec::new(),
             preserve_flash: None,
             links: Vec::new(),
-            inline_images: images::InlineImageCache::default(),
+            inline_images,
             embedded_images: Vec::new(),
             last_mouse_pos: None,
             hovered_header_msg: None,

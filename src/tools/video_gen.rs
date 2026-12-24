@@ -2440,13 +2440,10 @@ fn format_ref_video_result(
     for item in videos {
         format_saved_media(&mut out, base, std::slice::from_ref(item), "video", true);
     }
-    for item in last_frames {
-        format_saved_media(
-            &mut out,
-            base,
-            std::slice::from_ref(item),
-            "last_frame",
-            false,
+    if last_frames.iter().any(|item| item.local_path.is_some()) {
+        let _ = writeln!(
+            out,
+            "  last_frame: saved for continuation (selector: \"last_video\")"
         );
     }
     out.trim_end().to_string()
@@ -2841,13 +2838,10 @@ fn format_video_result(
     for item in videos {
         format_saved_media(&mut out, base, std::slice::from_ref(item), "video", true);
     }
-    for item in last_frames {
-        format_saved_media(
-            &mut out,
-            base,
-            std::slice::from_ref(item),
-            "last_frame",
-            false,
+    if last_frames.iter().any(|item| item.local_path.is_some()) {
+        let _ = writeln!(
+            out,
+            "  last_frame: saved for continuation (selector: \"last_video\")"
         );
     }
     out.trim_end().to_string()
@@ -4023,8 +4017,12 @@ mod tests {
             "{clip1_out}"
         );
         assert!(
-            clip1_out.contains(&format!("last_frame: {}", clip1_frame.display())),
+            clip1_out.contains("last_frame: saved for continuation"),
             "{clip1_out}"
+        );
+        assert!(
+            !clip1_out.contains(&clip1_frame.display().to_string()),
+            "last_frame PNG path should not be emitted inline: {clip1_out}"
         );
         assert!(clip1_vid.is_file());
         assert!(clip1_frame.is_file());
@@ -4054,8 +4052,12 @@ mod tests {
         let clip2_frame = out_dir.path().join("MiniMax_H3_lastframe_00002_.png");
         assert!(clip2_out.contains("size: 1344x768"), "{clip2_out}");
         assert!(
-            clip2_out.contains(&format!("last_frame: {}", clip2_frame.display())),
+            clip2_out.contains("last_frame: saved for continuation"),
             "{clip2_out}"
+        );
+        assert!(
+            !clip2_out.contains(&clip2_frame.display().to_string()),
+            "last_frame PNG path should not be emitted inline: {clip2_out}"
         );
 
         let uploads = uploaded_names.lock().unwrap();

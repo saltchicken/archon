@@ -283,7 +283,7 @@ impl TuiApp {
                 RenderedMarkdown {
                     lines: std::mem::take(&mut self.stream_cache.lines),
                     links: std::mem::take(&mut self.stream_cache.links),
-                    images: std::mem::take(&mut self.stream_cache.images),
+                    media: std::mem::take(&mut self.stream_cache.media),
                 }
             };
 
@@ -301,7 +301,7 @@ impl TuiApp {
             if !thinking {
                 self.stream_cache.lines = styled_stream.lines;
                 self.stream_cache.links = styled_stream.links;
-                self.stream_cache.images = styled_stream.images;
+                self.stream_cache.media = styled_stream.media;
             }
         } else if let Some(ref tool_status) = self.active_tool_status {
             let i = self.messages.len();
@@ -602,7 +602,7 @@ impl TuiApp {
         let state = &self.msg_states[idx];
         let styled_content = &rendered.lines;
         let styled_links = &rendered.links;
-        let styled_images = &rendered.images;
+        let styled_media = &rendered.media;
         let total_content = styled_content.len();
         if truncated {
             header_spans.push(Span::styled(
@@ -694,21 +694,26 @@ impl TuiApp {
                     lines.push(line.clone());
                 }
 
-                while img_cursor < styled_images.len()
-                    && styled_images[img_cursor].line_idx < content_idx
+                while img_cursor < styled_media.len()
+                    && styled_media[img_cursor].line_idx < content_idx
                 {
                     img_cursor += 1;
                 }
-                while img_cursor < styled_images.len()
-                    && styled_images[img_cursor].line_idx == content_idx
+                while img_cursor < styled_media.len()
+                    && styled_media[img_cursor].line_idx == content_idx
                 {
-                    let raw_path = &styled_images[img_cursor].raw_path;
+                    let media_ref = &styled_media[img_cursor];
+                    let raw_path = &media_ref.raw_path;
+                    let kind = media_ref.kind;
                     img_cursor += 1;
                     let Some(resolved) = images::resolve_local_media_path(raw_path, workspace_root)
                     else {
                         continue;
                     };
-                    if let Some(size) = self.inline_images.layout_size(&resolved, image_bounds) {
+                    if let Some(size) =
+                        self.inline_images
+                            .layout_size_for_media(&resolved, kind, image_bounds)
+                    {
                         lines.push(Line::from(""));
                         let img_visual_y = lines.len();
                         for _ in 0..usize::from(size.height) {
@@ -722,6 +727,7 @@ impl TuiApp {
                             height: size.height,
                             bounds: image_bounds,
                             path: resolved,
+                            kind,
                         });
                     }
                 }
@@ -1638,5 +1644,69 @@ mod tests {
             dir.path(),
         );
         assert!(app.links.is_empty());
+    }
+
+    #[test]
+    fn existing_local_video_schedules_inline_preview_and_respects_enabled_and_collapse() {
+        let dir = tempfile::tempdir().unwrap();
+        let vid_path = dir.path().join("MiniMax_H3_00001_.mp4");
+        std::fs::write(&vid_path, b"fake mp4 bytes").unwrap();
+
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let mut app = TuiApp::new("test-model".into(), Config::default(), cmd_tx);
+        app.inline_images
+            .set_video_cache_dir(dir.path().join("vp-cache"));
+        app.msg_states.push(MsgUiState::default());
+
+        let md = format!("  video: {}", vid_path.display());
+        let opts = textwrap::Options::new(120).break_words(true);
+        let rendered = render_markdown_with_links(&md, &opts);
+
+        let mut lines = Vec::new();
+        let bounds = Size::new(80, 20);
+        app.render_message_block(
+            0,
+            vec![Span::raw("  ⚙ video_gen ")],
+            false,
+            &rendered,
+            &mut lines,
+            false,
+            bounds,
+            dir.path(),
+        );
+
+        assert_eq!(app.links.len(), 1);
+        assert_eq!(
+            app.links[0].target,
+            LinkTarget::LocalFile(vid_path.to_string_lossy().into_owned())
+        );
+        assert_eq!(app.embedded_images.len(), 1);
+        assert_eq!(app.embedded_images[0].path, vid_path);
+        assert_eq!(
+            app.embedded_images[0].kind,
+            crate::ui::markdown::InlineMediaKind::Video
+        );
+
+        // Disabling video previews keeps the clickable link but removes the embedded grid.
+        app.links.clear();
+        app.embedded_images.clear();
+        app.inline_images
+            .set_video_preview(crate::config::VideoPreviewSettings {
+                enabled: false,
+                ..Default::default()
+            });
+        let mut disabled_lines = Vec::new();
+        app.render_message_block(
+            0,
+            vec![Span::raw("  ⚙ video_gen ")],
+            false,
+            &rendered,
+            &mut disabled_lines,
+            false,
+            bounds,
+            dir.path(),
+        );
+        assert_eq!(app.links.len(), 1);
+        assert!(app.embedded_images.is_empty());
     }
 }

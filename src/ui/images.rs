@@ -12,6 +12,7 @@
 //!    decoded `Arc<DynamicImage>` + `ratatui-image` [`SlicedProtocol`]s only
 //!    for images actually rendered in the visible viewport.
 
+use crate::config::VideoPreviewSettings;
 use image::{DynamicImage, ImageReader, imageops::FilterType};
 use ratatui::{
     buffer::Buffer,
@@ -30,9 +31,13 @@ use std::{
     sync::Arc,
     time::SystemTime,
 };
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::{Semaphore, mpsc::UnboundedSender};
 
-use super::theme;
+use super::{
+    markdown::InlineMediaKind,
+    theme,
+    video_preview::{self, VideoPreviewError},
+};
 
 /// Maximum number of decoded & terminal-encoded images kept in memory at once.
 const MAX_CACHED_PROTOCOLS: usize = 24;
@@ -46,10 +51,14 @@ const MAX_FAILED_ENTRIES: usize = 512;
 /// Safety cap on raw image file size read from disk (50 MiB).
 const MAX_IMAGE_FILE_BYTES: u64 = 50 * 1024 * 1024;
 
+/// Maximum concurrent `ffprobe`/`ffmpeg` contact-sheet extractions in flight.
+const MAX_CONCURRENT_VIDEO_PREVIEWS: usize = 2;
+
 /// Resize filter used when downscaling embedded conversation images.
 const IMAGE_RESIZE: Resize = Resize::Fit(Some(FilterType::Triangle));
 
-/// An image scheduled for rendering inside the conversation viewport.
+/// An image (or video contact-sheet preview) scheduled for rendering inside
+/// the conversation viewport.
 #[derive(Debug, Clone)]
 pub(crate) struct EmbeddedImagePlacement {
     /// Visual row index in the full (unscrolled) conversation line buffer.
@@ -62,22 +71,29 @@ pub(crate) struct EmbeddedImagePlacement {
     pub height: u16,
     /// Viewport bounding box (in cells) this placement was sized against.
     pub bounds: Size,
-    /// Resolved filesystem path used as the cache key.
+    /// Resolved filesystem path of the referenced media (image or video), used
+    /// as the cache key.
     pub path: PathBuf,
+    /// Whether this placement is a raster image or a video contact-sheet grid.
+    pub kind: InlineMediaKind,
 }
 
-/// Message sent from a `spawn_blocking` worker back to the TUI event loop once
-/// an image finishes decoding and encoding.
+/// Message sent from a background worker back to the TUI event loop once an
+/// image or video contact sheet finishes decoding and encoding.
 pub(super) struct ImageLoadResult {
     path: PathBuf,
     epoch: u64,
     req_id: u64,
     file_sig: FileSig,
     bounds: Size,
+    /// Cached contact-sheet PNG path when `path` is a video.
+    preview_png: Option<PathBuf>,
+    /// True when `ffprobe`/`ffmpeg` was missing from `PATH`.
+    tools_unavailable: bool,
     outcome: Result<EncodedImage, String>,
 }
 
-type FileSig = (Option<SystemTime>, u64);
+pub(super) type FileSig = (Option<SystemTime>, u64);
 
 struct EncodedImage {
     source: Arc<DynamicImage>,
@@ -88,8 +104,11 @@ struct EncodedImage {
 struct DimEntry {
     file_sig: FileSig,
     checked_gen: u64,
-    pixel_width: u32,
-    pixel_height: u32,
+    /// `Some((w, h))` once image or contact-sheet PNG header dimensions are
+    /// known; `None` while an uncached video preview has not been generated yet.
+    pixels: Option<(u32, u32)>,
+    /// For video placements whose contact sheet exists on disk, the cached PNG path.
+    preview_png: Option<PathBuf>,
     last_used: u64,
 }
 
@@ -254,9 +273,9 @@ fn rects_intersect(a: Rect, b: Rect) -> bool {
         && b.y < a.bottom()
 }
 
-fn read_file_sig(path: &Path) -> Option<FileSig> {
+fn read_file_sig_with_cap(path: &Path, max_bytes: u64) -> Option<FileSig> {
     let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_IMAGE_FILE_BYTES {
+    if !meta.is_file() || meta.len() == 0 || meta.len() > max_bytes {
         return None;
     }
     Some((meta.modified().ok(), meta.len()))
@@ -302,13 +321,20 @@ fn decode_and_encode(picker: &Picker, path: &Path, bounds: Size) -> Result<Encod
 }
 
 /// Three-tier cache of negative lookups, lightweight header dimensions, and
-/// heavy viewport-scoped encoded terminal graphics protocols.
+/// heavy viewport-scoped encoded terminal graphics protocols (shared across
+/// both local raster images and generated video contact sheets).
 pub(crate) struct InlineImageCache {
     picker: Picker,
     tx: Option<UnboundedSender<ImageLoadResult>>,
     failed: HashMap<PathBuf, FailedEntry>,
     dims: HashMap<PathBuf, DimEntry>,
     protocols: HashMap<PathBuf, ProtocolEntry>,
+    video_preview: VideoPreviewSettings,
+    video_cache_dir: PathBuf,
+    video_semaphore: Arc<Semaphore>,
+    /// Set once `ffprobe`/`ffmpeg` returns `ErrorKind::NotFound` so we stop
+    /// attempting video previews for the rest of the session.
+    video_tools_unavailable: bool,
     /// Incremented on `on_messages_changed()` so overwritten/newly-created files
     /// are re-checked once per message update.
     generation: u64,
@@ -329,6 +355,10 @@ impl Default for InlineImageCache {
             failed: HashMap::new(),
             dims: HashMap::new(),
             protocols: HashMap::new(),
+            video_preview: VideoPreviewSettings::default(),
+            video_cache_dir: video_preview::default_cache_dir(),
+            video_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_VIDEO_PREVIEWS)),
+            video_tools_unavailable: false,
             generation: 0,
             epoch: 0,
             next_req_id: 0,
@@ -349,6 +379,43 @@ impl InlineImageCache {
         self.tx = Some(tx);
     }
 
+    pub(super) fn set_video_preview(&mut self, settings: VideoPreviewSettings) {
+        if self.video_preview != settings {
+            self.video_preview = settings;
+            // Clear cached entries so changed grid dimensions or size limits
+            // take effect immediately on the next draw.
+            self.failed.clear();
+            self.dims.clear();
+            self.protocols.clear();
+            self.generation = self.generation.wrapping_add(1);
+            self.epoch = self.epoch.wrapping_add(1);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_video_cache_dir(&mut self, dir: PathBuf) {
+        self.video_cache_dir = dir;
+    }
+
+    /// Return the filesystem path of a raster image suitable for clipboard copy
+    /// (for images, the image itself; for videos, the cached contact-sheet PNG
+    /// once generated).
+    pub(super) fn copyable_image_path(
+        &self,
+        path: &Path,
+        kind: InlineMediaKind,
+    ) -> Option<PathBuf> {
+        match kind {
+            InlineMediaKind::Image => Some(path.to_path_buf()),
+            InlineMediaKind::Video => self
+                .dims
+                .get(path)
+                .and_then(|d| d.preview_png.as_ref())
+                .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() > 0))
+                .cloned(),
+        }
+    }
+
     /// Notify the cache that conversation messages changed so previously
     /// missing or overwritten paths are re-checked on the next draw.
     pub(super) fn on_messages_changed(&mut self) {
@@ -363,11 +430,36 @@ impl InlineImageCache {
         self.epoch = self.epoch.wrapping_add(1);
     }
 
-    /// Compute the exact cell dimensions to reserve during layout for `path`
-    /// without decoding pixels or touching the heavy `protocols` LRU cache.
-    ///
-    /// Returns `None` if `path` does not exist or is not a readable raster image.
+    /// Compute the exact cell dimensions to reserve during layout for a local
+    /// raster image without decoding pixels.
+    #[cfg(test)]
     pub(super) fn layout_size(&mut self, path: &Path, bounds: Size) -> Option<Size> {
+        self.layout_size_for_media(path, InlineMediaKind::Image, bounds)
+    }
+
+    /// Compute the cell dimensions to reserve during layout for `path` (raster
+    /// image or video contact sheet) without decoding pixels or spawning
+    /// `ffmpeg` synchronously.
+    ///
+    /// Returns `None` if `path` does not exist, exceeds size limits, or video
+    /// previews are disabled/unavailable.
+    pub(super) fn layout_size_for_media(
+        &mut self,
+        path: &Path,
+        kind: InlineMediaKind,
+        bounds: Size,
+    ) -> Option<Size> {
+        if kind == InlineMediaKind::Video
+            && (!self.video_preview.enabled || self.video_tools_unavailable)
+        {
+            return None;
+        }
+
+        let max_bytes = match kind {
+            InlineMediaKind::Image => MAX_IMAGE_FILE_BYTES,
+            InlineMediaKind::Video => self.video_preview.effective_max_file_bytes(),
+        };
+
         self.access_seq = self.access_seq.wrapping_add(1);
         let seq = self.access_seq;
 
@@ -377,7 +469,7 @@ impl InlineImageCache {
             dim.last_used = seq;
             if dim.checked_gen != self.generation {
                 dim.checked_gen = self.generation;
-                if read_file_sig(path) != Some(dim.file_sig) {
+                if read_file_sig_with_cap(path, max_bytes) != Some(dim.file_sig) {
                     stale_dim = true;
                 }
             }
@@ -395,13 +487,19 @@ impl InlineImageCache {
                 {
                     return Some(*size);
                 }
-                let size = fit_size_for_pixels(
-                    dim.pixel_width,
-                    dim.pixel_height,
-                    self.picker.font_size(),
-                    bounds,
-                );
-                return (size.width > 0 && size.height > 0).then_some(size);
+                if let Some((pixel_width, pixel_height)) = dim.pixels {
+                    let size = fit_size_for_pixels(
+                        pixel_width,
+                        pixel_height,
+                        self.picker.font_size(),
+                        bounds,
+                    );
+                    return (size.width > 0 && size.height > 0).then_some(size);
+                }
+                // Video exists on disk but contact sheet has not been generated
+                // yet: reserve a compact single-row placeholder until visible
+                // rendering generates it asynchronously.
+                return Some(video_placeholder_size(bounds));
             }
         }
 
@@ -419,31 +517,83 @@ impl InlineImageCache {
             self.failed.remove(path);
         }
 
-        // 3. First sight (or re-check after messages changed): stat + read
-        // header dimensions only (microseconds, no pixel decode).
-        let Some(file_sig) = read_file_sig(path) else {
-            self.insert_failed(path.to_path_buf(), seq);
-            return None;
-        };
-        let Some((pixel_width, pixel_height)) = read_header_dimensions(path) else {
+        // 3. First sight (or re-check after messages changed).
+        let Some(file_sig) = read_file_sig_with_cap(path, max_bytes) else {
             self.insert_failed(path.to_path_buf(), seq);
             return None;
         };
 
-        self.dims.insert(
-            path.to_path_buf(),
-            DimEntry {
-                file_sig,
-                checked_gen: self.generation,
-                pixel_width,
-                pixel_height,
-                last_used: seq,
-            },
-        );
-        self.evict_dims_if_needed();
+        match kind {
+            InlineMediaKind::Image => {
+                let Some((pixel_width, pixel_height)) = read_header_dimensions(path) else {
+                    self.insert_failed(path.to_path_buf(), seq);
+                    return None;
+                };
 
-        let size = fit_size_for_pixels(pixel_width, pixel_height, self.picker.font_size(), bounds);
-        (size.width > 0 && size.height > 0).then_some(size)
+                self.dims.insert(
+                    path.to_path_buf(),
+                    DimEntry {
+                        file_sig,
+                        checked_gen: self.generation,
+                        pixels: Some((pixel_width, pixel_height)),
+                        preview_png: None,
+                        last_used: seq,
+                    },
+                );
+                self.evict_dims_if_needed();
+
+                let size =
+                    fit_size_for_pixels(pixel_width, pixel_height, self.picker.font_size(), bounds);
+                (size.width > 0 && size.height > 0).then_some(size)
+            }
+            InlineMediaKind::Video => {
+                let cache_path = video_preview::cache_path_for(
+                    &self.video_cache_dir,
+                    path,
+                    file_sig,
+                    &self.video_preview,
+                );
+                // If a valid contact-sheet PNG already exists in the disk cache,
+                // read its header synchronously so layout reserves the exact
+                // height immediately with zero placeholder jump.
+                if let Some((pixel_width, pixel_height)) = read_header_dimensions(&cache_path) {
+                    self.dims.insert(
+                        path.to_path_buf(),
+                        DimEntry {
+                            file_sig,
+                            checked_gen: self.generation,
+                            pixels: Some((pixel_width, pixel_height)),
+                            preview_png: Some(cache_path),
+                            last_used: seq,
+                        },
+                    );
+                    self.evict_dims_if_needed();
+                    let size = fit_size_for_pixels(
+                        pixel_width,
+                        pixel_height,
+                        self.picker.font_size(),
+                        bounds,
+                    );
+                    return (size.width > 0 && size.height > 0).then_some(size);
+                }
+
+                // Not cached on disk yet: reserve a compact 1-row placeholder;
+                // actual ffprobe/ffmpeg work is spawned lazily in render_placement
+                // only when this video scrolls into the visible viewport.
+                self.dims.insert(
+                    path.to_path_buf(),
+                    DimEntry {
+                        file_sig,
+                        checked_gen: self.generation,
+                        pixels: None,
+                        preview_png: None,
+                        last_used: seq,
+                    },
+                );
+                self.evict_dims_if_needed();
+                Some(video_placeholder_size(bounds))
+            }
+        }
     }
 
     fn alloc_req_id(&mut self) -> u64 {
@@ -451,7 +601,15 @@ impl InlineImageCache {
         self.next_req_id
     }
 
-    fn spawn_decode(&mut self, path: PathBuf, file_sig: FileSig, bounds: Size, seq: u64) {
+    fn spawn_decode(
+        &mut self,
+        cache_key: PathBuf,
+        image_path: PathBuf,
+        preview_png: Option<PathBuf>,
+        file_sig: FileSig,
+        bounds: Size,
+        seq: u64,
+    ) {
         let Some(tx) = self.tx.clone() else {
             return;
         };
@@ -461,7 +619,7 @@ impl InlineImageCache {
         let req_id = self.alloc_req_id();
         let epoch = self.epoch;
         self.protocols.insert(
-            path.clone(),
+            cache_key.clone(),
             ProtocolEntry::Loading {
                 req_id,
                 file_sig,
@@ -473,15 +631,100 @@ impl InlineImageCache {
 
         let picker = self.picker.clone();
         handle.spawn_blocking(move || {
-            let outcome = decode_and_encode(&picker, &path, bounds);
+            let outcome = decode_and_encode(&picker, &image_path, bounds);
             let _ = tx.send(ImageLoadResult {
-                path,
+                path: cache_key,
                 epoch,
                 req_id,
                 file_sig,
                 bounds,
+                preview_png,
+                tools_unavailable: false,
                 outcome,
             });
+        });
+    }
+
+    fn spawn_video_preview(
+        &mut self,
+        video_path: PathBuf,
+        file_sig: FileSig,
+        bounds: Size,
+        seq: u64,
+    ) {
+        let Some(tx) = self.tx.clone() else {
+            return;
+        };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let req_id = self.alloc_req_id();
+        let epoch = self.epoch;
+        self.protocols.insert(
+            video_path.clone(),
+            ProtocolEntry::Loading {
+                req_id,
+                file_sig,
+                bounds,
+                last_used: seq,
+            },
+        );
+        self.evict_protocols_if_needed();
+
+        let picker = self.picker.clone();
+        let settings = self.video_preview.clone();
+        let cache_path =
+            video_preview::cache_path_for(&self.video_cache_dir, &video_path, file_sig, &settings);
+        let semaphore = Arc::clone(&self.video_semaphore);
+
+        handle.spawn(async move {
+            let Ok(_permit) = semaphore.acquire_owned().await else {
+                return;
+            };
+            match video_preview::generate_contact_sheet(&video_path, &cache_path, &settings).await {
+                Ok(png_path) => {
+                    let decode_path = png_path.clone();
+                    let outcome = tokio::task::spawn_blocking(move || {
+                        decode_and_encode(&picker, &decode_path, bounds)
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(format!("Video preview decode task panicked: {e}")));
+                    let _ = tx.send(ImageLoadResult {
+                        path: video_path,
+                        epoch,
+                        req_id,
+                        file_sig,
+                        bounds,
+                        preview_png: Some(png_path),
+                        tools_unavailable: false,
+                        outcome,
+                    });
+                }
+                Err(VideoPreviewError::ToolsUnavailable(msg)) => {
+                    let _ = tx.send(ImageLoadResult {
+                        path: video_path,
+                        epoch,
+                        req_id,
+                        file_sig,
+                        bounds,
+                        preview_png: None,
+                        tools_unavailable: true,
+                        outcome: Err(msg),
+                    });
+                }
+                Err(VideoPreviewError::Failed(msg)) => {
+                    let _ = tx.send(ImageLoadResult {
+                        path: video_path,
+                        epoch,
+                        req_id,
+                        file_sig,
+                        bounds,
+                        preview_png: None,
+                        tools_unavailable: false,
+                        outcome: Err(msg),
+                    });
+                }
+            }
         });
     }
 
@@ -489,6 +732,7 @@ impl InlineImageCache {
         &mut self,
         path: PathBuf,
         source: Arc<DynamicImage>,
+        preview_png: Option<PathBuf>,
         file_sig: FileSig,
         bounds: Size,
     ) -> Option<u64> {
@@ -505,6 +749,8 @@ impl InlineImageCache {
                 req_id,
                 file_sig,
                 bounds,
+                preview_png,
+                tools_unavailable: false,
                 outcome,
             });
         });
@@ -536,10 +782,36 @@ impl InlineImageCache {
 
         match res.outcome {
             Ok(encoded) => {
+                let pixel_dims = (encoded.source.width(), encoded.source.height());
+                let preview_png = res
+                    .preview_png
+                    .or_else(|| self.dims.get(&res.path).and_then(|d| d.preview_png.clone()));
+                if let Some(dim) = self.dims.get_mut(&res.path) {
+                    dim.file_sig = res.file_sig;
+                    dim.checked_gen = self.generation;
+                    dim.pixels = Some(pixel_dims);
+                    if preview_png.is_some() {
+                        dim.preview_png = preview_png.clone();
+                    }
+                    dim.last_used = seq;
+                } else {
+                    self.dims.insert(
+                        res.path.clone(),
+                        DimEntry {
+                            file_sig: res.file_sig,
+                            checked_gen: self.generation,
+                            pixels: Some(pixel_dims),
+                            preview_png: preview_png.clone(),
+                            last_used: seq,
+                        },
+                    );
+                    self.evict_dims_if_needed();
+                }
+
                 let source_for_followup = latest_wanted.map(|_| Arc::clone(&encoded.source));
                 let pending_resize = match (latest_wanted, source_for_followup) {
                     (Some(wanted), Some(src)) => self
-                        .spawn_reencode(res.path.clone(), src, res.file_sig, wanted)
+                        .spawn_reencode(res.path.clone(), src, preview_png, res.file_sig, wanted)
                         .map(|id| (id, wanted)),
                     _ => None,
                 };
@@ -561,11 +833,18 @@ impl InlineImageCache {
                 true
             }
             Err(err) => {
-                tracing::debug!(
-                    path = %res.path.display(),
-                    error = %err,
-                    "Skipping inline image that could not be decoded"
-                );
+                if res.tools_unavailable {
+                    if !self.video_tools_unavailable {
+                        tracing::info!("{err}");
+                    }
+                    self.video_tools_unavailable = true;
+                } else {
+                    tracing::debug!(
+                        path = %res.path.display(),
+                        error = %err,
+                        "Skipping inline media preview that could not be decoded"
+                    );
+                }
                 self.protocols.remove(&res.path);
                 self.dims.remove(&res.path);
                 self.insert_failed(res.path, seq);
@@ -613,7 +892,11 @@ impl InlineImageCache {
         }
         let img_rect = Rect::new(screen_x, screen_y, visible_w, visible_h);
 
-        let Some(expected_sig) = self.dims.get(&placement.path).map(|d| d.file_sig) else {
+        let Some((expected_sig, preview_png)) = self
+            .dims
+            .get(&placement.path)
+            .map(|d| (d.file_sig, d.preview_png.clone()))
+        else {
             return;
         };
 
@@ -653,7 +936,7 @@ impl InlineImageCache {
                     need_fresh_decode = true;
                 } else {
                     *bounds = placement.bounds;
-                    draw_loading_hint(img_rect, overlays, buf);
+                    draw_loading_hint(img_rect, overlays, placement.kind, buf);
                     return;
                 }
             }
@@ -663,14 +946,49 @@ impl InlineImageCache {
         }
 
         if need_fresh_decode {
-            self.spawn_decode(placement.path.clone(), expected_sig, placement.bounds, seq);
-            draw_loading_hint(img_rect, overlays, buf);
+            match placement.kind {
+                InlineMediaKind::Image => {
+                    self.spawn_decode(
+                        placement.path.clone(),
+                        placement.path.clone(),
+                        None,
+                        expected_sig,
+                        placement.bounds,
+                        seq,
+                    );
+                }
+                InlineMediaKind::Video => {
+                    if let Some(png_path) = preview_png {
+                        self.spawn_decode(
+                            placement.path.clone(),
+                            png_path.clone(),
+                            Some(png_path),
+                            expected_sig,
+                            placement.bounds,
+                            seq,
+                        );
+                    } else {
+                        self.spawn_video_preview(
+                            placement.path.clone(),
+                            expected_sig,
+                            placement.bounds,
+                            seq,
+                        );
+                    }
+                }
+            }
+            draw_loading_hint(img_rect, overlays, placement.kind, buf);
             return;
         }
 
         if let Some((src, sig)) = reencode_params
-            && let Some(req_id) =
-                self.spawn_reencode(placement.path.clone(), src, sig, placement.bounds)
+            && let Some(req_id) = self.spawn_reencode(
+                placement.path.clone(),
+                src,
+                preview_png,
+                sig,
+                placement.bounds,
+            )
             && let Some(ProtocolEntry::Ready { pending_resize, .. }) =
                 self.protocols.get_mut(&placement.path)
         {
@@ -788,7 +1106,7 @@ impl InlineImageCache {
 
     #[cfg(test)]
     pub(super) fn preload_sync(&mut self, path: &Path, bounds: Size) -> bool {
-        let Some(file_sig) = read_file_sig(path) else {
+        let Some(file_sig) = read_file_sig_with_cap(path, MAX_IMAGE_FILE_BYTES) else {
             return false;
         };
         let Some((pixel_width, pixel_height)) = read_header_dimensions(path) else {
@@ -803,8 +1121,8 @@ impl InlineImageCache {
                     DimEntry {
                         file_sig,
                         checked_gen: self.generation,
-                        pixel_width,
-                        pixel_height,
+                        pixels: Some((pixel_width, pixel_height)),
+                        preview_png: None,
                         last_used: seq,
                     },
                 );
@@ -828,18 +1146,26 @@ impl InlineImageCache {
     }
 }
 
-fn draw_loading_hint(img_rect: Rect, overlays: &[Rect], buf: &mut Buffer) {
+fn video_placeholder_size(bounds: Size) -> Size {
+    Size::new(bounds.width.clamp(1, 30), 1)
+}
+
+fn draw_loading_hint(img_rect: Rect, overlays: &[Rect], kind: InlineMediaKind, buf: &mut Buffer) {
     let top_left = Position::new(img_rect.x, img_rect.y);
     if overlays.iter().any(|o| o.contains(top_left)) {
         return;
     }
+    let label = match kind {
+        InlineMediaKind::Image => "[loading image…]",
+        InlineMediaKind::Video => "[generating video preview…]",
+    };
     let style = Style::default()
         .fg(theme::MODAL_MUTED)
         .add_modifier(Modifier::ITALIC);
     buf.set_stringn(
         img_rect.x,
         img_rect.y,
-        "[loading image…]",
+        label,
         usize::from(img_rect.width),
         style,
     );
@@ -915,6 +1241,7 @@ mod tests {
             height: size.height,
             bounds,
             path: img_path.clone(),
+            kind: InlineMediaKind::Image,
         };
 
         // Render partially scrolled off the top (viewport starts at visual_y = 4).
@@ -961,6 +1288,7 @@ mod tests {
             height: size.height,
             bounds,
             path: img_path.clone(),
+            kind: InlineMediaKind::Image,
         };
 
         let viewport = Rect::new(0, 0, 40, 20);
@@ -1019,6 +1347,7 @@ mod tests {
             height: size.height,
             bounds,
             path: img_path.clone(),
+            kind: InlineMediaKind::Image,
         };
         let viewport = Rect::new(0, 0, 40, 20);
         let mut buf = Buffer::empty(viewport);
@@ -1078,6 +1407,7 @@ mod tests {
             height: sizes[last_idx].height,
             bounds,
             path: paths[last_idx].clone(),
+            kind: InlineMediaKind::Image,
         };
         let viewport = Rect::new(0, 0, 40, 20);
         let mut buf = Buffer::empty(viewport);
@@ -1118,6 +1448,7 @@ mod tests {
             height: size.height,
             bounds,
             path: img_path.clone(),
+            kind: InlineMediaKind::Image,
         };
         let viewport = Rect::new(0, 0, 40, 20);
         let mut buf = Buffer::empty(viewport);
@@ -1157,6 +1488,7 @@ mod tests {
             height: size.height,
             bounds,
             path: img_path,
+            kind: InlineMediaKind::Image,
         };
 
         let viewport = Rect::new(0, 0, 40, 20);
@@ -1190,5 +1522,110 @@ mod tests {
 
         let in_code = format!("```\n{}\n```", real.display());
         assert!(!text_has_existing_local_image(&in_code, dir.path()));
+    }
+
+    #[test]
+    fn video_layout_respects_enabled_flag_placeholder_and_disk_cache_hit() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("vp-cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let video_path = dir.path().join("clip.mp4");
+        std::fs::write(&video_path, b"fake mp4 payload").unwrap();
+
+        let mut cache = InlineImageCache::default();
+        cache.set_video_cache_dir(cache_dir.clone());
+        let bounds = Size::new(40, 16);
+
+        // Disabled setting suppresses layout completely.
+        cache.set_video_preview(VideoPreviewSettings {
+            enabled: false,
+            ..Default::default()
+        });
+        assert!(
+            cache
+                .layout_size_for_media(&video_path, InlineMediaKind::Video, bounds)
+                .is_none()
+        );
+
+        // Re-enabling yields a compact 1-row placeholder when uncached on disk.
+        let settings = VideoPreviewSettings::default();
+        cache.set_video_preview(settings.clone());
+        let placeholder = cache
+            .layout_size_for_media(&video_path, InlineMediaKind::Video, bounds)
+            .expect("expected 1-row placeholder for existing uncached video");
+        assert_eq!(placeholder.height, 1);
+        assert!(
+            cache
+                .copyable_image_path(&video_path, InlineMediaKind::Video)
+                .is_none()
+        );
+
+        // Pre-populating the disk cache file lets a fresh cache resolve exact
+        // dimensions synchronously without a placeholder jump.
+        let meta = std::fs::metadata(&video_path).unwrap();
+        let sig = (meta.modified().ok(), meta.len());
+        let expected_png = video_preview::cache_path_for(&cache_dir, &video_path, sig, &settings);
+        image::ImageBuffer::from_fn(320, 180, |_, _| image::Rgba([40u8, 120, 200, 255]))
+            .save(&expected_png)
+            .unwrap();
+
+        let mut warm_cache = InlineImageCache::default();
+        warm_cache.set_video_cache_dir(cache_dir);
+        let warm_size = warm_cache
+            .layout_size_for_media(&video_path, InlineMediaKind::Video, bounds)
+            .expect("expected cached contact sheet dimensions");
+        assert!(warm_size.height > 1, "got {warm_size:?}");
+        assert_eq!(
+            warm_cache.copyable_image_path(&video_path, InlineMediaKind::Video),
+            Some(expected_png)
+        );
+    }
+
+    #[test]
+    fn video_tools_unavailable_disables_subsequent_video_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let video_path = dir.path().join("clip.mp4");
+        std::fs::write(&video_path, b"fake mp4").unwrap();
+
+        let mut cache = InlineImageCache::default();
+        cache.set_video_cache_dir(dir.path().join("vp-cache"));
+        let bounds = Size::new(40, 16);
+
+        let ph = cache
+            .layout_size_for_media(&video_path, InlineMediaKind::Video, bounds)
+            .unwrap();
+        assert_eq!(ph.height, 1);
+
+        let sig = cache.dims.get(&video_path).unwrap().file_sig;
+        cache.protocols.insert(
+            video_path.clone(),
+            ProtocolEntry::Loading {
+                req_id: 1,
+                file_sig: sig,
+                bounds,
+                last_used: 1,
+            },
+        );
+        let applied = cache.apply_loaded(ImageLoadResult {
+            path: video_path.clone(),
+            epoch: cache.epoch,
+            req_id: 1,
+            file_sig: sig,
+            bounds,
+            preview_png: None,
+            tools_unavailable: true,
+            outcome: Err("ffprobe not found".into()),
+        });
+        assert!(applied);
+        assert!(cache.video_tools_unavailable);
+
+        // Even a brand new video path is skipped immediately once tools are unavailable.
+        let other = dir.path().join("other.mp4");
+        std::fs::write(&other, b"fake mp4 2").unwrap();
+        assert!(
+            cache
+                .layout_size_for_media(&other, InlineMediaKind::Video, bounds)
+                .is_none()
+        );
     }
 }

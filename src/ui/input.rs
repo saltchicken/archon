@@ -1,6 +1,6 @@
 use super::{
-    ActiveModal, ContextMenu, ContextMenuAction, StatusView, TuiApp,
-    render::format_assistant_display,
+    ActiveModal, ContextMenu, ContextMenuAction, LinkTarget, StatusView, TuiApp,
+    markdown::InlineMediaKind, render::format_assistant_display,
 };
 use crate::attachments::{copy_image_to_clipboard, copy_text_to_clipboard};
 use crate::engine::{EngineCommand, TruncatedToolAction};
@@ -169,9 +169,8 @@ impl TuiApp {
         self.text_area.lines().join("\n")
     }
 
-    /// Returns the filesystem path of an embedded image under the cursor, if
-    /// any. Uses the placements recorded during the last render pass.
-    fn context_target_image(&self, x: u16, y: u16) -> Option<std::path::PathBuf> {
+    /// Returns the embedded media placement under `(x, y)`, if any.
+    fn embedded_media_at(&self, x: u16, y: u16) -> Option<&super::images::EmbeddedImagePlacement> {
         if self.modal != ActiveModal::None || self.context_menu.is_some() {
             return None;
         }
@@ -182,15 +181,27 @@ impl TuiApp {
         let inner_x = usize::from(x.saturating_sub(inner.x));
         let inner_y = usize::from(y.saturating_sub(inner.y));
         let visual_y = inner_y + self.chat_scroll;
-        self.embedded_images
-            .iter()
-            .find(|p| {
-                visual_y >= p.visual_y
-                    && visual_y < p.visual_y + p.height as usize
-                    && inner_x >= p.x_offset as usize
-                    && inner_x < (p.x_offset + p.width) as usize
-            })
-            .map(|p| p.path.clone())
+        self.embedded_images.iter().find(|p| {
+            visual_y >= p.visual_y
+                && visual_y < p.visual_y + p.height as usize
+                && inner_x >= p.x_offset as usize
+                && inner_x < (p.x_offset + p.width) as usize
+        })
+    }
+
+    /// Returns the filesystem path of a copyable raster image under the cursor
+    /// (for video previews, resolves to the cached contact-sheet PNG once ready).
+    fn context_target_image(&self, x: u16, y: u16) -> Option<std::path::PathBuf> {
+        let placement = self.embedded_media_at(x, y)?;
+        self.inline_images
+            .copyable_image_path(&placement.path, placement.kind)
+    }
+
+    /// Returns the local video path if the cursor is over an embedded video
+    /// contact-sheet preview.
+    fn embedded_video_at(&self, x: u16, y: u16) -> Option<std::path::PathBuf> {
+        let placement = self.embedded_media_at(x, y)?;
+        (placement.kind == InlineMediaKind::Video).then(|| placement.path.clone())
     }
 
     fn context_target_fork_idx(&self, x: u16, y: u16) -> Option<usize> {
@@ -433,6 +444,11 @@ impl TuiApp {
                     .find(|l| l.visual_y == visual_y && l.x_range.contains(&inner_x))
                 {
                     let target = link.target.clone();
+                    if let Err(e) = super::open::open_link(&target) {
+                        self.push_error_message(format!("Failed to open: {e}"));
+                    }
+                } else if let Some(video_path) = self.embedded_video_at(x, y) {
+                    let target = LinkTarget::LocalFile(video_path.to_string_lossy().into_owned());
                     if let Err(e) = super::open::open_link(&target) {
                         self.push_error_message(format!("Failed to open: {e}"));
                     }

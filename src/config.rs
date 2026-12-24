@@ -914,12 +914,75 @@ pub struct AppSettings {
     pub subagents: SubAgentSettings,
 }
 
+/// Settings for inline TUI video contact-sheet (frame grid) previews.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VideoPreviewSettings {
+    /// Enable inline video frame-grid previews in the TUI. Default is `true`.
+    pub enabled: bool,
+    /// Number of columns in the contact-sheet grid (clamped to `1..=6`). Default is `3`.
+    pub cols: u8,
+    /// Number of rows in the contact-sheet grid (clamped to `1..=6`, and capped so
+    /// `cols * rows <= 16`). Default is `2`.
+    pub rows: u8,
+    /// Maximum video file size in MiB eligible for preview generation (clamped to
+    /// `1..=4096`). Default is `512`.
+    pub max_file_mb: u64,
+    /// Maximum width in pixels of each individual tile frame (clamped to
+    /// `64..=1024`). Default is `360`.
+    pub tile_max_width: u32,
+    /// Maximum seconds allowed for probing/extracting frames from a single video
+    /// (clamped to `1..=60`). Default is `10`.
+    pub timeout_secs: u64,
+}
+
+impl Default for VideoPreviewSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            cols: 3,
+            rows: 2,
+            max_file_mb: 512,
+            tile_max_width: 360,
+            timeout_secs: 10,
+        }
+    }
+}
+
+impl VideoPreviewSettings {
+    /// Hard cap on total frames extracted per contact sheet so thumbnails stay
+    /// legible inside the terminal viewport and extraction remains fast.
+    pub const MAX_GRID_FRAMES: u32 = 16;
+
+    /// Clamped `(cols, rows)` guaranteed to satisfy `1 <= cols <= 6`,
+    /// `1 <= rows <= 6`, and `cols * rows <= MAX_GRID_FRAMES`.
+    pub fn effective_grid(&self) -> (u32, u32) {
+        let cols = u32::from(self.cols).clamp(1, 6);
+        let max_rows = (Self::MAX_GRID_FRAMES / cols).clamp(1, 6);
+        let rows = u32::from(self.rows).clamp(1, max_rows);
+        (cols, rows)
+    }
+
+    pub fn effective_max_file_bytes(&self) -> u64 {
+        self.max_file_mb.clamp(1, 4096).saturating_mul(1024 * 1024)
+    }
+
+    pub fn effective_tile_max_width(&self) -> u32 {
+        self.tile_max_width.clamp(64, 1024)
+    }
+
+    pub fn effective_timeout_secs(&self) -> u64 {
+        self.timeout_secs.clamp(1, 60)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiSettings {
     pub chat_padding_left: u16,
     pub chat_padding_right: u16,
     pub fork_icon_hover_only: bool,
+    pub video_preview: VideoPreviewSettings,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1152,6 +1215,7 @@ impl Default for UiSettings {
             chat_padding_left: 2,
             chat_padding_right: 2,
             fork_icon_hover_only: true,
+            video_preview: VideoPreviewSettings::default(),
         }
     }
 }
@@ -3255,5 +3319,65 @@ default_timeout_secs = 30
             round_tripped.vision_model.as_deref(),
             Some("gemini-2.0-flash")
         );
+    }
+
+    #[test]
+    fn video_preview_settings_defaults_clamping_and_partial_toml() {
+        let def = VideoPreviewSettings::default();
+        assert!(def.enabled);
+        assert_eq!(def.effective_grid(), (3, 2));
+        assert_eq!(def.effective_max_file_bytes(), 512 * 1024 * 1024);
+        assert_eq!(def.effective_tile_max_width(), 360);
+        assert_eq!(def.effective_timeout_secs(), 10);
+
+        // Extreme values clamp cleanly and never exceed MAX_GRID_FRAMES.
+        let extreme_low = VideoPreviewSettings {
+            enabled: false,
+            cols: 0,
+            rows: 0,
+            max_file_mb: 0,
+            tile_max_width: 10,
+            timeout_secs: 0,
+        };
+        assert_eq!(extreme_low.effective_grid(), (1, 1));
+        assert_eq!(extreme_low.effective_max_file_bytes(), 1024 * 1024);
+        assert_eq!(extreme_low.effective_tile_max_width(), 64);
+        assert_eq!(extreme_low.effective_timeout_secs(), 1);
+
+        let extreme_high = VideoPreviewSettings {
+            enabled: true,
+            cols: 99,
+            rows: 99,
+            max_file_mb: 99_999,
+            tile_max_width: 99_999,
+            timeout_secs: 999,
+        };
+        let (cols, rows) = extreme_high.effective_grid();
+        assert_eq!(cols, 6);
+        assert_eq!(rows, 2); // 16 / 6 = 2
+        assert!(cols * rows <= VideoPreviewSettings::MAX_GRID_FRAMES);
+        assert_eq!(extreme_high.effective_max_file_bytes(), 4096 * 1024 * 1024);
+        assert_eq!(extreme_high.effective_tile_max_width(), 1024);
+        assert_eq!(extreme_high.effective_timeout_secs(), 60);
+
+        // 4x4 stays 4x4 (16 frames).
+        let four_by_four = VideoPreviewSettings {
+            cols: 4,
+            rows: 4,
+            ..Default::default()
+        };
+        assert_eq!(four_by_four.effective_grid(), (4, 4));
+
+        // Partial TOML under [ui.video_preview] preserves other defaults.
+        let parsed: UiSettings = toml::from_str(
+            r#"
+            [video_preview]
+            cols = 4
+            "#,
+        )
+        .unwrap();
+        assert!(parsed.video_preview.enabled);
+        assert_eq!(parsed.video_preview.effective_grid(), (4, 2));
+        assert_eq!(parsed.video_preview.tile_max_width, 360);
     }
 }

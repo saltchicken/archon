@@ -397,6 +397,8 @@ impl TuiApp {
         max_tool_output_size: usize,
     ) {
         self.config = config;
+        self.inline_images
+            .set_video_preview(self.config.ui.video_preview.clone());
         self.model = model;
         self.num_ctx = num_ctx;
         self.max_tool_output_size = max_tool_output_size;

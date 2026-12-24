@@ -15,24 +15,33 @@ pub(super) struct LineLink {
     pub target: LinkTarget,
 }
 
-/// A local raster image reference detected on a rendered markdown line.
+/// Kind of local media file eligible for inline TUI preview rendering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InlineMediaKind {
+    Image,
+    Video,
+}
+
+/// A local raster image or video reference detected on a rendered markdown line.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct LineImage {
+pub(super) struct LineMedia {
     /// 0-based line index within the rendered block (anchored to the last
     /// wrapped line of the path occurrence so wrapped paths are neither split
     /// nor duplicated).
     pub line_idx: usize,
     /// Raw path string extracted from the text (may be relative or `~/...`).
     pub raw_path: String,
+    /// Whether this reference is a raster image or a video contact-sheet target.
+    pub kind: InlineMediaKind,
 }
 
-/// Rendered markdown lines paired with their cached clickable URL link regions
-/// and detected local raster image references.
+/// Rendered markdown lines paired with their cached clickable URL/video link
+/// regions and detected local inline media references.
 #[derive(Default, Clone)]
 pub(crate) struct RenderedMarkdown {
     pub(super) lines: Vec<Line<'static>>,
     pub(super) links: Vec<LineLink>,
-    pub(super) images: Vec<LineImage>,
+    pub(super) media: Vec<LineMedia>,
 }
 
 impl RenderedMarkdown {
@@ -45,7 +54,7 @@ impl RenderedMarkdown {
 struct StyledSegment {
     span: Span<'static>,
     link: Option<LinkTarget>,
-    image: Option<String>,
+    media: Option<(InlineMediaKind, String)>,
 }
 
 impl StyledSegment {
@@ -53,7 +62,7 @@ impl StyledSegment {
         Self {
             span,
             link: None,
-            image: None,
+            media: None,
         }
     }
 }
@@ -356,7 +365,7 @@ fn push_merged_segment(
     text: &str,
     style: Style,
     link: Option<&LinkTarget>,
-    image: Option<&str>,
+    media: Option<(InlineMediaKind, &str)>,
 ) {
     if text.is_empty() {
         return;
@@ -364,14 +373,14 @@ fn push_merged_segment(
     if let Some(last) = target.last_mut()
         && last.span.style == style
         && last.link.as_ref() == link
-        && last.image.as_deref() == image
+        && last.media.as_ref().map(|(k, p)| (*k, p.as_str())) == media
     {
         last.span.content.to_mut().push_str(text);
     } else {
         target.push(StyledSegment {
             span: Span::styled(text.to_string(), style),
             link: link.cloned(),
-            image: image.map(ToString::to_string),
+            media: media.map(|(k, p)| (k, p.to_string())),
         });
     }
 }
@@ -688,19 +697,32 @@ fn restyle_links(spans: Vec<Span<'static>>) -> Vec<StyledSegment> {
                     push_merged_segment(&mut out, &full[s..e], link_style, Some(&target), None);
                 }
                 LinkKind::Video => {
-                    // Local video files are clickable links that open in the OS
-                    // default handler (e.g. mpv) rather than being embedded inline.
+                    // Local video files remain clickable links that open in the OS
+                    // default handler (e.g. mpv) AND schedule an inline contact-sheet
+                    // frame-grid preview beneath the line.
                     let link_style = span
                         .style
                         .fg(theme::HYPERLINK)
                         .add_modifier(Modifier::UNDERLINED);
                     let target = LinkTarget::LocalFile(full_target.to_string());
-                    push_merged_segment(&mut out, &full[s..e], link_style, Some(&target), None);
+                    push_merged_segment(
+                        &mut out,
+                        &full[s..e],
+                        link_style,
+                        Some(&target),
+                        Some((InlineMediaKind::Video, full_target)),
+                    );
                 }
                 LinkKind::Image => {
                     // Local raster images are embedded inline in the conversation
                     // window rather than treated as clickable external-viewer links.
-                    push_merged_segment(&mut out, &full[s..e], span.style, None, Some(full_target));
+                    push_merged_segment(
+                        &mut out,
+                        &full[s..e],
+                        span.style,
+                        None,
+                        Some((InlineMediaKind::Image, full_target)),
+                    );
                 }
             }
             cursor = e;
@@ -845,14 +867,14 @@ fn wrap_styled_segments(
                       seg: &str,
                       style: Style,
                       link: Option<&LinkTarget>,
-                      image: Option<&str>| {
+                      media: Option<(InlineMediaKind, &str)>| {
         if let Some((last_space, last_vec)) = pieces.last_mut()
             && *last_space == is_space
         {
-            push_merged_segment(last_vec, seg, style, link, image);
+            push_merged_segment(last_vec, seg, style, link, media);
         } else {
             let mut v = Vec::new();
-            push_merged_segment(&mut v, seg, style, link, image);
+            push_merged_segment(&mut v, seg, style, link, media);
             pieces.push((is_space, v));
         }
     };
@@ -861,7 +883,7 @@ fn wrap_styled_segments(
         let s = segment.span.content.as_ref();
         let style = segment.span.style;
         let link = segment.link.as_ref();
-        let image = segment.image.as_deref();
+        let media = segment.media.as_ref().map(|(k, p)| (*k, p.as_str()));
         let mut start = 0usize;
         let mut cur_is_space: Option<bool> = None;
 
@@ -869,7 +891,7 @@ fn wrap_styled_segments(
             let is_space = ch == ' ';
             if let Some(prev_space) = cur_is_space {
                 if prev_space != is_space {
-                    push_piece(&mut pieces, prev_space, &s[start..idx], style, link, image);
+                    push_piece(&mut pieces, prev_space, &s[start..idx], style, link, media);
                     start = idx;
                     cur_is_space = Some(is_space);
                 }
@@ -879,7 +901,7 @@ fn wrap_styled_segments(
         }
 
         if let Some(prev_space) = cur_is_space {
-            push_piece(&mut pieces, prev_space, &s[start..], style, link, image);
+            push_piece(&mut pieces, prev_space, &s[start..], style, link, media);
         }
     }
 
@@ -908,7 +930,7 @@ fn wrap_styled_segments(
                         &taken,
                         sp.span.style,
                         sp.link.as_ref(),
-                        sp.image.as_deref(),
+                        sp.media.as_ref().map(|(k, p)| (*k, p.as_str())),
                     );
                 }
             } else if !cur_line.is_empty() {
@@ -918,7 +940,7 @@ fn wrap_styled_segments(
                         &sp.span.content,
                         sp.span.style,
                         sp.link.as_ref(),
-                        sp.image.as_deref(),
+                        sp.media.as_ref().map(|(k, p)| (*k, p.as_str())),
                     );
                 }
             }
@@ -935,7 +957,7 @@ fn wrap_styled_segments(
                     &sp.span.content,
                     sp.span.style,
                     sp.link.as_ref(),
-                    sp.image.as_deref(),
+                    sp.media.as_ref().map(|(k, p)| (*k, p.as_str())),
                 );
             }
             for sp in piece_segs {
@@ -944,7 +966,7 @@ fn wrap_styled_segments(
                     &sp.span.content,
                     sp.span.style,
                     sp.link.as_ref(),
-                    sp.image.as_deref(),
+                    sp.media.as_ref().map(|(k, p)| (*k, p.as_str())),
                 );
             }
             cur_width += space_width + word_width;
@@ -964,7 +986,7 @@ fn wrap_styled_segments(
                     &sp.span.content,
                     sp.span.style,
                     sp.link.as_ref(),
-                    sp.image.as_deref(),
+                    sp.media.as_ref().map(|(k, p)| (*k, p.as_str())),
                 );
             }
             cur_width = word_width;
@@ -980,7 +1002,7 @@ fn wrap_styled_segments(
                             &chunk,
                             sp.span.style,
                             sp.link.as_ref(),
-                            sp.image.as_deref(),
+                            sp.media.as_ref().map(|(k, p)| (*k, p.as_str())),
                         );
                         chunk.clear();
                         lines.push(std::mem::take(&mut cur_line));
@@ -994,7 +1016,7 @@ fn wrap_styled_segments(
                     &chunk,
                     sp.span.style,
                     sp.link.as_ref(),
-                    sp.image.as_deref(),
+                    sp.media.as_ref().map(|(k, p)| (*k, p.as_str())),
                 );
             }
         }
@@ -1723,9 +1745,9 @@ impl MarkdownParserState {
         is_thought: bool,
         out: &mut Vec<Line<'static>>,
         mut out_links: Option<&mut Vec<LineLink>>,
-        mut out_images: Option<&mut Vec<LineImage>>,
+        mut out_media: Option<&mut Vec<LineMedia>>,
     ) {
-        let initial_image_count = out_images.as_ref().map_or(0, |v| v.len());
+        let initial_media_count = out_media.as_ref().map_or(0, |v| v.len());
         let border_style = Style::default().fg(theme::MD_CODE_BORDER);
         let thought_style = Style::default()
             .fg(theme::MD_THOUGHT)
@@ -1848,23 +1870,25 @@ impl MarkdownParserState {
                     col += w;
                 }
             }
-            if let Some(ref mut images) = out_images {
+            if let Some(ref mut media_out) = out_media {
                 for seg in &formatted {
-                    if let Some(ref raw_path) = seg.image {
+                    if let Some((kind, ref raw_path)) = seg.media {
                         // Only coalesce with entries added in this `style_wrapped`
                         // batch so uncommitted stream tail passes never mutate
                         // committed entries, while wrapped continuation lines of
                         // the same path anchor once to the last wrapped line.
-                        if images.len() > initial_image_count
-                            && let Some(last) = images.last_mut()
+                        if media_out.len() > initial_media_count
+                            && let Some(last) = media_out.last_mut()
+                            && last.kind == kind
                             && last.raw_path == *raw_path
                             && (last.line_idx == line_idx || last.line_idx + 1 == line_idx)
                         {
                             last.line_idx = line_idx;
                         } else {
-                            images.push(LineImage {
+                            media_out.push(LineMedia {
                                 line_idx,
                                 raw_path: raw_path.clone(),
+                                kind,
                             });
                         }
                     }
@@ -1883,10 +1907,10 @@ pub(crate) struct MarkdownStreamCache {
     committed_bytes: usize,
     committed_line_count: usize,
     committed_link_count: usize,
-    committed_image_count: usize,
+    committed_media_count: usize,
     pub(super) lines: Vec<Line<'static>>,
     pub(super) links: Vec<LineLink>,
-    pub(super) images: Vec<LineImage>,
+    pub(super) media: Vec<LineMedia>,
     state: MarkdownParserState,
     wrapped_scratch: Vec<WrappedLine>,
 }
@@ -1896,10 +1920,10 @@ impl MarkdownStreamCache {
         self.committed_bytes = 0;
         self.committed_line_count = 0;
         self.committed_link_count = 0;
-        self.committed_image_count = 0;
+        self.committed_media_count = 0;
         self.lines.clear();
         self.links.clear();
-        self.images.clear();
+        self.media.clear();
         self.state = MarkdownParserState::default();
         self.wrapped_scratch.clear();
     }
@@ -1913,7 +1937,7 @@ impl MarkdownStreamCache {
         if raw_text.trim().is_empty() {
             self.lines.clear();
             self.links.clear();
-            self.images.clear();
+            self.media.clear();
             return;
         }
         if raw_text.len() < self.committed_bytes {
@@ -1922,7 +1946,7 @@ impl MarkdownStreamCache {
 
         self.lines.truncate(self.committed_line_count);
         self.links.truncate(self.committed_link_count);
-        self.images.truncate(self.committed_image_count);
+        self.media.truncate(self.committed_media_count);
 
         let remaining = &raw_text[self.committed_bytes..];
         let mut offset = 0usize;
@@ -1939,7 +1963,7 @@ impl MarkdownStreamCache {
                     is_thought,
                     &mut self.lines,
                     Some(&mut self.links),
-                    Some(&mut self.images),
+                    Some(&mut self.media),
                 );
             }
             offset = line_end + 1;
@@ -1947,7 +1971,7 @@ impl MarkdownStreamCache {
         self.committed_bytes += offset;
         self.committed_line_count = self.lines.len();
         self.committed_link_count = self.links.len();
-        self.committed_image_count = self.images.len();
+        self.committed_media_count = self.media.len();
 
         let tail = &raw_text[self.committed_bytes..];
         let sanitized_tail = super::render::sanitize_line(tail);
@@ -1964,7 +1988,7 @@ impl MarkdownStreamCache {
                     is_thought,
                     &mut self.lines,
                     Some(&mut self.links),
-                    Some(&mut self.images),
+                    Some(&mut self.media),
                 );
             }
         }
@@ -2115,7 +2139,7 @@ fn render_markdown_with_mode(
     let mut wrapped = Vec::new();
     let mut lines = Vec::new();
     let mut links = Vec::new();
-    let mut images = Vec::new();
+    let mut media = Vec::new();
     for line in content.lines() {
         wrapped.clear();
         state.feed_line(line, options, &mut wrapped);
@@ -2125,7 +2149,7 @@ fn render_markdown_with_mode(
                 is_thought,
                 &mut lines,
                 Some(&mut links),
-                Some(&mut images),
+                Some(&mut media),
             );
         }
     }
@@ -2137,13 +2161,13 @@ fn render_markdown_with_mode(
             is_thought,
             &mut lines,
             Some(&mut links),
-            Some(&mut images),
+            Some(&mut media),
         );
     }
     RenderedMarkdown {
         lines,
         links,
-        images,
+        media,
     }
 }
 
@@ -2509,10 +2533,11 @@ mod tests {
         let rendered = render_markdown_with_links("Saved to ComfyUI_00042_.png", &opts);
         assert!(rendered.links.is_empty(), "got: {:?}", rendered.links);
         assert_eq!(
-            rendered.images,
-            vec![LineImage {
+            rendered.media,
+            vec![LineMedia {
                 line_idx: 0,
                 raw_path: "ComfyUI_00042_.png".into(),
+                kind: InlineMediaKind::Image,
             }]
         );
         // Image text must not be styled as an underlined hyperlink.
@@ -2541,10 +2566,11 @@ mod tests {
         let r2 = render_markdown_with_links("see `shot.png` here", &opts);
         assert!(r2.links.is_empty());
         assert_eq!(
-            r2.images,
-            vec![LineImage {
+            r2.media,
+            vec![LineMedia {
                 line_idx: 0,
                 raw_path: "shot.png".into(),
+                kind: InlineMediaKind::Image,
             }]
         );
     }
@@ -2560,7 +2586,7 @@ mod tests {
                 .any(|s| s.style.fg == Some(theme::HYPERLINK))
         );
         assert!(rendered.links.is_empty());
-        assert!(rendered.images.is_empty());
+        assert!(rendered.media.is_empty());
     }
 
     #[test]
@@ -2571,11 +2597,7 @@ mod tests {
             &opts,
         );
         assert!(rendered.links.is_empty());
-        let paths: Vec<&str> = rendered
-            .images
-            .iter()
-            .map(|i| i.raw_path.as_str())
-            .collect();
+        let paths: Vec<&str> = rendered.media.iter().map(|i| i.raw_path.as_str()).collect();
         assert_eq!(
             paths,
             vec![
@@ -2585,6 +2607,12 @@ mod tests {
                 "dir/pic.webp",
                 "/tmp/cat.png",
             ]
+        );
+        assert!(
+            rendered
+                .media
+                .iter()
+                .all(|m| m.kind == InlineMediaKind::Image)
         );
     }
 
@@ -2596,11 +2624,11 @@ mod tests {
             &opts,
         );
         assert!(rendered.links.is_empty(), "got: {:?}", rendered.links);
-        assert!(rendered.images.is_empty(), "got: {:?}", rendered.images);
+        assert!(rendered.media.is_empty(), "got: {:?}", rendered.media);
     }
 
     #[test]
-    fn video_path_is_detected_as_clickable_link() {
+    fn video_path_is_detected_as_clickable_link_and_inline_video_media() {
         let opts = textwrap::Options::new(80);
         let rendered = render_markdown_with_links("video: /tmp/output/clip.mp4", &opts);
         assert_eq!(rendered.links.len(), 1, "got: {:?}", rendered.links);
@@ -2616,8 +2644,15 @@ mod tests {
                 .any(|s| s.style.fg == Some(theme::HYPERLINK)
                     && s.style.add_modifier.contains(Modifier::UNDERLINED))
         );
-        // Must NOT be treated as an inline image.
-        assert!(rendered.images.is_empty());
+        // Also emits an inline video media placement for contact-sheet preview.
+        assert_eq!(
+            rendered.media,
+            vec![LineMedia {
+                line_idx: 0,
+                raw_path: "/tmp/output/clip.mp4".into(),
+                kind: InlineMediaKind::Video,
+            }]
+        );
     }
 
     #[test]
@@ -2633,10 +2668,13 @@ mod tests {
                 path,
                 rendered.links
             );
-            assert!(
-                rendered.images.is_empty(),
-                "{} should not be an image",
-                path
+            assert_eq!(
+                rendered.media,
+                vec![LineMedia {
+                    line_idx: 0,
+                    raw_path: path.clone(),
+                    kind: InlineMediaKind::Video,
+                }]
             );
         }
     }
@@ -2654,7 +2692,8 @@ mod tests {
                     "{} should be image not link",
                     path
                 );
-                assert_eq!(rendered.images.len(), 1);
+                assert_eq!(rendered.media.len(), 1);
+                assert_eq!(rendered.media[0].kind, InlineMediaKind::Image);
             } else {
                 assert!(
                     rendered.links.is_empty(),
@@ -2662,6 +2701,7 @@ mod tests {
                     path,
                     rendered.links
                 );
+                assert!(rendered.media.is_empty());
             }
         }
     }
@@ -2675,7 +2715,14 @@ mod tests {
             rendered.links[0].target,
             LinkTarget::LocalFile("clip.mp4".into())
         );
-        assert!(rendered.images.is_empty());
+        assert_eq!(
+            rendered.media,
+            vec![LineMedia {
+                line_idx: 0,
+                raw_path: "clip.mp4".into(),
+                kind: InlineMediaKind::Video,
+            }]
+        );
     }
 
     #[test]
@@ -2696,7 +2743,23 @@ mod tests {
                 &LinkTarget::LocalFile("foo)(bar.mkv".into()),
             ]
         );
-        assert!(rendered.images.is_empty());
+        let media_paths: Vec<&str> = rendered.media.iter().map(|m| m.raw_path.as_str()).collect();
+        assert_eq!(
+            media_paths,
+            vec![
+                "/tmp/clip.mp4",
+                "out/demo.mp4",
+                "/tmp/a.mov",
+                "b.webm",
+                "foo)(bar.mkv",
+            ]
+        );
+        assert!(
+            rendered
+                .media
+                .iter()
+                .all(|m| m.kind == InlineMediaKind::Video)
+        );
     }
 
     #[test]
@@ -2755,7 +2818,7 @@ mod tests {
         // Bare extension without a stem should not match.
         let rendered = render_markdown_with_links("formats: .mp4, .webm, .mkv", &opts);
         assert!(rendered.links.is_empty(), "got: {:?}", rendered.links);
-        assert!(rendered.images.is_empty());
+        assert!(rendered.media.is_empty());
     }
 
     #[test]
@@ -2780,10 +2843,11 @@ mod tests {
         );
         assert!(r2.links.is_empty());
         assert_eq!(
-            r2.images,
-            vec![LineImage {
+            r2.media,
+            vec![LineMedia {
                 line_idx: 0,
                 raw_path: "www.png".into(),
+                kind: InlineMediaKind::Image,
             }]
         );
 
@@ -2818,16 +2882,17 @@ mod tests {
             )]
         );
         assert_eq!(
-            rendered.images,
-            vec![LineImage {
+            rendered.media,
+            vec![LineMedia {
                 line_idx: 0,
                 raw_path: "/tmp/_out_/shot.png".into(),
+                kind: InlineMediaKind::Image,
             }]
         );
     }
 
     #[test]
-    fn wrapped_long_url_keeps_target_per_line_and_wrapped_image_anchors_once_at_end() {
+    fn wrapped_long_url_keeps_target_per_line_and_wrapped_media_anchors_once_at_end() {
         let url = "http://127.0.0.1:8188/view?filename=ComfyUI_00042_.png&subfolder=portraits&type=output";
         let opts = textwrap::Options::new(30).break_words(true);
         let rendered = render_markdown_with_links(url, &opts);
@@ -2843,12 +2908,28 @@ mod tests {
         let rendered_img = render_markdown_with_links(path, &opts);
         assert!(rendered_img.lines.len() >= 2);
         assert!(rendered_img.links.is_empty());
-        // A wrapped image path emits ONE LineImage anchored to the last wrapped line.
+        // A wrapped image path emits ONE LineMedia anchored to the last wrapped line.
         assert_eq!(
-            rendered_img.images,
-            vec![LineImage {
+            rendered_img.media,
+            vec![LineMedia {
                 line_idx: rendered_img.lines.len() - 1,
                 raw_path: path.to_string(),
+                kind: InlineMediaKind::Image,
+            }]
+        );
+
+        let vpath = "/home/user/projects/comfyui/output/MiniMax_H3_00042_.mp4";
+        let rendered_vid = render_markdown_with_links(vpath, &opts);
+        assert!(rendered_vid.lines.len() >= 2);
+        // Wrapped video path keeps clickable links on every wrapped line AND emits
+        // ONE LineMedia anchored to the last wrapped line.
+        assert_eq!(rendered_vid.links.len(), rendered_vid.lines.len());
+        assert_eq!(
+            rendered_vid.media,
+            vec![LineMedia {
+                line_idx: rendered_vid.lines.len() - 1,
+                raw_path: vpath.to_string(),
+                kind: InlineMediaKind::Video,
             }]
         );
     }
@@ -2859,7 +2940,7 @@ mod tests {
         let opts = textwrap::Options::new(80);
         let rendered = render_markdown_with_links(md, &opts);
         assert!(rendered.links.is_empty(), "got: {:?}", rendered.links);
-        assert!(rendered.images.is_empty(), "got: {:?}", rendered.images);
+        assert!(rendered.media.is_empty(), "got: {:?}", rendered.media);
         assert!(extract_image_refs(md).is_empty());
     }
 
@@ -2875,20 +2956,21 @@ mod tests {
             LinkTarget::Url("http://a.com".into())
         );
 
-        // Stream cache emits identical links and images incrementally without
+        // Stream cache emits identical links and media incrementally without
         // mutating committed entries when the uncommitted tail repeats a path.
         let mut cache = MarkdownStreamCache::default();
         cache.update("Line 1 http://a.com\nLine 2 shot", &opts, false);
         assert_eq!(cache.links.len(), 1);
-        assert!(cache.images.is_empty());
+        assert!(cache.media.is_empty());
 
         cache.update("Line 1 http://a.com\nLine 2 shot.png", &opts, false);
         assert_eq!(cache.links.len(), 1);
         assert_eq!(
-            cache.images,
-            vec![LineImage {
+            cache.media,
+            vec![LineMedia {
                 line_idx: 1,
                 raw_path: "shot.png".into(),
+                kind: InlineMediaKind::Image,
             }]
         );
 
@@ -2897,17 +2979,19 @@ mod tests {
         let full_text = "Line 1 http://a.com\nLine 2 shot.png\nLine 3 shot.png";
         cache.update(full_text, &opts, false);
         let full = render_markdown_with_links(full_text, &opts);
-        assert_eq!(cache.images, full.images);
+        assert_eq!(cache.media, full.media);
         assert_eq!(
-            cache.images,
+            cache.media,
             vec![
-                LineImage {
+                LineMedia {
                     line_idx: 1,
                     raw_path: "shot.png".into(),
+                    kind: InlineMediaKind::Image,
                 },
-                LineImage {
+                LineMedia {
                     line_idx: 2,
                     raw_path: "shot.png".into(),
+                    kind: InlineMediaKind::Image,
                 },
             ]
         );
