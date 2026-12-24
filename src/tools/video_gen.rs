@@ -822,18 +822,23 @@ async fn run_list_models(args: &VideoGenArgs, ctx: &ToolContext) -> Result<Strin
     let info: Value = serde_json::from_str(&text)
         .with_context(|| "Invalid JSON from ComfyUI /object_info")?;
 
-    format_object_info(&info)
+    format_object_info(&info, &ctx.config.comfyui.video_model_prefixes)
 }
 
 /// Render the `/object_info` payload into a human-readable report of every
 /// available model-file option exposed by the MiniMax H3 loader nodes.
-fn format_object_info(info: &Value) -> Result<String> {
+/// When `prefixes` is non-empty, only model entries starting with one of the
+/// prefixes are shown (e.g. `["minimax_h3/"]` to hide image-gen models).
+fn format_object_info(info: &Value, prefixes: &[String]) -> Result<String> {
     // Loader node classes that expose model-file pickers, in display order.
     const LOADER_NODES: &[&str] =
         &["UNETLoader", "CLIPLoader", "VAELoader", "LoraLoaderModelOnly"];
 
     let mut out = String::new();
     writeln!(out, "Available ComfyUI models (from /object_info):")?;
+    if !prefixes.is_empty() {
+        writeln!(out, "  (filtered to prefixes: {})", prefixes.join(", "))?;
+    }
     writeln!(out)?;
 
     for node in LOADER_NODES {
@@ -842,6 +847,7 @@ fn format_object_info(info: &Value) -> Result<String> {
         };
         writeln!(out, "### {node}")?;
         let mut found_any = false;
+        let mut filtered_out = 0usize;
         for section in ["required", "optional"] {
             let Some(params) = node_info
                 .get("input")
@@ -857,10 +863,31 @@ fn format_object_info(info: &Value) -> Result<String> {
                     && list.iter().all(Value::is_string)
                 {
                     found_any = true;
-                    writeln!(out, "  {param}:")?;
-                    for item in list {
-                        if let Some(s) = item.as_str() {
-                            writeln!(out, "    - {s}")?;
+                    // Apply prefix filter when configured, but only to items
+                    // that look like model file paths (contain `/` or end in a
+                    // known extension). This avoids filtering enum-like options
+                    // such as `type: ["minimax", "sdxl"]`.
+                    let all: Vec<&str> = list.iter().filter_map(Value::as_str).collect();
+                    let has_model_files = all.iter().any(|s| {
+                        s.contains('/') || s.ends_with(".safetensors") || s.ends_with(".ckpt")
+                    });
+                    let filtered: Vec<&str> = if prefixes.is_empty() || !has_model_files {
+                        all
+                    } else {
+                        filtered_out += all.len();
+                        all.into_iter()
+                            .filter(|s| {
+                                (s.contains('/') || s.ends_with(".safetensors") || s.ends_with(".ckpt"))
+                                    && prefixes.iter().any(|p| s.starts_with(p.as_str()))
+                            })
+                            .collect()
+                    };
+                    if filtered.is_empty() {
+                        writeln!(out, "  {param}: (none match configured prefixes)")?;
+                    } else {
+                        writeln!(out, "  {param}:")?;
+                        for item in &filtered {
+                            writeln!(out, "    - {item}")?;
                         }
                     }
                 } else if let Some(scalar) = spec.get(0).and_then(Value::as_str) {
@@ -871,6 +898,8 @@ fn format_object_info(info: &Value) -> Result<String> {
         }
         if !found_any {
             writeln!(out, "  (no model options reported)")?;
+        } else if filtered_out > 0 {
+            writeln!(out, "  ({filtered_out} non-matching entries hidden)")?;
         }
         writeln!(out)?;
     }
@@ -1456,7 +1485,7 @@ mod tests {
             "LoraLoaderModelOnly": { "input": { "required": { "name": [ ["lora1.safetensors", "lora2.safetensors"], {}] } } },
             "SomeOtherNode": { "input": { "required": { "foo": [ ["ignored"], {}] } } }
         });
-        let out = format_object_info(&info).unwrap();
+        let out = format_object_info(&info, &[]).unwrap();
         assert!(out.contains("### UNETLoader"));
         assert!(out.contains("unet_name:"));
         assert!(out.contains("- a.safetensors"));
@@ -1476,10 +1505,70 @@ mod tests {
 
     #[test]
     fn format_object_info_handles_missing_nodes() {
-        let out = format_object_info(&json!({})).unwrap();
+        let out = format_object_info(&json!({}), &[]).unwrap();
         // Header is still emitted; no loader sections appear.
         assert!(out.contains("Available ComfyUI models"));
         assert!(!out.contains("### "));
+    }
+
+    #[test]
+    fn format_object_info_filters_by_prefix() {
+        let info = json!({
+            "UNETLoader": { "input": { "required": { "unet_name": [
+                ["minimax_h3/video_model.safetensors", "sdxl_base.safetensors", "flux_dev.safetensors"], {}
+            ] } } },
+            "CLIPLoader": { "input": { "required": {
+                "clip_name1": [ ["minimax_h3/clip.safetensors", "sdxl_clip.safetensors"], {} ],
+                "type": [ ["minimax", "sdxl"], {} ]
+            } } },
+            "VAELoader": { "input": { "required": { "vae_name": [
+                ["minimax_h3/video_vae.safetensors", "sdxl_vae.safetensors"], {}
+            ] } } },
+            "LoraLoaderModelOnly": { "input": { "required": { "name": [
+                ["minimax_h3/turbo_lora.safetensors", "style_lora.safetensors"], {}
+            ] } } }
+        });
+
+        // With no prefixes, all models are shown.
+        let out_all = format_object_info(&info, &[]).unwrap();
+        assert!(out_all.contains("- minimax_h3/video_model.safetensors"));
+        assert!(out_all.contains("- sdxl_base.safetensors"));
+        assert!(out_all.contains("- flux_dev.safetensors"));
+
+        // With "minimax_h3/" prefix, only matching models are shown.
+        let prefixes = vec!["minimax_h3/".to_string()];
+        let out_filtered = format_object_info(&info, &prefixes).unwrap();
+        assert!(out_filtered.contains("(filtered to prefixes: minimax_h3/)"));
+        assert!(out_filtered.contains("- minimax_h3/video_model.safetensors"));
+        assert!(out_filtered.contains("- minimax_h3/clip.safetensors"));
+        assert!(out_filtered.contains("- minimax_h3/video_vae.safetensors"));
+        assert!(out_filtered.contains("- minimax_h3/turbo_lora.safetensors"));
+        // Non-matching models are hidden.
+        assert!(!out_filtered.contains("- sdxl_base.safetensors"));
+        assert!(!out_filtered.contains("- flux_dev.safetensors"));
+        assert!(!out_filtered.contains("- sdxl_clip.safetensors"));
+        assert!(!out_filtered.contains("- sdxl_vae.safetensors"));
+        assert!(!out_filtered.contains("- style_lora.safetensors"));
+        // Filtered-out count is reported.
+        assert!(out_filtered.contains("non-matching entries hidden"));
+
+        // Scalar params (like "type") are still shown unfiltered.
+        assert!(out_filtered.contains("type:"));
+        assert!(out_filtered.contains("- minimax"));
+        assert!(out_filtered.contains("- sdxl"));
+    }
+
+    #[test]
+    fn format_object_info_prefix_no_match_shows_placeholder() {
+        let info = json!({
+            "UNETLoader": { "input": { "required": { "unet_name": [
+                ["sdxl_base.safetensors"], {}
+            ] } } }
+        });
+        let prefixes = vec!["minimax_h3/".to_string()];
+        let out = format_object_info(&info, &prefixes).unwrap();
+        assert!(out.contains("(none match configured prefixes)"));
+        assert!(!out.contains("- sdxl_base.safetensors"));
     }
 
     fn test_video_ctx(
