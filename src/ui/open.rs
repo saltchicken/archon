@@ -1,8 +1,10 @@
-//! Opens clickable TUI link targets via the OS default handler (`xdg-open` on
-//! Linux, `open` on macOS): HTTP/HTTPS URLs open in the browser, and local media
-//! files (e.g. generated videos) open in the system's default application (mpv
-//! for video on a typical Linux setup). Local raster images are instead embedded
-//! directly into the conversation window (see `ui/images.rs`).
+//! Opens clickable TUI link targets: HTTP/HTTPS URLs open in the browser via the
+//! OS default handler (`xdg-open` on Linux, `open` on macOS), and local video
+//! files open in mpv with a unique window title ("Archon Viewer") so window
+//! managers (e.g. Hyprland) can float Archon-spawned players without over-matching
+//! the user's own mpv windows (mpv's class is always "mpv", default title = filename).
+//! Local raster images are instead embedded directly into the conversation window
+//! (see `ui/images.rs`).
 
 use super::LinkTarget;
 use anyhow::{Context, Result};
@@ -63,7 +65,22 @@ fn resolve_launch_command(target: &LinkTarget) -> Option<(&'static str, Vec<Stri
         }
         LinkTarget::LocalFile(path) => {
             let p = path.trim();
-            (!p.is_empty()).then(|| (browser_opener(), vec![p.to_string()]))
+            if p.is_empty() {
+                return None;
+            }
+            // Open local video in mpv with a unique window title so window managers
+            // (e.g. Hyprland) can float Archon-spawned players without over-matching
+            // the user's own mpv windows (mpv's class is always "mpv" and its default
+            // title is just the filename). macOS falls back to the OS default handler,
+            // where no such WM rule applies.
+            if cfg!(target_os = "macos") {
+                Some((browser_opener(), vec![p.to_string()]))
+            } else {
+                Some((
+                    "mpv",
+                    vec!["--title=Archon Viewer".to_string(), p.to_string()],
+                ))
+            }
         }
     }
 }
@@ -128,18 +145,26 @@ mod tests {
     }
 
     #[test]
-    fn local_file_resolves_to_os_opener() {
-        let (prog, args) =
-            resolve_launch_command(&LinkTarget::LocalFile("/home/u/videos/clip.mp4".into()))
-                .unwrap();
-        assert_eq!(prog, browser_opener());
-        assert_eq!(args, vec!["/home/u/videos/clip.mp4"]);
+    fn local_file_resolves_to_video_opener() {
+        let path = "/home/u/videos/clip.mp4";
+        let (prog, args) = resolve_launch_command(&LinkTarget::LocalFile(path.into())).unwrap();
+        if cfg!(target_os = "macos") {
+            assert_eq!(prog, browser_opener());
+            assert_eq!(args, vec![path]);
+        } else {
+            assert_eq!(prog, "mpv");
+            assert_eq!(args, vec!["--title=Archon Viewer", path]);
+        }
 
         // Surrounding whitespace is trimmed.
         let (prog, args) =
             resolve_launch_command(&LinkTarget::LocalFile("  /tmp/clip.mov  ".into())).unwrap();
-        assert_eq!(prog, browser_opener());
-        assert_eq!(args, vec!["/tmp/clip.mov"]);
+        if cfg!(target_os = "macos") {
+            assert_eq!(args, vec!["/tmp/clip.mov"]);
+        } else {
+            assert_eq!(prog, "mpv");
+            assert_eq!(args, vec!["--title=Archon Viewer", "/tmp/clip.mov"]);
+        }
 
         // Blank paths are rejected (nothing to open).
         assert!(resolve_launch_command(&LinkTarget::LocalFile("   ".into())).is_none());
