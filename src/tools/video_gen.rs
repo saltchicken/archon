@@ -10,11 +10,12 @@
 use super::{
     AsyncTool, ToolContext, ToolMeta,
     comfyui::{
-        ComfyTimeouts, LoraSpec, ResolvedLora, SavedMedia, SubmitSpec, append_lora_triggers,
-        build_client, chain_loras, format_prompt_label, format_prompt_label_str,
-        format_saved_media, parse_aspect_ratio, random_seed, resolve_input_image,
-        resolve_lora_specs, resolve_video_output_dir, run_bg_cancel, run_bg_status, snap_dim,
-        str_or_default, submit_with_bg_support, upload_source,
+        ComfyTimeouts, InputImageSource, LastGeneratedVideo, LoraSpec, ResolvedLora, SavedMedia,
+        SubmitSpec, append_lora_triggers, build_client, chain_loras, format_prompt_label,
+        format_prompt_label_str, format_saved_media, has_image_extension, is_last_video_selector,
+        last_generated_video, parse_aspect_ratio, random_seed, record_generated_video,
+        resolve_input_image, resolve_lora_specs, resolve_video_output_dir, run_bg_cancel,
+        run_bg_status, snap_dim, str_or_default, submit_with_bg_support, upload_source,
     },
 };
 use anyhow::{Context, Result, bail};
@@ -23,6 +24,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::fmt::Write as _;
+use std::path::Path;
 
 // ── MiniMax H3 defaults ──────────────────────────────────────────────────────
 const DEFAULT_UNET: &str = "minimax_h3/minimax_h3_fl2va_pruned_int8_convrot.safetensors";
@@ -90,15 +92,18 @@ pub struct VideoGenArgs {
     prompt: String,
     /// First-frame keyframe image for `img2vid` (also accepted via alias `image`):
     /// a local image path, a filename already in ComfyUI's input folder, or a
-    /// session selector (`"attachment"`, `"attachment:N"`, `"last_generated"`).
-    /// When both `first_frame` and `last_frame` are omitted for `img2vid`, uses
-    /// the most recent TUI/Web attachment or the most recently generated image
-    /// in this session.
+    /// session selector (`"attachment"`, `"attachment:N"`, `"last_generated"`,
+    /// `"last_video"`, `"last_video:last_frame"`). Passing `"last_video"` uses
+    /// the lossless final frame captured from the most recent `video_gen` run
+    /// in this session and preserves its exact dimensions and fps unless
+    /// overridden. When both `first_frame` and `last_frame` are omitted for
+    /// `img2vid`, uses the most recent TUI/Web attachment or the most recently
+    /// generated image in this session.
     #[serde(default, alias = "image")]
     first_frame: String,
     /// Optional last-frame keyframe image for `img2vid` (first/last-frame
     /// interpolation or end-frame conditioning). Accepts the same paths and
-    /// session selectors as `first_frame`.
+    /// session selectors as `first_frame` (including `"last_video"`).
     #[serde(default)]
     last_frame: String,
     /// Output video width in pixels (snapped to a multiple of 32; default 1344
@@ -409,6 +414,23 @@ fn resolve_video_params(args: &VideoGenArgs) -> Result<ResolvedVideo> {
 
 // ── ComfyUI MiniMax H3 node graph ────────────────────────────────────────────
 
+/// A constructed MiniMax H3 ComfyUI node graph paired with the node IDs of its
+/// output nodes (`SaveVideo` and the sidecar lossless last-frame `SaveImage`)
+/// so `/history` outputs can be partitioned cleanly.
+struct BuiltVideoGraph {
+    graph: Value,
+    save_video_node_id: String,
+    save_last_frame_node_id: String,
+}
+
+fn last_frame_filename_prefix(video_prefix: &str) -> String {
+    if video_prefix.ends_with('/') {
+        format!("{video_prefix}lastframe")
+    } else {
+        format!("{video_prefix}_lastframe")
+    }
+}
+
 /// Build a MiniMax H3 video+audio ComfyUI node graph.
 ///
 /// Covers both `t2va` (no `first_frame` / `last_frame`) and `fl2va` (with
@@ -425,7 +447,8 @@ fn resolve_video_params(args: &VideoGenArgs) -> Result<ResolvedVideo> {
 /// - `MiniMaxH3ImageToVideo` → `[0]=positive`, `[1]=LATENT`
 /// - `RandomNoise`, `BasicGuider`, `KSamplerSelect`, `BasicScheduler` → `SamplerCustomAdvanced`
 /// - `VAEDecode` (video frames) + `VAEDecodeAudio` (stereo audio) → `CreateVideo` → `SaveVideo`
-fn build_minimax_h3_graph(p: &ResolvedVideo) -> Value {
+/// - `VAEDecode` → `ImageFromBatch` (last frame) → `SaveImage` (lossless sidecar PNG for continuation)
+fn build_minimax_h3_graph(p: &ResolvedVideo) -> BuiltVideoGraph {
     let mut graph = serde_json::Map::new();
     let mut next_id = 1usize;
     let mut new_id = || {
@@ -677,7 +700,7 @@ fn build_minimax_h3_graph(p: &ResolvedVideo) -> Value {
     );
     let save_video_id = new_id();
     graph.insert(
-        save_video_id,
+        save_video_id.clone(),
         json!({
             "class_type": "SaveVideo",
             "inputs": {
@@ -690,25 +713,207 @@ fn build_minimax_h3_graph(p: &ResolvedVideo) -> Value {
         }),
     );
 
-    Value::Object(graph)
+    // Lossless final-frame capture directly from VAEDecode (pre-MP4 encoding)
+    // so subsequent `img2vid` calls can continue seamlessly via `last_video`.
+    let last_frame_slice_id = new_id();
+    graph.insert(
+        last_frame_slice_id.clone(),
+        json!({
+            "class_type": "ImageFromBatch",
+            "inputs": {
+                "image": [decode_video_id, 0],
+                "batch_index": p.length.saturating_sub(1),
+                "length": 1
+            }
+        }),
+    );
+    let save_last_frame_id = new_id();
+    graph.insert(
+        save_last_frame_id.clone(),
+        json!({
+            "class_type": "SaveImage",
+            "inputs": {
+                "images": [last_frame_slice_id, 0],
+                "filename_prefix": last_frame_filename_prefix(&p.filename_prefix)
+            }
+        }),
+    );
+
+    BuiltVideoGraph {
+        graph: Value::Object(graph),
+        save_video_node_id: save_video_id,
+        save_last_frame_node_id: save_last_frame_id,
+    }
+}
+
+// ── Last-frame continuation & output recording helpers ───────────────────────
+
+fn paths_match(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (dunce::canonicalize(a), dunce::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+/// If an `img2vid` call targets the session's last generated video (either via
+/// the `"last_video"` / `"last_video:last_frame"` selector or by passing the
+/// exact path of its captured last-frame PNG), return that video's metadata so
+/// `run_img2vid` can preserve its dimensions and fps when not overridden.
+fn matched_last_video(
+    args: &VideoGenArgs,
+    first_source: Option<&InputImageSource>,
+    last_source: Option<&InputImageSource>,
+    ctx: &ToolContext,
+) -> Option<LastGeneratedVideo> {
+    let sid = ctx.session_id.as_deref()?;
+    let entry = last_generated_video(sid)?;
+    let primary_raw = if !args.first_frame.trim().is_empty() || args.last_frame.trim().is_empty() {
+        &args.first_frame
+    } else {
+        &args.last_frame
+    };
+    if is_last_video_selector(primary_raw) {
+        return Some(entry);
+    }
+    let primary_src = first_source.or(last_source);
+    if let Some(InputImageSource::LocalUpload(path)) = primary_src
+        && paths_match(path, &entry.last_frame_path)
+    {
+        return Some(entry);
+    }
+    None
+}
+
+/// Apply the previous video's exact dimensions and fps when continuing from
+/// `last_video` and the caller did not specify explicit `width`/`height`,
+/// `aspect_ratio`, or `fps`. Prevents `img2vid`'s 0.9 MP auto-sizing from
+/// shrinking a 1344×768 clip down to ~1280×704 across continuations.
+fn inherit_last_video_settings(
+    args: &VideoGenArgs,
+    params: &mut ResolvedVideo,
+    prev: &LastGeneratedVideo,
+) -> Result<()> {
+    if !params.use_custom_size
+        && let (Some(w), Some(h)) = (prev.width, prev.height)
+        && w >= MIN_DIM
+        && h >= MIN_DIM
+    {
+        params.width = snap_dim(w as f64, DIM_MULTIPLE);
+        params.height = snap_dim(h as f64, DIM_MULTIPLE);
+        params.use_custom_size = true;
+    }
+
+    if args.fps.is_none()
+        && let Some(prev_fps) = prev.fps
+        && prev_fps.is_finite()
+        && prev_fps > 0.0
+        && prev_fps <= 120.0
+        && (prev_fps - params.fps).abs() > 1e-6
+    {
+        let (length, effective_duration) =
+            resolve_frame_length(args.length, args.duration, prev_fps)?;
+        params.fps = prev_fps;
+        params.length = length;
+        params.effective_duration = effective_duration;
+    }
+
+    Ok(())
+}
+
+/// Split downloaded ComfyUI outputs into `(videos, last_frames)` using the
+/// emitted `SaveVideo` and `SaveImage` node IDs, falling back to filename
+/// extension if a mock/custom graph uses unrecognized node IDs.
+fn partition_video_outputs<'a>(
+    saved: &'a [SavedMedia],
+    save_video_node_id: &str,
+    save_last_frame_node_id: &str,
+) -> (Vec<&'a SavedMedia>, Vec<&'a SavedMedia>) {
+    let mut videos = Vec::new();
+    let mut last_frames = Vec::new();
+    for item in saved {
+        if item.node_id == save_last_frame_node_id {
+            last_frames.push(item);
+        } else if item.node_id == save_video_node_id {
+            videos.push(item);
+        } else if has_image_extension(Path::new(&item.filename)) {
+            last_frames.push(item);
+        } else {
+            videos.push(item);
+        }
+    }
+    (videos, last_frames)
+}
+
+/// Record the latest generated video and its lossless last frame in session
+/// state so subsequent `img2vid` (or `image_analyze` / `image_gen`) calls can
+/// reference `"last_video"`.
+fn record_video_outputs(
+    session_id: Option<&str>,
+    params: &ResolvedVideo,
+    videos: &[&SavedMedia],
+    last_frames: &[&SavedMedia],
+) {
+    let Some(last_frame_path) = last_frames
+        .iter()
+        .rev()
+        .find_map(|img| img.local_path.as_ref())
+        .cloned()
+    else {
+        return;
+    };
+    let primary_video = videos.last().copied();
+    let video_path = primary_video.and_then(|v| v.local_path.clone());
+    let meta = primary_video.and_then(|v| v.metadata.as_ref());
+
+    let (width, height) = match (meta.and_then(|m| m.width), meta.and_then(|m| m.height)) {
+        (Some(w), Some(h)) => (Some(w), Some(h)),
+        _ => match image::image_dimensions(&last_frame_path) {
+            Ok((w, h)) => (Some(w), Some(h)),
+            Err(_)
+                if params.use_custom_size
+                    || (params.first_frame.is_none() && params.last_frame.is_none()) =>
+            {
+                (Some(params.width), Some(params.height))
+            }
+            Err(_) => (None, None),
+        },
+    };
+    let fps = meta.and_then(|m| m.fps).or(Some(params.fps));
+
+    record_generated_video(
+        session_id,
+        LastGeneratedVideo {
+            video_path,
+            last_frame_path,
+            width,
+            height,
+            fps,
+        },
+    );
 }
 
 // ── Actions: txt2vid / img2vid / status / cancel ─────────────────────────────
 
 async fn run_txt2vid(args: &VideoGenArgs, ctx: &ToolContext) -> Result<String> {
     let params = resolve_video_params(args)?;
-    let graph = build_minimax_h3_graph(&params);
+    let built = build_minimax_h3_graph(&params);
 
     let timeouts = ComfyTimeouts::for_videos(args.timeout_secs, &ctx.config.comfyui);
     let (client, base) = build_client(&args.server_url, ctx).await?;
     let label = format_prompt_label_str("txt2vid", &params.prompt);
     let queued_summary = format_video_queued(&params);
     let output_dir = resolve_video_output_dir(&ctx.config.comfyui, &ctx.root);
+    let session_id = ctx.session_id.clone();
+    let save_video_node_id = built.save_video_node_id;
+    let save_last_frame_node_id = built.save_last_frame_node_id;
 
     submit_with_bg_support(
         client,
         base,
-        graph,
+        built.graph,
         timeouts,
         args.wait,
         ctx,
@@ -723,7 +928,12 @@ async fn run_txt2vid(args: &VideoGenArgs, ctx: &ToolContext) -> Result<String> {
             media_noun: "video",
             record_last_image: false,
         },
-        move |base, saved| format_video_result(base, &params, saved),
+        move |base, saved| {
+            let (videos, last_frames) =
+                partition_video_outputs(saved, &save_video_node_id, &save_last_frame_node_id);
+            record_video_outputs(session_id.as_deref(), &params, &videos, &last_frames);
+            format_video_result(base, &params, &videos, &last_frames)
+        },
     )
     .await
 }
@@ -747,6 +957,10 @@ async fn run_img2vid(args: &VideoGenArgs, ctx: &ToolContext) -> Result<String> {
         None
     };
 
+    if let Some(prev) = matched_last_video(args, first_source.as_ref(), last_source.as_ref(), ctx) {
+        inherit_last_video_settings(args, &mut params, &prev)?;
+    }
+
     let timeouts = ComfyTimeouts::for_videos(args.timeout_secs, &ctx.config.comfyui);
     let (client, base) = build_client(&args.server_url, ctx).await?;
 
@@ -757,15 +971,18 @@ async fn run_img2vid(args: &VideoGenArgs, ctx: &ToolContext) -> Result<String> {
         params.last_frame = Some(upload_source(&client, &base, src, timeouts.request_secs).await?);
     }
 
-    let graph = build_minimax_h3_graph(&params);
+    let built = build_minimax_h3_graph(&params);
     let label = format_prompt_label_str("img2vid", &params.prompt);
     let queued_summary = format_video_queued(&params);
     let output_dir = resolve_video_output_dir(&ctx.config.comfyui, &ctx.root);
+    let session_id = ctx.session_id.clone();
+    let save_video_node_id = built.save_video_node_id;
+    let save_last_frame_node_id = built.save_last_frame_node_id;
 
     submit_with_bg_support(
         client,
         base,
-        graph,
+        built.graph,
         timeouts,
         args.wait,
         ctx,
@@ -780,7 +997,12 @@ async fn run_img2vid(args: &VideoGenArgs, ctx: &ToolContext) -> Result<String> {
             media_noun: "video",
             record_last_image: false,
         },
-        move |base, saved| format_video_result(base, &params, saved),
+        move |base, saved| {
+            let (videos, last_frames) =
+                partition_video_outputs(saved, &save_video_node_id, &save_last_frame_node_id);
+            record_video_outputs(session_id.as_deref(), &params, &videos, &last_frames);
+            format_video_result(base, &params, &videos, &last_frames)
+        },
     )
     .await
 }
@@ -951,7 +1173,12 @@ fn format_video_queued(p: &ResolvedVideo) -> String {
     out.trim_end().to_string()
 }
 
-fn format_video_result(base: &Url, p: &ResolvedVideo, videos: &[SavedMedia]) -> String {
+fn format_video_result(
+    base: &Url,
+    p: &ResolvedVideo,
+    videos: &[&SavedMedia],
+    last_frames: &[&SavedMedia],
+) -> String {
     let mut out = String::new();
     let mode = if p.first_frame.is_some() || p.last_frame.is_some() {
         "img2vid / fl2va"
@@ -1011,7 +1238,18 @@ fn format_video_result(base: &Url, p: &ResolvedVideo, videos: &[SavedMedia]) -> 
     let _ = writeln!(out, "  prompt: {}", p.prompt);
     let _ = writeln!(out, "  filename_prefix: {}", p.filename_prefix);
     out.push('\n');
-    format_saved_media(&mut out, base, videos, "video", true);
+    for item in videos {
+        format_saved_media(&mut out, base, std::slice::from_ref(item), "video", true);
+    }
+    for item in last_frames {
+        format_saved_media(
+            &mut out,
+            base,
+            std::slice::from_ref(item),
+            "last_frame",
+            false,
+        );
+    }
     out.trim_end().to_string()
 }
 
@@ -1021,7 +1259,7 @@ pub struct Tool;
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "video_gen";
-    const DESCRIPTION: &'static str = "Generate videos with native stereo audio via a local or remote ComfyUI server using MiniMax H3 (configured under `[comfyui]` in config). Actions: `txt2vid` (text-to-video with audio, t2va; default 1344x768, 5s @ 24fps), `img2vid` (first-frame and/or last-frame image-to-video with audio, fl2va; pass `first_frame=` and/or `last_frame=` — accepts local paths, ComfyUI filenames, or session selectors `attachment`, `attachment:1`, `last_generated`; omitting both uses the latest TUI/Web attachment or last generated image; auto-matches the input aspect ratio at ~0.9 MP unless `width`/`height`/`aspect_ratio` are specified), `status` (list active background video_gen jobs), `cancel` (cancel a running background job by `job_id` or `\"all\"`, also signalling ComfyUI to stop), `list_models` (query ComfyUI's live `/object_info` endpoint and report every available model grouped by UNET / CLIP / VAE / LoRA). Set `turbo=true` to enable the 8-step turbo LoRA (default `false`, 20 steps), and stack additional LoRAs via `lora_name` or `loras=[...]`. In interactive sessions, generation submits immediately and polls/downloads asynchronously in the background (pass `wait=true` to block until completion).";
+    const DESCRIPTION: &'static str = "Generate videos with native stereo audio via a local or remote ComfyUI server using MiniMax H3 (configured under `[comfyui]` in config). Every `txt2vid` and `img2vid` run also captures a lossless PNG of the video's final frame so it can be inspected (e.g. with `image_analyze`) or used directly to continue the video. Actions: `txt2vid` (text-to-video with audio, t2va; default 1344x768, 5s @ 24fps), `img2vid` (first-frame and/or last-frame image-to-video with audio, fl2va; pass `first_frame=` and/or `last_frame=` — accepts local paths, ComfyUI filenames, or session selectors `attachment`, `attachment:1`, `last_generated`, `last_video` / `last_video:last_frame`; passing `last_video` continues from the previous video's captured final frame while preserving its exact dimensions and fps unless overridden; omitting both uses the latest TUI/Web attachment or last generated image; auto-matches the input aspect ratio at ~0.9 MP unless `width`/`height`/`aspect_ratio` are specified), `status` (list active background video_gen jobs), `cancel` (cancel a running background job by `job_id` or `\"all\"`, also signalling ComfyUI to stop), `list_models` (query ComfyUI's live `/object_info` endpoint and report every available model grouped by UNET / CLIP / VAE / LoRA). Set `turbo=true` to enable the 8-step turbo LoRA (default `false`, 20 steps), and stack additional LoRAs via `lora_name` or `loras=[...]`. In interactive sessions, generation submits immediately and polls/downloads asynchronously in the background (pass `wait=true` to block until completion).";
     const SUBACTIONS: &'static [&'static str] = &["txt2vid", "img2vid", "status", "cancel", "list_models"];
     const DEFAULT_ACTION: Option<&'static str> = None;
     const PARAM_HINT: &'static str = "<txt2vid|img2vid|status|cancel|list_models> [prompt=...|job_id=...] [first_frame=...] [last_frame=...] [duration=5.0] [width=..] [height=..] [aspect_ratio=16:9] [turbo=true|false] [steps=..] [seed=..] [lora_name=.. | loras=[{name,strength,trigger},...]]";
@@ -1236,11 +1474,14 @@ mod tests {
         }))
         .unwrap();
         let p = resolve_video_params(&args).unwrap();
-        let g = build_minimax_h3_graph(&p);
-        let obj = g.as_object().unwrap();
+        let built = build_minimax_h3_graph(&p);
+        let obj = built.graph.as_object().unwrap();
 
-        // 4 loaders + MiniMaxH3 + 5 sampling + 2 VAE decode + CreateVideo + SaveVideo = 14 nodes.
-        assert_eq!(obj.len(), 14);
+        // 4 loaders + MiniMaxH3 + 5 sampling + 2 VAE decode + CreateVideo + SaveVideo
+        // + ImageFromBatch + SaveImage (lossless last frame) = 16 nodes.
+        assert_eq!(obj.len(), 16);
+        assert_eq!(built.save_video_node_id, "14");
+        assert_eq!(built.save_last_frame_node_id, "16");
 
         assert_eq!(obj["1"]["class_type"], "UNETLoader");
         assert_eq!(obj["1"]["inputs"]["unet_name"], DEFAULT_UNET);
@@ -1286,6 +1527,18 @@ mod tests {
         assert_eq!(obj["14"]["class_type"], "SaveVideo");
         assert_eq!(obj["14"]["inputs"]["video"], json!(["13", 0]));
         assert_eq!(obj["14"]["inputs"]["filename_prefix"], "video/MiniMax_H3");
+
+        // Lossless last-frame capture branch: VAEDecode -> ImageFromBatch -> SaveImage.
+        assert_eq!(obj["15"]["class_type"], "ImageFromBatch");
+        assert_eq!(obj["15"]["inputs"]["image"], json!(["11", 0]));
+        assert_eq!(obj["15"]["inputs"]["batch_index"], 72);
+        assert_eq!(obj["15"]["inputs"]["length"], 1);
+        assert_eq!(obj["16"]["class_type"], "SaveImage");
+        assert_eq!(obj["16"]["inputs"]["images"], json!(["15", 0]));
+        assert_eq!(
+            obj["16"]["inputs"]["filename_prefix"],
+            "video/MiniMax_H3_lastframe"
+        );
     }
 
     #[test]
@@ -1301,8 +1554,8 @@ mod tests {
         p.first_frame = Some("start.png".into());
         p.last_frame = Some("end.png".into());
 
-        let g = build_minimax_h3_graph(&p);
-        let obj = g.as_object().unwrap();
+        let built = build_minimax_h3_graph(&p);
+        let obj = built.graph.as_object().unwrap();
 
         // Find nodes by class_type to verify wiring cleanly.
         let find_all = |ct: &str| -> Vec<(&String, &Value)> {
@@ -1356,8 +1609,8 @@ mod tests {
         let mut p = resolve_video_params(&args).unwrap();
         p.first_frame = Some("portrait.png".into());
 
-        let g = build_minimax_h3_graph(&p);
-        let obj = g.as_object().unwrap();
+        let built = build_minimax_h3_graph(&p);
+        let obj = built.graph.as_object().unwrap();
 
         assert!(
             !obj.values()
@@ -1855,5 +2108,384 @@ mod tests {
         assert_eq!(interrupts.load(Ordering::SeqCst), 1);
 
         server.abort();
+    }
+
+    #[test]
+    fn last_frame_filename_prefix_handles_regular_and_trailing_slash() {
+        assert_eq!(
+            last_frame_filename_prefix("video/MiniMax_H3"),
+            "video/MiniMax_H3_lastframe"
+        );
+        assert_eq!(last_frame_filename_prefix("video/"), "video/lastframe");
+        assert_eq!(last_frame_filename_prefix("clip"), "clip_lastframe");
+    }
+
+    #[test]
+    fn partition_video_outputs_uses_node_ids_with_extension_fallback() {
+        let saved = vec![
+            SavedMedia {
+                node_id: "14".into(),
+                filename: "MiniMax_H3_00001_.mp4".into(),
+                subfolder: "video".into(),
+                typ: "output".into(),
+                local_path: Some(PathBuf::from("/tmp/MiniMax_H3_00001_.mp4")),
+                download_error: None,
+                metadata: None,
+            },
+            SavedMedia {
+                node_id: "16".into(),
+                filename: "MiniMax_H3_lastframe_00001_.png".into(),
+                subfolder: "video".into(),
+                typ: "output".into(),
+                local_path: Some(PathBuf::from("/tmp/MiniMax_H3_lastframe_00001_.png")),
+                download_error: None,
+                metadata: None,
+            },
+            // Unrecognized node IDs fall back to filename extension.
+            SavedMedia {
+                node_id: "99".into(),
+                filename: "extra_frame.png".into(),
+                subfolder: "".into(),
+                typ: "output".into(),
+                local_path: None,
+                download_error: None,
+                metadata: None,
+            },
+            SavedMedia {
+                node_id: "100".into(),
+                filename: "extra_clip.mp4".into(),
+                subfolder: "".into(),
+                typ: "output".into(),
+                local_path: None,
+                download_error: None,
+                metadata: None,
+            },
+        ];
+
+        let (videos, last_frames) = partition_video_outputs(&saved, "14", "16");
+        assert_eq!(videos.len(), 2);
+        assert_eq!(videos[0].filename, "MiniMax_H3_00001_.mp4");
+        assert_eq!(videos[1].filename, "extra_clip.mp4");
+        assert_eq!(last_frames.len(), 2);
+        assert_eq!(last_frames[0].filename, "MiniMax_H3_lastframe_00001_.png");
+        assert_eq!(last_frames[1].filename, "extra_frame.png");
+    }
+
+    #[tokio::test]
+    async fn resolve_input_image_supports_last_video_selectors_and_video_output_dir() {
+        let out_dir = tempfile::tempdir().unwrap();
+        let ctx = test_video_ctx(Some("sess-last-vid-sel"), None, out_dir.path());
+
+        // Fails fast before any video has been generated in the session.
+        let err = resolve_input_image("last_video", &ctx)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("No previously generated video"), "{err}");
+
+        let frame_path = out_dir.path().join("MiniMax_H3_lastframe_00001_.png");
+        std::fs::write(&frame_path, b"\x89PNG\r\n\x1a\nfake").unwrap();
+
+        record_generated_video(
+            Some("sess-last-vid-sel"),
+            LastGeneratedVideo {
+                video_path: Some(out_dir.path().join("MiniMax_H3_00001_.mp4")),
+                last_frame_path: frame_path.clone(),
+                width: Some(1344),
+                height: Some(768),
+                fps: Some(24.0),
+            },
+        );
+
+        assert_eq!(
+            resolve_input_image("last_video", &ctx).await.unwrap(),
+            InputImageSource::LocalUpload(frame_path.clone())
+        );
+        assert_eq!(
+            resolve_input_image("@last_video", &ctx).await.unwrap(),
+            InputImageSource::LocalUpload(frame_path.clone())
+        );
+        assert_eq!(
+            resolve_input_image("last_video:last_frame", &ctx)
+                .await
+                .unwrap(),
+            InputImageSource::LocalUpload(frame_path.clone())
+        );
+
+        // Bare filename and explicit path inside `video_output_dir` resolve cleanly.
+        let canon = dunce::canonicalize(&frame_path).unwrap();
+        assert_eq!(
+            resolve_input_image("MiniMax_H3_lastframe_00001_.png", &ctx)
+                .await
+                .unwrap(),
+            InputImageSource::LocalUpload(canon.clone())
+        );
+        assert_eq!(
+            resolve_input_image(&frame_path.to_string_lossy(), &ctx)
+                .await
+                .unwrap(),
+            InputImageSource::LocalUpload(canon)
+        );
+    }
+
+    #[tokio::test]
+    async fn txt2vid_captures_last_frame_and_img2vid_continues_from_last_video_preserving_dims() {
+        use axum::{
+            Router,
+            extract::Query,
+            routing::{get, post},
+        };
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+
+        let submitted_graphs: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let uploaded_names: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let sub_srv = Arc::clone(&submitted_graphs);
+        let up_srv = Arc::clone(&uploaded_names);
+
+        let app = Router::new()
+            .route(
+                "/upload/image",
+                post(move |body: axum::body::Bytes| {
+                    let up = Arc::clone(&up_srv);
+                    async move {
+                        let text = String::from_utf8_lossy(&body).into_owned();
+                        up.lock().unwrap().push(text);
+                        axum::Json(json!({
+                            "name": "uploaded_lastframe.png",
+                            "subfolder": "",
+                            "type": "input"
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/prompt",
+                post(move |body: String| {
+                    let sub = Arc::clone(&sub_srv);
+                    async move {
+                        let parsed: Value = serde_json::from_str(&body).unwrap();
+                        let mut guard = sub.lock().unwrap();
+                        guard.push(parsed["prompt"].clone());
+                        let prompt_id = format!("h3-chain-{}", guard.len());
+                        axum::Json(json!({ "prompt_id": prompt_id }))
+                    }
+                }),
+            )
+            .route(
+                "/history/h3-chain-1",
+                get(|| async {
+                    axum::Json(json!({
+                        "h3-chain-1": {
+                            "outputs": {
+                                "14": {
+                                    "animated": [true],
+                                    "images": [{
+                                        "filename": "MiniMax_H3_00001_.mp4",
+                                        "subfolder": "video",
+                                        "type": "output",
+                                        "metadata": {
+                                            "duration": 5.166666666666667,
+                                            "fps": 24.0,
+                                            "frame_count": 124,
+                                            "height": 768,
+                                            "kind": "video",
+                                            "width": 1344
+                                        }
+                                    }]
+                                },
+                                "16": {
+                                    "images": [{
+                                        "filename": "MiniMax_H3_lastframe_00001_.png",
+                                        "subfolder": "video",
+                                        "type": "output"
+                                    }]
+                                }
+                            }
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/history/h3-chain-2",
+                get(|| async {
+                    axum::Json(json!({
+                        "h3-chain-2": {
+                            "outputs": {
+                                "16": {
+                                    "animated": [true],
+                                    "images": [{
+                                        "filename": "MiniMax_H3_00002_.mp4",
+                                        "subfolder": "video",
+                                        "type": "output",
+                                        "metadata": {
+                                            "duration": 5.166666666666667,
+                                            "fps": 24.0,
+                                            "frame_count": 124,
+                                            "height": 768,
+                                            "kind": "video",
+                                            "width": 1344
+                                        }
+                                    }]
+                                },
+                                "18": {
+                                    "images": [{
+                                        "filename": "MiniMax_H3_lastframe_00002_.png",
+                                        "subfolder": "video",
+                                        "type": "output"
+                                    }]
+                                }
+                            }
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/view",
+                get(|Query(params): Query<HashMap<String, String>>| async move {
+                    let fname = params.get("filename").cloned().unwrap_or_default();
+                    if fname.ends_with(".png") {
+                        b"\x89PNG\r\n\x1a\nlastframe_bytes".to_vec()
+                    } else {
+                        b"\x00\x00\x00\x18ftypmp42".to_vec()
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let out_dir = tempfile::tempdir().unwrap();
+        let ctx = test_video_ctx(Some("sess-chain-e2e"), None, out_dir.path());
+
+        // Step 1: txt2vid generates clip 1 + lossless lastframe PNG.
+        let clip1_args: VideoGenArgs = serde_json::from_value(json!({
+            "action": "txt2vid",
+            "prompt": "A boat glides across a misty harbor at dawn.",
+            "seed": 11,
+            "wait": true,
+            "server_url": format!("http://{addr}")
+        }))
+        .unwrap();
+        let clip1_out = run_txt2vid(&clip1_args, &ctx).await.unwrap();
+        let clip1_vid = out_dir.path().join("MiniMax_H3_00001_.mp4");
+        let clip1_frame = out_dir.path().join("MiniMax_H3_lastframe_00001_.png");
+        assert!(
+            clip1_out.contains("Generated 1 video(s) via MiniMax H3"),
+            "{clip1_out}"
+        );
+        assert!(
+            clip1_out.contains(&format!("video: {}", clip1_vid.display())),
+            "{clip1_out}"
+        );
+        assert!(
+            clip1_out.contains(&format!("last_frame: {}", clip1_frame.display())),
+            "{clip1_out}"
+        );
+        assert!(clip1_vid.is_file());
+        assert!(clip1_frame.is_file());
+
+        let recorded = last_generated_video("sess-chain-e2e").unwrap();
+        assert_eq!(recorded.video_path.as_deref(), Some(clip1_vid.as_path()));
+        assert_eq!(recorded.last_frame_path, clip1_frame);
+        assert_eq!(recorded.width, Some(1344));
+        assert_eq!(recorded.height, Some(768));
+        assert_eq!(recorded.fps, Some(24.0));
+
+        // Step 2: img2vid with `first_frame: "last_video"` uploads clip 1's last frame
+        // and preserves exact 1344x768 dimensions (no ImageScaleToTotalPixels shrink).
+        let clip2_args: VideoGenArgs = serde_json::from_value(json!({
+            "action": "img2vid",
+            "prompt": "The boat docks gently as seagulls wheel overhead.",
+            "first_frame": "last_video",
+            "seed": 22,
+            "wait": true,
+            "server_url": format!("http://{addr}")
+        }))
+        .unwrap();
+        let clip2_out = run_img2vid(&clip2_args, &ctx).await.unwrap();
+        let clip2_frame = out_dir.path().join("MiniMax_H3_lastframe_00002_.png");
+        assert!(clip2_out.contains("size: 1344x768"), "{clip2_out}");
+        assert!(
+            clip2_out.contains(&format!("last_frame: {}", clip2_frame.display())),
+            "{clip2_out}"
+        );
+
+        let uploads = uploaded_names.lock().unwrap();
+        assert_eq!(uploads.len(), 1);
+        assert!(
+            uploads[0].contains("MiniMax_H3_lastframe_00001_.png"),
+            "expected clip 1 lastframe upload, got: {}",
+            uploads[0]
+        );
+
+        // Verify the submitted clip 2 graph used explicit 1344x768 (no 0.9 MP auto-size probe).
+        let graphs = submitted_graphs.lock().unwrap();
+        assert_eq!(graphs.len(), 2);
+        let g2 = graphs[1].as_object().unwrap();
+        assert!(
+            !g2.values()
+                .any(|v| v["class_type"] == "ImageScaleToTotalPixels"),
+            "continuation should inherit exact dimensions instead of 0.9 MP auto-size"
+        );
+        let h3 = g2
+            .values()
+            .find(|v| v["class_type"] == "MiniMaxH3ImageToVideo")
+            .unwrap();
+        assert_eq!(h3["inputs"]["width"], 1344);
+        assert_eq!(h3["inputs"]["height"], 768);
+
+        // Session now tracks clip 2's last frame for clip 3 chaining!
+        let recorded2 = last_generated_video("sess-chain-e2e").unwrap();
+        assert_eq!(recorded2.last_frame_path, clip2_frame);
+
+        server.abort();
+    }
+
+    #[test]
+    fn inherit_last_video_settings_respects_explicit_overrides() {
+        let prev = LastGeneratedVideo {
+            video_path: None,
+            last_frame_path: PathBuf::from("/tmp/last.png"),
+            width: Some(1344),
+            height: Some(768),
+            fps: Some(30.0),
+        };
+
+        // Without explicit size or fps, inherits 1344x768 @ 30fps and snaps length to 17k+5.
+        let args_inherit: VideoGenArgs = serde_json::from_value(json!({
+            "action": "img2vid",
+            "prompt": "Continue smoothly.",
+            "first_frame": "last_video",
+            "duration": 2.0
+        }))
+        .unwrap();
+        let mut p_inherit = resolve_video_params(&args_inherit).unwrap();
+        assert!(!p_inherit.use_custom_size);
+        inherit_last_video_settings(&args_inherit, &mut p_inherit, &prev).unwrap();
+        assert!(p_inherit.use_custom_size);
+        assert_eq!(p_inherit.width, 1344);
+        assert_eq!(p_inherit.height, 768);
+        assert_eq!(p_inherit.fps, 30.0);
+        // 2.0s @ 30fps = 60 frames → snapped up on 17k+5 grid = 73 frames.
+        assert_eq!(p_inherit.length, 73);
+
+        // Explicit aspect_ratio and fps take precedence over inherited values.
+        let args_override: VideoGenArgs = serde_json::from_value(json!({
+            "action": "img2vid",
+            "prompt": "Switch to portrait.",
+            "first_frame": "last_video",
+            "aspect_ratio": "2:3",
+            "fps": 24.0
+        }))
+        .unwrap();
+        let mut p_override = resolve_video_params(&args_override).unwrap();
+        inherit_last_video_settings(&args_override, &mut p_override, &prev).unwrap();
+        assert_eq!(p_override.width, 832);
+        assert_eq!(p_override.height, 1248);
+        assert_eq!(p_override.fps, 24.0);
     }
 }

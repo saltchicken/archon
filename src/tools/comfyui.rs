@@ -111,6 +111,7 @@ pub(super) struct MediaMetadata {
 /// A single output entry extracted from ComfyUI `/history/{prompt_id}`.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct OutputItem {
+    pub node_id: String,
     pub filename: String,
     pub subfolder: String,
     pub typ: String,
@@ -120,6 +121,7 @@ pub(super) struct OutputItem {
 /// A single generated image or video plus where (if anywhere) it was saved locally.
 #[derive(Debug)]
 pub(super) struct SavedMedia {
+    pub node_id: String,
     pub filename: String,
     pub subfolder: String,
     pub typ: String,
@@ -457,7 +459,7 @@ pub(super) fn extract_outputs(outputs: &Value, keys: &[&str]) -> Vec<OutputItem>
     let Some(nodes) = outputs.as_object() else {
         return out;
     };
-    for node in nodes.values() {
+    for (node_id, node) in nodes {
         for &key in keys {
             if let Some(items) = node.get(key).and_then(Value::as_array) {
                 for item in items {
@@ -497,6 +499,7 @@ pub(super) fn extract_outputs(outputs: &Value, keys: &[&str]) -> Vec<OutputItem>
                         .then_some(meta)
                     });
                     out.push(OutputItem {
+                        node_id: node_id.clone(),
                         filename: filename.to_string(),
                         subfolder,
                         typ,
@@ -582,6 +585,7 @@ where
                         .await
                         {
                             Ok(path) => saved.push(SavedMedia {
+                                node_id: item.node_id,
                                 filename: item.filename,
                                 subfolder: item.subfolder,
                                 typ: item.typ,
@@ -590,6 +594,7 @@ where
                                 metadata: item.metadata,
                             }),
                             Err(e) => saved.push(SavedMedia {
+                                node_id: item.node_id,
                                 filename: item.filename,
                                 subfolder: item.subfolder,
                                 typ: item.typ,
@@ -951,6 +956,48 @@ pub(super) fn last_generated_image(session_id: &str) -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
+/// Metadata for the most recently generated video in a session, including its
+/// lossless captured final frame PNG and pixel dimensions so `video_gen img2vid`
+/// can continue directly from `"last_video"` without resolution drift.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct LastGeneratedVideo {
+    pub video_path: Option<PathBuf>,
+    pub last_frame_path: PathBuf,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub fps: Option<f64>,
+}
+
+static LAST_GENERATED_VIDEOS: OnceLock<Mutex<HashMap<String, LastGeneratedVideo>>> =
+    OnceLock::new();
+
+pub(super) fn record_generated_video(session_id: Option<&str>, entry: LastGeneratedVideo) {
+    let Some(sid) = session_id else {
+        return;
+    };
+    let map = LAST_GENERATED_VIDEOS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut guard) = map.lock() {
+        if guard.len() >= MAX_TRACKED_SESSIONS && !guard.contains_key(sid) {
+            guard.clear();
+        }
+        guard.insert(sid.to_string(), entry);
+    }
+}
+
+pub(super) fn last_generated_video(session_id: &str) -> Option<LastGeneratedVideo> {
+    let map = LAST_GENERATED_VIDEOS.get()?;
+    let guard = map.lock().ok()?;
+    let entry = guard.get(session_id)?.clone();
+    entry.last_frame_path.is_file().then_some(entry)
+}
+
+/// Returns `true` if `raw` is a `"last_video"` / `"last_video:last_frame"`
+/// session selector (with optional leading `@`, case-insensitive).
+pub(super) fn is_last_video_selector(raw: &str) -> bool {
+    let token = raw.trim().strip_prefix('@').unwrap_or(raw.trim());
+    token.eq_ignore_ascii_case("last_video") || token.eq_ignore_ascii_case("last_video:last_frame")
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum InputImageSource {
     /// Local image file that must be uploaded to ComfyUI's `/upload/image`.
@@ -959,7 +1006,7 @@ pub(super) enum InputImageSource {
     ServerFilename(String),
 }
 
-fn has_image_extension(path: &Path) -> bool {
+pub(super) fn has_image_extension(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|ext| {
@@ -1056,24 +1103,40 @@ async fn resolve_special_image_token(
         );
     }
 
+    if lower == "last_video" || lower == "last_video:last_frame" {
+        return Some(
+            match ctx.session_id.as_deref().and_then(last_generated_video) {
+                Some(entry) => Ok(InputImageSource::LocalUpload(entry.last_frame_path)),
+                None => Err(anyhow::anyhow!(
+                    "No previously generated video with a captured final frame found in this session for `{trimmed}`. Generate a video with `video_gen` first, or pass a local image path."
+                )),
+            },
+        );
+    }
+
     None
 }
 
 /// Resolve an input image reference for ComfyUI workflows (`edit`, `img2img`,
-/// `img2vid`).
+/// `img2vid`) and `image_analyze`.
 ///
 /// - When `raw_image` is empty: uses the most recent TUI attachment, falling
 ///   back to the most recently generated image in the current session.
 /// - When `raw_image` is a session selector (`"attachment"`, `"attachment:N"`,
-///   `"attachment:last"`, or `"last_generated"`, with optional leading `@`):
-///   resolves directly from staged attachments or the session's last generated
-///   image (failing fast if absent).
+///   `"attachment:last"`, `"last_generated"`, `"last_video"`, or
+///   `"last_video:last_frame"`, with optional leading `@`): resolves directly
+///   from staged attachments, the session's last generated image, or the
+///   captured final frame of the session's last generated video (failing fast
+///   if absent).
 /// - When `raw_image` is a bare filename: checks the configured image output
-///   directory (or system temp dir for backward compatibility) and the workspace
-///   first so bare names like `Krea2_turbo_00151_.png` auto-upload seamlessly;
-///   otherwise passes the filename through as a ComfyUI server-side input filename.
-/// - When `raw_image` is a local path under the output dir, temp dir, workspace,
-///   or configured `read_roots`: validates it is an image file and auto-uploads.
+///   directory, configured video output directory (for captured video frames),
+///   system temp dir (for backward compatibility), and the workspace first so
+///   bare names like `Krea2_turbo_00151_.png` or `MiniMax_H3_lastframe_00001_.png`
+///   auto-upload seamlessly; otherwise passes the filename through as a ComfyUI
+///   server-side input filename.
+/// - When `raw_image` is a local path under the image/video output dir, temp
+///   dir, workspace, or configured `read_roots`: validates it is an image file
+///   and auto-uploads.
 pub(super) async fn resolve_input_image(
     raw_image: &str,
     ctx: &ToolContext,
@@ -1089,7 +1152,7 @@ pub(super) async fn resolve_input_image(
             return Ok(InputImageSource::LocalUpload(last));
         }
         bail!(
-            "No attached image found. Attach an image in the TUI first, or pass a local image path or a file already on the ComfyUI server."
+            "No attached image found. Attach an image in the TUI first, pass `last_video` to continue from the latest video's final frame, or pass a local image path or a file already on the ComfyUI server."
         );
     }
 
@@ -1098,11 +1161,19 @@ pub(super) async fn resolve_input_image(
     }
 
     let output_dir = resolve_image_output_dir(&ctx.config.comfyui, &ctx.root);
+    let video_output_dir = resolve_video_output_dir(&ctx.config.comfyui, &ctx.root);
 
     if is_single_normal_filename(trimmed) {
-        // Check configured output dir first.
+        // Check configured image output dir first.
         let out_candidate = output_dir.join(trimmed);
         if let Some(canon) = canonical_if_under_root(&out_candidate, &output_dir)
+            && has_image_extension(&canon)
+        {
+            return Ok(InputImageSource::LocalUpload(canon));
+        }
+        // Check configured video output dir (e.g. captured `*_lastframe_*.png`).
+        let vid_candidate = video_output_dir.join(trimmed);
+        if let Some(canon) = canonical_if_under_root(&vid_candidate, &video_output_dir)
             && has_image_extension(&canon)
         {
             return Ok(InputImageSource::LocalUpload(canon));
@@ -1127,17 +1198,20 @@ pub(super) async fn resolve_input_image(
     let candidate = Path::new(expanded.as_ref());
     let is_explicit = is_explicit_local_path(trimmed) || candidate.is_absolute();
 
-    // Accept files inside the configured image output directory (absolute or
-    // workspace-relative), plus absolute paths inside the system temp dir for
-    // backward compatibility with pre-`output_dir` images. Relative paths never
-    // match the temp-dir fallback so workspace exclusion rules still apply when
-    // `ctx.root` itself lives under `/tmp`.
-    let allowed_image_dir_path = if candidate.is_absolute() {
+    // Accept files inside the configured image or video output directories
+    // (absolute or workspace-relative), plus absolute paths inside the system
+    // temp dir for backward compatibility with pre-`output_dir` images. Relative
+    // paths never match the temp-dir fallback so workspace exclusion rules still
+    // apply when `ctx.root` itself lives under `/tmp`.
+    let allowed_media_dir_path = if candidate.is_absolute() {
         canonical_if_under_image_dirs(candidate, &output_dir)
+            .or_else(|| canonical_if_under_root(candidate, &video_output_dir))
     } else {
-        canonical_if_under_root(&ctx.root.join(candidate), &output_dir)
+        let joined = ctx.root.join(candidate);
+        canonical_if_under_root(&joined, &output_dir)
+            .or_else(|| canonical_if_under_root(&joined, &video_output_dir))
     };
-    if let Some(canon) = allowed_image_dir_path {
+    if let Some(canon) = allowed_media_dir_path {
         if !has_image_extension(&canon) {
             bail!("Refusing to upload non-image file: {}", canon.display());
         }
@@ -1168,7 +1242,7 @@ pub(super) async fn resolve_input_image(
             }
             return Err(err).with_context(|| {
                 format!(
-                    "Local image path '{trimmed}' is not readable (must be inside the workspace, configured image output directory, temp directory, or configured read_roots)"
+                    "Local image path '{trimmed}' is not readable (must be inside the workspace, configured image/video output directory, temp directory, or configured read_roots)"
                 )
             });
         }

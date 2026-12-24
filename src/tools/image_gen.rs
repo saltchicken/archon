@@ -1413,6 +1413,7 @@ mod tests {
     fn format_saved_images_reports_download_failure_reason() {
         let base = Url::parse("http://localhost:8188").unwrap();
         let img = SavedMedia {
+            node_id: String::new(),
             filename: "Krea2_turbo_00001_.png".to_string(),
             subfolder: String::new(),
             typ: "output".to_string(),
@@ -1439,6 +1440,7 @@ mod tests {
 
         // When no reason is recorded, the generic line appears without a reason line.
         let img_noreason = SavedMedia {
+            node_id: String::new(),
             filename: "x.png".to_string(),
             subfolder: String::new(),
             typ: "output".to_string(),
@@ -1738,6 +1740,7 @@ mod tests {
     fn format_edit_queued_and_result_handle_single_multi_and_empty_images() {
         let base = Url::parse("http://localhost:8188").unwrap();
         let img = SavedMedia {
+            node_id: String::new(),
             filename: "out.png".to_string(),
             subfolder: String::new(),
             typ: "output".to_string(),
@@ -2077,6 +2080,7 @@ mod tests {
         let base = Url::parse("http://localhost:8188").unwrap();
         let mut p = resolved_edit("input.png", "change shirt to blue");
         let img = SavedMedia {
+            node_id: String::new(),
             filename: "image_edit_00001_.png".to_string(),
             subfolder: String::new(),
             typ: "output".to_string(),
@@ -2625,6 +2629,7 @@ mod tests {
     fn format_txt2img_result_shows_negative_prompt_only_in_encode_mode() {
         let base = Url::parse("http://localhost:8188").unwrap();
         let img = SavedMedia {
+            node_id: String::new(),
             filename: "out.png".to_string(),
             subfolder: String::new(),
             typ: "output".to_string(),
@@ -2839,6 +2844,7 @@ mod tests {
             trigger: KREA2_DEFAULT_LORA_TRIGGER.to_string(),
         }];
         let img = SavedMedia {
+            node_id: String::new(),
             filename: "Krea2_turbo_00001_.png".to_string(),
             subfolder: String::new(),
             typ: "output".to_string(),
@@ -2876,6 +2882,7 @@ mod tests {
             },
         ];
         let img = SavedMedia {
+            node_id: String::new(),
             filename: "Krea2_turbo_00001_.png".to_string(),
             subfolder: String::new(),
             typ: "output".to_string(),
@@ -3586,6 +3593,7 @@ mod tests {
         record_generated_images(
             Some(&session_id),
             &[SavedMedia {
+                node_id: String::new(),
                 filename: tmp_name.clone(),
                 subfolder: String::new(),
                 typ: "output".into(),
@@ -3775,6 +3783,7 @@ mod tests {
         record_generated_images(
             Some(&session_id),
             &[SavedMedia {
+                node_id: String::new(),
                 filename: "gen.png".into(),
                 subfolder: String::new(),
                 typ: "output".into(),
