@@ -1,6 +1,6 @@
 +++
 command = "civitai-add-lora"
-description = "Register a new Krea2 LoRA in the image_gen knowledge collection: scrape its Civitai model page for usage/strength/tips, confirm trigger word + file path, and store it as a pinned lesson with an example invocation."
+description = "Register a new LoRA in the correct knowledge collection (image_gen or video_gen, chosen by base model): scrape its Civitai model page for usage/strength/tips, confirm trigger word + file path, and store it as a pinned lesson with an example invocation."
 name = "civitai-add-lora"
 tools = [
     "browser",
@@ -15,8 +15,14 @@ required = true
 type = "string"
 
 [[args]]
-description = "Full LoRA file path (e.g. krea2/clothed_slopes.safetensors). Defaults to krea2/<name>.safetensors."
+description = "Full LoRA file path (e.g. krea2/clothed_slopes.safetensors or minimax_h3/cumshot.safetensors). Defaults to <base-model-prefix>/<name>.safetensors — krea2/ for Krea2, minimax_h3/ for MiniMax H3."
 name = "file"
+required = false
+type = "string"
+
+[[args]]
+description = "Target knowledge collection: image_gen or video_gen. If omitted, inferred from the base model (Krea2 -> image_gen, MiniMax H3 -> video_gen); ask the user if it cannot be determined."
+name = "collection"
 required = false
 type = "string"
 
@@ -28,11 +34,19 @@ type = "string"
 +++
 ## Add a New LoRA
 
-Register a new Krea2 LoRA as a **pinned lesson** in the `image_gen` knowledge collection so future image generations know when and how to use it. Follow the exact same shape as the existing "Krea2 Clothed Slopes LoRA" and "Krea2 Jack-O Pose LoRA" lessons.
+Register a new LoRA as a **pinned lesson** in the correct knowledge collection so future generations know when and how to use it. The collection, default file prefix, title prefix, and example action all depend on the **base model**:
+
+| Base model | Collection | File prefix | Example action | Title prefix |
+|---|---|---|---|---|
+| Krea2 | `image_gen` | `krea2/` | `txt2img` | "Krea2 <Name> LoRA" |
+| MiniMax H3 | `video_gen` | `minimax_h3/` | `txt2video` | "MiniMax H3 <Name> LoRA" |
+
+Match the exact shape of the existing lessons in that collection (e.g. "Krea2 Clothed Slopes LoRA" for image, "MiniMax H3 Cumshot LoRA" for video).
 
 ### Inputs
 - `{{name}}` — required. The LoRA name/slug (e.g. `clothed_slopes`).
-- `{{file}}` — optional. Full file path. **Default:** `krea2/{{name}}.safetensors`.
+- `{{file}}` — optional. Full file path. **Default:** `<base-model-prefix>/{{name}}.safetensors` (`krea2/` for Krea2, `minimax_h3/` for MiniMax H3).
+- `{{collection}}` — optional. Target collection (`image_gen` or `video_gen`). If omitted, infer from the base model (see table above); ask the user if it cannot be determined.
 - `{{url}}` — optional. Civitai model page URL to scrape. If omitted, use the current active browser tab if it is a Civitai `/models/...` page.
 
 ### Steps
@@ -60,22 +74,24 @@ Register a new Krea2 LoRA as a **pinned lesson** in the `image_gen` knowledge co
    ```
    - Read the returned snippets carefully. The **description** usually states what the LoRA does; the **strength** snippet gives the recommended strength range (e.g. "1.00 to 1.75"); reviews often contain practical tips (what works, what to avoid).
    - If a snippet is missing or unclear, do one more targeted eval or read a wider slice of `document.body.innerText` to find the description block (it typically sits between the "Reviews" heading and "Suggested Resources").
+   - **Detect the base model** (e.g. "Krea2" or "MiniMax H3") from the page title, the "Base Model" / "Downloaded weights" section, or the LoRA type label. This determines the collection, file prefix, title prefix, and example action (see the table above).
 
-3. **Determine trigger word + file path.**
-   - **File path:** use `{{file}}` if provided, else default `krea2/{{name}}.safetensors`.
+3. **Determine collection + file path + trigger word.**
+   - **Collection:** use `{{collection}}` if provided; otherwise infer from the base model (Krea2 → `image_gen`, MiniMax H3 → `video_gen`). If the base model is unknown or not in the table, ask the user which collection it belongs to.
+   - **File path:** use `{{file}}` if provided, else default `<base-model-prefix>/{{name}}.safetensors` (`krea2/` for Krea2, `minimax_h3/` for MiniMax H3).
    - **Trigger word:** if the page states one explicitly, use it. If not, assume "None — works from prompt context".
-   - Confirm both with the user via `ask_user`, offering sensible defaults (e.g. options: "No trigger word — works from prompt context", plus any candidate trigger phrases you saw). Default answer: no trigger word + the default file path.
+   - Confirm collection + file path + trigger word with the user via `ask_user`, offering sensible defaults (e.g. options: "No trigger word — works from prompt context", plus any candidate trigger phrases you saw). Default answer: inferred collection + default file path + no trigger word.
 
-4. **Save as a pinned lesson** using:
+4. **Save as a pinned lesson** in the determined collection using:
    ```
-   knowledge(action: "add", collection: "image_gen", kind: "lesson", pinned: true,
-             title: "Krea2 <Human Name> LoRA",
+   knowledge(action: "add", collection: "<image_gen or video_gen>", kind: "lesson", pinned: true,
+             title: "<Title prefix> <Human Name> LoRA",
              content: "<structured markdown below>")
    ```
 
-   Use this content template (fill in real values; drop the `trigger` field from the example JSON if there is no trigger word):
+   Use this content template (fill in real values; use the correct title prefix and example action for the base model — `txt2img` for Krea2, `txt2video` for MiniMax H3; drop the `trigger` field from the example JSON if there is no trigger word):
    ```markdown
-   ## Krea2 <Human Name> LoRA
+   ## <Title prefix> <Human Name> LoRA
 
    - **File:** `<file path>`
    - **Trigger word:** <trigger phrase, or "None — works from prompt context (describe X in the prompt)">
@@ -89,7 +105,7 @@ Register a new Krea2 LoRA as a **pinned lesson** in the `image_gen` knowledge co
    ### Example invocation
    ```json
    {
-     "action": "txt2img",
+     "action": "<txt2img for Krea2, txt2video for MiniMax H3>",
      "prompt": "<a representative prompt that triggers the effect>",
      "loras": [{"name": "<file path>", "strength": <n>, "trigger": "<trigger if any>"}]
    }
@@ -99,8 +115,8 @@ Register a new Krea2 LoRA as a **pinned lesson** in the `image_gen` knowledge co
 5. **Confirm** to the user with the saved title, file path, trigger word (or "none"), and the strength range — one or two lines.
 
 ### Notes
-- **Always pin** these LoRA lessons (`pinned: true`) — they are always-loaded working knowledge for image generation, matching the existing Jack-O Pose and Clothed Slopes entries.
-- **Human-readable title:** convert the slug to a readable name (e.g. `clothed_slopes` → "Clothed Slopes"). Lead with "Krea2 <Name> LoRA".
+- **Always pin** these LoRA lessons (`pinned: true`) — they are always-loaded working knowledge for that generation type (image or video), matching the existing entries in each collection.
+- **Human-readable title:** convert the slug to a readable name (e.g. `clothed_slopes` → "Clothed Slopes"). Lead with the base-model title prefix ("Krea2 <Name> LoRA" or "MiniMax H3 <Name> LoRA").
 - **Strength range** is important — capture it from the page when present; it tells future generations how strong to run the LoRA.
 - **Example prompt** should be a realistic, self-contained prompt that would actually produce the intended effect (not a placeholder).
 - If the user already gave you the trigger word / file path in conversation, skip the `ask_user` confirmation for those and just proceed.
