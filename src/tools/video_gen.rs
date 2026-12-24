@@ -10,7 +10,7 @@
 //!   via `MiniMaxH3ReferenceToVideo` (`<Picture i>`, `<Video k>`, `<Audio j>`)
 //! - `extract_frame`: extract any frame (`last`, `first`, `-N`, index, or `timestamp`) from a local video via `ffmpeg`
 //! - `stitch`: join 2+ video clips into one `.mp4` with duplicate seam-frame trimming and sync-locked stereo audio crossfade via `ffmpeg`
-//! - `status` / `cancel` / `list_models`: inspect/cancel background jobs or list ComfyUI models
+//! - `list_models`: list ComfyUI models
 
 use super::{
     AsyncTool, ToolContext, ToolMeta,
@@ -21,9 +21,8 @@ use super::{
         last_generated_video, last_generated_video_entry_for_path, parse_aspect_ratio, random_seed,
         record_generated_image_path, record_generated_video, resolve_input_audio_or_server,
         resolve_input_image, resolve_input_video, resolve_input_video_or_server,
-        resolve_lora_specs, resolve_video_output_dir, run_bg_cancel, run_bg_status,
-        session_generated_video_files, snap_dim, str_or_default, submit_with_bg_support,
-        upload_source,
+        resolve_lora_specs, resolve_video_output_dir, session_generated_video_files, snap_dim,
+        str_or_default, submit_with_bg_support, upload_source,
     },
 };
 use anyhow::{Context, Result, bail};
@@ -94,10 +93,6 @@ enum VideoGenAction {
     ExtractFrame,
     /// Stitch 2 or more local video clips into a single continuous MP4 via `ffmpeg`, trimming duplicate seam frames and applying a sync-locked stereo audio crossfade.
     Stitch,
-    /// List active background `video_gen` jobs (or inspect a specific `job_id`).
-    Status,
-    /// Cancel a running background `video_gen` job (`job_id` or `"all"`).
-    Cancel,
     /// Query ComfyUI's live `/object_info` endpoint and report every available
     /// model (grouped by UNET / CLIP / VAE / LoRA) so the tool knows what is
     /// actually installed rather than relying only on hardcoded defaults.
@@ -110,7 +105,7 @@ enum VideoGenAction {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct VideoGenArgs {
-    /// The `video_gen` action to run (`txt2vid`, `img2vid`, `ref2vid`, `extract_frame`, `stitch`, `status`, `cancel`, or `list_models`).
+    /// The `video_gen` action to run (`txt2vid`, `img2vid`, `ref2vid`, `extract_frame`, `stitch`, or `list_models`).
     action: VideoGenAction,
     /// Text prompt describing shots, motion, camera movement, and accompanying
     /// audio (dialogue, sound effects, ambience, music). Required for `txt2vid`
@@ -237,9 +232,6 @@ pub struct VideoGenArgs {
     /// and tests, actions always run synchronously.
     #[serde(default)]
     wait: Option<bool>,
-    /// Background job ID for `status` or `cancel` (e.g. `"bg-1"`, or `"all"` for `cancel`).
-    #[serde(default)]
-    job_id: String,
     /// Input video for `extract_frame`: a local path, a bare filename inside
     /// `video_output_dir`, or a session selector (`"last_video"`, `"video:1"`,
     /// `"video:last"`). Omitting defaults to `"last_video"`.
@@ -1813,7 +1805,7 @@ async fn run_stitch(args: &VideoGenArgs, ctx: &ToolContext) -> Result<String> {
     Ok(out.trim_end().to_string())
 }
 
-// ── Actions: txt2vid / img2vid / status / cancel ─────────────────────────────
+// ── Actions: txt2vid / img2vid / ref2vid / list_models ───────────────────────
 
 async fn run_txt2vid(args: &VideoGenArgs, ctx: &ToolContext) -> Result<String> {
     let params = resolve_video_params(args)?;
@@ -2604,14 +2596,6 @@ async fn run_ref2vid(args: &VideoGenArgs, ctx: &ToolContext) -> Result<String> {
     .await
 }
 
-fn run_status(args: &VideoGenArgs, ctx: &ToolContext) -> Result<String> {
-    run_bg_status("video_gen:", "video_gen", &args.job_id, ctx)
-}
-
-fn run_cancel(args: &VideoGenArgs, ctx: &ToolContext) -> Result<String> {
-    run_bg_cancel("video_gen:", "video_gen", &args.job_id, ctx)
-}
-
 /// Query ComfyUI's live `/object_info` endpoint and report every available
 /// model-file option exposed by the loader nodes used in the MiniMax H3
 /// pipeline (UNET / CLIP / VAE / LoRA). This lets the tool discover what is
@@ -2853,19 +2837,17 @@ pub struct Tool;
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "video_gen";
-    const DESCRIPTION: &'static str = "Generate videos with native stereo audio via a local or remote ComfyUI server using MiniMax H3 (configured under `[comfyui]` in config), plus local `ffmpeg` helpers for frame extraction and stitching. Every `txt2vid`, `img2vid`, and `ref2vid` run also captures a lossless PNG of the video's final frame so it can be inspected (e.g. with `image_analyze`) or used directly to continue the video. Actions: `txt2vid` (text-to-video with audio, t2va; default 1344x768, 5s @ 24fps), `img2vid` (first-frame and/or last-frame image-to-video with audio, fl2va; pass `first_frame=` and/or `last_frame=` — accepts local paths, ComfyUI filenames, or session selectors `attachment`, `attachment:1`, `last_generated`, `last_video` / `last_video:last_frame`; passing `last_video` continues from the previous video's captured final frame while preserving its exact dimensions and fps unless overridden; omitting both uses the latest TUI/Web attachment or last generated image; auto-matches the input aspect ratio at ~0.9 MP unless `width`/`height`/`aspect_ratio` are specified), `ref2vid` (Full-Reference mode, ref2va via `MiniMaxH3ReferenceToVideo`; accepts up to 9 `ref_images` [`<Picture 1..9>`], up to 3 `ref_videos` [`<Video 1..3>`, 2–15s @ 24fps; `include_video_audio=true` by default pairs each soundtrack as `<Audio j>`], and up to 3 standalone `ref_audios` [`<Audio j>` after video soundtracks]; auto-discovers a `*ref2va*` UNET from ComfyUI or uses `[comfyui] ref_unet_name` / `unet_name=`; use the 6-section Full-Reference prompt format from the `video_gen` knowledge collection's Full-Reference Mode Prompt Guide), `extract_frame` (extract `frame=\"last\"|\"first\"|\"-N\"|\"<index>\"` or `timestamp=<secs>` from any local video or `last_video`/`video:N` into a PNG via `ffmpeg`), `stitch` (concatenate 2+ clips from `videos=[...]` or all clips generated in this session into one MP4 via `ffmpeg`, trimming `trim_seam_frames` duplicate leading frames — default 1; use `0` for `ref2vid` continuations or hard cuts — and applying a sync-locked stereo audio crossfade), `status` (list active background video_gen jobs), `cancel` (cancel a running background job by `job_id` or `\"all\"`, also signalling ComfyUI to stop), `list_models` (query ComfyUI's live `/object_info` endpoint and report every available model grouped by UNET / CLIP / VAE / LoRA). Set `turbo=true` to enable the 8-step turbo LoRA (default `false`, 20 steps), and stack additional LoRAs via `lora_name` or `loras=[...]`. In interactive sessions, generation submits immediately and polls/downloads asynchronously in the background (pass `wait=true` to block until completion).";
+    const DESCRIPTION: &'static str = "Generate videos with native stereo audio via a local or remote ComfyUI server using MiniMax H3 (configured under `[comfyui]` in config), plus local `ffmpeg` helpers for frame extraction and stitching. Every `txt2vid`, `img2vid`, and `ref2vid` run also captures a lossless PNG of the video's final frame so it can be inspected (e.g. with `image_analyze`) or used directly to continue the video. Actions: `txt2vid` (text-to-video with audio, t2va; default 1344x768, 5s @ 24fps), `img2vid` (first-frame and/or last-frame image-to-video with audio, fl2va; pass `first_frame=` and/or `last_frame=` — accepts local paths, ComfyUI filenames, or session selectors `attachment`, `attachment:1`, `last_generated`, `last_video` / `last_video:last_frame`; passing `last_video` continues from the previous video's captured final frame while preserving its exact dimensions and fps unless overridden; omitting both uses the latest TUI/Web attachment or last generated image; auto-matches the input aspect ratio at ~0.9 MP unless `width`/`height`/`aspect_ratio` are specified), `ref2vid` (Full-Reference mode, ref2va via `MiniMaxH3ReferenceToVideo`; accepts up to 9 `ref_images` [`<Picture 1..9>`], up to 3 `ref_videos` [`<Video 1..3>`, 2–15s @ 24fps; `include_video_audio=true` by default pairs each soundtrack as `<Audio j>`], and up to 3 standalone `ref_audios` [`<Audio j>` after video soundtracks]; auto-discovers a `*ref2va*` UNET from ComfyUI or uses `[comfyui] ref_unet_name` / `unet_name=`; use the 6-section Full-Reference prompt format from the `video_gen` knowledge collection's Full-Reference Mode Prompt Guide), `extract_frame` (extract `frame=\"last\"|\"first\"|\"-N\"|\"<index>\"` or `timestamp=<secs>` from any local video or `last_video`/`video:N` into a PNG via `ffmpeg`), `stitch` (concatenate 2+ clips from `videos=[...]` or all clips generated in this session into one MP4 via `ffmpeg`, trimming `trim_seam_frames` duplicate leading frames — default 1; use `0` for `ref2vid` continuations or hard cuts — and applying a sync-locked stereo audio crossfade), `list_models` (query ComfyUI's live `/object_info` endpoint and report every available model grouped by UNET / CLIP / VAE / LoRA). Set `turbo=true` to enable the 8-step turbo LoRA (default `false`, 20 steps), and stack additional LoRAs via `lora_name` or `loras=[...]`. In interactive sessions, generation submits immediately and polls/downloads asynchronously in the background (pass `wait=true` to block until completion). Use `/jobs` to inspect or cancel Archon background tasks, or `comfyui` (`queue`, `history`, `interrupt`) to inspect/control ComfyUI directly.";
     const SUBACTIONS: &'static [&'static str] = &[
         "txt2vid",
         "img2vid",
         "ref2vid",
         "extract_frame",
         "stitch",
-        "status",
-        "cancel",
         "list_models",
     ];
     const DEFAULT_ACTION: Option<&'static str> = None;
-    const PARAM_HINT: &'static str = "<txt2vid|img2vid|ref2vid|extract_frame|stitch|status|cancel|list_models> [prompt=...|video=...|videos=[...]|job_id=...] [first_frame=...] [last_frame=...] [ref_images=[...]] [ref_videos=[...]] [ref_audios=[...]] [include_video_audio=true] [ref_image_size=match|max] [frame=last|-2|0|timestamp=..] [trim_seam_frames=1] [audio_crossfade_ms=..] [output=..] [duration=5.0] [width=..] [height=..] [aspect_ratio=16:9]";
+    const PARAM_HINT: &'static str = "<txt2vid|img2vid|ref2vid|extract_frame|stitch|list_models> [prompt=...|video=...|videos=[...]] [first_frame=...] [last_frame=...] [ref_images=[...]] [ref_videos=[...]] [ref_audios=[...]] [include_video_audio=true] [ref_image_size=match|max] [frame=last|-2|0|timestamp=..] [trim_seam_frames=1] [audio_crossfade_ms=..] [output=..] [duration=5.0] [width=..] [height=..] [aspect_ratio=16:9]";
     const SHORT_SUMMARY: &'static str = "Generate videos with native audio via ComfyUI MiniMax H3 (txt2vid, img2vid, ref2vid), extract frames, and stitch clips.";
     type Args = VideoGenArgs;
 
@@ -2881,7 +2863,6 @@ impl ToolMeta for Tool {
             "img2vid" => &["prompt", "first_frame", "last_frame"],
             "extract_frame" => &["video", "frame"],
             "stitch" => &["output"],
-            "status" | "cancel" => &["job_id"],
             "list_models" => &[],
             _ => &["prompt"],
         }
@@ -2919,18 +2900,6 @@ impl ToolMeta for Tool {
                     Some("stitch".to_string())
                 }
             }
-            "status" | "cancel" => {
-                let id = args
-                    .get("job_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim();
-                if id.is_empty() {
-                    Some(action.to_string())
-                } else {
-                    Some(format!("{action} {id}"))
-                }
-            }
             "list_models" => Some("list_models".to_string()),
             _ => Some(action.to_string()),
         }
@@ -2949,8 +2918,6 @@ impl AsyncTool for Tool {
             VideoGenAction::Ref2Vid => run_ref2vid(&args, ctx).await,
             VideoGenAction::ExtractFrame => run_extract_frame(&args, ctx).await,
             VideoGenAction::Stitch => run_stitch(&args, ctx).await,
-            VideoGenAction::Status => run_status(&args, ctx),
-            VideoGenAction::Cancel => run_cancel(&args, ctx),
             VideoGenAction::ListModels => run_list_models(&args, ctx).await,
         }
     }
@@ -3345,10 +3312,6 @@ mod tests {
                 .as_deref(),
             Some("txt2vid [a neon street]")
         );
-        assert_eq!(
-            Tool::header_label(&json!({ "action": "cancel", "job_id": "bg-2" })).as_deref(),
-            Some("cancel bg-2")
-        );
     }
 
     #[test]
@@ -3718,20 +3681,8 @@ mod tests {
             .unwrap();
         assert_eq!(load["inputs"]["image"], "uploaded_first.png");
 
-        // Status shows the active video_gen job.
-        let status_args: VideoGenArgs =
-            serde_json::from_value(json!({ "action": "status" })).unwrap();
-        let status = run_status(&status_args, &ctx).unwrap();
-        assert!(status.contains("video_gen:img2vid"), "{status}");
-
-        // Cancel stops it and signals ComfyUI /interrupt.
-        let cancel_args: VideoGenArgs =
-            serde_json::from_value(json!({ "action": "cancel" })).unwrap();
-        let cancelled = run_cancel(&cancel_args, &ctx).unwrap();
-        assert!(
-            cancelled.contains("Cancelled video_gen background job bg-1"),
-            "{cancelled}"
-        );
+        // Cancelling the background task via the spawner stops it and signals ComfyUI /interrupt.
+        assert!(spawner.cancel("bg-1"));
         assert_eq!(spawner.active_count(), 0);
 
         for _ in 0..50 {

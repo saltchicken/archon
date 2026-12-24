@@ -22,8 +22,8 @@ use super::{
     comfyui::{
         ComfyTimeouts, ResolvedLora, SavedMedia, SubmitSpec, append_lora_triggers, build_client,
         chain_loras, format_prompt_label, format_prompt_label_str, format_saved_media,
-        parse_aspect_ratio, random_seed, resolve_input_image, resolve_lora_specs, run_bg_cancel,
-        run_bg_status, snap_dim, str_or_default, submit_with_bg_support, upload_source,
+        parse_aspect_ratio, random_seed, resolve_input_image, resolve_lora_specs, snap_dim,
+        str_or_default, submit_with_bg_support, upload_source,
     },
 };
 #[cfg(test)]
@@ -90,10 +90,6 @@ enum ImageGenAction {
     /// Re-render an input image with a text prompt (image-to-image).
     #[serde(rename = "img2img")]
     Img2Img,
-    /// List active background `image_gen` jobs (or inspect a specific `job_id`).
-    Status,
-    /// Cancel a running background `image_gen` job (`job_id` or `"all"`).
-    Cancel,
 }
 
 // ── Args ─────────────────────────────────────────────────────────────────────
@@ -232,9 +228,6 @@ pub struct ImageGenArgs {
     /// CLI, subagents, hooks, and tests, actions always run synchronously.
     #[serde(default)]
     wait: Option<bool>,
-    /// Background job ID for `status` or `cancel` (e.g. `"bg-1"`, or `"all"` for `cancel`).
-    #[serde(default)]
-    job_id: String,
 }
 
 // ── Dimension resolution ─────────────────────────────────────────────────────
@@ -770,7 +763,7 @@ fn resolve_timeout_secs(args: &ImageGenArgs, settings: &ComfyUiSettings) -> u64 
     ComfyTimeouts::for_images(args.timeout_secs, settings).poll_secs
 }
 
-// ── Actions: edit / txt2img / img2img / status / cancel ────────────────────
+// ── Actions: edit / txt2img / img2img ───────────────────────────────────────
 
 /// Run the Qwen Image 2.1 image-editing action.
 ///
@@ -918,17 +911,6 @@ async fn run_img2img(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
     .await
 }
 
-/// Inspect currently active background `image_gen` jobs.
-fn run_status(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
-    run_bg_status("image_gen:", "image_gen", &args.job_id, ctx)
-}
-
-/// Cancel one or all running background `image_gen` jobs (also triggering
-/// best-effort ComfyUI `/queue` removal or `/interrupt`).
-fn run_cancel(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
-    run_bg_cancel("image_gen:", "image_gen", &args.job_id, ctx)
-}
-
 fn format_edit_inputs(out: &mut String, images: &[String]) {
     if let Some((canvas, refs)) = images.split_first() {
         if refs.is_empty() {
@@ -1072,12 +1054,12 @@ pub struct Tool;
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "image_gen";
-    const DESCRIPTION: &'static str = "Generate or edit images via a local or remote ComfyUI server (configured under `[comfyui]` in config). Actions: `edit` (apply an edit instruction using Qwen Image 2.1; pass `image=` as the canvas `<image1>` and optional `reference_images=[...]` for reference images `<image2>`, `<image3>`, ... — accepts local paths, ComfyUI filenames, or session selectors `attachment`, `attachment:1`, `last_generated`; in multi-image prompts refer to images as `<image1>`, `<image2>`, ...), `txt2img` (generate an image from a text prompt with optional LoRA — one or more, stacked via the `loras` array; supports `clip_type` to select the CLIP architecture, defaulting to `\"krea2\"`, and `negative_mode` to choose between `\"zero_out\"` (Flux/Krea2, default) or `\"encode\"` (SDXL/SD1.5, encodes `negative_prompt`)), `img2img` (re-render an input image with a text prompt — image-to-image; pass `image=` or attach in the TUI, and set `denoise` < 1.0 to preserve the input's structure; shares `clip_type`, `negative_mode`, `negative_prompt`, and LoRA support with `txt2img`), `status` (list active background image_gen jobs), `cancel` (cancel a running background job by `job_id` or `\"all\"`, also signalling ComfyUI to stop). In interactive sessions, generation/editing actions submit immediately and poll/download asynchronously in the background so the image appears in chat automatically when finished (pass `wait=true` to block until completion).";
-    const SUBACTIONS: &'static [&'static str] = &["edit", "txt2img", "img2img", "status", "cancel"];
+    const DESCRIPTION: &'static str = "Generate or edit images via a local or remote ComfyUI server (configured under `[comfyui]` in config). Actions: `edit` (apply an edit instruction using Qwen Image 2.1; pass `image=` as the canvas `<image1>` and optional `reference_images=[...]` for reference images `<image2>`, `<image3>`, ... — accepts local paths, ComfyUI filenames, or session selectors `attachment`, `attachment:1`, `last_generated`; in multi-image prompts refer to images as `<image1>`, `<image2>`, ...), `txt2img` (generate an image from a text prompt with optional LoRA — one or more, stacked via the `loras` array; supports `clip_type` to select the CLIP architecture, defaulting to `\"krea2\"`, and `negative_mode` to choose between `\"zero_out\"` (Flux/Krea2, default) or `\"encode\"` (SDXL/SD1.5, encodes `negative_prompt`)), `img2img` (re-render an input image with a text prompt — image-to-image; pass `image=` or attach in the TUI, and set `denoise` < 1.0 to preserve the input's structure; shares `clip_type`, `negative_mode`, `negative_prompt`, and LoRA support with `txt2img`). In interactive sessions, generation/editing actions submit immediately and poll/download asynchronously in the background so the image appears in chat automatically when finished (pass `wait=true` to block until completion). Use `/jobs` to inspect or cancel Archon background tasks, or `comfyui` (`queue`, `history`, `interrupt`) to inspect/control ComfyUI directly.";
+    const SUBACTIONS: &'static [&'static str] = &["edit", "txt2img", "img2img"];
     const DEFAULT_ACTION: Option<&'static str> = None;
-    const PARAM_HINT: &'static str = "<edit|txt2img|img2img|status|cancel> [prompt=...|job_id=...] [image=...] [reference_images=[...]] [width=..] [height=..] [aspect_ratio=16:9] [seed=..] [denoise=..] [clip_type=..] [negative_mode=zero_out|encode] [negative_prompt=..] [lora=.. | loras=[{name,strength,trigger},...]]";
+    const PARAM_HINT: &'static str = "<edit|txt2img|img2img> [prompt=...] [image=...] [reference_images=[...]] [width=..] [height=..] [aspect_ratio=16:9] [seed=..] [denoise=..] [clip_type=..] [negative_mode=zero_out|encode] [negative_prompt=..] [lora=.. | loras=[{name,strength,trigger},...]]";
     const SHORT_SUMMARY: &'static str =
-        "Generate or edit images via ComfyUI (edit, txt2img, img2img, status, cancel).";
+        "Generate or edit images via ComfyUI (edit, txt2img, img2img).";
     type Args = ImageGenArgs;
 
     fn positional_keys(
@@ -1091,7 +1073,6 @@ impl ToolMeta for Tool {
             "edit" => &["prompt", "image"],
             "txt2img" => &["prompt"],
             "img2img" => &["prompt", "image"],
-            "status" | "cancel" => &["job_id"],
             _ => &["prompt"],
         }
     }
@@ -1102,18 +1083,6 @@ impl ToolMeta for Tool {
             "edit" => Some(format_prompt_label("edit", args)),
             "txt2img" => Some(format_prompt_label("txt2img", args)),
             "img2img" => Some(format_prompt_label("img2img", args)),
-            "status" | "cancel" => {
-                let id = args
-                    .get("job_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim();
-                if id.is_empty() {
-                    Some(action.to_string())
-                } else {
-                    Some(format!("{action} {id}"))
-                }
-            }
             _ => Some(action.to_string()),
         }
     }
@@ -1129,8 +1098,6 @@ impl AsyncTool for Tool {
             ImageGenAction::Edit => run_edit(&args, ctx).await,
             ImageGenAction::Txt2Img => run_txt2img(&args, ctx).await,
             ImageGenAction::Img2Img => run_img2img(&args, ctx).await,
-            ImageGenAction::Status => run_status(&args, ctx),
-            ImageGenAction::Cancel => run_cancel(&args, ctx),
         }
     }
 }

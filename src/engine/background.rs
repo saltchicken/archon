@@ -75,6 +75,10 @@ pub struct BackgroundTaskSpec {
     /// Whether the delivered `local` message should be included in model
     /// context on subsequent turns.
     pub include_in_context: bool,
+    /// Optional external correlation key (e.g. a ComfyUI server + `prompt_id`)
+    /// so another tool action can cancel matching tasks via
+    /// [`BackgroundTaskSpawner::cancel_by_external_key_without_hook`].
+    pub external_key: Option<String>,
 }
 
 /// Point-in-time snapshot of an active background task for diagnostics or UI.
@@ -119,6 +123,7 @@ struct ActiveBgTask {
     started_at: Instant,
     abort_handle: AbortHandle,
     on_cancel: Option<BackgroundCancelHook>,
+    external_key: Option<String>,
 }
 
 impl ActiveBgTask {
@@ -313,6 +318,7 @@ impl BackgroundTaskSpawner {
                 started_at: Instant::now(),
                 abort_handle: handle.abort_handle(),
                 on_cancel,
+                external_key: spec.external_key,
             },
         );
         // Send Started while still holding the mutex so it is strictly ordered
@@ -368,6 +374,38 @@ impl BackgroundTaskSpawner {
         true
     }
 
+    /// Abort all running tasks whose optional `external_key` matches `predicate`
+    /// without invoking their external cancellation hooks (used when the
+    /// external system — e.g. ComfyUI via `comfyui interrupt` — has already
+    /// been cancelled directly). Emits `Removed` events and returns the
+    /// cancelled task IDs in chronological creation order.
+    pub fn cancel_by_external_key_without_hook<F>(&self, mut predicate: F) -> Vec<String>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        let mut map = self
+            .tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut matched: Vec<(u64, String)> = map
+            .values()
+            .filter(|t| t.external_key.as_deref().is_some_and(&mut predicate))
+            .map(|t| (t.seq, t.id.clone()))
+            .collect();
+        matched.sort_by_key(|(seq, _)| *seq);
+        let mut ids = Vec::with_capacity(matched.len());
+        for (_, id) in matched {
+            if let Some(task) = map.remove(&id) {
+                task.abort_handle.abort();
+                let _ = self
+                    .tx
+                    .send(BackgroundTaskEvent::Removed { id: task.id.clone() });
+                ids.push(task.id);
+            }
+        }
+        ids
+    }
+
     /// Abort all running tasks, fire each task's optional cancellation hook
     /// best-effort, and emit `Removed` events so UIs clear immediately.
     /// Returns the cancelled task IDs in chronological creation order.
@@ -414,8 +452,7 @@ impl BackgroundTaskSpawner {
     }
 }
 
-/// Format a human-readable summary of active background tasks (shared by
-/// `/jobs` and `image_gen status`).
+/// Format a human-readable summary of active background tasks (used by `/jobs`).
 pub fn format_background_task_list(tasks: &[BackgroundTaskSnapshot]) -> String {
     if tasks.is_empty() {
         return "No active background tasks.".to_string();
@@ -732,6 +769,7 @@ mod tests {
             tool_name: "image_gen:txt2img".to_string(),
             label: "txt2img [a cat]".to_string(),
             include_in_context: true,
+            external_key: None,
         }
     }
 
@@ -1543,6 +1581,7 @@ mod tests {
                 tool_name: "image_gen:txt2img".into(),
                 label: "txt2img [retry]".into(),
                 include_in_context: true,
+                external_key: None,
             },
             move |_| async move {
                 let _ = gate_rx.await;
@@ -1710,5 +1749,57 @@ mod tests {
                 .content
                 .contains("Working knowledge:")
         );
+    }
+
+    #[tokio::test]
+    async fn cancel_by_external_key_without_hook_aborts_matching_and_skips_hooks() {
+        use std::sync::atomic::AtomicBool;
+
+        let (spawner, mut rx) = BackgroundTaskSpawner::new();
+        let hook_fired = Arc::new(AtomicBool::new(false));
+        let hook_flag = Arc::clone(&hook_fired);
+
+        let mut spec1 = sample_spec("s1");
+        spec1.external_key = Some("comfyui:http://host:8188/ p-1".into());
+        let id1 = spawner.spawn_with_cancel(
+            spec1,
+            Some(cancel_hook(move || async move {
+                hook_flag.store(true, Ordering::SeqCst);
+            })),
+            |_| async move { std::future::pending::<anyhow::Result<String>>().await },
+        );
+
+        let mut spec2 = sample_spec("s1");
+        spec2.external_key = Some("comfyui:http://host:8188/ p-2".into());
+        let id2 = spawner.spawn(spec2, |_| async move {
+            std::future::pending::<anyhow::Result<String>>().await
+        });
+
+        let id3 = spawner.spawn(sample_spec("s1"), |_| async move {
+            std::future::pending::<anyhow::Result<String>>().await
+        });
+
+        let cancelled =
+            spawner.cancel_by_external_key_without_hook(|k| k == "comfyui:http://host:8188/ p-1");
+        assert_eq!(cancelled, vec![id1.clone()]);
+        assert_eq!(spawner.active_count(), 2);
+
+        let mut removed_ids = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let BackgroundTaskEvent::Removed { id } = ev {
+                removed_ids.push(id);
+            }
+        }
+        assert_eq!(removed_ids, vec![id1]);
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            !hook_fired.load(Ordering::SeqCst),
+            "expected cancel hook not to fire"
+        );
+
+        let remaining: Vec<String> = spawner.snapshot().into_iter().map(|t| t.id).collect();
+        assert_eq!(remaining, vec![id2, id3]);
+        spawner.abort_all();
     }
 }

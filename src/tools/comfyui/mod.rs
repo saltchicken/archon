@@ -841,4 +841,102 @@ mod tests {
 
         handle.abort();
     }
+
+    #[tokio::test]
+    async fn interrupt_cancels_matching_background_tasks_without_hooks() {
+        use crate::engine::{BackgroundTaskEvent, BackgroundTaskSpawner, BackgroundTaskSpec, cancel_hook};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let app = Router::new()
+            .route(
+                "/queue",
+                get(|| async {
+                    Json(json!({
+                        "queue_running": [[1, "active-pid", {}, {}, []]],
+                        "queue_pending": [[2, "pending-pid", {}, {}, []]]
+                    }))
+                })
+                .post(|| async { StatusCode::OK }),
+            )
+            .route("/interrupt", post(|| async { StatusCode::OK }));
+
+        let (base_url, handle) = spawn_mock_server(app).await;
+        let base_parsed = reqwest::Url::parse(&format!("{base_url}/")).unwrap();
+        let other_base = reqwest::Url::parse("http://127.0.0.1:9999/").unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let (spawner, mut bg_rx) = BackgroundTaskSpawner::new();
+        let mut ctx = test_ctx(&base_url, tmp.path());
+        ctx.bg_tasks = Some(spawner.clone());
+
+        let hook_fired = Arc::new(AtomicBool::new(false));
+        let spawn_tracked = |url: &reqwest::Url, pid: &str, flag: Option<Arc<AtomicBool>>| {
+            let spec = BackgroundTaskSpec {
+                session_id: "comfyui-test-session".into(),
+                tool_name: "image_gen:txt2img".into(),
+                label: format!("job {pid}"),
+                include_in_context: true,
+                external_key: Some(client::comfy_task_key(url, pid)),
+            };
+            let hook = flag.map(|f| {
+                cancel_hook(move || async move {
+                    f.store(true, Ordering::SeqCst);
+                })
+            });
+            spawner.spawn_with_cancel(spec, hook, |_| async move {
+                std::future::pending::<anyhow::Result<String>>().await
+            })
+        };
+
+        // 1. Targeting a pending prompt_id cancels only that task (not active, not other server).
+        let pending_id = spawn_tracked(&base_parsed, "pending-pid", Some(Arc::clone(&hook_fired)));
+        let active_id = spawn_tracked(&base_parsed, "active-pid", Some(Arc::clone(&hook_fired)));
+        let other_srv_id = spawn_tracked(&other_base, "pending-pid", None);
+        let unrelated_id = spawn_tracked(&base_parsed, "other-pid", None);
+
+        let args: ComfyUiArgs = serde_json::from_value(
+            json!({ "action": "interrupt", "prompt_id": "pending-pid" }),
+        )
+        .unwrap();
+        let out = Tool::execute(args, &ctx).await.unwrap();
+        assert!(
+            out.contains(&format!("cancelled Archon background task(s): {pending_id}")),
+            "got: {out}"
+        );
+        let remaining: Vec<String> = spawner.snapshot().into_iter().map(|t| t.id).collect();
+        assert_eq!(remaining, vec![active_id.clone(), other_srv_id.clone(), unrelated_id.clone()]);
+
+        // 2. Interrupt with no prompt_id + clear_queue cancels active + pending on this server,
+        //    leaving the other-server task and unrelated task running.
+        let pending2_id = spawn_tracked(&base_parsed, "pending-pid", Some(Arc::clone(&hook_fired)));
+        let args: ComfyUiArgs =
+            serde_json::from_value(json!({ "action": "interrupt", "clear_queue": true })).unwrap();
+        let out = Tool::execute(args, &ctx).await.unwrap();
+        assert!(out.contains(&pending2_id), "got: {out}");
+        assert!(out.contains(&active_id), "got: {out}");
+
+        let remaining: Vec<String> = spawner.snapshot().into_iter().map(|t| t.id).collect();
+        assert_eq!(remaining, vec![other_srv_id, unrelated_id]);
+
+        let mut removed = Vec::new();
+        while let Ok(ev) = bg_rx.try_recv() {
+            if let BackgroundTaskEvent::Removed { id } = ev {
+                removed.push(id);
+            }
+        }
+        assert!(removed.contains(&pending_id));
+        assert!(removed.contains(&pending2_id));
+        assert!(removed.contains(&active_id));
+
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(
+            !hook_fired.load(Ordering::SeqCst),
+            "comfyui interrupt must not re-fire ComfyUI cancel hooks"
+        );
+
+        spawner.abort_all();
+        handle.abort();
+    }
 }

@@ -4,15 +4,18 @@
 use super::{
     ComfyUiArgs,
     client::{
-        SavedMedia, build_client, comfy_queue_contains_running, download_and_save,
-        format_saved_media, has_audio_extension, has_video_extension, record_generated_images,
-        resolve_image_output_dir, resolve_video_output_dir,
+        SavedMedia, build_client, comfy_queue_contains_running, comfy_queue_prompt_ids,
+        comfy_task_key, download_and_save, format_saved_media, has_audio_extension,
+        has_video_extension, record_generated_images, resolve_image_output_dir,
+        resolve_video_output_dir,
     },
     inspect::{parse_history_entry, parse_history_map, validate_path_segment},
 };
 use crate::tools::ToolContext;
 use anyhow::{Context, Result, bail};
+use reqwest::Url;
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Duration;
@@ -66,6 +69,32 @@ pub(super) async fn run_free(args: &ComfyUiArgs, ctx: &ToolContext) -> Result<St
 
 // ── Interrupt / cancel server queue ──────────────────────────────────────────
 
+/// Cancel any active Archon background tasks polling `prompt_ids` on `base`
+/// without firing their ComfyUI cancellation hooks (since `comfyui interrupt`
+/// has already signalled ComfyUI directly).
+fn cancel_matching_bg_tasks(ctx: &ToolContext, base: &Url, prompt_ids: &[String]) -> Vec<String> {
+    if prompt_ids.is_empty() {
+        return Vec::new();
+    }
+    let Some(spawner) = ctx.bg_tasks.as_ref() else {
+        return Vec::new();
+    };
+    let target_keys: HashSet<String> = prompt_ids
+        .iter()
+        .map(|pid| comfy_task_key(base, pid))
+        .collect();
+    spawner.cancel_by_external_key_without_hook(|key| target_keys.contains(key))
+}
+
+fn append_cancelled_tasks_note(notes: &mut Vec<String>, cancelled_jobs: &[String]) {
+    if !cancelled_jobs.is_empty() {
+        notes.push(format!(
+            "cancelled Archon background task(s): {}",
+            cancelled_jobs.join(", ")
+        ));
+    }
+}
+
 pub(super) async fn run_interrupt(args: &ComfyUiArgs, ctx: &ToolContext) -> Result<String> {
     let request_secs = ctx.config.comfyui.resolved_request_timeout_secs();
     let (client, base) = build_client(&args.server_url, ctx).await?;
@@ -73,6 +102,7 @@ pub(super) async fn run_interrupt(args: &ComfyUiArgs, ctx: &ToolContext) -> Resu
     let raw_pid = args.prompt_id.trim();
 
     let mut notes: Vec<String> = Vec::new();
+    let mut cancelled_jobs: Vec<String> = Vec::new();
 
     if !raw_pid.is_empty() {
         let pid = validate_path_segment(raw_pid, "prompt_id")?;
@@ -96,22 +126,34 @@ pub(super) async fn run_interrupt(args: &ComfyUiArgs, ctx: &ToolContext) -> Resu
         notes.push(format!("requested pending queue removal for prompt_id={pid}"));
 
         // 2. Only send /interrupt if this prompt_id is actively executing so we
-        //    never interrupt an unrelated generation.
+        //    never interrupt an unrelated generation. Also snapshot pending IDs
+        //    when `clear_queue=true` so matching Archon background pollers are
+        //    stopped instead of hanging until timeout.
         let q_resp = client
             .get(queue_url.clone())
             .timeout(Duration::from_secs(request_secs))
             .send()
             .await
             .context("Failed to GET ComfyUI /queue")?;
-        let is_running = if q_resp.status().is_success() {
+        let queue_json: Option<Value> = if q_resp.status().is_success() {
             q_resp
                 .text()
                 .await
                 .ok()
                 .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-                .is_some_and(|v| comfy_queue_contains_running(&v, pid))
         } else {
-            false
+            None
+        };
+        let is_running = queue_json
+            .as_ref()
+            .is_some_and(|v| comfy_queue_contains_running(v, pid));
+        let pending_ids = if clear_queue {
+            queue_json
+                .as_ref()
+                .map(|v| comfy_queue_prompt_ids(v, "queue_pending"))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
         };
 
         if is_running {
@@ -133,6 +175,8 @@ pub(super) async fn run_interrupt(args: &ComfyUiArgs, ctx: &ToolContext) -> Resu
             notes.push(format!("interrupted active run prompt_id={pid}"));
         }
 
+        cancelled_jobs.extend(cancel_matching_bg_tasks(ctx, &base, &[pid.to_string()]));
+
         if clear_queue {
             let clr_resp = client
                 .post(queue_url)
@@ -147,10 +191,37 @@ pub(super) async fn run_interrupt(args: &ComfyUiArgs, ctx: &ToolContext) -> Resu
                 bail!("ComfyUI /queue clear returned HTTP {status}: {text}");
             }
             notes.push("cleared all remaining pending queue items".to_string());
+            cancelled_jobs.extend(cancel_matching_bg_tasks(ctx, &base, &pending_ids));
         }
 
+        append_cancelled_tasks_note(&mut notes, &cancelled_jobs);
         return Ok(format!("ComfyUI interrupt: {}.", notes.join("; ")));
     }
+
+    // Best-effort snapshot of active/pending prompt IDs before clearing or
+    // interrupting so matching Archon background pollers are cancelled without
+    // failing interrupt if `/queue` is temporarily unresponsive.
+    let (running_ids, pending_ids) = if ctx.bg_tasks.is_some()
+        && let Ok(queue_url) = base.join("queue")
+        && let Ok(q_resp) = client
+            .get(queue_url)
+            .timeout(Duration::from_secs(request_secs))
+            .send()
+            .await
+        && q_resp.status().is_success()
+        && let Ok(text) = q_resp.text().await
+        && let Ok(queue_json) = serde_json::from_str::<Value>(&text)
+    {
+        let running = comfy_queue_prompt_ids(&queue_json, "queue_running");
+        let pending = if clear_queue {
+            comfy_queue_prompt_ids(&queue_json, "queue_pending")
+        } else {
+            Vec::new()
+        };
+        (running, pending)
+    } else {
+        (Vec::new(), Vec::new())
+    };
 
     if clear_queue {
         let queue_url = base
@@ -169,6 +240,7 @@ pub(super) async fn run_interrupt(args: &ComfyUiArgs, ctx: &ToolContext) -> Resu
             bail!("ComfyUI /queue clear returned HTTP {status}: {text}");
         }
         notes.push("cleared pending queue".to_string());
+        cancelled_jobs.extend(cancel_matching_bg_tasks(ctx, &base, &pending_ids));
     }
 
     let interrupt_url = base
@@ -186,7 +258,9 @@ pub(super) async fn run_interrupt(args: &ComfyUiArgs, ctx: &ToolContext) -> Resu
         bail!("ComfyUI /interrupt returned HTTP {status}: {text}");
     }
     notes.push("sent interrupt to current execution".to_string());
+    cancelled_jobs.extend(cancel_matching_bg_tasks(ctx, &base, &running_ids));
 
+    append_cancelled_tasks_note(&mut notes, &cancelled_jobs);
     Ok(format!("ComfyUI interrupt: {}.", notes.join("; ")))
 }
 

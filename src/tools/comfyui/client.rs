@@ -8,9 +8,7 @@ use crate::tools::{
     executor::utils::http::{SsrfPolicy, build_pinned_client_with_headers, validate_public_url},
 };
 use crate::config::{ComfyUiSettings, same_origin_url};
-use crate::engine::{
-    BackgroundTaskSpec, EngineEvent, background::format_background_task_list, cancel_hook,
-};
+use crate::engine::{BackgroundTaskSpec, EngineEvent, cancel_hook};
 use anyhow::{Context, Result, bail};
 use reqwest::header::{self, HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Client, Url};
@@ -707,6 +705,36 @@ pub(super) fn comfy_queue_contains_running(queue_json: &Value, prompt_id: &str) 
         })
 }
 
+/// Extract `prompt_id` strings from a ComfyUI `/queue` array (`queue_running`
+/// or `queue_pending`), where each entry is `[number, prompt_id, ...]`.
+pub(super) fn comfy_queue_prompt_ids(queue_json: &Value, array_key: &str) -> Vec<String> {
+    queue_json
+        .get(array_key)
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.get(1).and_then(Value::as_str).map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Build a canonical correlation key linking an Archon background task to a
+/// specific ComfyUI server and `prompt_id`.
+///
+/// Uses a space separator because `Url::origin()` and `Url::path()` cannot
+/// contain unencoded spaces and `validate_path_segment` rejects whitespace in
+/// `prompt_id`.
+pub(super) fn comfy_task_key(base: &Url, prompt_id: &str) -> String {
+    format!(
+        "comfyui:{}{} {}",
+        base.origin().ascii_serialization(),
+        base.path(),
+        prompt_id
+    )
+}
+
 /// Parameters controlling how [`submit_with_bg_support`] polls, saves, and
 /// announces a ComfyUI workflow.
 pub(in crate::tools) struct SubmitSpec<'a> {
@@ -763,6 +791,7 @@ where
                 tool_name: spec.tool_name.to_string(),
                 label: spec.label,
                 include_in_context: true,
+                external_key: Some(comfy_task_key(&base, &prompt_id)),
             },
             Some(cancel_hook(move || {
                 cancel_comfy_prompt(cancel_client, cancel_base, cancel_prompt_id)
@@ -807,121 +836,6 @@ where
         record_generated_images(ctx.session_id.as_deref(), &saved);
     }
     Ok(format_result(&base, &saved))
-}
-
-// ── Background job status / cancel helpers ───────────────────────────────────
-
-/// Inspect currently active background jobs matching `tool_prefix` (e.g.
-/// `"image_gen:"` or `"video_gen:"`).
-pub(in crate::tools) fn run_bg_status(
-    tool_prefix: &str,
-    tool_display: &str,
-    job_id: &str,
-    ctx: &ToolContext,
-) -> Result<String> {
-    let Some(spawner) = ctx.bg_tasks.as_ref() else {
-        return Ok(format!(
-            "No active background {tool_display} tasks (background execution is disabled in this mode)."
-        ));
-    };
-    let tasks: Vec<_> = spawner
-        .snapshot()
-        .into_iter()
-        .filter(|t| t.tool_name.starts_with(tool_prefix))
-        .collect();
-    let requested = job_id.trim();
-    if !requested.is_empty() {
-        let matched: Vec<_> = tasks.into_iter().filter(|t| t.id == requested).collect();
-        if matched.is_empty() {
-            return Ok(format!(
-                "No active background {tool_display} job with id '{requested}' (it may have already finished or been cancelled)."
-            ));
-        }
-        return Ok(format_background_task_list(&matched));
-    }
-    if tasks.is_empty() {
-        return Ok(format!("No active background {tool_display} tasks."));
-    }
-    Ok(format_background_task_list(&tasks))
-}
-
-/// Cancel one or all running background jobs matching `tool_prefix` (also
-/// triggering best-effort ComfyUI `/queue` removal or `/interrupt`).
-pub(in crate::tools) fn run_bg_cancel(
-    tool_prefix: &str,
-    tool_display: &str,
-    job_id: &str,
-    ctx: &ToolContext,
-) -> Result<String> {
-    let Some(spawner) = ctx.bg_tasks.as_ref() else {
-        return Ok(format!(
-            "No active background {tool_display} tasks to cancel."
-        ));
-    };
-    let tasks: Vec<_> = spawner
-        .snapshot()
-        .into_iter()
-        .filter(|t| t.tool_name.starts_with(tool_prefix))
-        .collect();
-    let requested = job_id.trim();
-
-    if requested.eq_ignore_ascii_case("all") {
-        if tasks.is_empty() {
-            return Ok(format!(
-                "No active background {tool_display} tasks to cancel."
-            ));
-        }
-        let mut cancelled = Vec::new();
-        for t in tasks {
-            if spawner.cancel(&t.id) {
-                cancelled.push(t.id);
-            }
-        }
-        return Ok(format!(
-            "Cancelled {} {tool_display} background job(s): {}.",
-            cancelled.len(),
-            cancelled.join(", ")
-        ));
-    }
-
-    if !requested.is_empty() {
-        if !tasks.iter().any(|t| t.id == requested) {
-            let active: Vec<&str> = tasks.iter().map(|t| t.id.as_str()).collect();
-            if active.is_empty() {
-                return Ok(format!(
-                    "No active background {tool_display} job with id '{requested}' (no {tool_display} jobs are currently running)."
-                ));
-            }
-            bail!(
-                "No active background {tool_display} job with id '{requested}'. Running {tool_display} job(s): {}.",
-                active.join(", ")
-            );
-        }
-        spawner.cancel(requested);
-        return Ok(format!(
-            "Cancelled {tool_display} background job {requested} (sent ComfyUI cancellation request)."
-        ));
-    }
-
-    match tasks.as_slice() {
-        [] => Ok(format!(
-            "No active background {tool_display} tasks to cancel."
-        )),
-        [only] => {
-            spawner.cancel(&only.id);
-            Ok(format!(
-                "Cancelled {tool_display} background job {} (sent ComfyUI cancellation request).",
-                only.id
-            ))
-        }
-        many => {
-            let ids: Vec<&str> = many.iter().map(|t| t.id.as_str()).collect();
-            bail!(
-                "Multiple {tool_display} jobs are running ({}). Specify `job_id` or `job_id=\"all\"`.",
-                ids.join(", ")
-            );
-        }
-    }
 }
 
 // ── Input image resolution & session generated-image tracking ────────────────
