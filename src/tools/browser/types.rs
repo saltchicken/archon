@@ -79,8 +79,10 @@ pub enum BrowserAction {
     Dialog,
     /// Show current active tab URL, title, Event Hub state, and session diagnostics.
     Status,
-    /// Close the active browser session and free resources.
+    /// Detach this Archon session from the browser (closes WebSocket connections; leaves persistent Chrome running).
     Close,
+    /// Shut down the Chrome browser itself via CDP `Browser.close` (affects all sessions connected to it).
+    Quit,
 }
 
 #[derive(Deserialize, JsonSchema, Clone, Copy, Debug, PartialEq, Eq)]

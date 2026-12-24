@@ -166,6 +166,7 @@ pub async fn capture_page_for_pin(
         .get_or_init(
             config.browser.cdp_port,
             &config.browser.cdp_user_data_dir,
+            config.browser.persistent,
             tab_id,
         )
         .await?;

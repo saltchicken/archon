@@ -28,7 +28,7 @@ use types::{DEFAULT_EVENT_LIMIT, DEFAULT_IDLE_MS, DEFAULT_WAIT_SECS, MAX_EVENT_Q
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "browser";
-    const DESCRIPTION: &'static str = "Controls a visible Chrome browser via CDP with a persistent browser-level Event Hub that tracks real-time active tab focus, tab lifecycle, JavaScript console logs/exceptions, network activity, page load/idle stability, downloads, and JS dialogs across all open tabs. Supports navigation, text/article/selection capture, DOM interaction (by CSS selector or `label`), hover, keyboard keys, waiting for elements or network idle (`wait_idle`), natural-language element location, DOM removal, JS evaluation, structured extraction, interactive element listing, instant pasting, binary file downloads, accessibility snapshots, screenshots, and live telemetry (`events`, `console`, `network`, `dialog`). Attaches to a running Chrome on browser.cdp_port (automatically following the active visible tab unless tab_id is specified), or spawns a visible Chrome instance if none is listening.";
+    const DESCRIPTION: &'static str = "Controls a visible persistent Chrome browser via CDP with a browser-level Event Hub that tracks real-time active tab focus, tab lifecycle, JavaScript console logs/exceptions, network activity, page load/idle stability, downloads, and JS dialogs across all open tabs. Supports navigation, text/article/selection capture, DOM interaction (by CSS selector or `label`), hover, keyboard keys, waiting for elements or network idle (`wait_idle`), natural-language element location, DOM removal, JS evaluation, structured extraction, interactive element listing, instant pasting, binary file downloads, accessibility snapshots, screenshots, and live telemetry (`events`, `console`, `network`, `dialog`). Attaches to a running Chrome on browser.cdp_port (automatically following the active visible tab unless tab_id is specified), or spawns a detached persistent Chrome instance shared across Archon sessions. Use `close` to detach this session while leaving Chrome open, or `quit` to shut Chrome down via CDP.";
     const SUBACTIONS: &'static [&'static str] = &[
         "goto",
         "read",
@@ -55,9 +55,10 @@ impl ToolMeta for Tool {
         "dialog",
         "status",
         "close",
+        "quit",
     ];
     const PARAM_HINT: &'static str = "<action> [url|selector|mode|key|description|category|dialog_action] [text|source|scope] [key=val]";
-    const SHORT_SUMMARY: &'static str = "Control a visible Chrome browser via CDP with a persistent Event Hub (navigate, active-tab tracking, capture, tabs, read, click, hover, type, paste, key, wait_for, wait_idle, eval, extract, find, locate, remove, download, screenshot, snapshot, events, console, network, dialog).";
+    const SHORT_SUMMARY: &'static str = "Control a visible persistent Chrome browser via CDP with a browser-level Event Hub (navigate, active-tab tracking, capture, tabs, read, click, hover, type, paste, key, wait_for, wait_idle, eval, extract, find, locate, remove, download, screenshot, snapshot, events, console, network, dialog, close/detach, quit).";
     type Args = BrowserArgs;
 
     fn positional_keys(
@@ -145,10 +146,13 @@ impl AsyncTool for Tool {
         let wait_secs = args.wait_secs.unwrap_or(DEFAULT_WAIT_SECS).clamp(1, 60);
         let cdp_port = ctx.config.browser.cdp_port;
         let profile_dir = &ctx.config.browser.cdp_user_data_dir;
+        let persistent = ctx.config.browser.persistent;
         let tab_sel = args.tab_id.as_deref();
 
         match args.action {
             BrowserAction::Close => reg.close().await,
+
+            BrowserAction::Quit => reg.quit(cdp_port).await,
 
             BrowserAction::Status => Ok(reg.status(cdp_port, tab_sel).await),
 
@@ -219,7 +223,9 @@ impl AsyncTool for Tool {
             }
 
             BrowserAction::Capture => {
-                let session = reg.get_or_init(cdp_port, profile_dir, tab_sel).await?;
+                let session = reg
+                    .get_or_init(cdp_port, profile_dir, persistent, tab_sel)
+                    .await?;
                 let url = session.current_url().await.unwrap_or_default();
                 let title = session.title().await.unwrap_or_default();
                 let mode = args.mode.unwrap_or(CaptureMode::Auto);
@@ -292,7 +298,9 @@ impl AsyncTool for Tool {
                 );
                 validate_public_url(&parsed, &policy).await?;
 
-                let session = reg.get_or_init(cdp_port, profile_dir, tab_sel).await?;
+                let session = reg
+                    .get_or_init(cdp_port, profile_dir, persistent, tab_sel)
+                    .await?;
                 let hub = reg.current_hub(cdp_port).await;
                 let baseline_seq = hub.as_ref().map(|h| h.latest_event_seq()).unwrap_or(0);
                 session.goto(parsed.as_str()).await?;
@@ -351,7 +359,9 @@ impl AsyncTool for Tool {
 
             BrowserAction::Read => {
                 sleep(human_delay(200, 600)).await;
-                let session = reg.get_or_init(cdp_port, profile_dir, tab_sel).await?;
+                let session = reg
+                    .get_or_init(cdp_port, profile_dir, persistent, tab_sel)
+                    .await?;
                 let has_target = args
                     .selector
                     .as_deref()
@@ -384,7 +394,9 @@ impl AsyncTool for Tool {
                     "click",
                 )?;
                 let desc = target.display();
-                let session = reg.get_or_init(cdp_port, profile_dir, tab_sel).await?;
+                let session = reg
+                    .get_or_init(cdp_port, profile_dir, persistent, tab_sel)
+                    .await?;
                 session
                     .click_target(target, Duration::from_secs(wait_secs))
                     .await?;
@@ -401,7 +413,9 @@ impl AsyncTool for Tool {
                     "hover",
                 )?;
                 let desc = target.display();
-                let session = reg.get_or_init(cdp_port, profile_dir, tab_sel).await?;
+                let session = reg
+                    .get_or_init(cdp_port, profile_dir, persistent, tab_sel)
+                    .await?;
                 session
                     .hover_target(target, Duration::from_secs(wait_secs))
                     .await?;
@@ -421,7 +435,9 @@ impl AsyncTool for Tool {
                     .text
                     .as_deref()
                     .context("'text' is required for browser:type")?;
-                let session = reg.get_or_init(cdp_port, profile_dir, tab_sel).await?;
+                let session = reg
+                    .get_or_init(cdp_port, profile_dir, persistent, tab_sel)
+                    .await?;
                 session
                     .type_target(target, text, args.clear, Duration::from_secs(wait_secs))
                     .await?;
@@ -451,7 +467,9 @@ impl AsyncTool for Tool {
                         (clip, " from clipboard")
                     }
                 };
-                let session = reg.get_or_init(cdp_port, profile_dir, tab_sel).await?;
+                let session = reg
+                    .get_or_init(cdp_port, profile_dir, persistent, tab_sel)
+                    .await?;
                 let contenteditable = session
                     .paste_target(target, &text, args.clear, Duration::from_secs(wait_secs))
                     .await?;
@@ -490,7 +508,9 @@ impl AsyncTool for Tool {
                 } else {
                     None
                 };
-                let session = reg.get_or_init(cdp_port, profile_dir, tab_sel).await?;
+                let session = reg
+                    .get_or_init(cdp_port, profile_dir, persistent, tab_sel)
+                    .await?;
                 session
                     .press_key(key, target, Duration::from_secs(wait_secs))
                     .await?;
@@ -508,7 +528,9 @@ impl AsyncTool for Tool {
                     "wait_for",
                 )?;
                 let desc = target.display();
-                let session = reg.get_or_init(cdp_port, profile_dir, tab_sel).await?;
+                let session = reg
+                    .get_or_init(cdp_port, profile_dir, persistent, tab_sel)
+                    .await?;
                 session
                     .wait_for_target(target, Duration::from_secs(wait_secs))
                     .await?;
@@ -522,7 +544,9 @@ impl AsyncTool for Tool {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .context("'script' is required for browser:eval")?;
-                let session = reg.get_or_init(cdp_port, profile_dir, tab_sel).await?;
+                let session = reg
+                    .get_or_init(cdp_port, profile_dir, persistent, tab_sel)
+                    .await?;
                 let result = session.evaluate(script).await?;
                 Ok(serde_json::to_string_pretty(&result)?)
             }
@@ -535,7 +559,9 @@ impl AsyncTool for Tool {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .context("'selector' is required for browser:extract")?;
-                let session = reg.get_or_init(cdp_port, profile_dir, tab_sel).await?;
+                let session = reg
+                    .get_or_init(cdp_port, profile_dir, persistent, tab_sel)
+                    .await?;
                 let source = session.get_outer_html().await?;
                 let result = extract_from_html(&source, selector)?;
                 Ok(serde_json::to_string_pretty(&result)?)
@@ -543,7 +569,9 @@ impl AsyncTool for Tool {
 
             BrowserAction::Find => {
                 sleep(human_delay(200, 600)).await;
-                let session = reg.get_or_init(cdp_port, profile_dir, tab_sel).await?;
+                let session = reg
+                    .get_or_init(cdp_port, profile_dir, persistent, tab_sel)
+                    .await?;
                 let elements = session
                     .list_interactive_elements(30, args.text.as_deref(), args.scope.as_deref())
                     .await?;
@@ -566,7 +594,9 @@ impl AsyncTool for Tool {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .context("'description' is required for browser:locate")?;
-                let session = reg.get_or_init(cdp_port, profile_dir, tab_sel).await?;
+                let session = reg
+                    .get_or_init(cdp_port, profile_dir, persistent, tab_sel)
+                    .await?;
                 let candidates = session
                     .locate_elements(desc, args.scope.as_deref(), 8)
                     .await?;
@@ -590,7 +620,9 @@ impl AsyncTool for Tool {
                     "remove",
                 )?;
                 let ancestors = args.ancestors.unwrap_or(0);
-                let session = reg.get_or_init(cdp_port, profile_dir, tab_sel).await?;
+                let session = reg
+                    .get_or_init(cdp_port, profile_dir, persistent, tab_sel)
+                    .await?;
                 session
                     .remove_target(target, ancestors, args.all, Duration::from_secs(wait_secs))
                     .await
@@ -635,7 +667,9 @@ impl AsyncTool for Tool {
 
             BrowserAction::Screenshot => {
                 sleep(human_delay(200, 600)).await;
-                let session = reg.get_or_init(cdp_port, profile_dir, tab_sel).await?;
+                let session = reg
+                    .get_or_init(cdp_port, profile_dir, persistent, tab_sel)
+                    .await?;
                 let sel = args
                     .selector
                     .as_deref()
@@ -664,7 +698,9 @@ impl AsyncTool for Tool {
 
             BrowserAction::Snapshot => {
                 sleep(human_delay(200, 600)).await;
-                let session = reg.get_or_init(cdp_port, profile_dir, tab_sel).await?;
+                let session = reg
+                    .get_or_init(cdp_port, profile_dir, persistent, tab_sel)
+                    .await?;
                 let url = session.current_url().await.unwrap_or_default();
                 let title = session.title().await.unwrap_or_default();
                 let tree = session.snapshot_ax_tree().await?;
@@ -779,7 +815,9 @@ impl AsyncTool for Tool {
             }
 
             BrowserAction::WaitIdle => {
-                let session = reg.get_or_init(cdp_port, profile_dir, tab_sel).await?;
+                let session = reg
+                    .get_or_init(cdp_port, profile_dir, persistent, tab_sel)
+                    .await?;
                 let hub = reg.ensure_hub(cdp_port).await?;
                 let idle_ms = args.idle_ms.unwrap_or(DEFAULT_IDLE_MS).clamp(50, 10_000);
                 let report = hub
@@ -1527,7 +1565,7 @@ mod tests {
 
         // Connect via the registry's CDP entry point — this hits the
         // "attach to an already-running Chrome" fast path.
-        let session = BrowserRegistry::connect_cdp(port, "/tmp/archon-cdp-attach-test")
+        let session = BrowserRegistry::connect_cdp(port, "/tmp/archon-cdp-attach-test", true)
             .await
             .expect("connect_cdp failed");
 
@@ -2279,5 +2317,162 @@ mod tests {
         assert!(!hub.is_connected());
         chrome_proc.kill().await.ok();
         chrome_proc.wait().await.ok();
+    }
+
+    #[test]
+    fn browser_action_quit_deserializes_and_is_exposed() {
+        let args: BrowserArgs = serde_json::from_str(r#"{"action":"quit"}"#).unwrap();
+        assert!(matches!(args.action, BrowserAction::Quit));
+        assert!(Tool::SUBACTIONS.contains(&"close"));
+        assert!(Tool::SUBACTIONS.contains(&"quit"));
+        assert_eq!(
+            Tool::header_label(&serde_json::json!({"action": "quit"})).as_deref(),
+            Some("quit")
+        );
+    }
+
+    #[test]
+    fn build_systemd_scope_args_formats_unit_and_forwards_chrome_args() {
+        let chrome_args = vec![
+            "--remote-debugging-port=9222".to_string(),
+            "--user-data-dir=/tmp/profile".to_string(),
+            "about:blank".to_string(),
+        ];
+        let (unit, args) = super::registry::build_systemd_scope_args(
+            9222,
+            std::path::Path::new("/usr/bin/google-chrome-stable"),
+            &chrome_args,
+        );
+        assert_eq!(unit, "archon-browser-9222.scope");
+        assert!(args.contains(&"--user".to_string()));
+        assert!(args.contains(&"--scope".to_string()));
+        assert!(args.contains(&"--collect".to_string()));
+        assert!(args.contains(&"--unit=archon-browser-9222".to_string()));
+        let sep_pos = args.iter().position(|a| a == "--").unwrap();
+        assert_eq!(args[sep_pos + 1], "/usr/bin/google-chrome-stable");
+        assert_eq!(&args[sep_pos + 2..], chrome_args.as_slice());
+    }
+
+    #[test]
+    fn launch_meta_status_label_formats_systemd_and_setsid() {
+        let sd = super::registry::BrowserLaunchMeta {
+            pid: 4242,
+            port: 9222,
+            profile_dir: "/tmp/p".into(),
+            launch_mode: "systemd-scope".into(),
+            systemd_unit: Some("archon-browser-9222.scope".into()),
+            started_at_ms: 0,
+        };
+        assert_eq!(
+            sd.status_label(),
+            "CDP (persistent, archon-browser-9222.scope, pid 4242)"
+        );
+
+        let fallback = super::registry::BrowserLaunchMeta {
+            pid: 9999,
+            port: 9222,
+            profile_dir: "/tmp/p".into(),
+            launch_mode: "setsid".into(),
+            systemd_unit: None,
+            started_at_ms: 0,
+        };
+        assert_eq!(
+            fallback.status_label(),
+            "CDP (persistent, setsid, pid 9999)"
+        );
+    }
+
+    #[test]
+    fn hub_state_cleans_up_script_ids_on_destroy_and_detach() {
+        let mut st = HubState::new();
+        st.target_to_session.insert("t1".into(), "s1".into());
+        st.session_to_target.insert("s1".into(), "t1".into());
+        st.script_ids.insert("s1".into(), "script-1".into());
+
+        st.process_event(
+            None,
+            "Target.targetDestroyed",
+            &serde_json::json!({ "targetId": "t1" }),
+        );
+        assert!(!st.script_ids.contains_key("s1"));
+
+        st.target_to_session.insert("t2".into(), "s2".into());
+        st.session_to_target.insert("s2".into(), "t2".into());
+        st.script_ids.insert("s2".into(), "script-2".into());
+
+        st.process_event(
+            None,
+            "Target.detachedFromTarget",
+            &serde_json::json!({ "sessionId": "s2" }),
+        );
+        assert!(!st.script_ids.contains_key("s2"));
+    }
+
+    #[tokio::test]
+    async fn registry_close_and_quit_when_idle_are_graceful() {
+        let reg = BrowserRegistry::new_for_test();
+        let close_msg = reg.close().await.unwrap();
+        assert!(
+            close_msg.contains("No active browser session"),
+            "{close_msg}"
+        );
+
+        // Bind and immediately drop a TCP listener to pick an unused local port.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let unused_port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let quit_msg = reg.quit(unused_port).await.unwrap();
+        assert!(quit_msg.contains("No running browser found"), "{quit_msg}");
+    }
+
+    /// Live end-to-end persistence test: launches a real persistent Chrome,
+    /// verifies `close()` and `shutdown()` leave it running so a second
+    /// registry (simulating another Archon session) can connect to it, then
+    /// shuts it down cleanly via `quit(port)`.
+    #[tokio::test]
+    #[ignore = "spawns a real Chrome browser window"]
+    async fn persistent_chrome_survives_detach_and_shutdown_until_quit() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let profile = tempfile::tempdir().unwrap();
+        let profile_str = profile.path().to_string_lossy().into_owned();
+
+        // Session 1 launches persistent Chrome.
+        let reg1 = BrowserRegistry::new_for_test();
+        let s1 = reg1
+            .get_or_init(port, &profile_str, true, None)
+            .await
+            .expect("session 1 should launch persistent Chrome");
+        s1.goto("data:text/html,<title>PersistentTest</title><p>alive</p>")
+            .await
+            .expect("goto failed");
+
+        // Detaching (close) and simulating Archon exit (shutdown) must NOT kill Chrome.
+        let detach_msg = reg1.close().await.expect("close failed");
+        assert!(detach_msg.contains("Chrome left running"), "{detach_msg}");
+        reg1.shutdown().await;
+        assert!(
+            BrowserRegistry::cdp_reachable(port).await,
+            "persistent Chrome should remain reachable after detach/shutdown"
+        );
+
+        // Session 2 (independent registry) attaches to the existing Chrome and sees the tab.
+        let reg2 = BrowserRegistry::new_for_test();
+        let s2 = reg2
+            .get_or_init(port, &profile_str, true, None)
+            .await
+            .expect("session 2 should attach to persistent Chrome");
+        assert_eq!(s2.title().await.unwrap(), "PersistentTest");
+
+        // Explicit `quit` shuts Chrome down cleanly via CDP `Browser.close`.
+        let quit_msg = reg2.quit(port).await.expect("quit failed");
+        assert!(quit_msg.contains("shut down cleanly"), "{quit_msg}");
+        assert!(
+            !BrowserRegistry::cdp_reachable(port).await,
+            "Chrome should no longer be reachable after quit"
+        );
     }
 }

@@ -179,6 +179,12 @@ pub struct BrowserSettings {
     /// `cdp_port` yet). A dedicated profile keeps it from clobbering your
     /// daily-driver Chrome session. Tilde is expanded.
     pub cdp_user_data_dir: String,
+    /// When `true` (default), Chrome spawned by Archon is detached from the
+    /// Archon process tree so it stays running after Archon exits and any
+    /// Archon session can connect to it. Use `browser(action: "quit")` to shut
+    /// down a persistent Chrome instance. When `false`, Chrome is owned by the
+    /// launching Archon process and terminated on exit.
+    pub persistent: bool,
 }
 
 impl Default for BrowserSettings {
@@ -186,6 +192,7 @@ impl Default for BrowserSettings {
         Self {
             cdp_port: 9222,
             cdp_user_data_dir: "~/.config/chrome-cdp".into(),
+            persistent: true,
         }
     }
 }
@@ -2231,12 +2238,14 @@ mod tests {
         let settings = BrowserSettings::default();
         assert_eq!(settings.cdp_port, 9222);
         assert_eq!(settings.cdp_user_data_dir, "~/.config/chrome-cdp");
+        assert!(settings.persistent);
 
-        // Missing key falls back to the default via #[serde(default)].
+        // Missing keys fall back to defaults via #[serde(default)].
         let toml_str = "cdp_port = 9223\n";
         let deserialized: BrowserSettings = toml::from_str(toml_str).unwrap();
         assert_eq!(deserialized.cdp_port, 9223);
         assert_eq!(deserialized.cdp_user_data_dir, "~/.config/chrome-cdp");
+        assert!(deserialized.persistent);
     }
 
     #[test]
@@ -2481,9 +2490,10 @@ collections = ["coder"]
 
     #[test]
     fn browser_settings_cdp_user_data_dir_overridable() {
-        let toml_str = "cdp_user_data_dir = \"/tmp/my-chrome-profile\"\n";
+        let toml_str = "cdp_user_data_dir = \"/tmp/my-chrome-profile\"\npersistent = false\n";
         let settings: BrowserSettings = toml::from_str(toml_str).unwrap();
         assert_eq!(settings.cdp_user_data_dir, "/tmp/my-chrome-profile");
+        assert!(!settings.persistent);
     }
 
     #[test]

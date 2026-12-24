@@ -344,6 +344,9 @@ pub struct HubState {
     pub targets: HashMap<String, TrackedTarget>,
     pub session_to_target: HashMap<String, String>,
     pub target_to_session: HashMap<String, String>,
+    /// `session_id -> Page.addScriptToEvaluateOnNewDocument` identifier so we
+    /// can cleanly remove injected hooks when detaching from a persistent Chrome.
+    pub script_ids: HashMap<String, String>,
     pub attaching: HashSet<String>,
     pub active_target_id: Option<String>,
     pub events: VecDeque<BrowserEventRecord>,
@@ -363,6 +366,7 @@ impl HubState {
             targets: HashMap::new(),
             session_to_target: HashMap::new(),
             target_to_session: HashMap::new(),
+            script_ids: HashMap::new(),
             attaching: HashSet::new(),
             active_target_id: None,
             events: VecDeque::with_capacity(MAX_EVENT_LOG),
@@ -600,6 +604,7 @@ impl HubState {
                     let removed = self.targets.remove(id);
                     if let Some(sid) = self.target_to_session.remove(id) {
                         self.session_to_target.remove(&sid);
+                        self.script_ids.remove(&sid);
                     }
                     self.attaching.remove(id);
                     self.pending_dialogs.remove(id);
@@ -636,6 +641,7 @@ impl HubState {
                     if self.target_to_session.get(&tid).map(String::as_str) == Some(sid) {
                         self.target_to_session.remove(&tid);
                     }
+                    self.script_ids.remove(sid);
                     self.attaching.remove(&tid);
                 }
             }
@@ -1194,6 +1200,46 @@ async fn fetch_browser_ws_url(port: u16) -> Result<String> {
         .ok_or_else(|| anyhow::anyhow!("CDP /json/version response missing 'webSocketDebuggerUrl'"))
 }
 
+/// Send CDP `Browser.close` directly over the browser-level WebSocket on `port`.
+///
+/// Allows any Archon session (even one that has not opened a `BrowserEventHub`
+/// or `CdpSession` yet) to cleanly shut down a persistent Chrome instance.
+pub async fn send_browser_close(port: u16) -> Result<()> {
+    let ws_url = fetch_browser_ws_url(port).await?;
+    info!("Sending CDP Browser.close to {ws_url}");
+    let (mut ws, _) = connect_async(&ws_url)
+        .await
+        .with_context(|| format!("Failed to connect to CDP browser WebSocket at {ws_url}"))?;
+    let payload = serde_json::json!({
+        "id": 1,
+        "method": "Browser.close",
+        "params": {},
+    });
+    ws.send(Message::text(payload.to_string()))
+        .await
+        .context("Failed to send CDP Browser.close command")?;
+    // Chrome may reply with a result frame or immediately close the socket as
+    // it shuts down; either outcome means the close command was delivered.
+    let _ = timeout(Duration::from_secs(2), async {
+        while let Some(frame) = ws.next().await {
+            match frame {
+                Ok(Message::Text(text)) => {
+                    if let Ok(json) = serde_json::from_str::<serde_json::Value>(text.as_str())
+                        && json.get("id").and_then(|v| v.as_u64()) == Some(1)
+                    {
+                        break;
+                    }
+                }
+                Ok(Message::Close(_)) | Err(_) => break,
+                _ => {}
+            }
+        }
+    })
+    .await;
+    let _ = timeout(Duration::from_millis(250), ws.close(None)).await;
+    Ok(())
+}
+
 /// Persistent browser-level CDP event hub.
 ///
 /// Maintains a single multiplexed WebSocket connection to Chrome's browser
@@ -1584,14 +1630,20 @@ impl BrowserEventHub {
                 short,
             )
             .await;
-        let _ = self
+        if let Ok(script_res) = self
             .send_cmd_timeout(
                 Some(&session_id),
                 "Page.addScriptToEvaluateOnNewDocument",
                 serde_json::json!({ "source": JS_VISIBILITY_HOOK }),
                 short,
             )
-            .await;
+            .await
+            && let Some(identifier) = script_res.get("identifier").and_then(|v| v.as_str())
+            && let Ok(mut st) = self.state.lock()
+        {
+            st.script_ids
+                .insert(session_id.clone(), identifier.to_string());
+        }
 
         // Immediately evaluate the hook so we capture current visibility/focus
         // even for tabs that were already open before the hub connected.
@@ -2227,6 +2279,58 @@ impl BrowserEventHub {
             console_errors_during_wait: console_errors,
             failed_requests_during_wait: failed_requests,
         }
+    }
+
+    /// Send CDP `Browser.close` through this hub's browser-level WebSocket.
+    pub async fn close_browser(&self) -> Result<()> {
+        // Chrome often drops the WebSocket mid-shutdown before replying; treat
+        // a dropped-channel error after sending as delivery success if it happens.
+        let res = self
+            .send_cmd_timeout(
+                None,
+                "Browser.close",
+                serde_json::json!({}),
+                Duration::from_secs(3),
+            )
+            .await;
+        match res {
+            Ok(_) => Ok(()),
+            Err(e) if !self.is_connected() => {
+                debug!("Browser.close dropped connection during shutdown: {e}");
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Gracefully detach from Chrome: best-effort removes our registered
+    /// `Page.addScriptToEvaluateOnNewDocument` hooks so long-lived tabs in a
+    /// persistent Chrome do not accumulate duplicate scripts across sessions,
+    /// then tears down the Event Hub tasks and WebSocket.
+    pub async fn disconnect(&self) {
+        if self.is_connected() {
+            let scripts: Vec<(String, String)> = self
+                .state
+                .lock()
+                .map(|mut st| st.script_ids.drain().collect())
+                .unwrap_or_default();
+            if !scripts.is_empty() {
+                let _ = timeout(Duration::from_secs(1), async {
+                    for (sid, identifier) in scripts {
+                        let _ = self
+                            .send_cmd_timeout(
+                                Some(&sid),
+                                "Page.removeScriptToEvaluateOnNewDocument",
+                                serde_json::json!({ "identifier": identifier }),
+                                Duration::from_millis(250),
+                            )
+                            .await;
+                    }
+                })
+                .await;
+            }
+        }
+        self.close();
     }
 
     pub fn close(&self) {

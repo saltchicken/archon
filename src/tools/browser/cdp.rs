@@ -597,6 +597,10 @@ impl CdpSession {
         self.managed_job.lock().ok().and_then(|mut g| g.take())
     }
 
+    pub fn has_managed_job(&self) -> bool {
+        self.managed_job.lock().ok().is_some_and(|g| g.is_some())
+    }
+
     /// Send a CDP command and wait for the matching response by `id`.
     pub async fn send_cmd(
         &self,
@@ -1645,15 +1649,21 @@ impl CdpSession {
 
     pub async fn close(&self) -> Result<()> {
         if let Some(job_id) = self.take_managed_job() {
-            // Archon owns this Chrome instance — stop it with the session.
+            // Non-persistent mode: Archon owns this Chrome instance — stop it.
             match ProcessRegistry::global().kill(&job_id).await {
                 Ok(msg) => debug!("Stopped managed CDP Chrome: {msg}"),
                 Err(e) => debug!("Failed to stop managed CDP Chrome job {job_id}: {e}"),
             }
         } else {
-            // Attached to the user's own browser — never kill it. The
-            // WebSocket connection closes when the CdpSession is dropped.
-            debug!("CDP session closed (Chrome left running)");
+            // Persistent or externally launched browser — never kill it.
+            // Send a brief close handshake so Chrome cleans up this client
+            // immediately, then drop the WebSocket.
+            let _ = timeout(Duration::from_millis(500), async {
+                let mut ws = self.ws.lock().await;
+                let _ = ws.close(None).await;
+            })
+            .await;
+            debug!("CDP session detached (Chrome left running)");
         }
         Ok(())
     }

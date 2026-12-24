@@ -140,6 +140,7 @@ mod tests {
             "snapshot",
             "status",
             "close",
+            "quit",
         ] {
             assert_eq!(
                 parsed_action(&format!("browser {action}")),
