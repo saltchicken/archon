@@ -704,10 +704,13 @@ mod tests {
         let _ = search_args;
 
         // ImageGenArgs: scientific notation seed, stringified single LoRA object,
-        // whole-float width, stringified bool, and null reference_images.
+        // whole-float width, stringified bool, preset/latent_type/slg, and null reference_images.
         let img_args: ImageGenArgs = parse_args(
             &json!({
                 "action": "txt2img",
+                "preset": "moss_image",
+                "latent_type": "flux2",
+                "slg": "true",
                 "prompt": "a forest",
                 "width": 1024.0,
                 "seed": "9.876543210987654e+15",

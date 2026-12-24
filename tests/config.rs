@@ -439,6 +439,7 @@ fn comfyui_settings_defaults_and_workspace_overrides() {
     assert_eq!(def.poll_timeout_secs, DEFAULT_COMFYUI_POLL_TIMEOUT_SECS);
     assert_eq!(def.poll_interval_ms, DEFAULT_COMFYUI_POLL_INTERVAL_MS);
     assert!(def.output_dir.is_empty());
+    assert!(def.image_preset.is_empty());
 
     let tmp = tempfile::tempdir().unwrap();
     let base_cfg_path = tmp.path().join("config.toml");
@@ -460,6 +461,7 @@ request_timeout_secs = 45
 poll_timeout_secs = 300
 poll_interval_ms = 2000
 output_dir = "~/global-images"
+image_preset = "moss_image"
 
 [comfyui.headers]
 X-Global = "yes"
@@ -477,6 +479,7 @@ workspace = "{}"
 server_url = "http://192.168.1.50:8188"
 poll_timeout_secs = 600
 output_dir = "./renders"
+image_preset = "krea2"
 
 [proj.comfyui.headers]
 X-Workspace = "true"
@@ -498,6 +501,7 @@ X-Workspace = "true"
     assert_eq!(other_cfg.comfyui.poll_timeout_secs, 300);
     assert_eq!(other_cfg.comfyui.poll_interval_ms, 2000);
     assert_eq!(other_cfg.comfyui.output_dir, "~/global-images");
+    assert_eq!(other_cfg.comfyui.image_preset, "moss_image");
     assert_eq!(
         other_cfg.comfyui.headers.get("X-Global"),
         Some(&"yes".to_string())
@@ -514,6 +518,7 @@ X-Workspace = "true"
     assert_eq!(proj_cfg.comfyui.poll_timeout_secs, 600);
     assert_eq!(proj_cfg.comfyui.poll_interval_ms, 2000);
     assert_eq!(proj_cfg.comfyui.output_dir, "./renders");
+    assert_eq!(proj_cfg.comfyui.image_preset, "krea2");
     assert!(!proj_cfg.comfyui.headers.contains_key("X-Global"));
     assert_eq!(
         proj_cfg.comfyui.headers.get("X-Workspace"),

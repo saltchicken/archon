@@ -259,6 +259,11 @@ pub struct ComfyUiSettings {
     /// per call via `unet_name=`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ref_unet_name: String,
+    /// Default model preset for `image_gen` (`txt2img` / `img2img`) when the
+    /// caller omits `preset=` (e.g. `"krea2"` or `"moss_image"`). Blank
+    /// (default) falls back to `"krea2"`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub image_preset: String,
     /// When non-empty, `video_gen list_models` only shows model entries whose
     /// name starts with one of these prefixes (e.g. `["minimax_h3/"]`).
     /// Empty (default) shows all models reported by ComfyUI.
@@ -296,6 +301,7 @@ impl std::fmt::Debug for ComfyUiSettings {
             .field("output_dir", &self.output_dir)
             .field("video_output_dir", &self.video_output_dir)
             .field("ref_unet_name", &self.ref_unet_name)
+            .field("image_preset", &self.image_preset)
             .field("video_model_prefixes", &self.video_model_prefixes)
             .field("headers", &redacted_headers)
             .finish()
@@ -358,6 +364,7 @@ impl Default for ComfyUiSettings {
             output_dir: String::new(),
             video_output_dir: String::new(),
             ref_unet_name: String::new(),
+            image_preset: String::new(),
             video_model_prefixes: Vec::new(),
         }
     }
@@ -2657,6 +2664,7 @@ CF-Access-Client-Id = "abc"
             output_dir: String::new(),
             video_output_dir: String::new(),
             ref_unet_name: String::new(),
+            image_preset: String::new(),
             video_model_prefixes: Vec::new(),
         };
         assert_eq!(

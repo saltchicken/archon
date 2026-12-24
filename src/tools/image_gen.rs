@@ -1,11 +1,12 @@
 //! `image_gen` — generate and edit images via a local or remote ComfyUI server.
 //!
 //! This tool encapsulates ComfyUI image workflows — Qwen Image 2.1 image
-//! editing (`edit`) and text-to-image (`txt2img`) — (upload attached
-//! image when needed, submit a node graph to `/prompt`, poll `/history/{id}`
-//! until it finishes, download the output to the configured image output
-//! directory, and report the saved image path or `/view` URL) so callers no
-//! longer need the manual `curl`-based ComfyUI skill.
+//! editing (`edit`) and text-to-image / image-to-image (`txt2img` / `img2img`)
+//! with equal first-class presets for Krea2 Turbo (`krea2`) and MOSS-Image SFT
+//! (`moss_image`) — (upload attached image when needed, submit a node graph to
+//! `/prompt`, poll `/history/{id}` until it finishes, download the output to
+//! the configured image output directory, and report the saved image path or
+//! `/view` URL) so callers no longer need the manual `curl`-based ComfyUI skill.
 
 pub use super::comfyui::LoraSpec;
 pub(crate) use super::comfyui::resolve_image_output_dir;
@@ -59,7 +60,7 @@ const EDIT_DEFAULT_SAMPLER: &str = "euler";
 const EDIT_DEFAULT_SCHEDULER: &str = "simple";
 const EDIT_DEFAULT_DENOISE: f64 = 1.0;
 
-// ── Krea2 Turbo defaults (from krea2.json) ───────────────────────────────────
+// ── Krea2 Turbo preset defaults ──────────────────────────────────────────────
 const KREA2_DEFAULT_UNET: &str = "krea2/krea2_turbo_fp8_scaled.safetensors";
 const KREA2_DEFAULT_CLIP: &str = "krea2/qwen3vl_4b_fp8_scaled.safetensors";
 const KREA2_DEFAULT_VAE: &str = "krea2/qwen_image_vae.safetensors";
@@ -76,6 +77,145 @@ const KREA2_DEFAULT_FILENAME_PREFIX: &str = "Krea2_turbo";
 /// the t2i default so the input image's structure is preserved rather than fully
 /// re-generated; override with `denoise=` (1.0 = full re-generation, 0.0 = no change).
 const KREA2_IMG2IMG_DEFAULT_DENOISE: f64 = 0.75;
+
+// ── MOSS-Image SFT preset defaults ───────────────────────────────────────────
+const MOSS_DEFAULT_UNET: &str = "moss_image_sft_int8_convrot.safetensors";
+const MOSS_DEFAULT_CLIP: &str = "qwen3.5_9b_w4a8_gptq.safetensors";
+const MOSS_DEFAULT_VAE: &str = "flux2-vae_small.safetensors";
+const MOSS_DEFAULT_NEGATIVE_PROMPT: &str =
+    "nsfw, worst quality, bad anatomy, watermark, jpeg artifact";
+const MOSS_DEFAULT_STEPS: u32 = 25;
+const MOSS_DEFAULT_CFG: f64 = 2.5;
+const MOSS_DEFAULT_SAMPLER: &str = "er_sde";
+const MOSS_DEFAULT_SCHEDULER: &str = "simple";
+const MOSS_DEFAULT_DENOISE: f64 = 1.0;
+const MOSS_IMG2IMG_DEFAULT_DENOISE: f64 = 0.75;
+const MOSS_DEFAULT_FILENAME_PREFIX: &str = "moss_image_t2i";
+const SLG_DEFAULT_DOUBLE_LAYERS: &str = "";
+const SLG_DEFAULT_SINGLE_LAYERS: &str = "22";
+const SLG_DEFAULT_START_PERCENT: f64 = 0.0;
+const SLG_DEFAULT_END_PERCENT: f64 = 0.5;
+
+// ── Presets & latent types ───────────────────────────────────────────────────
+
+/// Built-in model preset for `txt2img` and `img2img`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ImagePreset {
+    /// Krea2 Turbo — fast 8-step distilled text-to-image / img2img model.
+    Krea2,
+    /// MOSS-Image SFT — 5B single-stream DiT with FLUX.2 VAE and Qwen 3.5 9B text encoder.
+    #[serde(alias = "moss", alias = "moss-image")]
+    MossImage,
+}
+
+/// Empty-latent node architecture for `txt2img`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum LatentType {
+    /// Standard 4-channel, 8× downsampled latent (`EmptyLatentImage`, 8px alignment).
+    Standard,
+    /// FLUX.2 VAE latent (`EmptyFlux2LatentImage`, 16px alignment).
+    Flux2,
+}
+
+struct PresetSpec {
+    name: &'static str,
+    unet_name: &'static str,
+    clip_name: &'static str,
+    clip_type: &'static str,
+    vae_name: &'static str,
+    negative_mode: &'static str,
+    default_negative_prompt: &'static str,
+    latent_type: LatentType,
+    steps: u32,
+    cfg: f64,
+    sampler_name: &'static str,
+    scheduler: &'static str,
+    denoise: f64,
+    img2img_denoise: f64,
+    filename_prefix: &'static str,
+    default_lora: Option<(&'static str, f64, &'static str)>,
+    default_slg: bool,
+}
+
+const KREA2_PRESET: PresetSpec = PresetSpec {
+    name: "krea2",
+    unet_name: KREA2_DEFAULT_UNET,
+    clip_name: KREA2_DEFAULT_CLIP,
+    clip_type: "krea2",
+    vae_name: KREA2_DEFAULT_VAE,
+    negative_mode: "zero_out",
+    default_negative_prompt: "",
+    latent_type: LatentType::Standard,
+    steps: KREA2_DEFAULT_STEPS,
+    cfg: KREA2_DEFAULT_CFG,
+    sampler_name: KREA2_DEFAULT_SAMPLER,
+    scheduler: KREA2_DEFAULT_SCHEDULER,
+    denoise: KREA2_DEFAULT_DENOISE,
+    img2img_denoise: KREA2_IMG2IMG_DEFAULT_DENOISE,
+    filename_prefix: KREA2_DEFAULT_FILENAME_PREFIX,
+    default_lora: Some((
+        KREA2_DEFAULT_LORA,
+        KREA2_DEFAULT_LORA_STRENGTH,
+        KREA2_DEFAULT_LORA_TRIGGER,
+    )),
+    default_slg: false,
+};
+
+const MOSS_IMAGE_PRESET: PresetSpec = PresetSpec {
+    name: "moss_image",
+    unet_name: MOSS_DEFAULT_UNET,
+    clip_name: MOSS_DEFAULT_CLIP,
+    clip_type: "moss_image",
+    vae_name: MOSS_DEFAULT_VAE,
+    negative_mode: "encode",
+    default_negative_prompt: MOSS_DEFAULT_NEGATIVE_PROMPT,
+    latent_type: LatentType::Flux2,
+    steps: MOSS_DEFAULT_STEPS,
+    cfg: MOSS_DEFAULT_CFG,
+    sampler_name: MOSS_DEFAULT_SAMPLER,
+    scheduler: MOSS_DEFAULT_SCHEDULER,
+    denoise: MOSS_DEFAULT_DENOISE,
+    img2img_denoise: MOSS_IMG2IMG_DEFAULT_DENOISE,
+    filename_prefix: MOSS_DEFAULT_FILENAME_PREFIX,
+    default_lora: None,
+    default_slg: false,
+};
+
+impl ImagePreset {
+    fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "krea2" => Ok(Self::Krea2),
+            "moss_image" | "moss-image" | "moss" => Ok(Self::MossImage),
+            other => {
+                bail!("Invalid image_gen preset '{other}'. Expected \"krea2\" or \"moss_image\".")
+            }
+        }
+    }
+
+    fn name(self) -> &'static str {
+        self.spec().name
+    }
+
+    fn spec(self) -> &'static PresetSpec {
+        match self {
+            Self::Krea2 => &KREA2_PRESET,
+            Self::MossImage => &MOSS_IMAGE_PRESET,
+        }
+    }
+}
+
+fn resolve_preset(arg: Option<ImagePreset>, configured: &str) -> Result<ImagePreset> {
+    if let Some(p) = arg {
+        return Ok(p);
+    }
+    let cfg = configured.trim();
+    if !cfg.is_empty() {
+        return ImagePreset::parse(cfg);
+    }
+    Ok(ImagePreset::Krea2)
+}
 
 // ── Actions ──────────────────────────────────────────────────────────────────
 
@@ -99,49 +239,62 @@ enum ImageGenAction {
 pub struct ImageGenArgs {
     /// The image_gen action to run (`edit`, `txt2img`, or `img2img`).
     action: ImageGenAction,
-    /// Text prompt describing the edit instruction to apply (required for
-    /// `edit`, `txt2img`, and `img2img`).
+    /// Model preset for `txt2img` / `img2img`:
+    /// - `"krea2"`: Krea2 Turbo (8 steps, cfg 1.0, `euler`/`simple`, `zero_out` negative, standard latent).
+    /// - `"moss_image"`: MOSS-Image SFT (25 steps, cfg 2.5, `er_sde`/`simple`, encoded negative prompt, FLUX.2 latent with 16px alignment).
+    ///
+    /// When omitted, falls back to `[comfyui] image_preset` in config (or `"krea2"` if unset).
+    /// Any individual model/sampler field can still be overridden per call. Ignored by `edit`.
+    #[serde(default)]
+    preset: Option<ImagePreset>,
+    /// Text prompt describing the image to generate or edit instruction to apply
+    /// (required for `edit`, `txt2img`, and `img2img`).
     #[serde(default)]
     prompt: String,
     /// Negative prompt — things to avoid (passed directly to
     /// `TextEncodeQwenImage21` in `edit`; used with `negative_mode="encode"`
     /// in `txt2img`/`img2img`, ignored when `negative_mode="zero_out"`).
+    /// When omitted on `txt2img`/`img2img`, defaults to the active preset's
+    /// negative prompt (empty for `krea2`, `"nsfw, worst quality, bad anatomy,
+    /// watermark, jpeg artifact"` for `moss_image`). Pass `""` explicitly to clear it.
     #[serde(default)]
-    negative_prompt: String,
-    /// Output image width in pixels (default 1024).
+    negative_prompt: Option<String>,
+    /// Output image width in pixels (default 1024; snapped to a multiple of 16
+    /// when using `latent_type="flux2"` / `preset="moss_image"`).
     #[serde(default)]
     width: Option<u32>,
-    /// Output image height in pixels (default 1024).
+    /// Output image height in pixels (default 1024; snapped to a multiple of 16
+    /// when using `latent_type="flux2"` / `preset="moss_image"`).
     #[serde(default)]
     height: Option<u32>,
     /// Aspect ratio to generate at, e.g. `"16:9"`, `"9:16"`, `"4:3"`, `"1:1"`,
     /// `"21:9"` (or a bare number like `"1.78"`). When set and no explicit
     /// `width`/`height` are given, both dimensions are derived from a ~1 MP base
-    /// area (so detail is preserved across ratios — e.g. 16:9 → 1368×768) and
-    /// snapped to a multiple of 8 for VAE-friendliness. Explicit `width`/`height`
-    /// always take precedence. Applies to `txt2img` and `edit`;
+    /// area (so detail is preserved across ratios) and snapped to a multiple of 8
+    /// (`standard` latent, e.g. 16:9 → 1368×768) or 16 (`flux2` latent, e.g. 16:9 → 1360×768).
+    /// Explicit `width`/`height` always take precedence. Applies to `txt2img` and `edit`;
     /// ignored by `img2img`, which matches the input image's size.
     #[serde(default)]
     aspect_ratio: String,
     /// Random seed. Omit to use a fresh random seed on every run.
     #[serde(default)]
     seed: Option<u64>,
-    /// Sampling steps (default from the action's workflow, else 20).
+    /// Sampling steps (defaults from the active `preset` or `edit` workflow).
     #[serde(default)]
     steps: Option<u32>,
-    /// CFG guidance scale (default from the action's workflow, else 7.0).
+    /// CFG guidance scale (defaults from the active `preset` or `edit` workflow).
     #[serde(default)]
     cfg: Option<f64>,
-    /// Sampler name (default from the action's workflow, else `euler`).
+    /// Sampler name (defaults from the active `preset` or `edit` workflow).
     #[serde(default)]
     sampler_name: String,
-    /// Scheduler (default from the action's workflow, else `normal`).
+    /// Scheduler (defaults from the active `preset` or `edit` workflow).
     #[serde(default)]
     scheduler: String,
-    /// Denoise strength in [0, 1] (default 1.0).
+    /// Denoise strength in [0, 1] (default 1.0 for `txt2img`/`edit`, 0.75 for `img2img`).
     #[serde(default)]
     denoise: Option<f64>,
-    /// Filename prefix for the saved image (default `image_gen`).
+    /// Filename prefix for the saved image (defaults from the active `preset` or `edit` workflow).
     #[serde(default)]
     filename_prefix: String,
     /// ComfyUI server base URL (overrides `[comfyui] server_url` in config,
@@ -179,41 +332,55 @@ pub struct ImageGenArgs {
     /// Accepts a single string or an array of strings.
     #[serde(default)]
     reference_images: Vec<String>,
-    /// UNET model filename for `edit` or `txt2img` / `img2img` (defaults from the action's workflow).
+    /// UNET model filename for `edit` or `txt2img` / `img2img` (defaults from the active `preset` or `edit` workflow).
     #[serde(default)]
     unet_name: String,
-    /// CLIP model filename for `edit` or `txt2img` / `img2img` (defaults from the action's workflow).
+    /// CLIP model filename for `edit` or `txt2img` / `img2img` (defaults from the active `preset` or `edit` workflow).
     #[serde(default)]
     clip_name: String,
-    /// VAE model filename for `edit` or `txt2img` / `img2img` (defaults from the action's workflow).
+    /// VAE model filename for `edit` or `txt2img` / `img2img` (defaults from the active `preset` or `edit` workflow).
     #[serde(default)]
     vae_name: String,
     /// CLIP architecture type for `txt2img` / `img2img` (e.g. `"krea2"`,
-    /// `"sdxl"`, `"sd"`). Defaults to `"krea2"` when omitted.
+    /// `"moss_image"`, `"sdxl"`, `"sd"`). Defaults from the active `preset`.
     #[serde(default)]
     clip_type: String,
-    /// Negative conditioning strategy for `txt2img` / `img2img`:
-    /// - `"zero_out"` (default): uses `ConditioningZeroOut` (Flux/Krea2 pattern —
-    ///   no separate negative encoder, negative prompt is ignored).
-    /// - `"encode"`: uses a second `CLIPTextEncode` node for the negative prompt
-    ///   (SDXL / SD1.5 pattern).
+    /// Empty-latent node architecture for `txt2img`:
+    /// - `"standard"`: `EmptyLatentImage` (8px alignment; default for `krea2`).
+    /// - `"flux2"`: `EmptyFlux2LatentImage` (16px alignment; default for `moss_image`).
     ///
-    /// Ignored by `edit` (which always uses `TextEncodeQwenImage21`).
+    /// Defaults from the active `preset`. Ignored by `edit` and `img2img`.
+    #[serde(default)]
+    latent_type: Option<LatentType>,
+    /// Negative conditioning strategy for `txt2img` / `img2img`:
+    /// - `"zero_out"`: uses `ConditioningZeroOut` (no separate negative encoder,
+    ///   negative prompt is ignored; default for `krea2`).
+    /// - `"encode"`: uses a second `CLIPTextEncode` node for `negative_prompt`
+    ///   (default for `moss_image`; also used by SDXL / SD1.5).
+    ///
+    /// Defaults from the active `preset`. Ignored by `edit` (which always uses `TextEncodeQwenImage21`).
     #[serde(default)]
     negative_mode: String,
+    /// Enable Skip Layer Guidance (`SkipLayerGuidanceDiTSimple`, `single_layers="22"`,
+    /// `start_percent=0.0`, `end_percent=0.5`) on the model in `txt2img` / `img2img`.
+    /// Defaults to `false`. Useful for MOSS-Image when extra detail guidance is wanted.
+    #[serde(default)]
+    slg: Option<bool>,
     // ── LoRA fields (txt2img / img2img) ─────────────────────────────────────
     /// Enable the LoRA (`LoraLoaderModelOnly`) in `txt2img` / `img2img`. Defaults to `false`
     /// unless `lora_name` is explicitly set.
     #[serde(default)]
     lora: Option<bool>,
-    /// LoRA filename for `txt2img` / `img2img` (default `krea2/krea2_darkbrush.safetensors` when `lora=true`).
+    /// LoRA filename for `txt2img` / `img2img` (for `preset="krea2"`, defaults to
+    /// `krea2/krea2_darkbrush.safetensors` when `lora=true`; required when `lora=true`
+    /// on presets without a default LoRA such as `moss_image`).
     #[serde(default)]
     lora_name: String,
     /// LoRA model strength for `txt2img` / `img2img` (default `0.8`).
     #[serde(default)]
     lora_strength: Option<f64>,
-    /// Trigger phrase appended to the prompt when LoRA is enabled in `txt2img`
-    /// (defaults to `"muted minimalist sketch style"` for the default LoRA).
+    /// Trigger phrase appended to the prompt when LoRA is enabled in `txt2img` / `img2img`
+    /// (defaults to the preset's default LoRA trigger when using that default LoRA).
     #[serde(default)]
     lora_trigger: String,
     /// Multiple LoRAs to stack in `txt2img` / `img2img`. When non-empty this takes
@@ -233,25 +400,50 @@ pub struct ImageGenArgs {
 // ── Dimension resolution ─────────────────────────────────────────────────────
 
 /// Resolve output dimensions from explicit `width`/`height`, an `aspect_ratio`,
-/// or the 1024×1024 default.
-///
-/// Precedence:
-/// 1. Any explicit `width`/`height` → passed through unchanged (each side
-///    independently defaults to 1024), preserving existing behavior.
-/// 2. Otherwise, if `aspect_ratio` is set → derive from a ~1 MP base area so
-///    detail is preserved across ratios (e.g. 16:9 → 1368×768), snapped to 8.
-///    Returns an error if `aspect_ratio` is non-empty but invalid.
-/// 3. Otherwise → 1024×1024.
+/// or the 1024×1024 default using standard 8px alignment.
 fn resolve_dimensions(
     width: Option<u32>,
     height: Option<u32>,
     aspect_ratio: &str,
 ) -> Result<(u32, u32)> {
+    resolve_dimensions_for_latent(width, height, aspect_ratio, LatentType::Standard)
+}
+
+/// Resolve output dimensions for the requested latent architecture.
+///
+/// Precedence:
+/// 1. Any explicit `width`/`height` (each side independently defaults to 1024):
+///    - `LatentType::Standard`: passed through unchanged (preserving existing behavior).
+///    - `LatentType::Flux2`: must be non-zero and snapped to a multiple of 16.
+/// 2. Otherwise, if `aspect_ratio` is set → derive from a ~1 MP base area so
+///    detail is preserved across ratios, snapped to 8 (`Standard`, e.g. 16:9 → 1368×768)
+///    or 16 (`Flux2`, e.g. 16:9 → 1360×768).
+///    Returns an error if `aspect_ratio` is non-empty but invalid.
+/// 3. Otherwise → 1024×1024.
+fn resolve_dimensions_for_latent(
+    width: Option<u32>,
+    height: Option<u32>,
+    aspect_ratio: &str,
+    latent_type: LatentType,
+) -> Result<(u32, u32)> {
+    let multiple = match latent_type {
+        LatentType::Standard => 8,
+        LatentType::Flux2 => 16,
+    };
     if width.is_some() || height.is_some() {
-        return Ok((
-            width.unwrap_or(DEFAULT_WIDTH),
-            height.unwrap_or(DEFAULT_HEIGHT),
-        ));
+        let w = width.unwrap_or(DEFAULT_WIDTH);
+        let h = height.unwrap_or(DEFAULT_HEIGHT);
+        return match latent_type {
+            LatentType::Standard => Ok((w, h)),
+            LatentType::Flux2 => {
+                if w == 0 || h == 0 {
+                    bail!(
+                        "Invalid dimensions {w}x{h}: Flux2 latent width and height must be positive multiples of 16."
+                    );
+                }
+                Ok((snap_dim(w as f64, multiple), snap_dim(h as f64, multiple)))
+            }
+        };
     }
     let raw = aspect_ratio.trim();
     if !raw.is_empty() {
@@ -261,10 +453,9 @@ fn resolve_dimensions(
             )
         })?;
         const BASE_AREA: f64 = 1024.0 * 1024.0;
-        const MULTIPLE: u32 = 8;
         let h = (BASE_AREA / ratio).sqrt();
         let w = ratio * h;
-        return Ok((snap_dim(w, MULTIPLE), snap_dim(h, MULTIPLE)));
+        return Ok((snap_dim(w, multiple), snap_dim(h, multiple)));
     }
     Ok((DEFAULT_WIDTH, DEFAULT_HEIGHT))
 }
@@ -314,7 +505,12 @@ fn resolve_edit_params(args: &ImageGenArgs) -> Result<ResolvedEdit> {
         vae_name: str_or_default(&args.vae_name, EDIT_DEFAULT_VAE),
         images: Vec::new(), // filled in at runtime after upload
         prompt: args.prompt.trim().to_string(),
-        negative_prompt: args.negative_prompt.trim().to_string(),
+        negative_prompt: args
+            .negative_prompt
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_string(),
         use_custom_size,
         width,
         height,
@@ -333,21 +529,26 @@ fn resolve_edit_params(args: &ImageGenArgs) -> Result<ResolvedEdit> {
 /// Fully-resolved parameters for the txt2img / img2img generation action.
 #[derive(Debug)]
 struct ResolvedTxt2Img {
+    preset: ImagePreset,
     unet_name: String,
     clip_name: String,
-    /// CLIP architecture type (e.g. `"krea2"`, `"sdxl"`).
+    /// CLIP architecture type (e.g. `"krea2"`, `"moss_image"`, `"sdxl"`).
     clip_type: String,
     vae_name: String,
+    /// Empty-latent node architecture (`Standard` → `EmptyLatentImage`, `Flux2` → `EmptyFlux2LatentImage`).
+    latent_type: LatentType,
     prompt: String,
     /// Negative prompt encoded when `negative_mode == "encode"`.
     negative_prompt: String,
     /// Negative conditioning strategy: `"zero_out"` or `"encode"`.
     negative_mode: String,
+    /// When `true`, inserts `SkipLayerGuidanceDiTSimple` (`single_layers="22"`, `0.0..0.5`).
+    slg: bool,
     /// Ordered list of LoRAs to chain (empty = no LoRA). Multi-LoRA support.
     loras: Vec<ResolvedLora>,
     /// When set (img2img), the ComfyUI server-side filename of the input image;
-    /// the graph feeds it through `LoadImage → VAEEncode` instead of
-    /// `EmptyLatentImage`. `None` for text-to-image.
+    /// the graph feeds it through `LoadImage → VAEEncode` instead of an empty
+    /// latent node. `None` for text-to-image.
     input_image: Option<String>,
     width: u32,
     height: u32,
@@ -365,10 +566,10 @@ struct ResolvedTxt2Img {
 /// The multi-LoRA `loras` array takes precedence when non-empty; otherwise the
 /// legacy single-LoRA fields (`lora`/`lora_name`/`lora_strength`/
 /// `lora_trigger`) are honored for backward compatibility.
-fn resolve_loras(args: &ImageGenArgs) -> Vec<ResolvedLora> {
+fn resolve_loras(args: &ImageGenArgs, spec: &PresetSpec) -> Result<Vec<ResolvedLora>> {
     // Multi-LoRA takes precedence when provided (skip blank names).
     if !args.loras.is_empty() {
-        return resolve_lora_specs(&args.loras, KREA2_DEFAULT_LORA_STRENGTH);
+        return Ok(resolve_lora_specs(&args.loras, KREA2_DEFAULT_LORA_STRENGTH));
     }
 
     // Fall back to the single-LoRA fields.
@@ -378,76 +579,119 @@ fn resolve_loras(args: &ImageGenArgs) -> Vec<ResolvedLora> {
         None => !requested_lora.is_empty(),
     };
     if !lora_enabled {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let name = if requested_lora.is_empty() {
-        KREA2_DEFAULT_LORA.to_string()
+    let (name, default_strength, default_trigger) = if requested_lora.is_empty() {
+        let Some((def_name, def_strength, def_trigger)) = spec.default_lora else {
+            bail!(
+                "Preset '{}' has no default LoRA; pass `lora_name=...` or `loras=[...]`.",
+                spec.name
+            );
+        };
+        (def_name.to_string(), def_strength, def_trigger)
     } else {
-        requested_lora.to_string()
+        let default_trigger = match spec.default_lora {
+            Some((def_name, _, def_trigger)) if requested_lora == def_name => def_trigger,
+            _ => "",
+        };
+        (
+            requested_lora.to_string(),
+            KREA2_DEFAULT_LORA_STRENGTH,
+            default_trigger,
+        )
     };
     let trigger = if !args.lora_trigger.trim().is_empty() {
         args.lora_trigger.trim().to_string()
-    } else if name == KREA2_DEFAULT_LORA {
-        KREA2_DEFAULT_LORA_TRIGGER.to_string()
     } else {
-        String::new()
+        default_trigger.to_string()
     };
-    vec![ResolvedLora {
+    Ok(vec![ResolvedLora {
         name,
-        strength: args.lora_strength.unwrap_or(KREA2_DEFAULT_LORA_STRENGTH),
+        strength: args.lora_strength.unwrap_or(default_strength),
         trigger,
-    }]
+    }])
 }
 
-/// Resolve txt2img parameters from args, applying defaults.
-fn resolve_txt2img_params(args: &ImageGenArgs) -> Result<ResolvedTxt2Img> {
+/// Resolve txt2img parameters from args, using an optional default preset name
+/// (e.g. from `[comfyui] image_preset` in config).
+fn resolve_txt2img_params_with_default(
+    args: &ImageGenArgs,
+    configured_preset: &str,
+) -> Result<ResolvedTxt2Img> {
     if args.prompt.trim().is_empty() {
         bail!("A non-empty `prompt` is required for image_gen (txt2img or img2img).");
     }
 
-    let (width, height) = resolve_dimensions(args.width, args.height, &args.aspect_ratio)?;
+    let preset = resolve_preset(args.preset, configured_preset)?;
+    let spec = preset.spec();
+    let latent_type = args.latent_type.unwrap_or(spec.latent_type);
+    let (width, height) =
+        resolve_dimensions_for_latent(args.width, args.height, &args.aspect_ratio, latent_type)?;
     let negative_mode = match args.negative_mode.trim().to_ascii_lowercase().as_str() {
-        "" | "zero_out" => "zero_out".to_string(),
+        "" => spec.negative_mode.to_string(),
+        "zero_out" => "zero_out".to_string(),
         "encode" => "encode".to_string(),
         other => {
             bail!("Invalid `negative_mode` '{other}'. Expected \"zero_out\" or \"encode\".");
         }
     };
+    let negative_prompt = match &args.negative_prompt {
+        Some(explicit) => explicit.trim().to_string(),
+        None => spec.default_negative_prompt.to_string(),
+    };
     Ok(ResolvedTxt2Img {
-        unet_name: str_or_default(&args.unet_name, KREA2_DEFAULT_UNET),
-        clip_name: str_or_default(&args.clip_name, KREA2_DEFAULT_CLIP),
-        clip_type: str_or_default(&args.clip_type, "krea2"),
-        vae_name: str_or_default(&args.vae_name, KREA2_DEFAULT_VAE),
+        preset,
+        unet_name: str_or_default(&args.unet_name, spec.unet_name),
+        clip_name: str_or_default(&args.clip_name, spec.clip_name),
+        clip_type: str_or_default(&args.clip_type, spec.clip_type),
+        vae_name: str_or_default(&args.vae_name, spec.vae_name),
+        latent_type,
         prompt: args.prompt.trim().to_string(),
-        negative_prompt: args.negative_prompt.trim().to_string(),
+        negative_prompt,
         negative_mode,
-        loras: resolve_loras(args),
+        slg: args.slg.unwrap_or(spec.default_slg),
+        loras: resolve_loras(args, spec)?,
         input_image: None,
         width,
         height,
         seed: args.seed.unwrap_or_else(random_seed),
-        steps: args.steps.unwrap_or(KREA2_DEFAULT_STEPS),
-        cfg: args.cfg.unwrap_or(KREA2_DEFAULT_CFG),
-        sampler_name: str_or_default(&args.sampler_name, KREA2_DEFAULT_SAMPLER),
-        scheduler: str_or_default(&args.scheduler, KREA2_DEFAULT_SCHEDULER),
-        denoise: args.denoise.unwrap_or(KREA2_DEFAULT_DENOISE),
-        filename_prefix: str_or_default(&args.filename_prefix, KREA2_DEFAULT_FILENAME_PREFIX),
+        steps: args.steps.unwrap_or(spec.steps),
+        cfg: args.cfg.unwrap_or(spec.cfg),
+        sampler_name: str_or_default(&args.sampler_name, spec.sampler_name),
+        scheduler: str_or_default(&args.scheduler, spec.scheduler),
+        denoise: args.denoise.unwrap_or(spec.denoise),
+        filename_prefix: str_or_default(&args.filename_prefix, spec.filename_prefix),
     })
 }
 
-/// Resolve img2img parameters from args.
+/// Resolve txt2img parameters from args with the built-in default preset (`krea2`).
+#[cfg(test)]
+fn resolve_txt2img_params(args: &ImageGenArgs) -> Result<ResolvedTxt2Img> {
+    resolve_txt2img_params_with_default(args, "")
+}
+
+/// Resolve img2img parameters from args, using an optional default preset name.
 ///
-/// Reuses [`resolve_txt2img_params`] (same model / LoRA / prompt / sampler handling)
-/// but applies the img2img denoise default when `denoise` is not specified, so the
-/// input image's structure is preserved rather than fully re-generated. The input
-/// image itself is resolved and uploaded at runtime in [`run_img2img`] (the
-/// same way `edit` handles its attachment).
-fn resolve_img2img_params(args: &ImageGenArgs) -> Result<ResolvedTxt2Img> {
-    let mut p = resolve_txt2img_params(args)?;
+/// Reuses [`resolve_txt2img_params_with_default`] (same preset / model / LoRA /
+/// prompt / sampler handling) but applies the preset's img2img denoise default
+/// when `denoise` is not specified, so the input image's structure is preserved
+/// rather than fully re-generated. The input image itself is resolved and
+/// uploaded at runtime in [`run_img2img`] (the same way `edit` handles its
+/// attachment).
+fn resolve_img2img_params_with_default(
+    args: &ImageGenArgs,
+    configured_preset: &str,
+) -> Result<ResolvedTxt2Img> {
+    let mut p = resolve_txt2img_params_with_default(args, configured_preset)?;
     if args.denoise.is_none() {
-        p.denoise = KREA2_IMG2IMG_DEFAULT_DENOISE;
+        p.denoise = p.preset.spec().img2img_denoise;
     }
     Ok(p)
+}
+
+#[cfg(test)]
+fn resolve_img2img_params(args: &ImageGenArgs) -> Result<ResolvedTxt2Img> {
+    resolve_img2img_params_with_default(args, "")
 }
 
 // ── ComfyUI node graph ───────────────────────────────────────────────────────
@@ -642,13 +886,31 @@ fn build_txt2img_graph(p: &ResolvedTxt2Img) -> Value {
         }),
     );
 
-    // LoRA chain: each node feeds the next; the final output is the model input.
+    // LoRA chain: each node feeds the next; optional SLG wraps the final model.
     let lora_pairs: Vec<(String, f64)> = p
         .loras
         .iter()
         .map(|l| (l.name.clone(), l.strength))
         .collect();
-    let model_out = chain_loras(&mut graph, &mut new_id, json!([unet_id, 0]), &lora_pairs);
+    let mut model_out = chain_loras(&mut graph, &mut new_id, json!([unet_id, 0]), &lora_pairs);
+
+    if p.slg {
+        let slg_id = new_id();
+        graph.insert(
+            slg_id.clone(),
+            json!({
+                "class_type": "SkipLayerGuidanceDiTSimple",
+                "inputs": {
+                    "double_layers": SLG_DEFAULT_DOUBLE_LAYERS,
+                    "single_layers": SLG_DEFAULT_SINGLE_LAYERS,
+                    "start_percent": SLG_DEFAULT_START_PERCENT,
+                    "end_percent": SLG_DEFAULT_END_PERCENT,
+                    "model": model_out
+                }
+            }),
+        );
+        model_out = json!([slg_id, 0]);
+    }
 
     // Concatenate any non-empty trigger phrases onto the base prompt.
     let prompt_text = append_lora_triggers(&p.prompt, &p.loras);
@@ -708,10 +970,14 @@ fn build_txt2img_graph(p: &ResolvedTxt2Img) -> Value {
         }
         None => {
             let latent_id = new_id();
+            let class_type = match p.latent_type {
+                LatentType::Standard => "EmptyLatentImage",
+                LatentType::Flux2 => "EmptyFlux2LatentImage",
+            };
             graph.insert(
                 latent_id.clone(),
                 json!({
-                    "class_type": "EmptyLatentImage",
+                    "class_type": class_type,
                     "inputs": { "width": p.width, "height": p.height, "batch_size": 1 }
                 }),
             );
@@ -834,12 +1100,13 @@ async fn run_edit(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
 /// off polling + download to a background Tokio task so the conversation turn
 /// finishes immediately. Otherwise it falls back to synchronous execution.
 async fn run_txt2img(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
-    let params = resolve_txt2img_params(args)?;
+    let params = resolve_txt2img_params_with_default(args, &ctx.config.comfyui.image_preset)?;
     let graph = build_txt2img_graph(&params);
 
     let timeouts = ComfyTimeouts::for_images(args.timeout_secs, &ctx.config.comfyui);
     let (client, base) = build_client(&args.server_url, ctx).await?;
-    let label = format_prompt_label_str("txt2img", &params.prompt);
+    let action_tag = format!("txt2img ({})", params.preset.name());
+    let label = format_prompt_label_str(&action_tag, &params.prompt);
     let queued_summary = format_txt2img_queued(&params);
     let output_dir = resolve_image_output_dir(&ctx.config.comfyui, &ctx.root);
     submit_with_bg_support(
@@ -873,7 +1140,7 @@ async fn run_txt2img(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
 /// and runs the shared submit/poll/download pipeline. Background execution
 /// follows the same rules as [`run_txt2img`].
 async fn run_img2img(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
-    let mut params = resolve_img2img_params(args)?;
+    let mut params = resolve_img2img_params_with_default(args, &ctx.config.comfyui.image_preset)?;
 
     // Resolve the input image before connecting to ComfyUI so a missing
     // attachment or invalid local path fails fast with an actionable error
@@ -885,7 +1152,8 @@ async fn run_img2img(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
     params.input_image = Some(upload_source(&client, &base, source, timeouts.request_secs).await?);
 
     let graph = build_txt2img_graph(&params);
-    let label = format_prompt_label_str("img2img", &params.prompt);
+    let action_tag = format!("img2img ({})", params.preset.name());
+    let label = format_prompt_label_str(&action_tag, &params.prompt);
     let queued_summary = format_txt2img_queued(&params);
     let output_dir = resolve_image_output_dir(&ctx.config.comfyui, &ctx.root);
     submit_with_bg_support(
@@ -944,6 +1212,7 @@ fn format_edit_queued(p: &ResolvedEdit) -> String {
 
 fn format_txt2img_queued(p: &ResolvedTxt2Img) -> String {
     let mut out = String::new();
+    let _ = writeln!(out, "  preset: {}", p.preset.name());
     if let Some(input) = &p.input_image {
         let _ = writeln!(out, "  input_image: {input}");
     }
@@ -957,6 +1226,13 @@ fn format_txt2img_queued(p: &ResolvedTxt2Img) -> String {
         "  sampling: steps={} cfg={} sampler={} scheduler={} denoise={}",
         p.steps, p.cfg, p.sampler_name, p.scheduler, p.denoise
     );
+    if p.slg {
+        let _ = writeln!(
+            out,
+            "  slg: on (single_layers={}, {}..{})",
+            SLG_DEFAULT_SINGLE_LAYERS, SLG_DEFAULT_START_PERCENT, SLG_DEFAULT_END_PERCENT
+        );
+    }
     let _ = writeln!(out, "  prompt: {}", p.prompt);
     out.trim_end().to_string()
 }
@@ -969,6 +1245,7 @@ fn format_txt2img_result(base: &Url, p: &ResolvedTxt2Img, images: &[SavedMedia])
     } else {
         let _ = writeln!(out, "Generated {} image(s).", images.len());
     }
+    let _ = writeln!(out, "  preset: {}", p.preset.name());
     if let Some(input) = &p.input_image {
         let _ = writeln!(out, "  input_image: {input}");
     }
@@ -999,6 +1276,13 @@ fn format_txt2img_result(base: &Url, p: &ResolvedTxt2Img, images: &[SavedMedia])
         "  sampling: steps={} cfg={} sampler={} scheduler={} denoise={}",
         p.steps, p.cfg, p.sampler_name, p.scheduler, p.denoise
     );
+    if p.slg {
+        let _ = writeln!(
+            out,
+            "  slg: on (single_layers={}, {}..{})",
+            SLG_DEFAULT_SINGLE_LAYERS, SLG_DEFAULT_START_PERCENT, SLG_DEFAULT_END_PERCENT
+        );
+    }
     let _ = writeln!(out, "  prompt: {}", p.prompt);
     if p.negative_mode == "encode" && !p.negative_prompt.is_empty() {
         let _ = writeln!(out, "  negative: {}", p.negative_prompt);
@@ -1054,12 +1338,12 @@ pub struct Tool;
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "image_gen";
-    const DESCRIPTION: &'static str = "Generate or edit images via a local or remote ComfyUI server (configured under `[comfyui]` in config). Actions: `edit` (apply an edit instruction using Qwen Image 2.1; pass `image=` as the canvas `<image1>` and optional `reference_images=[...]` for reference images `<image2>`, `<image3>`, ... — accepts local paths, ComfyUI filenames, or session selectors `attachment`, `attachment:1`, `last_generated`; in multi-image prompts refer to images as `<image1>`, `<image2>`, ...), `txt2img` (generate an image from a text prompt with optional LoRA — one or more, stacked via the `loras` array; supports `clip_type` to select the CLIP architecture, defaulting to `\"krea2\"`, and `negative_mode` to choose between `\"zero_out\"` (Flux/Krea2, default) or `\"encode\"` (SDXL/SD1.5, encodes `negative_prompt`)), `img2img` (re-render an input image with a text prompt — image-to-image; pass `image=` or attach in the TUI, and set `denoise` < 1.0 to preserve the input's structure; shares `clip_type`, `negative_mode`, `negative_prompt`, and LoRA support with `txt2img`). In interactive sessions, generation/editing actions submit immediately and poll/download asynchronously in the background so the image appears in chat automatically when finished (pass `wait=true` to block until completion). Use `/jobs` to inspect or cancel Archon background tasks, or `comfyui` (`queue`, `history`, `interrupt`) to inspect/control ComfyUI directly.";
+    const DESCRIPTION: &'static str = "Generate or edit images via a local or remote ComfyUI server (configured under `[comfyui]` in config). Actions: `edit` (apply an edit instruction using Qwen Image 2.1; pass `image=` as the canvas `<image1>` and optional `reference_images=[...]` for reference images `<image2>`, `<image3>`, ... — accepts local paths, ComfyUI filenames, or session selectors `attachment`, `attachment:1`, `last_generated`; in multi-image prompts refer to images as `<image1>`, `<image2>`, ...), `txt2img` (generate an image from a text prompt using equal first-class `preset` profiles — `\"krea2\"` for Krea2 Turbo (8 steps, cfg 1.0, `euler`/`simple`, `zero_out` negative, standard latent) or `\"moss_image\"` for MOSS-Image SFT (25 steps, cfg 2.5, `er_sde`/`simple`, encoded negative prompt with recommended default, FLUX.2 latent with 16px alignment, optional `slg=true` for Skip Layer Guidance); omit `preset` to use `[comfyui] image_preset` or `\"krea2\"`; supports stacking LoRAs via `loras` and per-call overrides for `unet_name`, `clip_name`, `clip_type`, `vae_name`, `latent_type`, `negative_mode`, `negative_prompt`, and sampler settings), `img2img` (re-render an input image with a text prompt using the same `preset` profiles, LoRA stacking, `slg`, and overrides as `txt2img`; pass `image=` or attach in the TUI, and set `denoise` < 1.0 to preserve structure). In interactive sessions, generation/editing actions submit immediately and poll/download asynchronously in the background so the image appears in chat automatically when finished (pass `wait=true` to block until completion). Use `/jobs` to inspect or cancel Archon background tasks, or `comfyui` (`queue`, `history`, `interrupt`) to inspect/control ComfyUI directly.";
     const SUBACTIONS: &'static [&'static str] = &["edit", "txt2img", "img2img"];
     const DEFAULT_ACTION: Option<&'static str> = None;
-    const PARAM_HINT: &'static str = "<edit|txt2img|img2img> [prompt=...] [image=...] [reference_images=[...]] [width=..] [height=..] [aspect_ratio=16:9] [seed=..] [denoise=..] [clip_type=..] [negative_mode=zero_out|encode] [negative_prompt=..] [lora=.. | loras=[{name,strength,trigger},...]]";
+    const PARAM_HINT: &'static str = "<edit|txt2img|img2img> [preset=krea2|moss_image] [prompt=...] [image=...] [reference_images=[...]] [width=..] [height=..] [aspect_ratio=16:9] [seed=..] [steps=..] [cfg=..] [denoise=..] [slg=true|false] [negative_prompt=..] [lora=.. | loras=[{name,strength,trigger},...]]";
     const SHORT_SUMMARY: &'static str =
-        "Generate or edit images via ComfyUI (edit, txt2img, img2img).";
+        "Generate or edit images via ComfyUI (edit, txt2img, img2img; presets: krea2, moss_image).";
     type Args = ImageGenArgs;
 
     fn positional_keys(
@@ -1079,10 +1363,20 @@ impl ToolMeta for Tool {
 
     fn header_label(args: &Value) -> Option<String> {
         let action = args.get("action").and_then(Value::as_str).unwrap_or("");
+        let preset = args
+            .get("preset")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         match action {
             "edit" => Some(format_prompt_label("edit", args)),
-            "txt2img" => Some(format_prompt_label("txt2img", args)),
-            "img2img" => Some(format_prompt_label("img2img", args)),
+            "txt2img" | "img2img" => {
+                if let Some(p) = preset {
+                    Some(format_prompt_label(&format!("{action} ({p})"), args))
+                } else {
+                    Some(format_prompt_label(action, args))
+                }
+            }
             _ => Some(action.to_string()),
         }
     }
@@ -2257,13 +2551,16 @@ mod tests {
 
     fn resolved_txt2img(prompt: &str) -> ResolvedTxt2Img {
         ResolvedTxt2Img {
+            preset: ImagePreset::Krea2,
             unet_name: KREA2_DEFAULT_UNET.to_string(),
             clip_name: KREA2_DEFAULT_CLIP.to_string(),
             clip_type: "krea2".to_string(),
             vae_name: KREA2_DEFAULT_VAE.to_string(),
+            latent_type: LatentType::Standard,
             prompt: prompt.into(),
             negative_prompt: String::new(),
             negative_mode: "zero_out".to_string(),
+            slg: false,
             loras: Vec::new(),
             input_image: None,
             width: DEFAULT_WIDTH,
@@ -2627,22 +2924,386 @@ mod tests {
         assert!(Tool::SUBACTIONS.contains(&"img2img"));
         assert!(!Tool::SUBACTIONS.contains(&"krea2"));
         assert!(!Tool::SUBACTIONS.contains(&"krea2_img2img"));
+        assert!(!Tool::SUBACTIONS.contains(&"moss_image"));
 
         assert!(Tool::DESCRIPTION.contains("`txt2img`"));
         assert!(Tool::DESCRIPTION.contains("`img2img`"));
+        assert!(Tool::DESCRIPTION.contains("`preset`"));
+        assert!(Tool::DESCRIPTION.contains("\"krea2\""));
+        assert!(Tool::DESCRIPTION.contains("\"moss_image\""));
         assert!(Tool::DESCRIPTION.contains("clip_type"));
         assert!(Tool::DESCRIPTION.contains("negative_mode"));
+        assert!(Tool::DESCRIPTION.contains("latent_type"));
         assert!(!Tool::DESCRIPTION.contains("`krea2`"));
         assert!(!Tool::DESCRIPTION.contains("krea2_img2img"));
 
         assert!(Tool::PARAM_HINT.contains("txt2img"));
         assert!(Tool::PARAM_HINT.contains("img2img"));
-        assert!(!Tool::PARAM_HINT.contains("krea2"));
+        assert!(Tool::PARAM_HINT.contains("preset=krea2|moss_image"));
         assert!(!Tool::PARAM_HINT.contains("krea2_img2img"));
 
         assert!(Tool::SHORT_SUMMARY.contains("txt2img"));
         assert!(Tool::SHORT_SUMMARY.contains("img2img"));
-        assert!(!Tool::SHORT_SUMMARY.contains("krea2"));
+        assert!(Tool::SHORT_SUMMARY.contains("krea2"));
+        assert!(Tool::SHORT_SUMMARY.contains("moss_image"));
+    }
+
+    // ── preset (krea2 / moss_image), flux2 latent & SLG tests ────────────────
+
+    #[test]
+    fn resolve_txt2img_params_moss_image_preset_defaults() {
+        let args: ImageGenArgs = serde_json::from_value(json!({
+            "action": "txt2img",
+            "preset": "moss_image",
+            "prompt": "a cinema marquee spelling \"MOSS\" at night"
+        }))
+        .unwrap();
+        let p = resolve_txt2img_params(&args).unwrap();
+        assert_eq!(p.preset, ImagePreset::MossImage);
+        assert_eq!(p.unet_name, MOSS_DEFAULT_UNET);
+        assert_eq!(p.clip_name, MOSS_DEFAULT_CLIP);
+        assert_eq!(p.clip_type, "moss_image");
+        assert_eq!(p.vae_name, MOSS_DEFAULT_VAE);
+        assert_eq!(p.latent_type, LatentType::Flux2);
+        assert_eq!(p.negative_mode, "encode");
+        assert_eq!(p.negative_prompt, MOSS_DEFAULT_NEGATIVE_PROMPT);
+        assert!(!p.slg);
+        assert!(p.loras.is_empty());
+        assert_eq!((p.width, p.height), (1024, 1024));
+        assert_eq!(p.steps, MOSS_DEFAULT_STEPS);
+        assert_eq!(p.cfg, MOSS_DEFAULT_CFG);
+        assert_eq!(p.sampler_name, MOSS_DEFAULT_SAMPLER);
+        assert_eq!(p.scheduler, MOSS_DEFAULT_SCHEDULER);
+        assert_eq!(p.denoise, MOSS_DEFAULT_DENOISE);
+        assert_eq!(p.filename_prefix, MOSS_DEFAULT_FILENAME_PREFIX);
+    }
+
+    #[test]
+    fn resolve_txt2img_params_moss_image_negative_prompt_override_and_clear() {
+        // Explicit empty string clears the preset's default negative prompt.
+        let cleared: ImageGenArgs = serde_json::from_value(json!({
+            "action": "txt2img",
+            "preset": "moss_image",
+            "prompt": "a quiet cafe",
+            "negative_prompt": ""
+        }))
+        .unwrap();
+        assert_eq!(
+            resolve_txt2img_params(&cleared).unwrap().negative_prompt,
+            ""
+        );
+
+        // Explicit custom string overrides the preset's default negative prompt.
+        let custom: ImageGenArgs = serde_json::from_value(json!({
+            "action": "txt2img",
+            "preset": "moss_image",
+            "prompt": "a quiet cafe",
+            "negative_prompt": "  blurry, text  "
+        }))
+        .unwrap();
+        assert_eq!(
+            resolve_txt2img_params(&custom).unwrap().negative_prompt,
+            "blurry, text"
+        );
+    }
+
+    #[test]
+    fn resolve_txt2img_params_preset_aliases_and_config_default() {
+        for alias in ["moss", "moss-image", "moss_image"] {
+            let args: ImageGenArgs = serde_json::from_value(json!({
+                "action": "txt2img",
+                "preset": alias,
+                "prompt": "lantern in rain"
+            }))
+            .unwrap();
+            assert_eq!(
+                resolve_txt2img_params(&args).unwrap().preset,
+                ImagePreset::MossImage,
+                "alias '{alias}' should resolve to MossImage"
+            );
+        }
+
+        // Configured default preset is used when per-call `preset` is omitted.
+        let no_preset: ImageGenArgs = serde_json::from_value(json!({
+            "action": "txt2img",
+            "prompt": "lantern in rain"
+        }))
+        .unwrap();
+        let p_cfg = resolve_txt2img_params_with_default(&no_preset, "moss_image").unwrap();
+        assert_eq!(p_cfg.preset, ImagePreset::MossImage);
+        assert_eq!(p_cfg.unet_name, MOSS_DEFAULT_UNET);
+
+        // Explicit per-call `preset` overrides configured default.
+        let explicit_krea: ImageGenArgs = serde_json::from_value(json!({
+            "action": "txt2img",
+            "preset": "krea2",
+            "prompt": "lantern in rain"
+        }))
+        .unwrap();
+        let p_override = resolve_txt2img_params_with_default(&explicit_krea, "moss_image").unwrap();
+        assert_eq!(p_override.preset, ImagePreset::Krea2);
+        assert_eq!(p_override.unet_name, KREA2_DEFAULT_UNET);
+
+        // Invalid configured default preset fails loudly.
+        let err = resolve_txt2img_params_with_default(&no_preset, "unknown_model")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unknown_model"), "unexpected: {err}");
+    }
+
+    #[test]
+    fn resolve_dimensions_for_flux2_enforces_multiple_of_16() {
+        // 16:9 under Flux2 snaps to multiples of 16 (1360×768 rather than 1368×768).
+        let args: ImageGenArgs = serde_json::from_value(json!({
+            "action": "txt2img",
+            "preset": "moss_image",
+            "prompt": "wide street",
+            "aspect_ratio": "16:9"
+        }))
+        .unwrap();
+        let p = resolve_txt2img_params(&args).unwrap();
+        assert_eq!((p.width, p.height), (1360, 768));
+        assert_eq!(p.width % 16, 0);
+        assert_eq!(p.height % 16, 0);
+
+        // 9:16 mirrors 16:9.
+        let portrait: ImageGenArgs = serde_json::from_value(json!({
+            "action": "txt2img",
+            "preset": "moss_image",
+            "prompt": "tall tower",
+            "aspect_ratio": "9:16"
+        }))
+        .unwrap();
+        let pp = resolve_txt2img_params(&portrait).unwrap();
+        assert_eq!((pp.width, pp.height), (768, 1360));
+
+        // Explicit non-multiple-of-16 dimensions snap cleanly to 16 for Flux2.
+        let explicit: ImageGenArgs = serde_json::from_value(json!({
+            "action": "txt2img",
+            "preset": "moss_image",
+            "prompt": "square test",
+            "width": 1368,
+            "height": 1000
+        }))
+        .unwrap();
+        let pe = resolve_txt2img_params(&explicit).unwrap();
+        assert_eq!(pe.width % 16, 0);
+        assert_eq!(pe.height % 16, 0);
+        assert_eq!((pe.width, pe.height), (1376, 1008));
+
+        // Zero dimension is rejected for Flux2.
+        let zero: ImageGenArgs = serde_json::from_value(json!({
+            "action": "txt2img",
+            "preset": "moss_image",
+            "prompt": "bad size",
+            "width": 0
+        }))
+        .unwrap();
+        let err = resolve_txt2img_params(&zero).unwrap_err().to_string();
+        assert!(err.contains("16"), "unexpected: {err}");
+    }
+
+    #[test]
+    fn build_txt2img_graph_moss_image_uses_empty_flux2_latent_and_encoded_negative() {
+        let args: ImageGenArgs = serde_json::from_value(json!({
+            "action": "txt2img",
+            "preset": "moss_image",
+            "prompt": "cinematic neon alley",
+            "seed": 166322442139145_u64
+        }))
+        .unwrap();
+        let p = resolve_txt2img_params(&args).unwrap();
+        let g = build_txt2img_graph(&p);
+        let obj = g.as_object().unwrap();
+
+        // 9 nodes: UNET, CLIP, VAE, pos CLIPTextEncode, neg CLIPTextEncode,
+        // EmptyFlux2LatentImage, KSampler, VAEDecode, SaveImage (no SLG).
+        assert_eq!(obj.len(), 9);
+        assert_eq!(obj["1"]["class_type"], "UNETLoader");
+        assert_eq!(obj["1"]["inputs"]["unet_name"], MOSS_DEFAULT_UNET);
+        assert_eq!(obj["2"]["class_type"], "CLIPLoader");
+        assert_eq!(obj["2"]["inputs"]["clip_name"], MOSS_DEFAULT_CLIP);
+        assert_eq!(obj["2"]["inputs"]["type"], "moss_image");
+        assert_eq!(obj["3"]["class_type"], "VAELoader");
+        assert_eq!(obj["3"]["inputs"]["vae_name"], MOSS_DEFAULT_VAE);
+        assert_eq!(obj["4"]["class_type"], "CLIPTextEncode");
+        assert_eq!(obj["4"]["inputs"]["text"], "cinematic neon alley");
+        assert_eq!(obj["5"]["class_type"], "CLIPTextEncode");
+        assert_eq!(obj["5"]["inputs"]["text"], MOSS_DEFAULT_NEGATIVE_PROMPT);
+        assert_eq!(obj["6"]["class_type"], "EmptyFlux2LatentImage");
+        assert_eq!(obj["6"]["inputs"]["width"], 1024);
+        assert_eq!(obj["6"]["inputs"]["height"], 1024);
+        assert_eq!(obj["6"]["inputs"]["batch_size"], 1);
+        assert_eq!(obj["7"]["class_type"], "KSampler");
+        assert_eq!(obj["7"]["inputs"]["model"], json!(["1", 0]));
+        assert_eq!(obj["7"]["inputs"]["positive"], json!(["4", 0]));
+        assert_eq!(obj["7"]["inputs"]["negative"], json!(["5", 0]));
+        assert_eq!(obj["7"]["inputs"]["latent_image"], json!(["6", 0]));
+        assert_eq!(obj["7"]["inputs"]["steps"], 25);
+        assert_eq!(obj["7"]["inputs"]["cfg"], 2.5);
+        assert_eq!(obj["7"]["inputs"]["sampler_name"], "er_sde");
+        assert_eq!(obj["7"]["inputs"]["scheduler"], "simple");
+        assert_eq!(obj["8"]["class_type"], "VAEDecode");
+        assert_eq!(obj["9"]["class_type"], "SaveImage");
+        assert_eq!(obj["9"]["inputs"]["filename_prefix"], "moss_image_t2i");
+    }
+
+    #[test]
+    fn build_txt2img_graph_slg_wires_skip_layer_guidance_after_loras() {
+        let args: ImageGenArgs = serde_json::from_value(json!({
+            "action": "txt2img",
+            "preset": "moss_image",
+            "prompt": "editorial portrait",
+            "slg": true,
+            "loras": [{ "name": "moss_detail.safetensors", "strength": 0.6 }]
+        }))
+        .unwrap();
+        let p = resolve_txt2img_params(&args).unwrap();
+        assert!(p.slg);
+        let g = build_txt2img_graph(&p);
+        let obj = g.as_object().unwrap();
+
+        // 11 nodes: 3 loaders + 1 LoRA + 1 SLG + pos + neg + flux2 latent + sampler + decode + save.
+        assert_eq!(obj.len(), 11);
+        assert_eq!(obj["4"]["class_type"], "LoraLoaderModelOnly");
+        assert_eq!(obj["4"]["inputs"]["model"], json!(["1", 0]));
+        assert_eq!(obj["5"]["class_type"], "SkipLayerGuidanceDiTSimple");
+        assert_eq!(obj["5"]["inputs"]["model"], json!(["4", 0]));
+        assert_eq!(obj["5"]["inputs"]["double_layers"], "");
+        assert_eq!(obj["5"]["inputs"]["single_layers"], "22");
+        assert_eq!(obj["5"]["inputs"]["start_percent"], 0.0);
+        assert_eq!(obj["5"]["inputs"]["end_percent"], 0.5);
+        assert_eq!(obj["9"]["class_type"], "KSampler");
+        assert_eq!(obj["9"]["inputs"]["model"], json!(["5", 0]));
+    }
+
+    #[test]
+    fn build_txt2img_graph_latent_type_override_works_on_both_presets() {
+        let krea_flux2: ImageGenArgs = serde_json::from_value(json!({
+            "action": "txt2img",
+            "preset": "krea2",
+            "latent_type": "flux2",
+            "prompt": "custom flux2 model"
+        }))
+        .unwrap();
+        let g1 = build_txt2img_graph(&resolve_txt2img_params(&krea_flux2).unwrap());
+        assert_eq!(g1["6"]["class_type"], "EmptyFlux2LatentImage");
+
+        let moss_std: ImageGenArgs = serde_json::from_value(json!({
+            "action": "txt2img",
+            "preset": "moss_image",
+            "latent_type": "standard",
+            "prompt": "custom standard latent"
+        }))
+        .unwrap();
+        let g2 = build_txt2img_graph(&resolve_txt2img_params(&moss_std).unwrap());
+        assert_eq!(g2["6"]["class_type"], "EmptyLatentImage");
+    }
+
+    #[test]
+    fn resolve_img2img_params_moss_image_uses_moss_defaults_and_img2img_denoise() {
+        let args: ImageGenArgs = serde_json::from_value(json!({
+            "action": "img2img",
+            "preset": "moss_image",
+            "prompt": "convert to evening tungsten lighting"
+        }))
+        .unwrap();
+        let mut p = resolve_img2img_params(&args).unwrap();
+        assert_eq!(p.preset, ImagePreset::MossImage);
+        assert_eq!(p.denoise, MOSS_IMG2IMG_DEFAULT_DENOISE);
+        assert_eq!(p.unet_name, MOSS_DEFAULT_UNET);
+        assert_eq!(p.vae_name, MOSS_DEFAULT_VAE);
+        assert_eq!(p.negative_mode, "encode");
+        assert_eq!(p.negative_prompt, MOSS_DEFAULT_NEGATIVE_PROMPT);
+
+        p.input_image = Some("photo.png".to_string());
+        let g = build_txt2img_graph(&p);
+        let obj = g.as_object().unwrap();
+        assert_eq!(obj["6"]["class_type"], "LoadImage");
+        assert_eq!(obj["7"]["class_type"], "VAEEncode");
+        assert_eq!(obj["7"]["inputs"]["vae"], json!(["3", 0]));
+        assert_eq!(obj["8"]["class_type"], "KSampler");
+        assert_eq!(obj["8"]["inputs"]["latent_image"], json!(["7", 0]));
+        assert_eq!(obj["8"]["inputs"]["denoise"], MOSS_IMG2IMG_DEFAULT_DENOISE);
+    }
+
+    #[test]
+    fn resolve_loras_moss_image_requires_explicit_lora_name_when_lora_true() {
+        let bad: ImageGenArgs = serde_json::from_value(json!({
+            "action": "txt2img",
+            "preset": "moss_image",
+            "prompt": "test",
+            "lora": true
+        }))
+        .unwrap();
+        let err = resolve_txt2img_params(&bad).unwrap_err().to_string();
+        assert!(err.contains("moss_image"), "unexpected: {err}");
+        assert!(err.contains("lora_name"), "unexpected: {err}");
+
+        let ok: ImageGenArgs = serde_json::from_value(json!({
+            "action": "txt2img",
+            "preset": "moss_image",
+            "prompt": "test",
+            "lora_name": "moss_custom.safetensors",
+            "lora_strength": 0.65
+        }))
+        .unwrap();
+        let p = resolve_txt2img_params(&ok).unwrap();
+        assert_eq!(p.loras.len(), 1);
+        assert_eq!(p.loras[0].name, "moss_custom.safetensors");
+        assert_eq!(p.loras[0].strength, 0.65);
+    }
+
+    #[test]
+    fn format_txt2img_output_and_header_label_include_preset_and_slg() {
+        let args: ImageGenArgs = serde_json::from_value(json!({
+            "action": "txt2img",
+            "preset": "moss_image",
+            "prompt": "rainy theatre marquee",
+            "slg": true
+        }))
+        .unwrap();
+        let p = resolve_txt2img_params(&args).unwrap();
+        let queued = format_txt2img_queued(&p);
+        assert!(queued.contains("  preset: moss_image"), "got: {queued}");
+        assert!(queued.contains("  slg: on"), "got: {queued}");
+
+        let base = Url::parse("http://localhost:8188").unwrap();
+        let img = SavedMedia {
+            node_id: String::new(),
+            filename: "moss_image_t2i_00001_.png".to_string(),
+            subfolder: String::new(),
+            typ: "output".to_string(),
+            local_path: Some(PathBuf::from("/tmp/moss_image_t2i_00001_.png")),
+            download_error: None,
+            metadata: None,
+        };
+        let result = format_txt2img_result(&base, &p, &[img]);
+        assert!(result.contains("  preset: moss_image"), "got: {result}");
+        assert!(result.contains("  slg: on"), "got: {result}");
+        assert!(
+            result.contains(MOSS_DEFAULT_NEGATIVE_PROMPT),
+            "got: {result}"
+        );
+
+        assert_eq!(
+            Tool::header_label(&json!({
+                "action": "txt2img",
+                "preset": "moss_image",
+                "prompt": "rainy theatre marquee"
+            }))
+            .as_deref(),
+            Some("txt2img (moss_image) [rainy theatre marquee]")
+        );
+        assert_eq!(
+            Tool::header_label(&json!({
+                "action": "img2img",
+                "preset": "krea2",
+                "prompt": "make it sunny"
+            }))
+            .as_deref(),
+            Some("img2img (krea2) [make it sunny]")
+        );
     }
 
     // ── image-to-image (img2img) tests ───────────────────────────────────────
