@@ -631,6 +631,7 @@ pub(super) async fn run_history(args: &ComfyUiArgs, ctx: &ToolContext) -> Result
     let request_secs = ctx.config.comfyui.resolved_request_timeout_secs();
     let (client, base) = build_client(&args.server_url, ctx).await?;
     let include_raw = args.raw.unwrap_or(false);
+    let raw_json = args.raw_json.unwrap_or(false);
 
     let requested_id = args.prompt_id.trim();
     if !requested_id.is_empty() {
@@ -651,6 +652,9 @@ pub(super) async fn run_history(args: &ComfyUiArgs, ctx: &ToolContext) -> Result
             .context("Failed to read ComfyUI /history response body")?;
         if !status.is_success() {
             bail!("ComfyUI /history/{pid} returned HTTP {status}: {text}");
+        }
+        if raw_json {
+            return Ok(text);
         }
         let parsed: Value = serde_json::from_str(&text)
             .with_context(|| format!("Invalid JSON from ComfyUI /history/{pid}"))?;
@@ -691,6 +695,9 @@ pub(super) async fn run_history(args: &ComfyUiArgs, ctx: &ToolContext) -> Result
         .context("Failed to read ComfyUI /history response body")?;
     if !status.is_success() {
         bail!("ComfyUI /history returned HTTP {status}: {text}");
+    }
+    if raw_json {
+        return Ok(text);
     }
     let parsed: Value = serde_json::from_str(&text)
         .context("Invalid JSON from ComfyUI /history")?;

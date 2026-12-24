@@ -28,6 +28,7 @@ enum ComfyUiAction {
     /// Inspect recent ComfyUI runs (`GET /history?max_items=N`) or a specific
     /// `prompt_id` (`GET /history/{prompt_id}`): status, duration, error
     /// details, extracted models/LoRAs/prompts/sampler settings, and outputs.
+    /// Pass `raw_json=true` for the raw, unprocessed JSON response body.
     #[default]
     History,
     /// Inspect ComfyUI's live execution queue (`GET /queue`): currently running
@@ -78,6 +79,14 @@ pub struct ComfyUiArgs {
     /// prompt graph JSON.
     #[serde(default)]
     raw: Option<bool>,
+    /// For `history`: when `true`, return the raw, unprocessed JSON response
+    /// body from ComfyUI's `/history/{prompt_id}` or
+    /// `/history?max_items=<limit>` endpoint verbatim (exactly the HTTP bytes,
+    /// no reformatting) instead of the curated summary — a direct passthrough
+    /// equivalent to `curl`. When `prompt_id` is omitted, `limit` (default `5`,
+    /// max `50`) still sets `max_items`. Takes precedence over `raw`.
+    #[serde(default)]
+    raw_json: Option<bool>,
     /// For `models`: restrict listing to a single ComfyUI model folder (e.g.
     /// `"loras"`, `"diffusion_models"`, `"unet"`, `"vae"`, `"text_encoders"`,
     /// `"checkpoints"`). Omit to list all non-empty folders.
@@ -110,7 +119,7 @@ pub struct Tool;
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "comfyui";
-    const DESCRIPTION: &'static str = "Inspect and manage a ComfyUI server configured under `[comfyui]` in config. Actions: `history` (inspect recent runs or a specific `prompt_id` — status, duration, error details, models/LoRAs/prompts/sampler params, and outputs; pass `limit=1` for the last run or `raw=true` for the full prompt graph), `queue` (live running and pending jobs on the server), `models` (list installed models from `/models` with `/object_info` fallback, filterable by `folder=` and `query=`), `system_stats` (GPU/VRAM, RAM, ComfyUI/PyTorch/Python versions), `free` (unload models and/or free VRAM via `/free`), `interrupt` (interrupt current run, cancel a specific `prompt_id`, and/or `clear_queue=true`), and `fetch_output` (download outputs from `prompt_id` or the latest run into Archon's local image/video output directory).";
+    const DESCRIPTION: &'static str = "Inspect and manage a ComfyUI server configured under `[comfyui]` in config. Actions: `history` (inspect recent runs or a specific `prompt_id` — status, duration, error details, models/LoRAs/prompts/sampler params, and outputs; pass `limit=1` for the last run, `raw=true` for the full prompt graph, or `raw_json=true` for the raw unprocessed JSON response body), `queue` (live running and pending jobs on the server), `models` (list installed models from `/models` with `/object_info` fallback, filterable by `folder=` and `query=`), `system_stats` (GPU/VRAM, RAM, ComfyUI/PyTorch/Python versions), `free` (unload models and/or free VRAM via `/free`), `interrupt` (interrupt current run, cancel a specific `prompt_id`, and/or `clear_queue=true`), and `fetch_output` (download outputs from `prompt_id` or the latest run into Archon's local image/video output directory).";
     const SUBACTIONS: &'static [&'static str] = &[
         "history",
         "queue",
@@ -121,7 +130,7 @@ impl ToolMeta for Tool {
         "fetch_output",
     ];
     const DEFAULT_ACTION: Option<&'static str> = Some("history");
-    const PARAM_HINT: &'static str = "<history|queue|models|system_stats|free|interrupt|fetch_output> [prompt_id=...] [limit=5] [folder=loras] [query=...] [raw=true] [unload_models=true] [free_memory=true] [clear_queue=true]";
+    const PARAM_HINT: &'static str = "<history|queue|models|system_stats|free|interrupt|fetch_output> [prompt_id=...] [limit=5] [folder=loras] [query=...] [raw=true] [raw_json=true] [unload_models=true] [free_memory=true] [clear_queue=true]";
     const SHORT_SUMMARY: &'static str = "Inspect and manage a ComfyUI server (history, queue, models, system_stats, free, interrupt, fetch_output).";
     type Args = ComfyUiArgs;
 
@@ -623,6 +632,18 @@ mod tests {
         let out = Tool::execute(args, &ctx).await.unwrap();
         assert!(out.contains("Raw prompt graph:"), "got: {out}");
         assert!(out.contains("UNETLoader"), "got: {out}");
+
+        // 2b. history raw_json=true returns the unprocessed JSON body verbatim
+        let args: ComfyUiArgs = serde_json::from_value(
+            json!({ "action": "history", "prompt_id": "run-001", "raw_json": true }),
+        )
+        .unwrap();
+        let out = Tool::execute(args, &ctx).await.unwrap();
+        assert!(out.contains("\"status_str\":\"success\""), "got: {out}");
+        assert!(out.contains("execution_success"), "got: {out}");
+        // The curated summary header must be absent in passthrough mode.
+        assert!(!out.contains("— status="), "got: {out}");
+        assert!(!out.contains("Raw prompt graph:"), "got: {out}");
 
         // 3. history missing id
         let args: ComfyUiArgs =
