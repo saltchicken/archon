@@ -874,7 +874,14 @@ fn format_object_info(info: &Value, prefixes: &[String]) -> Result<String> {
                     let filtered: Vec<&str> = if prefixes.is_empty() || !has_model_files {
                         all
                     } else {
-                        filtered_out += all.len();
+                        let is_model_file =
+                            |s: &&str| s.contains('/') || s.ends_with(".safetensors") || s.ends_with(".ckpt");
+                        let hidden: Vec<&str> = all
+                            .iter()
+                            .filter(|s| is_model_file(s) && !prefixes.iter().any(|p| s.starts_with(p.as_str())))
+                            .copied()
+                            .collect();
+                        filtered_out += hidden.len();
                         all.into_iter()
                             .filter(|s| {
                                 (s.contains('/') || s.ends_with(".safetensors") || s.ends_with(".ckpt"))
