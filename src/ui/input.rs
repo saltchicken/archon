@@ -870,8 +870,8 @@ impl TuiApp {
             KeyCode::PageDown => self.scroll_chat(page_step),
             KeyCode::Up if alt => self.scroll_chat(-3),
             KeyCode::Down if alt => self.scroll_chat(3),
-            KeyCode::Home if ctrl => self.scroll_chat(isize::MIN),
-            KeyCode::End if ctrl => self.scroll_to_bottom(),
+            KeyCode::Up if shift && !alt && !ctrl => self.scroll_chat(isize::MIN),
+            KeyCode::Down if shift && !alt && !ctrl => self.scroll_to_bottom(),
             _ => {}
         }
         false
