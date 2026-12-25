@@ -129,19 +129,19 @@ pub struct VideoGenArgs {
     #[serde(default)]
     last_frame: String,
     /// Output video width in pixels (snapped to a multiple of 32; default 1344
-    /// for `txt2vid`, or matched to the input frame's aspect ratio at ~0.9 MP
-    /// for `img2vid` when omitted).
+    /// for `txt2vid`, or matched to the input frame's aspect ratio with the
+    /// shorter side fixed at 768px for `img2vid` when omitted).
     #[serde(default)]
     width: Option<u32>,
     /// Output video height in pixels (snapped to a multiple of 32; default 768
-    /// for `txt2vid`, or matched to the input frame's aspect ratio at ~0.9 MP
-    /// for `img2vid` when omitted).
+    /// for `txt2vid`, or matched to the input frame's aspect ratio with the
+    /// shorter side fixed at 768px for `img2vid` when omitted).
     #[serde(default)]
     height: Option<u32>,
     /// Aspect ratio to generate at, e.g. `"16:9"`, `"9:16"`, `"2:3"`, `"3:2"`,
     /// `"1:1"` (or a bare number like `"1.78"`). When set and no explicit
-    /// `width`/`height` are given, dimensions are derived from MiniMax H3's
-    /// ~1 MP 768p canvas (1344×768 for 16:9, 832×1248 for 2:3) and snapped to
+    /// `width`/`height` are given, dimensions are derived with the shorter side
+    /// fixed at 768px (e.g. 1376×768 for 16:9, 768×1152 for 2:3) and snapped to
     /// a multiple of 32. Explicit `width`/`height` take precedence.
     #[serde(default)]
     aspect_ratio: String,
@@ -343,8 +343,9 @@ fn resolve_frame_length(
 /// Precedence:
 /// 1. Explicit `width` and/or `height` (validated `>= 64`, snapped to multiple of 32;
 ///    an omitted side defaults to the corresponding 768p canvas dimension).
-/// 2. `aspect_ratio` derived from MiniMax H3's ~1 MP 768p canvas (`1344 × 768`),
-///    snapped to multiple of 32 (e.g. `16:9` → `1344×768`, `2:3` → `832×1248`).
+/// 2. `aspect_ratio` with the **shorter side fixed at 768px** and the longer side
+///    derived from the ratio, snapped to a multiple of 32
+///    (e.g. `16:9` → `1376×768`, `2:3` → `768×1152`, `1:1` → `768×768`).
 /// 3. Default `1344×768` (or auto-matched to input frame for `img2vid` when
 ///    `use_custom_size == false`).
 fn resolve_video_dimensions(
@@ -374,17 +375,34 @@ fn resolve_video_dimensions(
                 "Invalid `aspect_ratio`: '{raw}'. Expected formats like '16:9', '9:16', '2:3', '1:1', or '1.78' (within 1:64..=64:1)."
             )
         })?;
-        const BASE_AREA: f64 = (DEFAULT_WIDTH as f64) * (DEFAULT_HEIGHT as f64);
-        let h = (BASE_AREA / ratio).sqrt();
-        let w = ratio * h;
-        return Ok((
-            snap_dim(w, DIM_MULTIPLE).max(MIN_DIM),
-            snap_dim(h, DIM_MULTIPLE).max(MIN_DIM),
-            true,
-        ));
+        let (w, h) = compute_768p_dims_from_ratio(ratio);
+        return Ok((w, h, true));
     }
 
     Ok((DEFAULT_WIDTH, DEFAULT_HEIGHT, false))
+}
+
+/// Compute target video dimensions from an aspect ratio, fixing the shorter
+/// side at 768px and snapping the longer side to a multiple of 32.
+fn compute_768p_dims_from_ratio(ratio: f64) -> (u32, u32) {
+    if ratio >= 1.0 {
+        // Landscape or square: height is the shorter side.
+        let h = DEFAULT_HEIGHT; // 768
+        let w = snap_dim(h as f64 * ratio, DIM_MULTIPLE).max(MIN_DIM);
+        (w, h)
+    } else {
+        // Portrait: width is the shorter side.
+        let w = DEFAULT_HEIGHT; // 768
+        let h = snap_dim(w as f64 / ratio, DIM_MULTIPLE).max(MIN_DIM);
+        (w, h)
+    }
+}
+
+/// Compute target video dimensions from an input image's pixel dimensions,
+/// fixing the shorter side at 768px and preserving the input aspect ratio.
+fn compute_768p_dims(input_w: u32, input_h: u32) -> (u32, u32) {
+    let ratio = input_w as f64 / input_h as f64;
+    compute_768p_dims_from_ratio(ratio)
 }
 
 // ── Parameter resolution ─────────────────────────────────────────────────────
@@ -878,8 +896,8 @@ fn matched_last_video(
 
 /// Apply the previous video's exact dimensions and fps when continuing from
 /// `last_video` and the caller did not specify explicit `width`/`height`,
-/// `aspect_ratio`, or `fps`. Prevents `img2vid`'s 0.9 MP auto-sizing from
-/// shrinking a 1344×768 clip down to ~1280×704 across continuations.
+/// `aspect_ratio`, or `fps`. Prevents the 768p auto-sizing from
+/// altering a previously generated clip's dimensions across continuations.
 fn inherit_last_video_settings(
     args: &VideoGenArgs,
     params: &mut ResolvedVideo,
@@ -1871,6 +1889,26 @@ async fn run_img2vid(args: &VideoGenArgs, ctx: &ToolContext) -> Result<String> {
         inherit_last_video_settings(args, &mut params, &prev)?;
     }
 
+    // When no explicit dimensions or aspect ratio were provided, probe the
+    // local input image (if available) and compute target dimensions with the
+    // shorter side fixed at 768px, preserving the input aspect ratio.
+    if !params.use_custom_size {
+        let probe_src = first_source.as_ref().or(last_source.as_ref());
+        if let Some(InputImageSource::LocalUpload(path)) = probe_src {
+            if let Ok(probe) = probe_video(path, 10, "img2vid").await {
+                if let (Some(w), Some(h)) = (probe.width, probe.height)
+                    && w > 0
+                    && h > 0
+                {
+                    let (tw, th) = compute_768p_dims(w, h);
+                    params.width = tw;
+                    params.height = th;
+                    params.use_custom_size = true;
+                }
+            }
+        }
+    }
+
     let timeouts = ComfyTimeouts::for_videos(args.timeout_secs, &ctx.config.comfyui);
     let (client, base) = build_client(&args.server_url, ctx).await?;
 
@@ -2722,7 +2760,7 @@ fn format_object_info(info: &Value, prefixes: &[String]) -> Result<String> {
 fn format_video_size(p: &ResolvedVideo) -> String {
     let has_frames = p.first_frame.is_some() || p.last_frame.is_some();
     if has_frames && !p.use_custom_size {
-        "auto (matches input frame, ~0.9 MP)".to_string()
+        "auto (matches input frame, shorter side 768px)".to_string()
     } else {
         format!("{}x{}", p.width, p.height)
     }
@@ -2837,7 +2875,7 @@ pub struct Tool;
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "video_gen";
-    const DESCRIPTION: &'static str = "Generate videos with native stereo audio via a local or remote ComfyUI server using MiniMax H3 (configured under `[comfyui]` in config), plus local `ffmpeg` helpers for frame extraction and stitching. Every `txt2vid`, `img2vid`, and `ref2vid` run also captures a lossless PNG of the video's final frame so it can be inspected (e.g. with `image_analyze`) or used directly to continue the video. Actions: `txt2vid` (text-to-video with audio, t2va; default 1344x768, 5s @ 24fps), `img2vid` (first-frame and/or last-frame image-to-video with audio, fl2va; pass `first_frame=` and/or `last_frame=` — accepts local paths, ComfyUI filenames, or session selectors `attachment`, `attachment:1`, `last_generated`, `last_video` / `last_video:last_frame`; passing `last_video` continues from the previous video's captured final frame while preserving its exact dimensions and fps unless overridden; omitting both uses the latest TUI/Web attachment or last generated image; auto-matches the input aspect ratio at ~0.9 MP unless `width`/`height`/`aspect_ratio` are specified), `ref2vid` (Full-Reference mode, ref2va via `MiniMaxH3ReferenceToVideo`; accepts up to 9 `ref_images` [`<Picture 1..9>`], up to 3 `ref_videos` [`<Video 1..3>`, 2–15s @ 24fps; `include_video_audio=true` by default pairs each soundtrack as `<Audio j>`], and up to 3 standalone `ref_audios` [`<Audio j>` after video soundtracks]; auto-discovers a `*ref2va*` UNET from ComfyUI or uses `[comfyui] ref_unet_name` / `unet_name=`; use the 6-section Full-Reference prompt format from the `video_gen` knowledge collection's Full-Reference Mode Prompt Guide), `extract_frame` (extract `frame=\"last\"|\"first\"|\"-N\"|\"<index>\"` or `timestamp=<secs>` from any local video or `last_video`/`video:N` into a PNG via `ffmpeg`), `stitch` (concatenate 2+ clips from `videos=[...]` or all clips generated in this session into one MP4 via `ffmpeg`, trimming `trim_seam_frames` duplicate leading frames — default 1; use `0` for `ref2vid` continuations or hard cuts — and applying a sync-locked stereo audio crossfade), `list_models` (query ComfyUI's live `/object_info` endpoint and report every available model grouped by UNET / CLIP / VAE / LoRA). Set `turbo=true` to enable the 8-step turbo LoRA (default `false`, 20 steps), and stack additional LoRAs via `lora_name` or `loras=[...]`. In interactive sessions, generation submits immediately and polls/downloads asynchronously in the background (pass `wait=true` to block until completion). Use `/jobs` to inspect or cancel Archon background tasks, or `comfyui` (`queue`, `history`, `interrupt`) to inspect/control ComfyUI directly.";
+    const DESCRIPTION: &'static str = "Generate videos with native stereo audio via a local or remote ComfyUI server using MiniMax H3 (configured under `[comfyui]` in config), plus local `ffmpeg` helpers for frame extraction and stitching. Every `txt2vid`, `img2vid`, and `ref2vid` run also captures a lossless PNG of the video's final frame so it can be inspected (e.g. with `image_analyze`) or used directly to continue the video. Actions: `txt2vid` (text-to-video with audio, t2va; default 1344x768, 5s @ 24fps), `img2vid` (first-frame and/or last-frame image-to-video with audio, fl2va; pass `first_frame=` and/or `last_frame=` — accepts local paths, ComfyUI filenames, or session selectors `attachment`, `attachment:1`, `last_generated`, `last_video` / `last_video:last_frame`; passing `last_video` continues from the previous video's captured final frame while preserving its exact dimensions and fps unless overridden; omitting both uses the latest TUI/Web attachment or last generated image; auto-matches the input aspect ratio with the shorter side fixed at 768px unless `width`/`height`/`aspect_ratio` are specified), `ref2vid` (Full-Reference mode, ref2va via `MiniMaxH3ReferenceToVideo`; accepts up to 9 `ref_images` [`<Picture 1..9>`], up to 3 `ref_videos` [`<Video 1..3>`, 2–15s @ 24fps; `include_video_audio=true` by default pairs each soundtrack as `<Audio j>`], and up to 3 standalone `ref_audios` [`<Audio j>` after video soundtracks]; auto-discovers a `*ref2va*` UNET from ComfyUI or uses `[comfyui] ref_unet_name` / `unet_name=`; use the 6-section Full-Reference prompt format from the `video_gen` knowledge collection's Full-Reference Mode Prompt Guide), `extract_frame` (extract `frame=\"last\"|\"first\"|\"-N\"|\"<index>\"` or `timestamp=<secs>` from any local video or `last_video`/`video:N` into a PNG via `ffmpeg`), `stitch` (concatenate 2+ clips from `videos=[...]` or all clips generated in this session into one MP4 via `ffmpeg`, trimming `trim_seam_frames` duplicate leading frames — default 1; use `0` for `ref2vid` continuations or hard cuts — and applying a sync-locked stereo audio crossfade), `list_models` (query ComfyUI's live `/object_info` endpoint and report every available model grouped by UNET / CLIP / VAE / LoRA). Set `turbo=true` to enable the 8-step turbo LoRA (default `false`, 20 steps), and stack additional LoRAs via `lora_name` or `loras=[...]`. In interactive sessions, generation submits immediately and polls/downloads asynchronously in the background (pass `wait=true` to block until completion). Use `/jobs` to inspect or cancel Archon background tasks, or `comfyui` (`queue`, `history`, `interrupt`) to inspect/control ComfyUI directly.";
     const SUBACTIONS: &'static [&'static str] = &[
         "txt2vid",
         "img2vid",
@@ -2973,25 +3011,30 @@ mod tests {
             resolve_video_dimensions(None, None, "").unwrap(),
             (1344, 768, false)
         );
-        // 16:9 → 1344×768 (official 768p).
+        // 16:9 → shorter side 768, longer side snapped to ×32.
         assert_eq!(
             resolve_video_dimensions(None, None, "16:9").unwrap(),
-            (1344, 768, true)
+            (1376, 768, true)
         );
-        // 9:16 → 768×1344.
+        // 9:16 → shorter side 768 (width), longer side snapped.
         assert_eq!(
             resolve_video_dimensions(None, None, "9:16").unwrap(),
-            (768, 1344, true)
+            (768, 1376, true)
         );
-        // 2:3 → 832×1248 (matches ResolutionSelector in ComfyUI history).
+        // 2:3 portrait → width=768, height=snap(768*3/2)=1152.
         assert_eq!(
             resolve_video_dimensions(None, None, "2:3").unwrap(),
-            (832, 1248, true)
+            (768, 1152, true)
         );
-        // 1:1 → 1024×1024.
+        // 3:2 landscape → height=768, width=snap(768*3/2)=1152.
+        assert_eq!(
+            resolve_video_dimensions(None, None, "3:2").unwrap(),
+            (1152, 768, true)
+        );
+        // 1:1 → 768×768.
         assert_eq!(
             resolve_video_dimensions(None, None, "1:1").unwrap(),
-            (1024, 1024, true)
+            (768, 768, true)
         );
         // Explicit dimensions snap to multiple of 32 and override aspect_ratio.
         assert_eq!(
@@ -3224,15 +3267,15 @@ mod tests {
             .values()
             .find(|v| v["class_type"] == "ResizeImageMaskNode")
             .unwrap();
-        assert_eq!(resize["inputs"]["resize_type.width"], 832);
-        assert_eq!(resize["inputs"]["resize_type.height"], 1248);
+        assert_eq!(resize["inputs"]["resize_type.width"], 768);
+        assert_eq!(resize["inputs"]["resize_type.height"], 1152);
 
         let h3 = obj
             .values()
             .find(|v| v["class_type"] == "MiniMaxH3ImageToVideo")
             .unwrap();
-        assert_eq!(h3["inputs"]["width"], 832);
-        assert_eq!(h3["inputs"]["height"], 1248);
+        assert_eq!(h3["inputs"]["width"], 768);
+        assert_eq!(h3["inputs"]["height"], 1152);
         assert!(h3["inputs"].get("first_frame").is_some());
         assert!(h3["inputs"].get("last_frame").is_none());
     }
@@ -4026,7 +4069,7 @@ mod tests {
         assert!(
             !g2.values()
                 .any(|v| v["class_type"] == "ImageScaleToTotalPixels"),
-            "continuation should inherit exact dimensions instead of 0.9 MP auto-size"
+            "continuation should inherit exact dimensions instead of 768p auto-size"
         );
         let h3 = g2
             .values()
@@ -4084,8 +4127,8 @@ mod tests {
         .unwrap();
         let mut p_override = resolve_video_params(&args_override).unwrap();
         inherit_last_video_settings(&args_override, &mut p_override, &prev).unwrap();
-        assert_eq!(p_override.width, 832);
-        assert_eq!(p_override.height, 1248);
+        assert_eq!(p_override.width, 768);
+        assert_eq!(p_override.height, 1152);
         assert_eq!(p_override.fps, 24.0);
     }
 
