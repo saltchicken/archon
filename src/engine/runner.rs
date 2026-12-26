@@ -17,8 +17,6 @@ pub(super) struct PendingTruncatedTool {
     pub(super) raw_bytes: usize,
     pub(super) full_cap_bytes: usize,
     pub(super) had_failure: bool,
-    pub(super) index: usize,
-    pub(super) total: usize,
     pub(super) surfaced_briefs: Option<tools::knowledge::LoadedToolBriefs>,
 }
 
@@ -763,8 +761,6 @@ impl CoreEngine {
         let _ = self.tx.send(EngineEvent::ToolStarted {
             summary: format!("condensing ({mode_label}) {}", pending.summary),
             label: None,
-            index: pending.index,
-            total: pending.total,
         });
 
         let provider = self.provider;
@@ -811,20 +807,12 @@ impl CoreEngine {
         });
     }
 
-    fn spawn_tool_execution(
-        &mut self,
-        call: ToolCall,
-        index: usize,
-        total: usize,
-        feedback: Option<String>,
-    ) {
+    fn spawn_tool_execution(&mut self, call: ToolCall, feedback: Option<String>) {
         let sig = tools::call_signature(&call);
         let label = tools::tool_header_label(&call.function.name, &call.function.arguments);
         let _ = self.tx.send(EngineEvent::ToolStarted {
             summary: sig.clone(),
             label,
-            index,
-            total,
         });
 
         let needs_injected_knowledge = call.function.name == tools::LOAD_TOOLS_NAME
@@ -1076,7 +1064,7 @@ impl CoreEngine {
                 self.emit_estimated_token_usage();
             }
             self.flush_save_task().await;
-            self.spawn_tool_execution(call, index, total, None);
+            self.spawn_tool_execution(call, None);
             return;
         }
 
@@ -1097,7 +1085,6 @@ impl CoreEngine {
         turn: TurnConfig,
     ) {
         self.update_turn_preserving_skill(turn);
-        let (index, total) = self.tool_batch_progress();
         let Some(call) = self.inflight.tools.pending_tools.pop_front() else {
             return;
         };
@@ -1147,12 +1134,7 @@ impl CoreEngine {
             // Flush any pending background session save to release the WAL
             // write lock before the next tool opens its own connection.
             self.flush_save_task().await;
-            self.spawn_tool_execution(
-                call,
-                index,
-                total,
-                (!trimmed_fb.is_empty()).then_some(trimmed_fb),
-            );
+            self.spawn_tool_execution(call, (!trimmed_fb.is_empty()).then_some(trimmed_fb));
         } else {
             self.inflight.flags.user_declined_tool_in_turn = true;
             let mut internal_out = String::from("The user declined to run this command.");
@@ -1263,8 +1245,6 @@ impl CoreEngine {
         let _ = self.tx.send(EngineEvent::ToolStarted {
             summary: format!("{prefix} {cmd_str}"),
             label: None,
-            index: 1,
-            total: 1,
         });
 
         let cfg = self.config.clone();
@@ -1304,8 +1284,6 @@ impl CoreEngine {
         let _ = self.tx.send(EngineEvent::ToolStarted {
             summary: format!("{prefix}{summary}"),
             label: None,
-            index: 1,
-            total: 1,
         });
 
         let cfg = self.config.clone();
@@ -1387,8 +1365,6 @@ impl CoreEngine {
                 raw_bytes: res.raw_bytes,
                 full_cap_bytes,
                 had_failure,
-                index,
-                total,
                 surfaced_briefs: res.surfaced_briefs,
             });
             let _ = self.tx.send(EngineEvent::TruncatedToolResolutionRequested {

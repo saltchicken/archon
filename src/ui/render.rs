@@ -1829,7 +1829,6 @@ mod tests {
             messages: vec![slash_tools_msg, load_tools_msg, read_file_msg],
             queued_messages: Vec::new(),
             num_ctx: 8192,
-            system_prompt: String::new(),
         });
 
         // `/tools`: outer message expanded, inner knowledge folded by default.

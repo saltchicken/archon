@@ -8,11 +8,10 @@ mod control;
 mod inspect;
 
 pub use client::LoraSpec;
+pub(super) use client::*;
 pub(crate) use client::{
     resolve_audio_output_dir, resolve_image_output_dir, resolve_video_output_dir,
 };
-#[allow(unused_imports)]
-pub(super) use client::*;
 
 use super::{AsyncTool, ToolContext, ToolMeta};
 use crate::config::Config;

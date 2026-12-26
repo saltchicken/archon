@@ -656,12 +656,7 @@ impl CliApp {
                         }
                     }
                 }
-                EngineEvent::ToolStarted {
-                    summary,
-                    label,
-                    index: _,
-                    total: _,
-                } => {
+                EngineEvent::ToolStarted { summary, label } => {
                     status.clear(&mut stderr);
                     close_thoughts(&mut stderr, &mut printed_thoughts);
                     finalize_text_out(

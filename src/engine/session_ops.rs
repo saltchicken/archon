@@ -137,7 +137,6 @@ impl CoreEngine {
             messages,
             queued_messages: self.queued_ui_messages(),
             num_ctx: self.turn.num_ctx,
-            system_prompt: self.turn.system_prompt.clone(),
         });
     }
 

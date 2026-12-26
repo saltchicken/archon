@@ -5,7 +5,7 @@
 //! Tokio tasks such as long-running HTTP polls (e.g. ComfyUI `image_gen txt2img`).
 //!
 //! A tool receives an optional [`BackgroundTaskSpawner`] via `ToolContext`:
-//! - In interactive sessions (TUI / Web), the spawner is present so tools can
+//! - In interactive TUI sessions, the spawner is present so tools can
 //!   submit work synchronously (surfacing immediate validation / connectivity
 //!   errors) and hand off polling + download to a background Tokio task.
 //! - In headless CLI, subagents, hooks, and tests, the spawner is `None` so
@@ -240,6 +240,7 @@ impl BackgroundTaskSpawner {
     ///
     /// Convenience wrapper around [`Self::spawn_with_cancel`] with no external
     /// cancellation hook.
+    #[cfg(test)]
     pub fn spawn<F, Fut>(&self, spec: BackgroundTaskSpec, f: F) -> String
     where
         F: FnOnce(BackgroundProgress) -> Fut + Send + 'static,
@@ -332,6 +333,7 @@ impl BackgroundTaskSpawner {
     }
 
     /// Number of currently running background tasks.
+    #[cfg(test)]
     pub fn active_count(&self) -> usize {
         self.tasks
             .lock()

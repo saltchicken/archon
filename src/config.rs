@@ -1511,6 +1511,7 @@ impl Config {
         self.memory.clone()
     }
 
+    #[cfg(test)]
     pub fn reload_knowledge_collections(&mut self) {
         if self.knowledge.prompt_collections {
             self.knowledge_collections =

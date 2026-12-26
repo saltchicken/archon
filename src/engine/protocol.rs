@@ -161,7 +161,6 @@ pub enum EngineCommand {
         max_tool_output_size: usize,
     },
     ChangeDir(String),
-    SetTurnConfig(TurnConfig),
     SetMemory(Memory),
     /// Toggle blanket auto-approval of all tool calls (except interactive
     /// `ask_user`) for the current session. Runtime-only; not persisted to disk.
@@ -249,7 +248,6 @@ pub enum EngineEvent {
         messages: Vec<ChatMessage>,
         queued_messages: Vec<ChatMessage>,
         num_ctx: u32,
-        system_prompt: String,
     },
     QueuedInterjectionsUpdated(Vec<ChatMessage>),
     StreamStarted,
@@ -286,8 +284,6 @@ pub enum EngineEvent {
     ToolStarted {
         summary: String,
         label: Option<String>,
-        index: usize,
-        total: usize,
     },
     ToolCompleted,
     ToolExecFinished(ToolExecSource, ToolExecutionOutput),

@@ -432,14 +432,9 @@ fn build_system_prompt(allowed_rules: &[String]) -> String {
     prompt
 }
 
-fn emit_progress(summary: String, label: Option<String>, index: usize, total: usize) {
+fn emit_progress(summary: String, label: Option<String>) {
     let _ = TOOL_PROGRESS_TX.try_with(|tx| {
-        let _ = tx.send(EngineEvent::ToolStarted {
-            summary,
-            label,
-            index,
-            total,
-        });
+        let _ = tx.send(EngineEvent::ToolStarted { summary, label });
     });
 }
 
@@ -569,8 +564,6 @@ pub async fn run_subagent(config: &Config, spec: SubAgentSpec) -> Result<SubAgen
         emit_progress(
             format!("subagent [{turns_used}/{}]", spec.max_turns),
             Some(format!("thinking ({model})")),
-            turns_used as usize,
-            spec.max_turns as usize,
         );
         let turn_cfg = TurnConfig {
             system_prompt: system_prompt.clone(),
@@ -631,8 +624,6 @@ pub async fn run_subagent(config: &Config, spec: SubAgentSpec) -> Result<SubAgen
             emit_progress(
                 format!("subagent [{turns_used}/{}] {sig}", spec.max_turns),
                 label,
-                turns_used as usize,
-                spec.max_turns as usize,
             );
             let out =
                 tools::execute_erased(call, tools::ToolExecEnv::new(&sub_cfg, max_size, max_size))
@@ -651,8 +642,6 @@ pub async fn run_subagent(config: &Config, spec: SubAgentSpec) -> Result<SubAgen
     emit_progress(
         "subagent [final report]".to_string(),
         Some(format!("synthesizing ({model})")),
-        turns_used as usize,
-        turns_used as usize,
     );
     append_budget_exhausted_notice(&mut history);
     let final_turn_cfg = TurnConfig {
@@ -966,22 +955,15 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         TOOL_PROGRESS_TX
             .scope(tx, async {
-                emit_progress("subagent [1/4] search".into(), Some("foo".into()), 1, 4);
+                emit_progress("subagent [1/4] search".into(), Some("foo".into()));
             })
             .await;
 
         let ev = rx.try_recv().expect("expected ToolStarted progress event");
         match ev {
-            EngineEvent::ToolStarted {
-                summary,
-                label,
-                index,
-                total,
-            } => {
+            EngineEvent::ToolStarted { summary, label } => {
                 assert_eq!(summary, "subagent [1/4] search");
                 assert_eq!(label.as_deref(), Some("foo"));
-                assert_eq!(index, 1);
-                assert_eq!(total, 4);
             }
             other => panic!("unexpected event: {other:?}"),
         }

@@ -2054,6 +2054,7 @@ pub fn format_tool_load_brief_with_budget_and_excluded(
     )
 }
 
+#[cfg(test)]
 #[must_use]
 pub fn format_tool_load_brief_with_budget(
     settings: &KnowledgeSettings,
@@ -2068,6 +2069,7 @@ pub fn format_tool_load_brief_with_budget(
     )
 }
 
+#[cfg(test)]
 #[must_use]
 pub fn format_tool_load_brief_with_ids(
     settings: &KnowledgeSettings,
@@ -2076,6 +2078,7 @@ pub fn format_tool_load_brief_with_ids(
     format_tool_load_brief_with_budget(settings, tool_name, settings.max_pinned_brief_bytes)
 }
 
+#[cfg(test)]
 #[must_use]
 pub fn format_tool_load_brief(settings: &KnowledgeSettings, tool_name: &str) -> Option<String> {
     format_tool_load_brief_with_ids(settings, tool_name).map(|b| b.text)
@@ -2166,6 +2169,7 @@ pub fn format_tool_use_brief_with_budget_and_excluded(
     )
 }
 
+#[cfg(test)]
 #[must_use]
 pub fn format_tool_use_brief_with_budget(
     settings: &KnowledgeSettings,
@@ -2180,6 +2184,7 @@ pub fn format_tool_use_brief_with_budget(
     )
 }
 
+#[cfg(test)]
 #[must_use]
 pub fn format_tool_use_brief(
     settings: &KnowledgeSettings,
@@ -2188,6 +2193,7 @@ pub fn format_tool_use_brief(
     format_tool_use_brief_with_budget(settings, tool_name, settings.max_pinned_brief_bytes)
 }
 
+#[cfg(test)]
 #[must_use]
 pub fn format_tool_error_hints(
     settings: &KnowledgeSettings,

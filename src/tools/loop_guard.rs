@@ -86,10 +86,6 @@ pub struct LoopGuard {
 }
 
 impl LoopGuard {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// Returns `true` if the incoming `(name, params)` would be the
     /// [`MAX_CONSECUTIVE_IDENTICAL`]-th identical call in a row.
     fn is_consecutive_identical(&self, name: &str, params: &str) -> bool {
@@ -436,7 +432,7 @@ mod tests {
 
     #[test]
     fn allows_two_identical_calls_flags_third_consecutive() {
-        let mut guard = LoopGuard::new();
+        let mut guard = LoopGuard::default();
         let k = key("search", &json!({"pattern": "foo"}));
         // First 2 identical calls are allowed.
         for _ in 0..2 {
@@ -449,7 +445,7 @@ mod tests {
 
     #[test]
     fn flags_alternating_pair_loop() {
-        let mut guard = LoopGuard::new();
+        let mut guard = LoopGuard::default();
         let a = key("search", &json!({"pattern": "A"}));
         let b = key("search", &json!({"pattern": "B"}));
         // Alternate: A B A B A — 5 calls, below window threshold, not consecutive.
@@ -465,7 +461,7 @@ mod tests {
 
     #[test]
     fn no_flag_with_diverse_calls() {
-        let mut guard = LoopGuard::new();
+        let mut guard = LoopGuard::default();
         let calls: Vec<(&str, serde_json::Value)> = vec![
             ("search", json!({"pattern": "A"})),
             ("read_file", json!({"files": [{"file_path": "a.rs"}]})),
@@ -483,7 +479,7 @@ mod tests {
 
     #[test]
     fn reset_on_mutating_tool_breaks_loop() {
-        let mut guard = LoopGuard::new();
+        let mut guard = LoopGuard::default();
         let k = key("search", &json!({"pattern": "foo"}));
         for _ in 0..2 {
             guard.record("search", &k);
@@ -498,7 +494,7 @@ mod tests {
 
     #[test]
     fn window_slides_correctly() {
-        let mut guard = LoopGuard::new();
+        let mut guard = LoopGuard::default();
         let a = key("search", &json!({"pattern": "A"}));
         let b = key("search", &json!({"pattern": "B"}));
         let c = key("search", &json!({"pattern": "C"}));
@@ -538,7 +534,7 @@ mod tests {
 
     #[test]
     fn failed_mutating_tool_does_not_reset_window_and_triggers_loop() {
-        let mut guard = LoopGuard::new();
+        let mut guard = LoopGuard::default();
         let args = json!({"file_path": "src/foo.rs", "content": "x"});
         let k = key("create_file", &args);
         for _ in 0..5 {
@@ -555,7 +551,7 @@ mod tests {
 
     #[test]
     fn consecutive_tweaked_edit_failures_nudge_unless_read_intervenes() {
-        let mut guard = LoopGuard::new();
+        let mut guard = LoopGuard::default();
         for i in 1..=3 {
             let args = json!({
                 "file_path": "src/lib.rs",
@@ -580,7 +576,7 @@ mod tests {
         }
 
         // Reading the file clears `blind_errors`, allowing a genuine fix attempt!
-        let mut guard2 = LoopGuard::new();
+        let mut guard2 = LoopGuard::default();
         for i in 1..=3 {
             let args = json!({
                 "file_path": "src/lib.rs",
@@ -608,7 +604,7 @@ mod tests {
 
     #[test]
     fn read_file_loop_escalates_immediately_to_final_warning_then_abort() {
-        let mut guard = LoopGuard::new();
+        let mut guard = LoopGuard::default();
         let args =
             json!({"files": [{"file_path": "src/shape.rs", "start_line": 1, "end_line": 8}]});
         let k = key("read_file", &args);
@@ -651,7 +647,7 @@ mod tests {
 
     #[test]
     fn recovery_call_after_nudge_is_allowed_and_clears_blocked_keys() {
-        let mut guard = LoopGuard::new();
+        let mut guard = LoopGuard::default();
         let read_args =
             json!({"files": [{"file_path": "src/shape.rs", "start_line": 1, "end_line": 8}]});
         let read_key = key("read_file", &read_args);
@@ -699,7 +695,7 @@ mod tests {
 
     #[test]
     fn alternating_loop_blocks_both_keys_immediately_after_nudge() {
-        let mut guard = LoopGuard::new();
+        let mut guard = LoopGuard::default();
         let a_args = json!({"pattern": "A"});
         let b_args = json!({"pattern": "B"});
         let c_args = json!({"pattern": "C"});
@@ -735,7 +731,7 @@ mod tests {
 
     #[test]
     fn successful_mutating_tool_resets_nudge_budget() {
-        let mut guard = LoopGuard::new();
+        let mut guard = LoopGuard::default();
         let read_args =
             json!({"files": [{"file_path": "src/shape.rs", "start_line": 1, "end_line": 8}]});
         let read_key = key("read_file", &read_args);
@@ -777,7 +773,7 @@ mod tests {
 
     #[test]
     fn multi_file_read_clears_blind_errors_only_for_read_targets() {
-        let mut guard = LoopGuard::new();
+        let mut guard = LoopGuard::default();
         // Accumulate 3 blind edit failures on both `src/a.rs` and `src/c.rs`.
         for file in ["src/a.rs", "src/c.rs"] {
             for i in 1..=3 {
@@ -823,7 +819,7 @@ mod tests {
 
     #[test]
     fn multi_file_read_failure_tracks_target_error_streak() {
-        let mut guard = LoopGuard::new();
+        let mut guard = LoopGuard::default();
         for i in 1..=3 {
             let args = json!({
                 "files": [
@@ -850,7 +846,7 @@ mod tests {
 
     #[test]
     fn legacy_single_file_read_file_preserves_target_tracking() {
-        let mut guard = LoopGuard::new();
+        let mut guard = LoopGuard::default();
         let edit_other = json!({"file_path": "src/other.rs", "edits": []});
         let legacy_read = json!({"file_path": "src/a.rs"});
         let legacy_alias = json!({"path": "src/a.rs"});

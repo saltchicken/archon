@@ -1,6 +1,6 @@
 use super::{
     CoreEngine, EngineEvent, PlanSource, PlanTaskItem, PlanUpdateKind, SessionKnowledgeAction,
-    SessionToolsAction, TurnConfig, spawn_and_flatten,
+    SessionToolsAction, spawn_and_flatten,
 };
 use crate::config::{self, Config, Memory};
 use crate::session::ChatMessage;
@@ -558,13 +558,6 @@ impl CoreEngine {
         if affects_prompt {
             self.emit_estimated_token_usage();
         }
-    }
-
-    pub(super) async fn handle_set_turn_config(&mut self, new_turn: TurnConfig) {
-        self.update_turn_preserving_skill(new_turn);
-        self.save_session_bg(Vec::new()).await;
-        self.emit_chat();
-        self.emit_estimated_token_usage();
     }
 
     pub(super) async fn handle_set_auto_approve_all(&mut self, enabled: bool) {

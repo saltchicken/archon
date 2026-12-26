@@ -11,8 +11,8 @@ mod workflow;
 mod workspace;
 
 pub use background::{
-    BackgroundCancelHook, BackgroundProgress, BackgroundTaskEvent, BackgroundTaskSnapshot,
-    BackgroundTaskSpawner, BackgroundTaskSpec, cancel_hook,
+    BackgroundTaskEvent, BackgroundTaskSnapshot, BackgroundTaskSpawner, BackgroundTaskSpec,
+    cancel_hook,
 };
 pub use protocol::{
     EngineCommand, EngineEvent, PlanSource, PlanTaskItem, PlanUpdateKind, SessionKnowledgeAction,
@@ -593,8 +593,7 @@ impl CoreEngine {
             EngineCommand::SendPrompt { .. }
             | EngineCommand::CancelStream
             | EngineCommand::CompactChat { .. }
-            | EngineCommand::SwitchModel { .. }
-            | EngineCommand::SetTurnConfig(_) => self.dispatch_turn(cmd).await,
+            | EngineCommand::SwitchModel { .. } => self.dispatch_turn(cmd).await,
             // Tool execution & approval
             EngineCommand::ResolveTool { .. }
             | EngineCommand::ResolveTruncatedTool { .. }
@@ -651,9 +650,6 @@ impl CoreEngine {
             } => {
                 self.handle_switch_model(model, num_ctx, max_tool_output_size)
                     .await;
-            }
-            EngineCommand::SetTurnConfig(new_turn) => {
-                self.handle_set_turn_config(new_turn).await;
             }
             _ => unreachable!("dispatch_turn called with non-turn command"),
         }

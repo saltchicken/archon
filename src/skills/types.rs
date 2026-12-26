@@ -215,12 +215,6 @@ impl SkillDefinition {
         self.max_iterations.unwrap_or(default).max(1)
     }
 
-    pub fn step_by_label(&self, label: &str) -> Option<&SkillStep> {
-        self.steps
-            .iter()
-            .find(|s| s.label.eq_ignore_ascii_case(label))
-    }
-
     pub fn allows_tool(&self, name: &str) -> bool {
         if self
             .excluded_tools

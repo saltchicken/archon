@@ -205,7 +205,6 @@ pub struct SessionSummary {
 #[derive(Debug, Clone)]
 pub struct SessionDetails {
     pub id: String,
-    pub workspace: String,
     pub title: String,
     pub model: String,
     pub updated_at: String,

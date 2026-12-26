@@ -56,7 +56,6 @@ pub const MODAL_MUTED: Color = Color::LightGreen;
 pub const TAB_RECENT_ACTIVE: Color = Color::Cyan;
 pub const TAB_PINNED_ACTIVE: Color = Color::Yellow;
 pub const TAB_GLOBAL_ACTIVE: Color = Color::Cyan;
-pub const TAB_WORKSPACE_ACTIVE: Color = Color::Magenta;
 pub const TAB_INACTIVE: Color = Color::LightGreen;
 
 pub const STATUS_ENABLED: Color = Color::Green;

@@ -219,11 +219,11 @@ impl SessionManager {
     pub fn list_filtered(&self, pinned_only: bool, limit: usize) -> Vec<SessionDetails> {
         let conn = self.lock_conn();
         let sql = if pinned_only {
-            "SELECT id, workspace, title, model, updated_at, message_count, pinned
+            "SELECT id, title, model, updated_at, message_count, pinned
              FROM sessions WHERE pinned = 1
              ORDER BY updated_at DESC, id DESC LIMIT ?1"
         } else {
-            "SELECT id, workspace, title, model, updated_at, message_count, pinned
+            "SELECT id, title, model, updated_at, message_count, pinned
              FROM sessions
              ORDER BY pinned DESC, updated_at DESC, id DESC LIMIT ?1"
         };
@@ -236,12 +236,11 @@ impl SessionManager {
         stmt.query_map(params![limit_i64], |row| {
             Ok(SessionDetails {
                 id: row.get(0)?,
-                workspace: row.get(1)?,
-                title: row.get(2)?,
-                model: row.get(3)?,
-                updated_at: row.get(4)?,
-                messages: row.get::<_, i64>(5)?.max(0) as usize,
-                pinned: row.get::<_, i64>(6).unwrap_or(0) != 0,
+                title: row.get(1)?,
+                model: row.get(2)?,
+                updated_at: row.get(3)?,
+                messages: row.get::<_, i64>(4)?.max(0) as usize,
+                pinned: row.get::<_, i64>(5).unwrap_or(0) != 0,
             })
         })
         .into_iter()
@@ -276,11 +275,11 @@ impl SessionManager {
 
         let conn = self.lock_conn();
         let sql = if pinned_only {
-            "SELECT id, workspace, title, model, updated_at, message_count, pinned, messages_json
+            "SELECT id, title, model, updated_at, message_count, pinned, messages_json
              FROM sessions WHERE pinned = 1
              ORDER BY updated_at DESC, id DESC"
         } else {
-            "SELECT id, workspace, title, model, updated_at, message_count, pinned, messages_json
+            "SELECT id, title, model, updated_at, message_count, pinned, messages_json
              FROM sessions
              ORDER BY pinned DESC, updated_at DESC, id DESC"
         };
@@ -291,14 +290,13 @@ impl SessionManager {
                 Ok((
                     SessionDetails {
                         id: row.get(0)?,
-                        workspace: row.get(1)?,
-                        title: row.get(2)?,
-                        model: row.get(3)?,
-                        updated_at: row.get(4)?,
-                        messages: row.get::<_, i64>(5)?.max(0) as usize,
-                        pinned: row.get::<_, i64>(6).unwrap_or(0) != 0,
+                        title: row.get(1)?,
+                        model: row.get(2)?,
+                        updated_at: row.get(3)?,
+                        messages: row.get::<_, i64>(4)?.max(0) as usize,
+                        pinned: row.get::<_, i64>(5).unwrap_or(0) != 0,
                     },
-                    row.get::<_, String>(7)?,
+                    row.get::<_, String>(6)?,
                 ))
             })?
             .flatten()

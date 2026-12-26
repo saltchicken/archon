@@ -377,8 +377,6 @@ pub(in crate::tools) fn emit_progress(summary: String) {
         let _ = tx.send(EngineEvent::ToolStarted {
             summary,
             label: None,
-            index: 0,
-            total: 0,
         });
     });
 }
@@ -1299,7 +1297,7 @@ async fn resolve_special_image_token(
         return Some(match attachments.into_iter().last() {
             Some(path) => Ok(InputImageSource::LocalUpload(path)),
             None => Err(anyhow::anyhow!(
-                "No attached image found for `{trimmed}`. Attach an image in the TUI/Web UI first, or pass a local path or ComfyUI server filename."
+                "No attached image found for `{trimmed}`. Attach an image in the TUI first, or pass a local path or ComfyUI server filename."
             )),
         });
     }

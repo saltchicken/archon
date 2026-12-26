@@ -58,15 +58,6 @@ pub enum StepContext {
     Isolated,
 }
 
-impl StepContext {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Shared => "shared",
-            Self::Isolated => "isolated",
-        }
-    }
-}
-
 fn is_default_context(ctx: &StepContext) -> bool {
     *ctx == StepContext::Shared
 }

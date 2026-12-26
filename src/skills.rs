@@ -18,16 +18,16 @@ pub use hooks::{
     collect_after_turn_hooks, collect_due_hooks, format_hook_summary, interpolate_hook_args,
 };
 pub use parse::{
-    DetailedSkillParse, discover_skills_with_groups, find_skill, parse_at_command,
-    parse_skill_markdown, parse_skill_markdown_detailed, scan_skills_dir, split_toml_frontmatter,
+    discover_skills_with_groups, find_skill, parse_at_command, parse_skill_markdown,
+    parse_skill_markdown_detailed, scan_skills_dir, split_toml_frontmatter,
 };
 pub use resolve::{
     check_skill_activation, replace_super_placeholder, resolve_skills, resolve_skills_with_groups,
 };
 pub use steps::{
     Gate, PLAN_GATE_DIRECTIVE, SkillStep, StepContext, VERDICT_DIRECTIVE,
-    format_always_step_directive, format_completed_banner, format_step_banner, normalize_steps,
-    plan_gate_failed, render_step_args, verdict_gate_failed,
+    format_always_step_directive, format_completed_banner, format_step_banner, plan_gate_failed,
+    render_step_args, verdict_gate_failed,
 };
 pub use template::{TemplateContext, inspect_template, render_template};
 pub use types::{
@@ -108,17 +108,10 @@ pub fn format_pinned_pages_for_prompt(pages: &[PinnedPage]) -> Option<String> {
 pub const MAX_PROMPT_KNOWLEDGE_COLLECTIONS: usize = 30;
 
 /// Formats the indexed knowledge collection names as a compact `<knowledge>`
-/// system-prompt catalog. Intentionally omits source/chunk counts so routine
-/// writes to existing collections do not invalidate the KV-cache prefix.
-pub fn format_knowledge_collections_for_prompt(
-    collections: &[KnowledgeCollectionEntry],
-) -> Option<String> {
-    format_knowledge_collections_for_prompt_with_tools(collections, |_| Vec::new())
-}
-
-/// Like [`format_knowledge_collections_for_prompt`], but additionally annotates
-/// collections that have active per-tool working knowledge bindings
-/// (e.g. `- image_gen (global; tools: image_gen)`).
+/// system-prompt catalog, additionally annotating collections that have active
+/// per-tool working knowledge bindings (e.g. `- image_gen (tools: image_gen)`).
+/// Intentionally omits source/chunk counts so routine writes to existing
+/// collections do not invalidate the KV-cache prefix.
 pub fn format_knowledge_collections_for_prompt_with_tools<F>(
     collections: &[KnowledgeCollectionEntry],
     mut bound_tools: F,

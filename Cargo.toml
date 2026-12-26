@@ -6,12 +6,10 @@ default-members = ["."]
 name = "archon"
 version = "1.0.0"
 edition = "2024"
-default-run = "archon"
 
 [dependencies]
 anyhow = "1.0"
 arboard = { version = "3.7", features = ["wayland-data-control"] }
-axum = { version = "0.8", features = ["ws"] }
 base64 = "0.23.1"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
@@ -55,13 +53,12 @@ tree-sitter-rust = "0.24.2"
 tree-sitter-typescript = "0.23"
 wl-clipboard-rs = "0.9"
 
+[dev-dependencies]
+axum = "0.8"
+
 [[bin]]
 name = "archon"
 path = "src/main.rs"
-
-[[bin]]
-name = "archon-web"
-path = "src/bin/archon-web.rs"
 
 [lints.clippy]
 unwrap_used = "warn"

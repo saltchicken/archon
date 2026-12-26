@@ -605,8 +605,6 @@ impl CoreEngine {
                     let _ = self.tx.send(EngineEvent::ToolStarted {
                         summary: format!("evaluating verdict ({gate_model})"),
                         label: None,
-                        index: 1,
-                        total: 1,
                     });
                     let review_text = self.last_assistant_text();
                     let eval_res = evaluate_verdict_with_model(

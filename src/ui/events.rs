@@ -67,12 +67,7 @@ impl TuiApp {
                 self.active_turn_skill = None;
                 self.push_error_message(err);
             }
-            EngineEvent::ToolStarted {
-                summary,
-                label,
-                index: _,
-                total: _,
-            } => {
+            EngineEvent::ToolStarted { summary, label } => {
                 let label_suffix = label
                     .as_deref()
                     .map(|l| format!(" {l}"))
@@ -500,7 +495,6 @@ mod tests {
             messages,
             queued_messages: Vec::new(),
             num_ctx: 8192,
-            system_prompt: String::new(),
         });
 
         assert!(
@@ -568,8 +562,6 @@ mod tests {
         app.handle_engine_event(EngineEvent::ToolStarted {
             summary: "read_file".into(),
             label: None,
-            index: 0,
-            total: 1,
         });
         assert!(
             app.follow_tail,
@@ -583,8 +575,6 @@ mod tests {
         app.handle_engine_event(EngineEvent::ToolStarted {
             summary: "read_file".into(),
             label: None,
-            index: 0,
-            total: 1,
         });
         assert!(
             !app.follow_tail,

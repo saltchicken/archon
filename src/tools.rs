@@ -73,7 +73,7 @@ use serde_json::{Value, json};
 use executor::utils::{
     fs::drain_capped,
     path::{
-        build_ancestor_dir_globset, build_globset, ensure_ancestor_within_root, ensure_within_root,
+        build_ancestor_dir_globset, build_globset, ensure_ancestor_within_root,
         has_git_dir_component, has_hidden_component, partition_negated_patterns,
         resolve_existing_under, validate_relative_path,
     },
@@ -260,6 +260,7 @@ pub struct SessionToolState {
 }
 
 impl SessionToolState {
+    #[cfg(test)]
     pub fn is_loaded(&self, name: &str) -> bool {
         self.loaded.iter().any(|t| t == name)
     }
@@ -340,7 +341,7 @@ pub struct ToolContext {
     /// [`Self::attachment_paths`] so non-image tools incur zero filesystem I/O.
     pub attachments: Option<Arc<ImageStaging>>,
     /// Optional spawner for engine-managed asynchronous background tasks.
-    /// `Some` in interactive sessions (TUI/Web), `None` in headless CLI,
+    /// `Some` in interactive TUI sessions, `None` in headless CLI,
     /// subagents, hooks, and tests so tools fall back to synchronous execution.
     pub bg_tasks: Option<BackgroundTaskSpawner>,
 }
@@ -385,10 +386,6 @@ impl ToolContext {
         tokio::task::spawn_blocking(move || staging.attachment_paths())
             .await
             .unwrap_or_default()
-    }
-
-    pub fn ensure_within_workspace(&self, path: &Path, label: &str) -> Result<PathBuf> {
-        ensure_within_root(path, &self.root, label)
     }
 
     /// Canonicalized, existing directories from `app.write_roots` that mutating
@@ -518,18 +515,6 @@ impl ToolContext {
         (!unresolved.is_empty()).then(|| unresolved.join(", "))
     }
 
-    pub fn ensure_path_or_ancestor_within_workspace(
-        &self,
-        target: &Path,
-        label: &str,
-    ) -> Result<PathBuf> {
-        ensure_ancestor_within_root(target, &self.root, label)
-    }
-
-    pub fn validate_scoped_relative_path<'a>(&self, raw: &'a str) -> Result<&'a Path> {
-        self.validate_scoped_relative_path_under(&self.root, raw)
-    }
-
     pub fn validate_scoped_relative_path_under<'a>(
         &self,
         base_root: &Path,
@@ -565,10 +550,6 @@ impl ToolContext {
             self.ensure_not_excluded_under(&canon, base_root)?;
         }
         Ok(canon)
-    }
-
-    pub fn resolve_existing_under_root(&self, raw: &str, escape_label: &str) -> Result<PathBuf> {
-        self.resolve_under_base(&self.root, raw, escape_label)
     }
 
     pub fn check_rel_path_allowed(
@@ -649,18 +630,6 @@ impl ToolContext {
 
     pub fn ensure_not_excluded(&self, canon_path: &Path) -> Result<()> {
         self.ensure_not_excluded_under(canon_path, &self.root)
-    }
-
-    pub fn resolve_existing_path(&self, raw: &str) -> Result<PathBuf> {
-        let trimmed = raw.trim();
-        let target = self.root.join(validate_relative_path(trimmed)?);
-        if !target.exists() {
-            bail!("Target path does not exist: '{trimmed}'");
-        }
-        self.ensure_not_excluded(&target)?;
-        let canon = self.ensure_within_workspace(&target, trimmed)?;
-        self.ensure_not_excluded(&canon)?;
-        Ok(canon)
     }
 
     /// Resolves an existing path under CWD, `app.write_roots`, `app.read_roots`,
@@ -1134,21 +1103,6 @@ impl ToolContext {
         S: AsRef<OsStr>,
     {
         self.run_command_in_with_timeout(dir, program, args, empty_msg, COMMAND_TIMEOUT_SECS)
-            .await
-    }
-
-    pub async fn run_command_with_timeout<I, S>(
-        &self,
-        program: &str,
-        args: I,
-        empty_msg: &str,
-        timeout_secs: u64,
-    ) -> Result<String>
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<OsStr>,
-    {
-        self.run_command_in_with_timeout(&self.root, program, args, empty_msg, timeout_secs)
             .await
     }
 
@@ -2879,7 +2833,11 @@ mod tests {
                 name: format!("topic-{i:02}"),
             })
             .collect();
-        let capped = crate::skills::format_knowledge_collections_for_prompt(&many).unwrap();
+        let capped =
+            crate::skills::format_knowledge_collections_for_prompt_with_tools(&many, |_| {
+                Vec::new()
+            })
+            .unwrap();
         assert!(capped.contains("- topic-00"));
         assert!(capped.contains(&format!(
             "- topic-{:02}",

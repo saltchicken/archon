@@ -312,8 +312,6 @@ impl CoreEngine {
         let _ = self.tx.send(EngineEvent::ToolStarted {
             summary: status_summary,
             label: None,
-            index: 1,
-            total: 1,
         });
 
         let provider = self.provider;

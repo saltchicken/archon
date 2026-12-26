@@ -133,12 +133,10 @@ impl CoreEngine {
         let attachments = Arc::clone(&self.attachments);
 
         self.spawn_with_tx(move |tx| async move {
-            for (idx, (summary, call)) in hooks.into_iter().enumerate() {
+            for (summary, call) in hooks {
                 let _ = tx.send(EngineEvent::ToolStarted {
                     summary: format!("hook: {summary}"),
                     label: None,
-                    index: idx + 1,
-                    total,
                 });
                 let res = tools::execute_hook(
                     &call,

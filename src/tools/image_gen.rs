@@ -12,12 +12,10 @@ pub use super::comfyui::LoraSpec;
 pub(crate) use super::comfyui::resolve_image_output_dir;
 #[cfg(test)]
 use super::comfyui::{
-    build_comfy_headers, cancel_comfy_prompt, comfy_status_error_detail, dest_path, emit_progress,
-    extract_outputs, record_generated_images, resolve_server_url, same_origin,
+    build_comfy_headers, comfy_status_error_detail, dest_path, extract_outputs, resolve_server_url,
+    same_origin,
 };
 pub(super) use super::comfyui::{canonical_if_under_image_dirs, canonical_if_under_root};
-#[cfg(test)]
-use super::executor::progress::TOOL_PROGRESS_TX;
 use super::{
     AsyncTool, ToolContext, ToolMeta,
     comfyui::{
@@ -29,11 +27,7 @@ use super::{
 };
 #[cfg(test)]
 use crate::config::ComfyUiSettings;
-#[cfg(test)]
-use crate::engine::{BackgroundTaskSpec, EngineEvent};
 use anyhow::{Result, bail};
-#[cfg(test)]
-use reqwest::Client;
 use reqwest::Url;
 #[cfg(test)]
 use reqwest::header;
@@ -43,8 +37,6 @@ use serde_json::{Value, json};
 use std::fmt::Write as _;
 #[cfg(test)]
 use std::path::{Path, PathBuf};
-#[cfg(test)]
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const DEFAULT_WIDTH: u32 = 1024;
 const DEFAULT_HEIGHT: u32 = 1024;
@@ -311,7 +303,7 @@ pub struct ImageGenArgs {
     /// downloaded file from a prior `image_gen` run or a workspace image —
     /// uploaded automatically to ComfyUI), a filename already in ComfyUI's
     /// input folder, or a session selector (`"attachment"` / `"attachment:N"`
-    /// for staged TUI/Web attachments 1-based oldest-first, or `"last_generated"`
+    /// for staged TUI attachments 1-based oldest-first, or `"last_generated"`
     /// for the latest generated image in this session). For `edit` this is the
     /// **canvas** — the image to be changed (wired as `images.image_1` /
     /// `<image1>`). When omitted, uses the most recent TUI attachment (or the
@@ -320,7 +312,7 @@ pub struct ImageGenArgs {
     image: String,
     /// Additional **reference** image(s) for `edit`, in order: local paths,
     /// ComfyUI server filenames, or session selectors (`"attachment"` for the
-    /// latest pasted/attached TUI/Web image, `"attachment:1"` / `"attachment:2"`
+    /// latest pasted/attached TUI image, `"attachment:1"` / `"attachment:2"`
     /// for specific 1-based attachments oldest-first, or `"last_generated"`).
     /// The primary `image` is always `images.image_1` (`<image1>`, the canvas);
     /// each entry here becomes `images.image_2` (`<image2>`), `images.image_3`
@@ -1095,7 +1087,7 @@ async fn run_edit(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
 /// Run the text-to-image action.
 ///
 /// When an engine [`crate::engine::BackgroundTaskSpawner`] is available in
-/// `ctx.bg_tasks` (interactive TUI / Web sessions) and `args.wait` is not
+/// `ctx.bg_tasks` (interactive TUI sessions) and `args.wait` is not
 /// `Some(true)`, this submits the workflow to ComfyUI synchronously and hands
 /// off polling + download to a background Tokio task so the conversation turn
 /// finishes immediately. Otherwise it falls back to synchronous execution.
@@ -1400,7 +1392,7 @@ impl AsyncTool for Tool {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
-    use crate::tools::comfyui::{InputImageSource, upload_image, view_url};
+    use crate::tools::comfyui::view_url;
 
     #[test]
     fn resolve_image_output_dir_defaults_to_xdg_cache() {
@@ -3548,24 +3540,6 @@ mod tests {
                 .as_deref(),
             Some("txt2img [a quiet alley]")
         );
-    }
-
-    fn test_krea2_ctx(
-        session_id: Option<&str>,
-        bg_tasks: Option<crate::engine::BackgroundTaskSpawner>,
-    ) -> ToolContext {
-        let mut cfg = crate::config::Config::default();
-        cfg.app.http_allow_private = true;
-        ToolContext {
-            root: std::env::temp_dir(),
-            active_skill: None,
-            session_id: session_id.map(String::from),
-            session_tools: crate::tools::SessionToolState::default(),
-            config: cfg,
-            attachments: None,
-            bg_tasks,
-            max_output_size: 4096,
-        }
     }
 
     /*

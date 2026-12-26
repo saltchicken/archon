@@ -62,16 +62,13 @@ pub struct JobInfo {
     pub pid: u32,
     pub command: String,
     pub args: Vec<String>,
-    pub cwd: Option<String>,
     pub source: String,
     pub elapsed_secs: u64,
     pub finished: bool,
     /// Exit code if the process exited normally; `None` if killed by a signal.
     pub exit_code: Option<i32>,
-    pub out_bytes: usize,
     /// Bytes of output not yet returned by a `poll` call.
     pub unserved_bytes: usize,
-    pub truncated: bool,
 }
 
 /// Handle returned by [`ProcessRegistry::start_with`].
@@ -114,7 +111,6 @@ struct Job {
     pid: u32,
     command: String,
     args: Vec<String>,
-    cwd: Option<String>,
     source: String,
     started: Instant,
     /// Recorded (capped) combined output: stdout, then `\n`, then stderr.
@@ -137,14 +133,11 @@ impl Job {
             pid: self.pid,
             command: self.command.clone(),
             args: self.args.clone(),
-            cwd: self.cwd.clone(),
             source: self.source.clone(),
             elapsed_secs: self.started.elapsed().as_secs(),
             finished: self.finished,
             exit_code: self.exit.and_then(|s| s.code()),
-            out_bytes: self.out.len(),
             unserved_bytes: unserved,
-            truncated: self.truncated,
         }
     }
 
@@ -345,7 +338,6 @@ impl ProcessRegistry {
                     pid,
                     command: cmd.to_string(),
                     args: opts.args.clone(),
-                    cwd: Some(workdir.to_string_lossy().into_owned()),
                     source: opts.source.clone(),
                     started: Instant::now(),
                     out: Vec::new(),
