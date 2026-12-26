@@ -4,7 +4,7 @@
 use super::{
     ComfyUiArgs,
     client::{
-        SavedMedia, build_client, comfy_queue_contains_running, comfy_queue_prompt_ids,
+        SavedMedia, api_url, build_client, comfy_queue_contains_running, comfy_queue_prompt_ids,
         comfy_task_key, download_and_save, format_saved_media, has_audio_extension,
         has_video_extension, record_generated_images, resolve_image_output_dir,
         resolve_video_output_dir,
@@ -31,9 +31,7 @@ pub(super) async fn run_free(args: &ComfyUiArgs, ctx: &ToolContext) -> Result<St
 
     let request_secs = ctx.config.comfyui.resolved_request_timeout_secs();
     let (client, base) = build_client(&args.server_url, ctx).await?;
-    let url = base
-        .join("free")
-        .context("Failed to build ComfyUI /free URL")?;
+    let url = api_url(&base, "free")?;
 
     let resp = client
         .post(url)
@@ -106,9 +104,7 @@ pub(super) async fn run_interrupt(args: &ComfyUiArgs, ctx: &ToolContext) -> Resu
 
     if !raw_pid.is_empty() {
         let pid = validate_path_segment(raw_pid, "prompt_id")?;
-        let queue_url = base
-            .join("queue")
-            .context("Failed to build ComfyUI /queue URL")?;
+        let queue_url = api_url(&base, "queue")?;
 
         // 1. Delete from pending queue (no-op if already running or finished).
         let del_resp = client
@@ -157,9 +153,7 @@ pub(super) async fn run_interrupt(args: &ComfyUiArgs, ctx: &ToolContext) -> Resu
         };
 
         if is_running {
-            let interrupt_url = base
-                .join("interrupt")
-                .context("Failed to build ComfyUI /interrupt URL")?;
+            let interrupt_url = api_url(&base, "interrupt")?;
             let int_resp = client
                 .post(interrupt_url)
                 .json(&json!({ "prompt_id": pid }))
@@ -202,7 +196,7 @@ pub(super) async fn run_interrupt(args: &ComfyUiArgs, ctx: &ToolContext) -> Resu
     // interrupting so matching Archon background pollers are cancelled without
     // failing interrupt if `/queue` is temporarily unresponsive.
     let (running_ids, pending_ids) = if ctx.bg_tasks.is_some()
-        && let Ok(queue_url) = base.join("queue")
+        && let Ok(queue_url) = api_url(&base, "queue")
         && let Ok(q_resp) = client
             .get(queue_url)
             .timeout(Duration::from_secs(request_secs))
@@ -224,9 +218,7 @@ pub(super) async fn run_interrupt(args: &ComfyUiArgs, ctx: &ToolContext) -> Resu
     };
 
     if clear_queue {
-        let queue_url = base
-            .join("queue")
-            .context("Failed to build ComfyUI /queue URL")?;
+        let queue_url = api_url(&base, "queue")?;
         let clr_resp = client
             .post(queue_url)
             .json(&json!({ "clear": true }))
@@ -243,9 +235,7 @@ pub(super) async fn run_interrupt(args: &ComfyUiArgs, ctx: &ToolContext) -> Resu
         cancelled_jobs.extend(cancel_matching_bg_tasks(ctx, &base, &pending_ids));
     }
 
-    let interrupt_url = base
-        .join("interrupt")
-        .context("Failed to build ComfyUI /interrupt URL")?;
+    let interrupt_url = api_url(&base, "interrupt")?;
     let int_resp = client
         .post(interrupt_url)
         .timeout(Duration::from_secs(request_secs))
@@ -295,9 +285,7 @@ pub(super) async fn run_fetch_output(args: &ComfyUiArgs, ctx: &ToolContext) -> R
     let raw_pid = args.prompt_id.trim();
     let run = if !raw_pid.is_empty() {
         let pid = validate_path_segment(raw_pid, "prompt_id")?;
-        let url = base
-            .join(&format!("history/{pid}"))
-            .context("Failed to build ComfyUI /history/{prompt_id} URL")?;
+        let url = api_url(&base, &format!("history/{pid}"))?;
         let resp = client
             .get(url)
             .timeout(Duration::from_secs(request_secs))
@@ -319,9 +307,7 @@ pub(super) async fn run_fetch_output(args: &ComfyUiArgs, ctx: &ToolContext) -> R
         };
         parse_history_entry(pid, entry)
     } else {
-        let mut url = base
-            .join("history")
-            .context("Failed to build ComfyUI /history URL")?;
+        let mut url = api_url(&base, "history")?;
         url.query_pairs_mut().append_pair("max_items", "1");
         let resp = client
             .get(url)

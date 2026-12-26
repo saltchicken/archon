@@ -323,6 +323,16 @@ pub(in crate::tools) async fn build_client(server_url: &str, ctx: &ToolContext) 
     Ok((client, base))
 }
 
+/// Build a ComfyUI API endpoint URL under the `/api/` prefix (e.g.
+/// `api_url(&base, "prompt")` → `http://host:8188/api/prompt`).
+///
+/// ComfyUI v0.50.0 deprecated unprefixed API routes in favor of `/api/*`.
+pub(in crate::tools) fn api_url(base: &Url, path: &str) -> Result<Url> {
+    let trimmed = path.trim_start_matches('/');
+    base.join(&format!("api/{trimmed}"))
+        .with_context(|| format!("Failed to build ComfyUI /api/{trimmed} URL"))
+}
+
 /// Produce a pseudo-random seed from wall-clock nanos mixed with the process id.
 /// Sufficient entropy for generation seeds without pulling in `rand`.
 pub(in crate::tools) fn random_seed() -> u64 {
@@ -356,9 +366,7 @@ pub(in crate::tools) async fn upload_image(
     local_path: &Path,
     request_timeout_secs: u64,
 ) -> Result<String> {
-    let url = base
-        .join("upload/image")
-        .with_context(|| "Failed to build /upload/image URL")?;
+    let url = api_url(base, "upload/image")?;
     let form = reqwest::multipart::Form::new()
         .file("image", local_path)
         .await
@@ -421,9 +429,7 @@ pub(in crate::tools) async fn submit_prompt(
     graph: Value,
     request_timeout_secs: u64,
 ) -> Result<String> {
-    let prompt_url = base
-        .join("prompt")
-        .with_context(|| "Failed to build /prompt URL")?;
+    let prompt_url = api_url(base, "prompt")?;
     let body = json!({ "prompt": graph, "client_id": CLIENT_ID }).to_string();
     let resp = client
         .post(prompt_url)
@@ -530,9 +536,7 @@ pub(in crate::tools) async fn poll_and_download<F>(
 where
     F: FnMut(String),
 {
-    let history_url = base
-        .join(&format!("history/{prompt_id}"))
-        .with_context(|| "Failed to build /history URL")?;
+    let history_url = api_url(base, &format!("history/{prompt_id}"))?;
     let deadline = Instant::now() + Duration::from_secs(timeouts.poll_secs);
     let started = Instant::now();
     let mut last_emitted_secs: u64 = 0;
@@ -658,7 +662,7 @@ pub(in crate::tools) async fn submit_and_collect(
 pub(in crate::tools) async fn cancel_comfy_prompt(client: Client, base: Url, prompt_id: String) {
     const CANCEL_REQ_TIMEOUT_SECS: u64 = 3;
 
-    if let Ok(queue_url) = base.join("queue") {
+    if let Ok(queue_url) = api_url(&base, "queue") {
         let _ = client
             .post(queue_url.clone())
             .json(&json!({ "delete": [&prompt_id] }))
@@ -681,7 +685,7 @@ pub(in crate::tools) async fn cancel_comfy_prompt(client: Client, base: Url, pro
             _ => false,
         };
 
-        if is_running && let Ok(interrupt_url) = base.join("interrupt") {
+        if is_running && let Ok(interrupt_url) = api_url(&base, "interrupt") {
             let _ = client
                 .post(interrupt_url)
                 .json(&json!({ "prompt_id": &prompt_id }))
@@ -1467,11 +1471,14 @@ pub(in crate::tools) fn resolve_input_audio_or_server(
 
 // ── Download / view URL helpers ──────────────────────────────────────────────
 
-/// Build a ComfyUI `/view` URL for a saved output file.
+/// Build a ComfyUI `/api/view` URL for a saved output file.
 pub(in crate::tools) fn view_url(base: &Url, filename: &str, subfolder: &str, typ: &str) -> String {
-    let mut url = match base.join("view") {
+    let mut url = match api_url(base, "view") {
         Ok(u) => u,
-        Err(_) => return format!("{base}/view?filename={filename}&type={typ}"),
+        Err(_) => {
+            let sep = if base.as_str().ends_with('/') { "" } else { "/" };
+            return format!("{base}{sep}api/view?filename={filename}&type={typ}");
+        }
     };
     {
         let mut q = url.query_pairs_mut();

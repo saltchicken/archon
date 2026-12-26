@@ -577,9 +577,9 @@ mod tests {
 
         let hist_one = hist_payload.clone();
         let app = Router::new()
-            .route("/history", get(move || async move { Json(hist_payload) }))
+            .route("/api/history", get(move || async move { Json(hist_payload) }))
             .route(
-                "/history/{id}",
+                "/api/history/{id}",
                 get(move |AxumPath(id): AxumPath<String>| async move {
                     if id == "run-001" {
                         Json(hist_one)
@@ -588,17 +588,17 @@ mod tests {
                     }
                 }),
             )
-            .route("/queue", get(move || async move { Json(queue_payload) }))
+            .route("/api/queue", get(move || async move { Json(queue_payload) }))
             .route(
-                "/system_stats",
+                "/api/system_stats",
                 get(move || async move { Json(stats_payload) }),
             )
             .route(
-                "/models",
+                "/api/models",
                 get(|| async { Json(json!(["loras", "diffusion_models", "empty_dir"])) }),
             )
             .route(
-                "/models/{folder}",
+                "/api/models/{folder}",
                 get(|AxumPath(folder): AxumPath<String>| async move {
                     match folder.as_str() {
                         "loras" => Json(json!([
@@ -693,9 +693,9 @@ mod tests {
     #[tokio::test]
     async fn models_falls_back_to_object_info_on_404() {
         let app = Router::new()
-            .route("/models", get(|| async { StatusCode::NOT_FOUND }))
+            .route("/api/models", get(|| async { StatusCode::NOT_FOUND }))
             .route(
-                "/object_info",
+                "/api/object_info",
                 get(|| async {
                     Json(json!({
                         "UNETLoader": {
@@ -733,14 +733,14 @@ mod tests {
 
         let app = Router::new()
             .route(
-                "/free",
+                "/api/free",
                 post(move |Json(body): Json<Value>| async move {
                     *free_body_srv.lock().await = Some(body);
                     StatusCode::OK
                 }),
             )
             .route(
-                "/queue",
+                "/api/queue",
                 get(|| async {
                     Json(json!({
                         "queue_running": [[1, "active-pid", {}, {}, []]],
@@ -753,14 +753,14 @@ mod tests {
                 }),
             )
             .route(
-                "/interrupt",
+                "/api/interrupt",
                 post(move || async move {
                     interrupted_srv.store(true, Ordering::SeqCst);
                     StatusCode::OK
                 }),
             )
             .route(
-                "/history",
+                "/api/history",
                 get(|| async {
                     Json(json!({
                         "fetch-pid": {
@@ -779,7 +779,7 @@ mod tests {
                 }),
             )
             .route(
-                "/view",
+                "/api/view",
                 get(|| async { (StatusCode::OK, b"fake-media-bytes".as_slice()) }),
             );
 
@@ -852,7 +852,7 @@ mod tests {
 
         let app = Router::new()
             .route(
-                "/queue",
+                "/api/queue",
                 get(|| async {
                     Json(json!({
                         "queue_running": [[1, "active-pid", {}, {}, []]],
@@ -861,7 +861,7 @@ mod tests {
                 })
                 .post(|| async { StatusCode::OK }),
             )
-            .route("/interrupt", post(|| async { StatusCode::OK }));
+            .route("/api/interrupt", post(|| async { StatusCode::OK }));
 
         let (base_url, handle) = spawn_mock_server(app).await;
         let base_parsed = reqwest::Url::parse(&format!("{base_url}/")).unwrap();

@@ -1586,7 +1586,7 @@ mod tests {
     fn view_url_includes_filename_type_and_subfolder() {
         let base = Url::parse("http://localhost:8188").unwrap();
         let url = view_url(&base, "image_gen_00001_.png", "portraits", "output");
-        assert!(url.starts_with("http://localhost:8188/view?"));
+        assert!(url.starts_with("http://localhost:8188/api/view?"));
         assert!(url.contains("filename=image_gen_00001_.png"));
         assert!(url.contains("subfolder=portraits"));
         assert!(url.contains("type=output"));
@@ -1695,7 +1695,7 @@ mod tests {
             "expected the specific failure reason: {out}"
         );
         assert!(
-            out.contains("view: http://localhost:8188/view?"),
+            out.contains("view: http://localhost:8188/api/view?"),
             "fallback /view URL should still be shown: {out}"
         );
 
@@ -1846,20 +1846,20 @@ mod tests {
         // `build_client` produces after path normalization.
         let base = Url::parse("http://host:8188/comfyui/").unwrap();
         assert_eq!(
-            base.join("prompt").unwrap().as_str(),
-            "http://host:8188/comfyui/prompt"
+            crate::tools::comfyui::api_url(&base, "prompt").unwrap().as_str(),
+            "http://host:8188/comfyui/api/prompt"
         );
         assert_eq!(
-            base.join("history/abc123").unwrap().as_str(),
-            "http://host:8188/comfyui/history/abc123"
+            crate::tools::comfyui::api_url(&base, "history/abc123").unwrap().as_str(),
+            "http://host:8188/comfyui/api/history/abc123"
         );
 
         // Without trailing slash, join would replace the last segment — this is
         // why build_client normalizes. Verify the broken case for documentation.
         let no_slash = Url::parse("http://host:8188/comfyui").unwrap();
         assert_eq!(
-            no_slash.join("prompt").unwrap().as_str(),
-            "http://host:8188/prompt", // wrong! last segment replaced
+            crate::tools::comfyui::api_url(&no_slash, "prompt").unwrap().as_str(),
+            "http://host:8188/api/prompt", // wrong! last segment replaced
         );
     }
 
@@ -2488,7 +2488,7 @@ mod tests {
         let captured_srv = Arc::clone(&captured);
 
         let app = Router::new().route(
-            "/upload/image",
+            "/api/upload/image",
             post(move |headers: HeaderMap, body: Bytes| {
                 let captured = Arc::clone(&captured_srv);
                 async move {
@@ -3584,11 +3584,11 @@ mod tests {
 
         let app = Router::new()
             .route(
-                "/prompt",
+                "/api/prompt",
                 post(|| async { axum::Json(json!({ "prompt_id": "krea2-prompt-1" })) }),
             )
             .route(
-                "/history/krea2-prompt-1",
+                "/api/history/krea2-prompt-1",
                 get(move || {
                     let mut rx = release_rx.clone();
                     let fname = png_for_hist.clone();
@@ -3609,7 +3609,7 @@ mod tests {
                 }),
             )
             .route(
-                "/view",
+                "/api/view",
                 get(|| async { b"\x89PNG\r\n\x1a\nmock-krea2-bytes".to_vec() }),
             );
 
@@ -3692,11 +3692,11 @@ mod tests {
 
         let app = Router::new()
             .route(
-                "/prompt",
+                "/api/prompt",
                 post(|| async { axum::Json(json!({ "prompt_id": "krea2-sync-1" })) }),
             )
             .route(
-                "/history/krea2-sync-1",
+                "/api/history/krea2-sync-1",
                 get(move || {
                     let fname = png_for_hist.clone();
                     async move {
@@ -3715,7 +3715,7 @@ mod tests {
                 }),
             )
             .route(
-                "/view",
+                "/api/view",
                 get(|| async { b"\x89PNG\r\n\x1a\nmock-sync-bytes".to_vec() }),
             );
 
@@ -3775,7 +3775,7 @@ mod tests {
 
         // 1. Synchronous submission failure returns Err immediately with 0 bg tasks.
         let err_app = Router::new().route(
-            "/prompt",
+            "/api/prompt",
             post(|| async { (StatusCode::BAD_REQUEST, "invalid node graph") }),
         );
         let listener1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3801,11 +3801,11 @@ mod tests {
         // 2. ComfyUI execution error during background poll surfaces via Finished(Err).
         let bg_err_app = Router::new()
             .route(
-                "/prompt",
+                "/api/prompt",
                 post(|| async { axum::Json(json!({ "prompt_id": "krea2-fail-1" })) }),
             )
             .route(
-                "/history/krea2-fail-1",
+                "/api/history/krea2-fail-1",
                 get(|| async {
                     axum::Json(json!({
                         "krea2-fail-1": {
@@ -3870,7 +3870,7 @@ mod tests {
 
         let app = Router::new()
             .route(
-                "/queue",
+                "/api/queue",
                 post(move |Json(body): Json<Value>| {
                     let deleted = Arc::clone(&deleted_srv);
                     async move {
@@ -3897,7 +3897,7 @@ mod tests {
                 }),
             )
             .route(
-                "/interrupt",
+                "/api/interrupt",
                 post(move || {
                     let interrupts = Arc::clone(&interrupts_srv);
                     async move {
@@ -3952,18 +3952,18 @@ mod tests {
 
         let app = Router::new()
             .route(
-                "/prompt",
+                "/api/prompt",
                 post(|| async { axum::Json(json!({ "prompt_id": "edit-prompt-1" })) }),
             )
             .route(
-                "/history/edit-prompt-1",
+                "/api/history/edit-prompt-1",
                 get(|| async {
                     // Stay pending so the edit stays active until cancelled.
                     std::future::pending::<axum::Json<Value>>().await
                 }),
             )
             .route(
-                "/queue",
+                "/api/queue",
                 post(|| async { axum::http::StatusCode::OK }).get(|| async {
                     axum::Json(json!({
                         "queue_running": [[0, "edit-prompt-1", {}, {}, []]],
@@ -3972,7 +3972,7 @@ mod tests {
                 }),
             )
             .route(
-                "/interrupt",
+                "/api/interrupt",
                 post(move || {
                     let hits = Arc::clone(&interrupt_srv);
                     async move {
@@ -4267,7 +4267,7 @@ mod tests {
 
         let app = Router::new()
             .route(
-                "/upload/image",
+                "/api/upload/image",
                 post(move |body: axum::body::Bytes| {
                     let up_flag = Arc::clone(&up_flag);
                     async move {
@@ -4285,7 +4285,7 @@ mod tests {
                 }),
             )
             .route(
-                "/prompt",
+                "/api/prompt",
                 post(move |body: String| {
                     let sub_img = Arc::clone(&sub_img);
                     async move {
@@ -4299,7 +4299,7 @@ mod tests {
                 }),
             )
             .route(
-                "/history/pid-auto-1",
+                "/api/history/pid-auto-1",
                 get(|| async {
                     axum::Json(json!({
                         "pid-auto-1": {
@@ -4318,7 +4318,7 @@ mod tests {
                 }),
             )
             .route(
-                "/view",
+                "/api/view",
                 get(|| async { b"\x89PNG\r\n\x1a\nedited".to_vec() }),
             );
 
@@ -4548,7 +4548,7 @@ mod tests {
 
         let app = Router::new()
             .route(
-                "/upload/image",
+                "/api/upload/image",
                 post(move |_body: axum::body::Bytes| {
                     let up_cnt = Arc::clone(&up_cnt);
                     async move {
@@ -4562,7 +4562,7 @@ mod tests {
                 }),
             )
             .route(
-                "/prompt",
+                "/api/prompt",
                 post(move |body: String| {
                     let sub_graph = Arc::clone(&sub_graph);
                     async move {
@@ -4574,7 +4574,7 @@ mod tests {
                 }),
             )
             .route(
-                "/history/pid-multi-1",
+                "/api/history/pid-multi-1",
                 get(|| async {
                     axum::Json(json!({
                         "pid-multi-1": {
@@ -4593,7 +4593,7 @@ mod tests {
                 }),
             )
             .route(
-                "/view",
+                "/api/view",
                 get(|| async { b"\x89PNG\r\n\x1a\nmulti".to_vec() }),
             );
 
@@ -4769,7 +4769,7 @@ mod tests {
         let captured_srv = Arc::clone(&captured);
 
         let app = Router::new().route(
-            "/history/test",
+            "/api/history/test",
             get(move |headers: HeaderMap| {
                 let captured = Arc::clone(&captured_srv);
                 async move {
@@ -4820,7 +4820,7 @@ mod tests {
         //    and sends Authorization + custom header.
         let (client, base) = build_client("", &ctx).await.unwrap();
         client
-            .get(base.join("history/test").unwrap())
+            .get(crate::tools::comfyui::api_url(&base, "history/test").unwrap())
             .send()
             .await
             .unwrap();
@@ -4838,7 +4838,7 @@ mod tests {
         let other_captured = Arc::new(Mutex::new((String::new(), String::new())));
         let other_captured_srv = Arc::clone(&other_captured);
         let other_app = Router::new().route(
-            "/history/test",
+            "/api/history/test",
             get(move |headers: HeaderMap| {
                 let captured = Arc::clone(&other_captured_srv);
                 async move {
@@ -4887,7 +4887,7 @@ mod tests {
                 .await
                 .unwrap();
         other_client
-            .get(other_base.join("history/test").unwrap())
+            .get(crate::tools::comfyui::api_url(&other_base, "history/test").unwrap())
             .send()
             .await
             .unwrap();

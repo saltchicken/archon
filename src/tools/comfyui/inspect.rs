@@ -4,7 +4,7 @@
 use super::{
     ComfyUiArgs,
     client::{
-        OutputItem, build_client, comfy_status_error_detail, extract_outputs, view_url,
+        OutputItem, api_url, build_client, comfy_status_error_detail, extract_outputs, view_url,
     },
 };
 use crate::tools::ToolContext;
@@ -636,9 +636,7 @@ pub(super) async fn run_history(args: &ComfyUiArgs, ctx: &ToolContext) -> Result
     let requested_id = args.prompt_id.trim();
     if !requested_id.is_empty() {
         let pid = validate_path_segment(requested_id, "prompt_id")?;
-        let url = base
-            .join(&format!("history/{pid}"))
-            .context("Failed to build ComfyUI /history/{prompt_id} URL")?;
+        let url = api_url(&base, &format!("history/{pid}"))?;
         let resp = client
             .get(url)
             .timeout(Duration::from_secs(request_secs))
@@ -676,9 +674,7 @@ pub(super) async fn run_history(args: &ComfyUiArgs, ctx: &ToolContext) -> Result
         .unwrap_or(DEFAULT_HISTORY_LIMIT)
         .clamp(1, MAX_HISTORY_LIMIT);
 
-    let mut url = base
-        .join("history")
-        .context("Failed to build ComfyUI /history URL")?;
+    let mut url = api_url(&base, "history")?;
     url.query_pairs_mut()
         .append_pair("max_items", &limit.to_string());
 
@@ -790,9 +786,7 @@ pub(super) fn format_queue_response(queue: &Value) -> String {
 pub(super) async fn run_queue(args: &ComfyUiArgs, ctx: &ToolContext) -> Result<String> {
     let request_secs = ctx.config.comfyui.resolved_request_timeout_secs();
     let (client, base) = build_client(&args.server_url, ctx).await?;
-    let url = base
-        .join("queue")
-        .context("Failed to build ComfyUI /queue URL")?;
+    let url = api_url(&base, "queue")?;
     let resp = client
         .get(url)
         .timeout(Duration::from_secs(request_secs))
@@ -901,9 +895,7 @@ async fn run_models_via_object_info(
     query: &str,
     limit: usize,
 ) -> Result<String> {
-    let url = base
-        .join("object_info")
-        .context("Failed to build ComfyUI /object_info URL")?;
+    let url = api_url(base, "object_info")?;
     let resp = client
         .get(url)
         .timeout(Duration::from_secs(request_secs))
@@ -962,9 +954,7 @@ pub(super) async fn run_models(args: &ComfyUiArgs, ctx: &ToolContext) -> Result<
     // Single folder lookup: GET /models/{folder}
     if !folder_raw.is_empty() {
         let folder = validate_path_segment(folder_raw, "folder")?;
-        let url = base
-            .join(&format!("models/{folder}"))
-            .context("Failed to build ComfyUI /models/{folder} URL")?;
+        let url = api_url(&base, &format!("models/{folder}"))?;
         let resp = client
             .get(url)
             .timeout(Duration::from_secs(request_secs))
@@ -1002,9 +992,7 @@ pub(super) async fn run_models(args: &ComfyUiArgs, ctx: &ToolContext) -> Result<
     }
 
     // All folders: GET /models, then fetch each folder.
-    let root_url = base
-        .join("models")
-        .context("Failed to build ComfyUI /models URL")?;
+    let root_url = api_url(&base, "models")?;
     let resp = client
         .get(root_url)
         .timeout(Duration::from_secs(request_secs))
@@ -1034,7 +1022,7 @@ pub(super) async fn run_models(args: &ComfyUiArgs, ctx: &ToolContext) -> Result<
         if validate_path_segment(folder, "folder").is_err() {
             continue;
         }
-        let Ok(url) = base.join(&format!("models/{folder}")) else {
+        let Ok(url) = api_url(&base, &format!("models/{folder}")) else {
             continue;
         };
         let Ok(r) = client
@@ -1198,9 +1186,7 @@ pub(super) fn format_system_stats(stats: &Value) -> String {
 pub(super) async fn run_system_stats(args: &ComfyUiArgs, ctx: &ToolContext) -> Result<String> {
     let request_secs = ctx.config.comfyui.resolved_request_timeout_secs();
     let (client, base) = build_client(&args.server_url, ctx).await?;
-    let url = base
-        .join("system_stats")
-        .context("Failed to build ComfyUI /system_stats URL")?;
+    let url = api_url(&base, "system_stats")?;
     let resp = client
         .get(url)
         .timeout(Duration::from_secs(request_secs))

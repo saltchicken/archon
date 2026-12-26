@@ -16,7 +16,7 @@ use super::{
     AsyncTool, ToolContext, ToolMeta,
     comfyui::{
         ComfyTimeouts, InputImageSource, LastGeneratedVideo, LoraSpec, ResolvedLora, SavedMedia,
-        SubmitSpec, append_lora_triggers, build_client, chain_loras, format_prompt_label,
+        SubmitSpec, api_url, append_lora_triggers, build_client, chain_loras, format_prompt_label,
         format_prompt_label_str, format_saved_media, has_image_extension, is_last_video_selector,
         last_generated_video, last_generated_video_entry_for_path, parse_aspect_ratio, random_seed,
         record_generated_image_path, record_generated_video, resolve_input_audio_or_server,
@@ -2165,9 +2165,7 @@ async fn resolve_ref_unet(
         return Ok(configured.to_string());
     }
 
-    let url = base
-        .join("object_info/UNETLoader")
-        .map_err(|e| anyhow::anyhow!("Failed to build ComfyUI /object_info/UNETLoader URL: {e}"))?;
+    let url = api_url(base, "object_info/UNETLoader")?;
     let resp = client
         .get(url)
         .timeout(Duration::from_secs(timeouts.request_secs))
@@ -2783,9 +2781,7 @@ async fn run_list_models(args: &VideoGenArgs, ctx: &ToolContext) -> Result<Strin
     let timeouts = ComfyTimeouts::for_videos(args.timeout_secs, &ctx.config.comfyui);
     let (client, base) = build_client(&args.server_url, ctx).await?;
 
-    let url = base.join("object_info").map_err(|e| {
-        anyhow::anyhow!("Failed to build ComfyUI /object_info URL: {e}")
-    })?;
+    let url = api_url(&base, "object_info")?;
     let resp = client
         .get(url)
         .timeout(std::time::Duration::from_secs(timeouts.request_secs))
@@ -3279,7 +3275,7 @@ mod tests {
         let rotated_jpeg = jpeg_with_exif_orientation(64, 48, 6);
 
         let app = Router::new().route(
-            "/view",
+            "/api/view",
             get(move |Query(q): Query<HashMap<String, String>>| {
                 let bytes = png_bytes.clone();
                 let rotated = rotated_jpeg.clone();
@@ -3798,11 +3794,11 @@ mod tests {
         let (release_tx, release_rx) = watch::channel(false);
         let app = Router::new()
             .route(
-                "/prompt",
+                "/api/prompt",
                 post(|| async { axum::Json(json!({ "prompt_id": "h3-prompt-1" })) }),
             )
             .route(
-                "/history/h3-prompt-1",
+                "/api/history/h3-prompt-1",
                 get(move || {
                     let mut rx = release_rx.clone();
                     async move {
@@ -3833,7 +3829,7 @@ mod tests {
                 }),
             )
             .route(
-                "/view",
+                "/api/view",
                 get(|| async { b"\x00\x00\x00\x18ftypmp42".to_vec() }),
             );
 
@@ -3917,7 +3913,7 @@ mod tests {
 
         let app = Router::new()
             .route(
-                "/upload/image",
+                "/api/upload/image",
                 post(move |_body: axum::body::Bytes| {
                     let up = Arc::clone(&up_srv);
                     async move {
@@ -3931,7 +3927,7 @@ mod tests {
                 }),
             )
             .route(
-                "/prompt",
+                "/api/prompt",
                 post(move |body: String| {
                     let sub = Arc::clone(&sub_srv);
                     async move {
@@ -3943,11 +3939,11 @@ mod tests {
                 }),
             )
             .route(
-                "/history/h3-i2v-1",
+                "/api/history/h3-i2v-1",
                 get(|| async { std::future::pending::<axum::Json<Value>>().await }),
             )
             .route(
-                "/queue",
+                "/api/queue",
                 post(|| async { axum::http::StatusCode::OK }).get(|| async {
                     axum::Json(json!({
                         "queue_running": [[0, "h3-i2v-1", {}, {}, []]],
@@ -3956,7 +3952,7 @@ mod tests {
                 }),
             )
             .route(
-                "/interrupt",
+                "/api/interrupt",
                 post(move || {
                     let ints = Arc::clone(&int_srv);
                     async move {
@@ -4153,7 +4149,7 @@ mod tests {
 
         let app = Router::new()
             .route(
-                "/upload/image",
+                "/api/upload/image",
                 post(move |body: axum::body::Bytes| {
                     let up = Arc::clone(&up_srv);
                     async move {
@@ -4168,7 +4164,7 @@ mod tests {
                 }),
             )
             .route(
-                "/prompt",
+                "/api/prompt",
                 post(move |body: String| {
                     let sub = Arc::clone(&sub_srv);
                     async move {
@@ -4181,7 +4177,7 @@ mod tests {
                 }),
             )
             .route(
-                "/history/h3-chain-1",
+                "/api/history/h3-chain-1",
                 get(|| async {
                     axum::Json(json!({
                         "h3-chain-1": {
@@ -4215,7 +4211,7 @@ mod tests {
                 }),
             )
             .route(
-                "/history/h3-chain-2",
+                "/api/history/h3-chain-2",
                 get(|| async {
                     axum::Json(json!({
                         "h3-chain-2": {
@@ -4249,7 +4245,7 @@ mod tests {
                 }),
             )
             .route(
-                "/view",
+                "/api/view",
                 get(|Query(params): Query<HashMap<String, String>>| async move {
                     let fname = params.get("filename").cloned().unwrap_or_default();
                     if fname.ends_with(".png") {
@@ -4985,7 +4981,7 @@ mod tests {
 
         let app = Router::new()
             .route(
-                "/object_info/UNETLoader",
+                "/api/object_info/UNETLoader",
                 get(|| async {
                     axum::Json(json!({
                         "UNETLoader": {
@@ -5005,7 +5001,7 @@ mod tests {
                 }),
             )
             .route(
-                "/upload/image",
+                "/api/upload/image",
                 post(move |_body: axum::body::Bytes| {
                     let up = Arc::clone(&up_srv);
                     async move {
@@ -5021,7 +5017,7 @@ mod tests {
                 }),
             )
             .route(
-                "/prompt",
+                "/api/prompt",
                 post(move |body: String| {
                     let sub = Arc::clone(&sub_srv);
                     async move {
@@ -5034,7 +5030,7 @@ mod tests {
                 }),
             )
             .route(
-                "/history/h3-ref-1",
+                "/api/history/h3-ref-1",
                 get(|| async {
                     axum::Json(json!({
                         "h3-ref-1": {
@@ -5068,7 +5064,7 @@ mod tests {
                 }),
             )
             .route(
-                "/history/h3-ref-2",
+                "/api/history/h3-ref-2",
                 get(|| async {
                     axum::Json(json!({
                         "h3-ref-2": {
@@ -5094,7 +5090,7 @@ mod tests {
                 }),
             )
             .route(
-                "/history/h3-ref-3",
+                "/api/history/h3-ref-3",
                 get(|| async {
                     axum::Json(json!({
                         "h3-ref-3": {
@@ -5120,7 +5116,7 @@ mod tests {
                 }),
             )
             .route(
-                "/view",
+                "/api/view",
                 get(|Query(params): Query<HashMap<String, String>>| async move {
                     let fname = params.get("filename").cloned().unwrap_or_default();
                     if fname.ends_with(".png") {
