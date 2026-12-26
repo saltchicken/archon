@@ -196,6 +196,11 @@ pub trait ToolMeta {
     const DEFAULT_ACTION: Option<&'static str> = None;
     const PARAM_HINT: &'static str = "[key=value | JSON]";
     const SHORT_SUMMARY: &'static str;
+    /// Whether unconfigured working-knowledge hooks default `nudge_on_recovery`
+    /// to `true` for this tool. Defaults to `true` for domain/external tools
+    /// whose error-recovery cycles tend to uncover reusable gotchas; routine
+    /// local/plumbing tools override this to `false` to avoid noisy reminders.
+    const NUDGE_ON_RECOVERY_BY_DEFAULT: bool = true;
     type Args: DeserializeOwned + JsonSchema + Send + 'static;
 
     fn positional_keys(
@@ -1504,6 +1509,21 @@ macro_rules! register_tools {
             }
         }
 
+        /// Returns whether an unconfigured tool defaults `nudge_on_recovery` to `true`.
+        #[must_use]
+        pub fn tool_nudge_on_recovery_by_default(tool_name: &str) -> bool {
+            let trimmed = tool_name.trim();
+            if trimmed.eq_ignore_ascii_case(LOAD_TOOLS_NAME) {
+                return register_tools!(@nudge_on_recovery load_tools);
+            }
+            $(
+                if trimmed.eq_ignore_ascii_case($mod::Tool::NAME) {
+                    return register_tools!(@nudge_on_recovery $mod);
+                }
+            )*
+            false
+        }
+
         pub(super) fn tool_default_action(tool_name: &str) -> Option<&'static str> {
             match tool_name {
                 LOAD_TOOLS_NAME => register_tools!(@default_action load_tools),
@@ -1664,6 +1684,9 @@ macro_rules! register_tools {
     };
     (@short_summary $mod:ident) => {
         <$mod::Tool as ToolMeta>::SHORT_SUMMARY
+    };
+    (@nudge_on_recovery $mod:ident) => {
+        <$mod::Tool as ToolMeta>::NUDGE_ON_RECOVERY_BY_DEFAULT
     };
     (@apply_positional $mod:ident, $token:ident, $map:ident) => {
         <$mod::Tool as ToolMeta>::apply_positional_arg($token, $map)

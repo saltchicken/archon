@@ -33,6 +33,7 @@ impl ToolMeta for Tool {
     const PARAM_HINT: &'static str = "<file_path> <content> [overwrite=true]";
     const SHORT_SUMMARY: &'static str =
         "Create a new workspace file (or overwrite an existing file with overwrite=true).";
+    const NUDGE_ON_RECOVERY_BY_DEFAULT: bool = false;
     type Args = CreateFileArgs;
 
     fn positional_keys(

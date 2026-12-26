@@ -56,6 +56,7 @@ impl ToolMeta for Tool {
     const SUBACTIONS: &'static [&'static str] = &["list", "add", "update", "remove", "clear"];
     const PARAM_HINT: &'static str = "<list|add|update|remove|clear> [id=...] [title=...]";
     const SHORT_SUMMARY: &'static str = "Manage a persistent global todo backlog.";
+    const NUDGE_ON_RECOVERY_BY_DEFAULT: bool = false;
     type Args = TodoArgs;
 }
 

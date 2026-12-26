@@ -506,8 +506,9 @@ pub struct ToolKnowledgeConfig {
     pub nudge_on_use_after: u32,
 }
 
-/// Static default configuration returned for registered built-in tools that do
-/// not have an explicit `[knowledge.tools.<name>]` override.
+/// Static default configuration returned for registered built-in tools whose
+/// `ToolMeta::NUDGE_ON_RECOVERY_BY_DEFAULT` is `true` and that do not have an
+/// explicit `[knowledge.tools.<name>]` override.
 static DEFAULT_TOOL_KNOWLEDGE_CONFIG: ToolKnowledgeConfig = ToolKnowledgeConfig {
     enabled: true,
     collections: Vec::new(),
@@ -518,6 +519,23 @@ static DEFAULT_TOOL_KNOWLEDGE_CONFIG: ToolKnowledgeConfig = ToolKnowledgeConfig 
     lookup_on_error: true,
     lookup_on_use: false,
     nudge_on_recovery: true,
+    nudge_on_use: false,
+    nudge_on_use_after: 1,
+};
+
+/// Static default configuration returned for routine/plumbing built-in tools
+/// whose `ToolMeta::NUDGE_ON_RECOVERY_BY_DEFAULT` is `false` and that do not
+/// have an explicit `[knowledge.tools.<name>]` override.
+static DEFAULT_QUIET_TOOL_KNOWLEDGE_CONFIG: ToolKnowledgeConfig = ToolKnowledgeConfig {
+    enabled: true,
+    collections: Vec::new(),
+    write_collection: None,
+    brief_on_load: true,
+    brief_on_use: true,
+    inline_pinned: true,
+    lookup_on_error: true,
+    lookup_on_use: false,
+    nudge_on_recovery: false,
     nudge_on_use: false,
     nudge_on_use_after: 1,
 };
@@ -671,7 +689,9 @@ impl KnowledgeSettings {
     /// tool (`knowledge`, `load_tools`) that must not self-bind.
     ///
     /// Registered built-in tools without an explicit `[knowledge.tools.<name>]`
-    /// entry inherit [`ToolKnowledgeConfig::default()`] (opt-out by default).
+    /// entry inherit default opt-out working-knowledge settings (with
+    /// `nudge_on_recovery` governed by
+    /// `ToolMeta::NUDGE_ON_RECOVERY_BY_DEFAULT`).
     #[must_use]
     pub fn tool_config(&self, tool_name: &str) -> Option<&ToolKnowledgeConfig> {
         if !self.tool_knowledge {
@@ -689,10 +709,19 @@ impl KnowledgeSettings {
         if let Some(cfg) = self.configured_tool_entry(trimmed) {
             return cfg.enabled.then_some(cfg);
         }
-        crate::tools::ALL_TOOL_NAMES
+        if crate::tools::ALL_TOOL_NAMES
             .iter()
             .any(|&name| name.eq_ignore_ascii_case(trimmed))
-            .then_some(&DEFAULT_TOOL_KNOWLEDGE_CONFIG)
+        {
+            return Some(
+                if crate::tools::tool_nudge_on_recovery_by_default(trimmed) {
+                    &DEFAULT_TOOL_KNOWLEDGE_CONFIG
+                } else {
+                    &DEFAULT_QUIET_TOOL_KNOWLEDGE_CONFIG
+                },
+            );
+        }
+        None
     }
 
     /// Resolves the ordered, deduplicated list of knowledge collections bound
@@ -1837,9 +1866,17 @@ collections = ["meta"]
 "#;
         let settings: KnowledgeSettings = toml::from_str(raw).unwrap();
 
-        // Unconfigured registered built-in tools inherit default opt-out config.
+        // Unconfigured registered built-in tools inherit default opt-out config;
+        // routine plumbing tools (`read_file`) default `nudge_on_recovery` to
+        // `false`, while domain/external tools (`git`) default it to `true`.
         let rf = settings.tool_config("read_file").unwrap();
-        assert_eq!(rf, &ToolKnowledgeConfig::default());
+        assert_eq!(
+            rf,
+            &ToolKnowledgeConfig {
+                nudge_on_recovery: false,
+                ..ToolKnowledgeConfig::default()
+            }
+        );
         assert!(settings.configured_tool_entry("read_file").is_none());
         assert_eq!(
             settings.resolved_tool_collections("read_file"),
@@ -1851,6 +1888,10 @@ collections = ["meta"]
                 .as_deref(),
             Some("read_file")
         );
+        let git = settings.tool_config("git").unwrap();
+        assert_eq!(git, &ToolKnowledgeConfig::default());
+        assert!(git.nudge_on_recovery);
+        assert!(settings.configured_tool_entry("git").is_none());
 
         // Unknown / unregistered tool names return None.
         assert!(settings.tool_config("not_a_real_tool").is_none());

@@ -68,6 +68,7 @@ impl ToolMeta for Tool {
     const PARAM_HINT: &'static str = "<question> [options=[...]] [default=...]";
     const SHORT_SUMMARY: &'static str =
         "Pause and ask the user a clarifying question (with optional choices and default).";
+    const NUDGE_ON_RECOVERY_BY_DEFAULT: bool = false;
     type Args = AskUserArgs;
 
     fn positional_keys(_token: &str, _map: &Map<String, Value>) -> &'static [&'static str] {

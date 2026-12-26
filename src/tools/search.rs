@@ -48,6 +48,7 @@ impl ToolMeta for Tool {
     const PARAM_HINT: &'static str = "<pattern> [path] [include=...] [files_with_matches=true]";
     const SHORT_SUMMARY: &'static str =
         "Search workspace or read_roots file contents with regex or literal strings.";
+    const NUDGE_ON_RECOVERY_BY_DEFAULT: bool = false;
     type Args = SearchArgs;
 
     fn positional_keys(

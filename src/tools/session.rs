@@ -201,6 +201,7 @@ impl ToolMeta for Tool {
     const PARAM_HINT: &'static str = "<list|search|read|stats|rename|pin> [id=...] [query=...]";
     const SHORT_SUMMARY: &'static str =
         "List, search, read slices, view stats, rename, or pin past Archon chat sessions.";
+    const NUDGE_ON_RECOVERY_BY_DEFAULT: bool = false;
     type Args = SessionArgs;
 }
 

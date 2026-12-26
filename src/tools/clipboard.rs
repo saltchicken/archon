@@ -272,6 +272,7 @@ impl ToolMeta for Tool {
         "<read_text|read_image|copy_text|copy_image> [text=... | image=... | max_chars=N]";
     const SHORT_SUMMARY: &'static str =
         "Read text/image from, or copy text/image to, the system clipboard.";
+    const NUDGE_ON_RECOVERY_BY_DEFAULT: bool = false;
     type Args = ClipboardArgs;
 
     fn positional_keys(

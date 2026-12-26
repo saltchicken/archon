@@ -63,6 +63,7 @@ impl ToolMeta for Tool {
     const DESCRIPTION: &'static str = "Send a desktop notification via notify-send (dunst). Supports optional action buttons (e.g. Retry, Dismiss) that block until the user clicks one; the selected action name is retrievable via the `process_monitor` tool (action=poll).";
     const PARAM_HINT: &'static str = "[low|normal|critical] <summary> [body]";
     const SHORT_SUMMARY: &'static str = "Send a desktop notification via notify-send (dunst), optionally with interactive action buttons.";
+    const NUDGE_ON_RECOVERY_BY_DEFAULT: bool = false;
     type Args = NotifyArgs;
 
     fn positional_keys(

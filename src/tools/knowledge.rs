@@ -2302,31 +2302,12 @@ pub fn format_tool_error_hints_with_extra_collections(
     Some(out)
 }
 
-/// Returns `true` if `collection` currently has at least one indexed source in
-/// `knowledge.db` (read-only; returns `false` if the DB does not exist).
-fn collection_has_sources(settings: &KnowledgeSettings, collection: &str) -> bool {
-    let Some(conn) = open_readonly_knowledge_db(settings) else {
-        return false;
-    };
-    conn.query_row(
-        "SELECT 1 FROM knowledge_sources WHERE collection = ?1 LIMIT 1",
-        params![collection],
-        |_| Ok(()),
-    )
-    .optional()
-    .ok()
-    .flatten()
-    .is_some()
-}
-
 /// Formats a compact one-line reminder to save a reusable lesson after
 /// `tool_name` recovers from an earlier failure in the same session.
 ///
-/// For implicit (unconfigured) built-in tools, only emits a reminder when the
-/// target `write_collection` already has at least one entry in `knowledge.db`,
-/// avoiding recovery-nudge spam on routine file/search tools. Explicitly
-/// configured `[knowledge.tools.<name>]` entries always honor
-/// `nudge_on_recovery` even before their collection has entries.
+/// Whether unconfigured built-in tools nudge on recovery is controlled by
+/// `ToolMeta::NUDGE_ON_RECOVERY_BY_DEFAULT` (via `KnowledgeSettings::tool_config`),
+/// and can always be overridden per tool under `[knowledge.tools.<name>]`.
 #[must_use]
 pub fn format_tool_recovery_nudge(settings: &KnowledgeSettings, tool_name: &str) -> Option<String> {
     let cfg = settings.tool_config(tool_name)?;
@@ -2334,11 +2315,6 @@ pub fn format_tool_recovery_nudge(settings: &KnowledgeSettings, tool_name: &str)
         return None;
     }
     let write_col = settings.resolved_tool_write_collection(tool_name)?;
-    if settings.configured_tool_entry(tool_name).is_none()
-        && !collection_has_sources(settings, &write_col)
-    {
-        return None;
-    }
     Some(format!(
         "[Working knowledge: `{tool_name}` recovered after an earlier error. If the fix is reusable, record a concise lesson via `knowledge(action: \"add\", collection: \"{write_col}\", kind: \"lesson\", ...)`]"
     ))
@@ -3771,6 +3747,7 @@ impl ToolMeta for Tool {
     const DEFAULT_ACTION: Option<&'static str> = Some("list");
     const PARAM_HINT: &'static str = "<query|get|add|update|ingest|list|remove> [args...] [collection=...]";
     const SHORT_SUMMARY: &'static str = "Search, read (`get`), add, update, ingest, list, or remove local knowledge via SQLite FTS5 BM25 (use `query` directly for lookups).";
+    const NUDGE_ON_RECOVERY_BY_DEFAULT: bool = false;
     type Args = KnowledgeArgs;
 
     fn positional_keys(
@@ -6642,15 +6619,27 @@ Fix line C.";
         let mut ctx = test_ctx(&tmp);
         assert!(ctx.config.knowledge.tools.is_empty());
 
-        // 1. Before any entries exist: briefs, playbooks, error hints, and
-        //    implicit recovery nudges are all silent no-ops.
+        // 1. Before any entries exist: briefs, playbooks, and error hints are
+        //    silent no-ops; routine plumbing tools (`read_file`, `edit_file`)
+        //    stay quiet on recovery, while domain/external tools (`cargo`,
+        //    `git`) nudge immediately for cold-start lesson capture.
         assert!(load_tool_playbooks_snapshot(&ctx.config.knowledge).is_empty());
         assert!(format_tool_load_brief(&ctx.config.knowledge, "cargo").is_none());
         assert!(
             format_tool_error_hints(&ctx.config.knowledge, "cargo", "E0308 mismatch").is_none()
         );
         assert!(format_tool_recovery_nudge(&ctx.config.knowledge, "read_file").is_none());
-        assert!(format_tool_recovery_nudge(&ctx.config.knowledge, "cargo").is_none());
+        assert!(format_tool_recovery_nudge(&ctx.config.knowledge, "edit_file").is_none());
+        let cold_cargo_nudge = format_tool_recovery_nudge(&ctx.config.knowledge, "cargo").unwrap();
+        assert!(
+            cold_cargo_nudge.contains("collection: \"cargo\""),
+            "{cold_cargo_nudge}"
+        );
+        let cold_git_nudge = format_tool_recovery_nudge(&ctx.config.knowledge, "git").unwrap();
+        assert!(
+            cold_git_nudge.contains("collection: \"git\""),
+            "{cold_git_nudge}"
+        );
 
         // 2. Store a pinned playbook and a troubleshooting lesson in `cargo`
         //    without declaring `[knowledge.tools.cargo]`.
@@ -6684,7 +6673,8 @@ Fix line C.";
         .unwrap();
 
         // 3. Playbook snapshot, load brief, error hints, and recovery nudge all
-        //    activate automatically for `cargo`, while `read_file` stays silent.
+        //    activate automatically for `cargo`, while `read_file` stays quiet
+        //    on recovery even if a note is added to `read_file`.
         let playbooks = load_tool_playbooks_snapshot(&ctx.config.knowledge);
         assert_eq!(playbooks.len(), 1);
         assert!(playbooks.contains_key("cargo"));
@@ -6709,14 +6699,25 @@ Fix line C.";
         );
         assert!(format_tool_recovery_nudge(&ctx.config.knowledge, "read_file").is_none());
 
-        // 4. Explicit opt-in `[knowledge.tools.git]` fires recovery nudge even
-        //    before `git` has any entries in knowledge.db.
+        // 4. Explicit opt-in `[knowledge.tools.read_file]` enables recovery
+        //    nudges for a quiet tool, while `nudge_on_recovery = false` can opt
+        //    a domain tool out of recovery nudges without disabling briefs.
         ctx.config
             .knowledge
             .tools
-            .insert("git".into(), ToolKnowledgeConfig::default());
-        let git_nudge = format_tool_recovery_nudge(&ctx.config.knowledge, "git").unwrap();
-        assert!(git_nudge.contains("collection: \"git\""), "{git_nudge}");
+            .insert("read_file".into(), ToolKnowledgeConfig::default());
+        let rf_nudge = format_tool_recovery_nudge(&ctx.config.knowledge, "read_file").unwrap();
+        assert!(rf_nudge.contains("collection: \"read_file\""), "{rf_nudge}");
+
+        ctx.config.knowledge.tools.insert(
+            "cargo".into(),
+            ToolKnowledgeConfig {
+                nudge_on_recovery: false,
+                ..ToolKnowledgeConfig::default()
+            },
+        );
+        assert!(format_tool_recovery_nudge(&ctx.config.knowledge, "cargo").is_none());
+        assert!(format_tool_load_brief(&ctx.config.knowledge, "cargo").is_some());
 
         // 5. Explicit opt-out (`enabled = false`) disables all hooks for `cargo`
         //    even though `cargo` has entries in knowledge.db.

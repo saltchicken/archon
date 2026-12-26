@@ -447,6 +447,7 @@ impl ToolMeta for Tool {
     const PARAM_HINT: &'static str = "[list|add|update|remove|clear] [title=...] [id=...]";
     const SHORT_SUMMARY: &'static str =
         "Manage a session-scoped execution plan of tasks across turns and compactions.";
+    const NUDGE_ON_RECOVERY_BY_DEFAULT: bool = false;
 
     type Args = PlanArgs;
 

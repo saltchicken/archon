@@ -130,6 +130,7 @@ impl ToolMeta for Tool {
     const PARAM_HINT: &'static str = "{\"file_path\": \"...\", \"edits\": [...]}";
     const SHORT_SUMMARY: &'static str =
         "Apply exact search/replace edits to an existing workspace file.";
+    const NUDGE_ON_RECOVERY_BY_DEFAULT: bool = false;
     type Args = EditFileArgs;
 
     fn format_approval(

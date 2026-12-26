@@ -141,6 +141,7 @@ impl ToolMeta for Tool {
     const DESCRIPTION: &'static str = "Record the structured severity counts of a code review (critical/high/medium/low/nit) so an automated workflow gate can decide whether to loop back for fixes. Call this exactly once at the end of a review with integer counts of your findings by severity.";
     const SHORT_SUMMARY: &'static str =
         "Record structured review severity counts for workflow gating.";
+    const NUDGE_ON_RECOVERY_BY_DEFAULT: bool = false;
 
     type Args = VerdictArgs;
 }

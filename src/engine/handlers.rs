@@ -371,8 +371,13 @@ impl CoreEngine {
                     disabled_bindings.push(tool_name);
                 }
             } else if indexed_collections.contains(tool_name) {
+                let default_hooks = if tools::tool_nudge_on_recovery_by_default(tool_name) {
+                    "brief-load, brief-use, inline-pinned, error, nudge-recovery"
+                } else {
+                    "brief-load, brief-use, inline-pinned, error"
+                };
                 active_bindings.push(format!(
-                    "- {tool_name} -> {tool_name} (default; hooks: brief-load, brief-use, inline-pinned, error, nudge-recovery)"
+                    "- {tool_name} -> {tool_name} (default; hooks: {default_hooks})"
                 ));
             }
         }

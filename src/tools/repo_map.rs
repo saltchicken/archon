@@ -1896,6 +1896,7 @@ impl ToolMeta for Tool {
     const PARAM_HINT: &'static str =
         "[map|tree|definition|references] [symbol|target_path] [target_path] [crate_name=...]";
     const SHORT_SUMMARY: &'static str = "Tree-sitter AST code intelligence and `.gitignore`-guided directory tree (map, tree, definitions, references).";
+    const NUDGE_ON_RECOVERY_BY_DEFAULT: bool = false;
     type Args = RepoMapArgs;
 
     fn positional_keys(

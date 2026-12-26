@@ -34,6 +34,7 @@ impl ToolMeta for Tool {
         "<task> [instructions=...] [model=...] [tools=a,b,c] [max_turns=N]";
     const SHORT_SUMMARY: &'static str =
         "Run an isolated subagent loop and return only its final report.";
+    const NUDGE_ON_RECOVERY_BY_DEFAULT: bool = false;
     type Args = SubAgentArgs;
 
     fn positional_keys(

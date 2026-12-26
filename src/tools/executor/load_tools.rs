@@ -225,6 +225,7 @@ impl ToolMeta for Tool {
     const DESCRIPTION: &'static str = "Activate one or more deferred tools (or `@group` names) so their full JSON schemas become available on the next turn. Automatically returns any bound working-knowledge briefs/playbooks for newly loaded tools.";
     const PARAM_HINT: &'static str = "<tool|@group> [tool|@group ...]";
     const SHORT_SUMMARY: &'static str = "Activate deferred tools or @groups on demand so their full schemas are loaded on the next turn.";
+    const NUDGE_ON_RECOVERY_BY_DEFAULT: bool = false;
     type Args = LoadToolsArgs;
 
     fn apply_positional_arg(token: &str, map: &mut serde_json::Map<String, serde_json::Value>) {

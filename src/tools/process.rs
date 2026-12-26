@@ -65,6 +65,7 @@ impl ToolMeta for Tool {
     const PARAM_HINT: &'static str = "<list|output|poll|kill|clean> [id]";
     const SHORT_SUMMARY: &'static str =
         "List, peek output, poll, kill, or clean up background jobs started by other tools.";
+    const NUDGE_ON_RECOVERY_BY_DEFAULT: bool = false;
     type Args = ProcessArgs;
 
     fn positional_keys(

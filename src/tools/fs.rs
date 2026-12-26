@@ -319,6 +319,7 @@ impl ToolMeta for Tool {
     const PARAM_HINT: &'static str = "<list|rename|copy|remove> [path] [destination]";
     const SHORT_SUMMARY: &'static str =
         "List directory contents or rename, copy, and remove files/directories.";
+    const NUDGE_ON_RECOVERY_BY_DEFAULT: bool = false;
     type Args = FsArgs;
 
     fn positional_keys(

@@ -2084,17 +2084,32 @@ Coder."#,
         let msg3 = &engine.session.messages.last().unwrap().content;
         assert!(!msg3.contains("Working knowledge:"));
 
-        // 5. Unconfigured tool (`git`) never tracks or nudges.
-        let git_source = || ToolExecSource::Model {
-            tool_name: "git".into(),
-            summary: "git status".into(),
-            arguments: json!({"action": "status"}),
+        // 5. Routine plumbing tools (`read_file`) never track or nudge by
+        //    default, while unconfigured domain tools (`git`) DO nudge on
+        //    recovery even before their collection has any entries.
+        let read_source = || ToolExecSource::Model {
+            tool_name: "read_file".into(),
+            summary: "read_file missing.rs".into(),
+            arguments: json!({"files": [{"file_path": "missing.rs"}]}),
         };
         engine
-            .complete_tool_exec(git_source(), "Error: boom".into(), false, true, Some(true))
+            .complete_tool_exec(
+                read_source(),
+                "Error: not found".into(),
+                false,
+                true,
+                Some(true),
+            )
             .await;
+        assert!(!engine.session.errored_knowledge_tools.contains("read_file"));
         engine
-            .complete_tool_exec(git_source(), "clean".into(), false, false, Some(false))
+            .complete_tool_exec(
+                read_source(),
+                "fn main() {}".into(),
+                false,
+                false,
+                Some(false),
+            )
             .await;
         assert!(
             !engine
@@ -2105,6 +2120,25 @@ Coder."#,
                 .content
                 .contains("Working knowledge:")
         );
+
+        let git_source = || ToolExecSource::Model {
+            tool_name: "git".into(),
+            summary: "git status".into(),
+            arguments: json!({"action": "status"}),
+        };
+        engine
+            .complete_tool_exec(git_source(), "Error: boom".into(), false, true, Some(true))
+            .await;
+        assert!(engine.session.errored_knowledge_tools.contains("git"));
+        engine
+            .complete_tool_exec(git_source(), "clean".into(), false, false, Some(false))
+            .await;
+        let git_msg = &engine.session.messages.last().unwrap().content;
+        assert!(
+            git_msg.contains("`git` recovered after an earlier error"),
+            "expected cold-start recovery nudge for unconfigured domain tool `git`, got: {git_msg}"
+        );
+        assert!(git_msg.contains("collection: \"git\""));
 
         // 6. User-attached feedback suffix on a failing soft command still arms
         //    recovery via `on_tool_exec_finished` (does not misclassify as success).

@@ -149,6 +149,7 @@ impl ToolMeta for Tool {
     const PARAM_HINT: &'static str =
         "<list|read|add|remove|set|clear|enable|disable> [item]";
     const SHORT_SUMMARY: &'static str = "Read or update persistent user memory.";
+    const NUDGE_ON_RECOVERY_BY_DEFAULT: bool = false;
     type Args = MemoryArgs;
 
     fn positional_keys(
