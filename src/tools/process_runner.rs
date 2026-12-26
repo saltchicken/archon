@@ -750,7 +750,7 @@ mod tests {
             assert_eq!(parsed.port, expected_port);
         }
 
-        // Manual `#process_runner spawn app port=8080` deserializes cleanly.
+        // Manual `/process_runner spawn app port=8080` deserializes cleanly.
         let (call, _) =
             crate::tools::manual::parse_manual_tool_call("process_runner spawn app port=8080")
                 .expect("manual call should parse");

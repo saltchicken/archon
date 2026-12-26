@@ -1,6 +1,6 @@
 use super::{
     ActiveModal, CodeCopyButton, ForkButton, KnowledgeFoldButton, Link, LinkTarget, MsgUiState,
-    PreserveButton, SlashCommand, StyledMessage, TuiApp, images,
+    PreserveButton, StyledMessage, TuiApp, commands::matching_unified_slash_triggers, images,
     markdown::{
         RenderedMarkdown, extract_code_block_from, is_opening_code_fence,
         render_markdown_with_links, spans_display_width,
@@ -455,39 +455,97 @@ impl TuiApp {
             .first()
             .map_or("", |l| l.trim_start());
 
-        if let Some(cmd_prefix) = first_trimmed.strip_prefix('/') {
-            if let Some((cmd, _rest)) = cmd_prefix.split_once(char::is_whitespace) {
-                if cmd.eq_ignore_ascii_case("tools") {
-                    return Some(
-                        " Prompt — /tools [list | +<name|@group> | -<name|@group> | reset] ".into(),
-                    );
+        if !first_trimmed.starts_with("///")
+            && let Some((include_ctx, prefix_mark, rest)) = first_trimmed
+                .strip_prefix("//")
+                .map(|r| (true, "//", r))
+                .or_else(|| first_trimmed.strip_prefix('/').map(|r| (false, "/", r)))
+            && !rest.starts_with(char::is_whitespace)
+        {
+            if let Some((cmd, _rest)) = rest.split_once(char::is_whitespace) {
+                if !include_ctx {
+                    if cmd.eq_ignore_ascii_case("tools") {
+                        return Some(
+                            " Prompt — /tools [list | +<name|@group> | -<name|@group> | reset] "
+                                .into(),
+                        );
+                    }
+                    if cmd.eq_ignore_ascii_case("knowledge") {
+                        return Some(
+                            " Prompt — /knowledge [status | on | off | +<tool>[=cols] | -<tool> | reload | reset | query|get|add|update|ingest|list|remove ...] ".into(),
+                        );
+                    }
+                    if cmd.eq_ignore_ascii_case("memory") {
+                        return Some(
+                            " Prompt — /memory [list | read | add | remove | set | clear | on | off | <fact>] ".into(),
+                        );
+                    }
+                    if cmd.eq_ignore_ascii_case("pin") {
+                        return Some(
+                            " Prompt — /pin [url|tab_id] [auto|selection|article|full] [selector=<css>] | /pin session ".into(),
+                        );
+                    }
+                    if cmd.eq_ignore_ascii_case("unpin") {
+                        return Some(" Prompt — /unpin [id | url | all] ".into());
+                    }
+                    if cmd.eq_ignore_ascii_case("jobs") {
+                        return Some(" Prompt — /jobs [list | cancel <id|all> | clear] ".into());
+                    }
+                    if cmd.eq_ignore_ascii_case("plan") {
+                        return Some(
+                            " Prompt — /plan [list|add|update|remove|clear ...] | [import] <file.md|clipboard> [--replace] ".into(),
+                        );
+                    }
+                    if cmd.eq_ignore_ascii_case("cd") {
+                        return Some(" Prompt — /cd <path> ".into());
+                    }
                 }
-                if cmd.eq_ignore_ascii_case("knowledge") {
-                    return Some(
-                        " Prompt — /knowledge [status | on | off | +<tool>[=cols] | -<tool> | reload | reset] ".into(),
-                    );
-                }
-                if cmd.eq_ignore_ascii_case("pin") {
-                    return Some(
-                        " Prompt — /pin [url|tab_id] [auto|selection|article|full] [selector=<css>] | /pin session ".into(),
-                    );
-                }
-                if cmd.eq_ignore_ascii_case("unpin") {
-                    return Some(" Prompt — /unpin [id | url | all] ".into());
-                }
-                if cmd.eq_ignore_ascii_case("jobs") {
-                    return Some(" Prompt — /jobs [list | cancel <id|all> | clear] ".into());
-                }
-                if cmd.eq_ignore_ascii_case("plan") {
-                    return Some(" Prompt — /plan <file.md> [--replace] ".into());
-                }
-                if cmd.eq_ignore_ascii_case("cd") {
-                    return Some(" Prompt — /cd <path> ".into());
-                }
-                return None;
+                let base_name = cmd.split_once(':').map_or(cmd, |(n, _)| n);
+                return tools::canonical_tool_name(base_name).map(|canonical| {
+                    let mode_label = if include_ctx { "+CTX" } else { "local" };
+                    let hint = tools::tool_param_hint(canonical);
+                    let ctx_note = if include_ctx {
+                        "adds output to context"
+                    } else {
+                        "local only; use // to add to context"
+                    };
+                    format!(
+                        " Prompt — Tool ({mode_label}): {prefix_mark}{cmd} {hint} ({ctx_note}) "
+                    )
+                });
             }
-            let matches = SlashCommand::matching_triggers(cmd_prefix);
-            (!matches.is_empty()).then(|| format!(" Prompt — Commands: {} ", matches.join(" │ ")))
+            if include_ctx {
+                let matches: Vec<String> = tools::matching_tool_triggers("//", rest)
+                    .into_iter()
+                    .take(6)
+                    .collect();
+                (!matches.is_empty()).then(|| {
+                    format!(" Prompt — Tools (+CTX): {} ", matches.join(" │ "))
+                })
+            } else {
+                let matches: Vec<String> = matching_unified_slash_triggers(rest)
+                    .into_iter()
+                    .take(8)
+                    .collect();
+                if !matches.is_empty() {
+                    let suffix = if rest.is_empty() {
+                        " (or //<tool> for +CTX)"
+                    } else {
+                        ""
+                    };
+                    let label = if rest.contains(':') {
+                        "Tool Actions"
+                    } else {
+                        "Commands & Tools"
+                    };
+                    Some(format!(
+                        " Prompt — {label}: {}{suffix} ",
+                        matches.join(" │ ")
+                    ))
+                } else {
+                    None
+                }
+            }
         } else if let Some(rest) = first_trimmed.strip_prefix('@') {
             if let Some(ws_idx) = rest.find(char::is_whitespace) {
                 let cmd_token = &rest[..ws_idx];
@@ -528,50 +586,6 @@ impl TuiApp {
                     .take(4)
                     .collect();
                 (!matches.is_empty()).then(|| format!(" Prompt — Skills: {} ", matches.join(" │ ")))
-            }
-        } else if !first_trimmed.starts_with("###")
-            && let Some((include_ctx, prefix_mark, rest)) = first_trimmed
-                .strip_prefix("##")
-                .map(|r| (true, "##", r))
-                .or_else(|| first_trimmed.strip_prefix('#').map(|r| (false, "#", r)))
-            && !rest.starts_with(char::is_whitespace)
-        {
-            let mode_label = if include_ctx { "+CTX" } else { "local" };
-            if let Some(ws_idx) = rest.find(char::is_whitespace) {
-                let tool_token = &rest[..ws_idx];
-                let base_name = tool_token.split_once(':').map_or(tool_token, |(n, _)| n);
-                tools::ALL_TOOL_NAMES
-                    .iter()
-                    .find(|&&name| name.eq_ignore_ascii_case(base_name))
-                    .map(|&canonical| {
-                        let hint = tools::tool_param_hint(canonical);
-                        let ctx_note = if include_ctx {
-                            "adds output to context"
-                        } else {
-                            "local only; use ## to add to context"
-                        };
-                        format!(
-                            " Prompt — Tool ({mode_label}): {prefix_mark}{tool_token} {hint} ({ctx_note}) "
-                        )
-                    })
-            } else {
-                let matches: Vec<String> = tools::matching_tool_triggers(prefix_mark, rest)
-                    .into_iter()
-                    .take(6)
-                    .collect();
-                if !matches.is_empty() {
-                    let suffix = if !include_ctx && rest.is_empty() {
-                        " (or ##<tool> for +CTX)"
-                    } else {
-                        ""
-                    };
-                    Some(format!(
-                        " Prompt — Tools ({mode_label}): {}{suffix} ",
-                        matches.join(" │ ")
-                    ))
-                } else {
-                    None
-                }
             }
         } else if first_trimmed.starts_with("!!") {
             Some(

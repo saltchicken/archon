@@ -1250,15 +1250,15 @@ pub fn format_call_summary(call: &ToolCall) -> String {
     }
 }
 
-pub fn parse_hash_tool_prefix(raw_prompt: &str) -> Option<(bool, &str)> {
+pub fn parse_slash_tool_prefix(raw_prompt: &str) -> Option<(bool, &str)> {
     let trimmed = raw_prompt.trim();
-    if trimmed.starts_with("###") {
+    if trimmed.starts_with("///") {
         return None;
     }
-    let (include_in_context, rest) = if let Some(r) = trimmed.strip_prefix("##") {
+    let (include_in_context, rest) = if let Some(r) = trimmed.strip_prefix("//") {
         (true, r)
     } else {
-        (false, trimmed.strip_prefix('#')?)
+        (false, trimmed.strip_prefix('/')?)
     };
     if rest.is_empty() || rest.starts_with(char::is_whitespace) {
         return None;
@@ -1266,10 +1266,26 @@ pub fn parse_hash_tool_prefix(raw_prompt: &str) -> Option<(bool, &str)> {
     Some((include_in_context, rest))
 }
 
+pub fn canonical_tool_name(raw_name: &str) -> Option<&'static str> {
+    let name = raw_name.trim();
+    if name.eq_ignore_ascii_case(LOAD_TOOLS_NAME) {
+        return Some(LOAD_TOOLS_NAME);
+    }
+    ALL_TOOL_NAMES
+        .iter()
+        .copied()
+        .find(|&candidate| candidate.eq_ignore_ascii_case(name))
+}
+
+pub fn is_known_tool_token(token: &str) -> bool {
+    let base = token.split_once(':').map_or(token, |(name, _)| name);
+    canonical_tool_name(base).is_some()
+}
+
 pub fn matching_tool_triggers(prefix_mark: &str, query: &str) -> Vec<String> {
     let lower = query.to_ascii_lowercase();
     if let Some((tool_part, sub_part)) = lower.split_once(':') {
-        let Some(&canonical) = ALL_TOOL_NAMES.iter().find(|&&t| t == tool_part) else {
+        let Some(canonical) = canonical_tool_name(tool_part) else {
             return Vec::new();
         };
         return tool_subactions(canonical)
@@ -1279,11 +1295,14 @@ pub fn matching_tool_triggers(prefix_mark: &str, query: &str) -> Vec<String> {
             .collect();
     }
 
-    ALL_TOOL_NAMES
-        .iter()
+    let mut matches: Vec<String> = std::iter::once(&LOAD_TOOLS_NAME)
+        .chain(ALL_TOOL_NAMES.iter())
         .filter(|&&name| name.starts_with(&lower))
         .map(|&name| format!("{prefix_mark}{name}"))
-        .collect()
+        .collect();
+    matches.sort();
+    matches.dedup();
+    matches
 }
 
 pub fn auto_approve_match_specificity(call: &ToolCall, rule: &str) -> Option<u8> {

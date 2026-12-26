@@ -144,7 +144,7 @@ mod tests {
 
     #[test]
     fn subagent_args_accept_manual_csv_tools_and_stringified_max_turns() {
-        // Matches PARAM_HINT: `#subagent "check auth" tools=search,read_file max_turns=12`
+        // Matches PARAM_HINT: `/subagent "check auth" tools=search,read_file max_turns=12`
         let (call, _) = crate::tools::manual::parse_manual_tool_call(
             r#"subagent "check auth" tools=search,read_file,git:status max_turns=12"#,
         )

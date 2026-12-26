@@ -1279,7 +1279,7 @@ impl CoreEngine {
             }
         };
 
-        let prefix = if include_in_context { "##" } else { "#" };
+        let prefix = if include_in_context { "//" } else { "/" };
         info!("Executing manual tool call ({prefix}): {summary}");
         let _ = self.tx.send(EngineEvent::ToolStarted {
             summary: format!("{prefix}{summary}"),
@@ -1352,7 +1352,7 @@ impl CoreEngine {
                 }
                 ToolExecSource::ManualTool {
                     tool_name, summary, ..
-                } => (tool_name.clone(), format!("##{summary}"), 1, 1),
+                } => (tool_name.clone(), format!("//{summary}"), 1, 1),
             };
 
             let preview = res.truncated_output.clone();

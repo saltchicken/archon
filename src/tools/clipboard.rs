@@ -106,7 +106,7 @@ fn truncate_clipboard_text(text: &str, cap: usize) -> String {
 }
 
 /// Coerce a positional token to its natural JSON type (number/boolean) so that
-/// `#clipboard read_text 500` yields `max_chars: 500`, matching the named-arg path
+/// `/clipboard read_text 500` yields `max_chars: 500`, matching the named-arg path
 /// (`parse_manual_arg_value`) instead of the trait default's string coercion.
 fn coerce_positional_value(raw: &str) -> Value {
     match raw {

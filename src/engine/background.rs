@@ -209,7 +209,7 @@ pub struct BackgroundTaskSpawner {
     tasks: Arc<Mutex<HashMap<String, ActiveBgTask>>>,
     next_id: Arc<AtomicU64>,
     /// Ceiling applied to spawned tasks' `include_in_context` flag. Defaults
-    /// to `true`; local-only manual `#tool` calls clone a handle with `false`
+    /// to `true`; local-only manual `/tool` calls clone a handle with `false`
     /// so background completions never leak into model context.
     include_in_context: bool,
 }
@@ -228,7 +228,7 @@ impl BackgroundTaskSpawner {
     }
 
     /// Return a cloned handle that caps `include_in_context` for tasks spawned
-    /// through it (used by manual `#tool` invocations where `allow == false`).
+    /// through it (used by manual `/tool` invocations where `allow == false`).
     pub fn with_include_in_context(&self, allow: bool) -> Self {
         Self {
             include_in_context: self.include_in_context && allow,
@@ -1193,7 +1193,7 @@ mod tests {
         let local_only = spawner.with_include_in_context(false);
 
         // Even when the tool spec requests `include_in_context: true`, a
-        // local-only spawner (used by manual `#tool`) must cap it to `false`.
+        // local-only spawner (used by manual `/tool`) must cap it to `false`.
         local_only.spawn(sample_spec("sess-1"), |_progress| async move {
             Ok("Local-only image".into())
         });

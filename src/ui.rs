@@ -9,8 +9,6 @@ mod render;
 pub mod theme;
 mod video_preview;
 
-use commands::SlashCommand;
-
 use crate::{
     attachments::ImageAttachment,
     config::{Config, Memory},

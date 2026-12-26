@@ -65,6 +65,83 @@ impl SlashCommand {
     }
 }
 
+pub(super) fn matching_unified_slash_triggers(prefix: &str) -> Vec<String> {
+    if prefix.contains(':') {
+        return crate::tools::matching_tool_triggers("/", prefix);
+    }
+    let mut matches = SlashCommand::matching_triggers(prefix);
+    matches.extend(crate::tools::matching_tool_triggers("/", prefix));
+    matches.sort();
+    matches.dedup();
+    matches
+}
+
+fn should_dispatch_knowledge_tool(args: &str) -> bool {
+    let trimmed = args.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with('{') {
+        return true;
+    }
+    let first = trimmed.split_whitespace().next().unwrap_or("");
+    matches!(
+        first.to_ascii_lowercase().as_str(),
+        "query" | "get" | "add" | "update" | "ingest" | "list" | "remove"
+    )
+}
+
+fn should_dispatch_memory_tool(args: &str) -> bool {
+    let trimmed = args.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with('{') {
+        return true;
+    }
+    let mut parts = trimmed.split_whitespace();
+    let first = parts.next().unwrap_or("").to_ascii_lowercase();
+    if matches!(
+        first.as_str(),
+        "list" | "read" | "get" | "remove" | "delete" | "rm" | "set"
+    ) {
+        return true;
+    }
+    if first == "add"
+        && let Some(next) = parts.next()
+    {
+        return next.starts_with("item=")
+            || next.starts_with("items=")
+            || next.starts_with("action=");
+    }
+    false
+}
+
+fn should_dispatch_plan_tool(args: &str) -> bool {
+    let trimmed = args.trim();
+    if trimmed.is_empty() || trimmed.starts_with('{') {
+        return true;
+    }
+    let first = trimmed.split_whitespace().next().unwrap_or("");
+    matches!(
+        first.to_ascii_lowercase().as_str(),
+        "list" | "add" | "update" | "remove" | "clear"
+    )
+}
+
+fn strip_plan_import_prefix(args: &str) -> &str {
+    let trimmed = args.trim();
+    if let Some((first, rest)) = trimmed.split_once(char::is_whitespace)
+        && first.eq_ignore_ascii_case("import")
+    {
+        return rest.trim();
+    }
+    if trimmed.eq_ignore_ascii_case("import") {
+        return "";
+    }
+    trimmed
+}
+
 impl TuiApp {
     pub(super) fn is_prompt_empty(&self) -> bool {
         self.text_area.lines().iter().all(String::is_empty)
@@ -130,8 +207,15 @@ impl TuiApp {
             return false;
         }
 
-        let completed = if let Some(cmd_prefix) = line.strip_prefix('/') {
-            SlashCommand::matching_triggers(cmd_prefix)
+        let completed = if !line.starts_with("///")
+            && let Some(tool_prefix) = line.strip_prefix("//")
+        {
+            crate::tools::matching_tool_triggers("//", tool_prefix)
+                .into_iter()
+                .next()
+                .map(|m| format!("{m} "))
+        } else if let Some(cmd_prefix) = line.strip_prefix('/') {
+            matching_unified_slash_triggers(cmd_prefix)
                 .into_iter()
                 .next()
                 .map(|m| format!("{m} "))
@@ -145,16 +229,6 @@ impl TuiApp {
                             || s.name.starts_with(rest))
                 })
                 .map(|s| format!("@{} ", s.trigger()))
-        } else if !line.starts_with("###")
-            && let Some((prefix_mark, rest)) = line
-                .strip_prefix("##")
-                .map(|r| ("##", r))
-                .or_else(|| line.strip_prefix('#').map(|r| ("#", r)))
-        {
-            crate::tools::matching_tool_triggers(prefix_mark, rest)
-                .into_iter()
-                .next()
-                .map(|m| format!("{m} "))
         } else {
             None
         };
@@ -405,13 +479,21 @@ impl TuiApp {
             Some(idx) => (&rest[..idx], rest[idx..].trim()),
             None => (rest, ""),
         };
+        if cmd_token.contains(':') && crate::tools::is_known_tool_token(cmd_token) {
+            self.dispatch_manual_tool(raw_prompt, rest, false);
+            return false;
+        }
         match SlashCommand::from_name(cmd_token) {
             Some(SlashCommand::Cd) => {
                 self.handle_cd_slash_command(raw_prompt, args);
                 false
             }
             Some(SlashCommand::Plan) => {
-                self.handle_plan_slash_command(raw_prompt, args);
+                if should_dispatch_plan_tool(args) {
+                    self.dispatch_manual_tool(raw_prompt, rest, false);
+                } else {
+                    self.handle_plan_slash_command(raw_prompt, strip_plan_import_prefix(args));
+                }
                 false
             }
             Some(SlashCommand::Tools) => {
@@ -419,7 +501,11 @@ impl TuiApp {
                 false
             }
             Some(SlashCommand::Knowledge) => {
-                self.handle_knowledge_slash_command(raw_prompt, args);
+                if should_dispatch_knowledge_tool(args) {
+                    self.dispatch_manual_tool(raw_prompt, rest, false);
+                } else {
+                    self.handle_knowledge_slash_command(raw_prompt, args);
+                }
                 false
             }
             Some(SlashCommand::AutoApproveAll) => {
@@ -439,7 +525,11 @@ impl TuiApp {
                 false
             }
             Some(SlashCommand::Memory) => {
-                self.handle_memory_slash_command(raw_prompt, args);
+                if should_dispatch_memory_tool(args) {
+                    self.dispatch_manual_tool(raw_prompt, rest, false);
+                } else {
+                    self.handle_memory_slash_command(raw_prompt, args);
+                }
                 false
             }
             Some(SlashCommand::Compact) => {
@@ -508,20 +598,23 @@ impl TuiApp {
                 let _ = self.cmd_tx.send(EngineCommand::ResetChat);
                 false
             }
-            None => false,
+            None => {
+                if crate::tools::is_known_tool_token(cmd_token) {
+                    self.dispatch_manual_tool(raw_prompt, rest, false);
+                } else if !cmd_token.is_empty() {
+                    self.record_prompt_and_clear(raw_prompt);
+                    self.push_error_message(format!(
+                        "Unknown command or tool '/{cmd_token}'. Type / for available commands and tools."
+                    ));
+                }
+                false
+            }
         }
     }
 
     pub(super) fn submit_prompt(&mut self) -> bool {
         let raw_prompt = self.text_area.lines().join("\n").trim().to_string();
         if raw_prompt.is_empty() {
-            return false;
-        }
-
-        if let Some((include_in_context, tool_input)) =
-            crate::tools::parse_hash_tool_prefix(&raw_prompt)
-        {
-            self.dispatch_manual_tool(&raw_prompt, tool_input, include_in_context);
             return false;
         }
 
@@ -534,8 +627,23 @@ impl TuiApp {
             return false;
         }
 
-        if let Some(rest) = raw_prompt.strip_prefix('/') {
-            return self.handle_slash_command(&raw_prompt, rest);
+        if let Some((include_in_context, tool_input)) =
+            crate::tools::parse_slash_tool_prefix(&raw_prompt)
+        {
+            if include_in_context {
+                let first_tok = tool_input.split_whitespace().next().unwrap_or("");
+                if crate::tools::is_known_tool_token(first_tok) {
+                    self.dispatch_manual_tool(&raw_prompt, tool_input, true);
+                } else {
+                    let base = first_tok.split_once(':').map_or(first_tok, |(n, _)| n);
+                    self.record_prompt_and_clear(&raw_prompt);
+                    self.push_error_message(format!(
+                        "Unknown tool '{base}' for // (add-to-context manual tool call)."
+                    ));
+                }
+                return false;
+            }
+            return self.handle_slash_command(&raw_prompt, tool_input);
         }
 
         let mut turn = self.current_turn_config();
@@ -810,12 +918,9 @@ fn parse_plan_slash_args(args: &str) -> Result<(PlanSource, bool), String> {
 
 fn parse_knowledge_slash_args(args: &str) -> Result<SessionKnowledgeAction, String> {
     const USAGE: &str =
-        "Usage: /knowledge [status | on | off | +<tool>[=<col1,col2>] | -<tool> | reload | reset]";
+        "Usage: /knowledge [status | on | off | +<tool>[=<col1,col2>] | -<tool> | reload | reset | <query|get|add|update|ingest|list|remove> ...]";
     let trimmed = args.trim();
-    if trimmed.is_empty()
-        || trimmed.eq_ignore_ascii_case("status")
-        || trimmed.eq_ignore_ascii_case("list")
-    {
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("status") {
         return Ok(SessionKnowledgeAction::Status);
     }
     if trimmed.eq_ignore_ascii_case("on") || trimmed.eq_ignore_ascii_case("enable") {
@@ -1134,10 +1239,7 @@ mod tests {
             parse_knowledge_slash_args("status").unwrap(),
             SessionKnowledgeAction::Status
         );
-        assert_eq!(
-            parse_knowledge_slash_args("list").unwrap(),
-            SessionKnowledgeAction::Status
-        );
+        assert!(parse_knowledge_slash_args("list").is_err());
         assert_eq!(
             parse_knowledge_slash_args("on").unwrap(),
             SessionKnowledgeAction::SetMaster(true)
@@ -1171,5 +1273,180 @@ mod tests {
         assert!(parse_knowledge_slash_args("+").is_err());
         assert!(parse_knowledge_slash_args("+cargo=").is_err());
         assert!(parse_knowledge_slash_args("-").is_err());
+    }
+
+    #[test]
+    fn unified_slash_dispatches_tools_double_slash_and_ignores_hash() {
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = TuiApp::new(
+            "test-model".into(),
+            crate::config::Config::default(),
+            cmd_tx,
+        );
+
+        app.text_area = create_text_area_with("/read_file src/main.rs");
+        assert!(!app.submit_prompt());
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(EngineCommand::RunManualTool { ref raw_input, include_in_context: false })
+                if raw_input == "read_file src/main.rs"
+        ));
+
+        app.text_area = create_text_area_with("//read_file src/main.rs");
+        assert!(!app.submit_prompt());
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(EngineCommand::RunManualTool { ref raw_input, include_in_context: true })
+                if raw_input == "read_file src/main.rs"
+        ));
+
+        // `#` is freed for Markdown headings and submits as a normal prompt.
+        app.text_area = create_text_area_with("#read_file src/main.rs");
+        assert!(!app.submit_prompt());
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(EngineCommand::SendPrompt { ref prompt, .. })
+                if prompt == "#read_file src/main.rs"
+        ));
+
+        // `//` rejects non-tool slash commands with an error.
+        app.text_area = create_text_area_with("//tools +git");
+        assert!(!app.submit_prompt());
+        assert!(cmd_rx.try_recv().is_err());
+        assert!(
+            app.messages
+                .last()
+                .is_some_and(|m| m.role == "error" && m.content.contains("Unknown tool 'tools'"))
+        );
+
+        // Unknown `/command` emits an error and clears the prompt.
+        app.text_area = create_text_area_with("/not_a_real_cmd");
+        assert!(!app.submit_prompt());
+        assert!(cmd_rx.try_recv().is_err());
+        assert!(app.is_prompt_empty());
+        assert!(
+            app.messages
+                .last()
+                .is_some_and(|m| m.role == "error" && m.content.contains("/not_a_real_cmd"))
+        );
+    }
+
+    #[test]
+    fn unified_slash_merges_knowledge_memory_and_plan() {
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = TuiApp::new(
+            "test-model".into(),
+            crate::config::Config::default(),
+            cmd_tx,
+        );
+
+        // /knowledge: bare -> status, tool subactions -> RunManualTool, colon -> RunManualTool.
+        app.text_area = create_text_area_with("/knowledge");
+        app.submit_prompt();
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(EngineCommand::ManageKnowledge(SessionKnowledgeAction::Status))
+        ));
+
+        for cmd in [
+            "/knowledge list",
+            "/knowledge query fts5",
+            "/knowledge:get 123",
+        ] {
+            app.text_area = create_text_area_with(cmd);
+            app.submit_prompt();
+            assert!(
+                matches!(
+                    cmd_rx.try_recv(),
+                    Ok(EngineCommand::RunManualTool {
+                        include_in_context: false,
+                        ..
+                    })
+                ),
+                "expected RunManualTool for {cmd}"
+            );
+        }
+
+        // /memory: bare -> modal, tool subactions -> RunManualTool, //memory -> +CTX.
+        app.text_area = create_text_area_with("/memory");
+        app.submit_prompt();
+        assert_eq!(app.modal, ActiveModal::Memory);
+        assert!(cmd_rx.try_recv().is_err());
+
+        for cmd in ["/memory list", "/memory remove 1", "/memory:add item=foo"] {
+            app.text_area = create_text_area_with(cmd);
+            app.submit_prompt();
+            assert!(
+                matches!(
+                    cmd_rx.try_recv(),
+                    Ok(EngineCommand::RunManualTool {
+                        include_in_context: false,
+                        ..
+                    })
+                ),
+                "expected RunManualTool for {cmd}"
+            );
+        }
+
+        app.text_area = create_text_area_with("//memory list");
+        app.submit_prompt();
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(EngineCommand::RunManualTool {
+                include_in_context: true,
+                ..
+            })
+        ));
+
+        // /plan: bare & CRUD -> RunManualTool, file/import -> ImportPlan.
+        for cmd in ["/plan", "/plan list", "/plan add \"step\"", "/plan:clear"] {
+            app.text_area = create_text_area_with(cmd);
+            app.submit_prompt();
+            assert!(
+                matches!(
+                    cmd_rx.try_recv(),
+                    Ok(EngineCommand::RunManualTool {
+                        include_in_context: false,
+                        ..
+                    })
+                ),
+                "expected RunManualTool for {cmd}"
+            );
+        }
+
+        for cmd in ["/plan todo.md --replace", "/plan import todo.md --replace"] {
+            app.text_area = create_text_area_with(cmd);
+            app.submit_prompt();
+            assert!(
+                matches!(
+                    cmd_rx.try_recv(),
+                    Ok(EngineCommand::ImportPlan { replace: true, .. })
+                ),
+                "expected ImportPlan for {cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn unified_slash_completion_dedups_and_completes_subactions() {
+        let kn = matching_unified_slash_triggers("know");
+        assert_eq!(kn, vec!["/knowledge"]);
+
+        let lt = matching_unified_slash_triggers("load_t");
+        assert_eq!(lt, vec!["/load_tools"]);
+
+        let sub = matching_unified_slash_triggers("knowledge:qu");
+        assert_eq!(sub, vec!["/knowledge:query"]);
+
+        assert_eq!(
+            crate::tools::parse_slash_tool_prefix("/read_file a.rs"),
+            Some((false, "read_file a.rs"))
+        );
+        assert_eq!(
+            crate::tools::parse_slash_tool_prefix("//read_file a.rs"),
+            Some((true, "read_file a.rs"))
+        );
+        assert_eq!(crate::tools::parse_slash_tool_prefix("///heading"), None);
+        assert_eq!(crate::tools::parse_slash_tool_prefix("/ prose"), None);
     }
 }

@@ -1,8 +1,8 @@
-//! Manual tool invocation parsing: converts `#tool args` user input into a
-//! `ToolCall` with positional argument mapping.
+//! Manual tool invocation parsing: converts `/tool args` (or `//tool args`) user
+//! input into a `ToolCall` with positional argument mapping.
 
 use super::{
-    ALL_TOOL_NAMES, LOAD_TOOLS_NAME, ToolCall, ToolFunction, apply_positional_manual_arg,
+    ALL_TOOL_NAMES, ToolCall, ToolFunction, apply_positional_manual_arg, canonical_tool_name,
     format_call_summary, tool_default_action,
 };
 use anyhow::{Context, bail};
@@ -33,8 +33,8 @@ fn parse_manual_arg_value(raw: &str) -> Value {
     }
 }
 
-pub fn parse_manual_tool_call(raw_after_hash: &str) -> Result<(ToolCall, String), anyhow::Error> {
-    let trimmed = raw_after_hash.trim();
+pub fn parse_manual_tool_call(raw_after_slash: &str) -> Result<(ToolCall, String), anyhow::Error> {
+    let trimmed = raw_after_slash.trim();
     if trimmed.is_empty() {
         bail!("Manual tool invocation cannot be empty");
     }
@@ -49,14 +49,7 @@ pub fn parse_manual_tool_call(raw_after_hash: &str) -> Result<(ToolCall, String)
         None => (tool_token.trim(), None),
     };
 
-    let tool_name = if raw_name.eq_ignore_ascii_case(LOAD_TOOLS_NAME) {
-        LOAD_TOOLS_NAME
-    } else if let Some(&found) = ALL_TOOL_NAMES
-        .iter()
-        .find(|&&name| name.eq_ignore_ascii_case(raw_name))
-    {
-        found
-    } else {
+    let Some(tool_name) = canonical_tool_name(raw_name) else {
         bail!(
             "Unknown tool '{}'. Available tools: {}",
             raw_name,
@@ -66,7 +59,7 @@ pub fn parse_manual_tool_call(raw_after_hash: &str) -> Result<(ToolCall, String)
 
     let mut map = if args_str.starts_with('{') {
         serde_json::from_str::<Map<String, Value>>(args_str)
-            .with_context(|| format!("Invalid JSON arguments for #{tool_name}"))?
+            .with_context(|| format!("Invalid JSON arguments for /{tool_name}"))?
     } else {
         let mut m = Map::new();
         if let Some(act) = colon_action {
@@ -74,7 +67,7 @@ pub fn parse_manual_tool_call(raw_after_hash: &str) -> Result<(ToolCall, String)
         }
         if !args_str.is_empty() {
             let tokens = shlex::split(args_str)
-                .ok_or_else(|| anyhow::anyhow!("Unmatched quotes in arguments for #{tool_name}"))?;
+                .ok_or_else(|| anyhow::anyhow!("Unmatched quotes in arguments for /{tool_name}"))?;
             for token in tokens {
                 if let Some((k, v)) = token.split_once('=')
                     && !k.is_empty()
