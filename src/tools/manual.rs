@@ -126,6 +126,13 @@ mod tests {
     }
 
     #[test]
+    fn manual_browser_defaults_to_open_and_accepts_explicit_open() {
+        assert_eq!(parsed_action("browser"), Some("open".into()));
+        assert_eq!(parsed_action("browser open"), Some("open".into()));
+        assert_eq!(parsed_action("browser:open"), Some("open".into()));
+    }
+
+    #[test]
     fn manual_browser_positional_actions_map_to_action_key() {
         for action in [
             "goto",

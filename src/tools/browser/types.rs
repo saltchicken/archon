@@ -31,6 +31,8 @@ pub const HUB_CMD_TIMEOUT_SECS: u64 = 10;
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum BrowserAction {
+    /// Open/launch Chrome (or attach to the running instance on `browser.cdp_port`) without navigating to a specific URL.
+    Open,
     /// Navigate to a URL (optionally waiting for a CSS selector to appear).
     Goto,
     /// Extract visible text from the page or a specific CSS selector / labeled element.

@@ -28,8 +28,9 @@ use types::{DEFAULT_EVENT_LIMIT, DEFAULT_IDLE_MS, DEFAULT_WAIT_SECS, MAX_EVENT_Q
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "browser";
-    const DESCRIPTION: &'static str = "Controls a visible persistent Chrome browser via CDP with a browser-level Event Hub that tracks real-time active tab focus, tab lifecycle, JavaScript console logs/exceptions, network activity, page load/idle stability, downloads, and JS dialogs across all open tabs. Supports navigation, text/article/selection capture, DOM interaction (by CSS selector or `label`), hover, keyboard keys, waiting for elements or network idle (`wait_idle`), natural-language element location, DOM removal, JS evaluation, structured extraction, interactive element listing, instant pasting, binary file downloads, accessibility snapshots, screenshots, and live telemetry (`events`, `console`, `network`, `dialog`). Attaches to a running Chrome on browser.cdp_port (automatically following the active visible tab unless tab_id is specified), or spawns a detached persistent Chrome instance shared across Archon sessions. Use `close` to detach this session while leaving Chrome open, or `quit` to shut Chrome down via CDP.";
+    const DESCRIPTION: &'static str = "Controls a visible persistent Chrome browser via CDP with a browser-level Event Hub that tracks real-time active tab focus, tab lifecycle, JavaScript console logs/exceptions, network activity, page load/idle stability, downloads, and JS dialogs across all open tabs. Supports launching/attaching (`open`), navigation, text/article/selection capture, DOM interaction (by CSS selector or `label`), hover, keyboard keys, waiting for elements or network idle (`wait_idle`), natural-language element location, DOM removal, JS evaluation, structured extraction, interactive element listing, instant pasting, binary file downloads, accessibility snapshots, screenshots, and live telemetry (`events`, `console`, `network`, `dialog`). Attaches to a running Chrome on browser.cdp_port (automatically following the active visible tab unless tab_id is specified), or spawns a detached persistent Chrome instance shared across Archon sessions. Use `close` to detach this session while leaving Chrome open, or `quit` to shut Chrome down via CDP.";
     const SUBACTIONS: &'static [&'static str] = &[
+        "open",
         "goto",
         "read",
         "capture",
@@ -57,8 +58,9 @@ impl ToolMeta for Tool {
         "close",
         "quit",
     ];
+    const DEFAULT_ACTION: Option<&'static str> = Some("open");
     const PARAM_HINT: &'static str = "<action> [url|selector|mode|key|description|category|dialog_action] [text|source|scope] [key=val]";
-    const SHORT_SUMMARY: &'static str = "Control a visible persistent Chrome browser via CDP with a browser-level Event Hub (navigate, active-tab tracking, capture, tabs, read, click, hover, type, paste, key, wait_for, wait_idle, eval, extract, find, locate, remove, download, screenshot, snapshot, events, console, network, dialog, close/detach, quit).";
+    const SHORT_SUMMARY: &'static str = "Control a visible persistent Chrome browser via CDP with a browser-level Event Hub (open, navigate, active-tab tracking, capture, tabs, read, click, hover, type, paste, key, wait_for, wait_idle, eval, extract, find, locate, remove, download, screenshot, snapshot, events, console, network, dialog, close/detach, quit).";
     type Args = BrowserArgs;
 
     fn positional_keys(
@@ -150,6 +152,12 @@ impl AsyncTool for Tool {
         let tab_sel = args.tab_id.as_deref();
 
         match args.action {
+            BrowserAction::Open => {
+                reg.get_or_init(cdp_port, profile_dir, persistent, tab_sel)
+                    .await?;
+                Ok(reg.status(cdp_port, tab_sel).await)
+            }
+
             BrowserAction::Close => reg.close().await,
 
             BrowserAction::Quit => reg.quit(cdp_port).await,
@@ -2317,6 +2325,18 @@ mod tests {
         assert!(!hub.is_connected());
         chrome_proc.kill().await.ok();
         chrome_proc.wait().await.ok();
+    }
+
+    #[test]
+    fn browser_action_open_deserializes_and_is_default() {
+        let args: BrowserArgs = serde_json::from_str(r#"{"action":"open"}"#).unwrap();
+        assert!(matches!(args.action, BrowserAction::Open));
+        assert!(Tool::SUBACTIONS.contains(&"open"));
+        assert_eq!(Tool::DEFAULT_ACTION, Some("open"));
+        assert_eq!(
+            Tool::header_label(&serde_json::json!({"action": "open"})).as_deref(),
+            Some("open")
+        );
     }
 
     #[test]
