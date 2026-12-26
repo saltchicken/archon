@@ -71,8 +71,8 @@ pub(super) enum ActiveModal {
     TruncatedTool,
     ModelSelect,
     Memory,
-    /// Floating status panel (Config / Tools / Pinned / Images) — replaces the old sidebar.
-    Status,
+    /// Floating state panel — one of Config / Tools / Pinned / Images (opened via `/state <panel>`).
+    State,
 }
 
 pub(super) struct PendingTruncatedUi {
@@ -105,25 +105,14 @@ impl SessionView {
     }
 }
 
-/// The active tab/view inside the floating `Status` modal (formerly the sidebar).
+/// Which panel the floating `State` modal is showing (one per `/state <panel>`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) enum StatusView {
+pub(super) enum StatePanel {
     #[default]
     Config,
     Tools,
-    PinnedPages,
+    Pinned,
     Images,
-}
-
-impl StatusView {
-    pub fn next(self) -> Self {
-        match self {
-            Self::Config => Self::Tools,
-            Self::Tools => Self::PinnedPages,
-            Self::PinnedPages => Self::Images,
-            Self::Images => Self::Config,
-        }
-    }
 }
 
 /// Per-message display state. A message is either shown in **full** (all of
@@ -324,8 +313,8 @@ pub struct TuiApp {
     pub(super) last_mouse_pos: Option<Position>,
     pub(super) hovered_header_msg: Option<usize>,
 
-    pub(super) status_view: StatusView,
-    pub(super) status_tools_scroll: usize,
+    pub(super) state_panel: StatePanel,
+    pub(super) state_scroll: usize,
     pub(super) active_turn_skill: Option<String>,
     pub(super) session_tools: SessionToolState,
     pub(super) term_focused: bool,
@@ -469,8 +458,8 @@ impl TuiApp {
             embedded_images: Vec::new(),
             last_mouse_pos: None,
             hovered_header_msg: None,
-            status_view: StatusView::default(),
-            status_tools_scroll: 0,
+            state_panel: StatePanel::default(),
+            state_scroll: 0,
             active_turn_skill: None,
             session_tools: SessionToolState::default(),
             term_focused: true,
@@ -606,7 +595,7 @@ impl TuiApp {
                     ActiveModal::None
                     | ActiveModal::Sessions
                     | ActiveModal::ModelSelect
-                    | ActiveModal::Status => {}
+                    | ActiveModal::State => {}
                 }
             }
             Event::FocusGained => {

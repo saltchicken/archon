@@ -859,7 +859,7 @@ impl TuiApp {
             ActiveModal::TruncatedTool => self.draw_truncated_tool_modal(f),
             ActiveModal::ModelSelect => self.draw_model_modal(f),
             ActiveModal::Memory => self.draw_memory_modal(f),
-            ActiveModal::Status => self.draw_status_modal(f),
+            ActiveModal::State => self.draw_state_modal(f),
             ActiveModal::None => {}
         }
 
@@ -890,7 +890,7 @@ impl TuiApp {
         None
     }
 
-    pub(super) fn build_status_config_lines(&self) -> (String, Vec<Line<'static>>) {
+    pub(super) fn build_state_config_lines(&self) -> (String, Vec<Line<'static>>) {
         let config_title = " Config ".to_string();
 
         let pct = (self.used_tokens as f64 / f64::from(self.num_ctx.max(1))) * 100.0;
@@ -1088,7 +1088,7 @@ impl TuiApp {
         (config_title, lines)
     }
 
-    pub(super) fn build_status_tool_lines(&self) -> (String, Vec<Line<'static>>) {
+    pub(super) fn build_state_tool_lines(&self) -> (String, Vec<Line<'static>>) {
         let active_skill = self.effective_status_skill();
         let active_skill_name = active_skill.map(|s| s.name.as_str());
         let total_tools = tools::ALL_TOOL_NAMES.len();
@@ -1630,7 +1630,7 @@ mod tests {
         let mut app = TuiApp::new("test-model".into(), Config::default(), cmd_tx);
 
         // No background tasks → no BgJobs row.
-        let (_, empty_lines) = app.build_status_config_lines();
+        let (_, empty_lines) = app.build_state_config_lines();
         let empty_text: String = empty_lines
             .iter()
             .map(|l| {
@@ -1651,7 +1651,7 @@ mod tests {
             status: "sampling... 5s elapsed".into(),
             elapsed_secs: 5,
         });
-        let (_, active_lines) = app.build_status_config_lines();
+        let (_, active_lines) = app.build_state_config_lines();
         let active_text: String = active_lines
             .iter()
             .map(|l| {

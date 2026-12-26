@@ -1,5 +1,5 @@
 use super::{
-    ActiveModal, SessionView, StatusView, TuiApp, chat_block, create_memory_area,
+    ActiveModal, SessionView, StatePanel, TuiApp, chat_block, create_memory_area,
     render::sanitize_line, theme, titled_block,
 };
 use crate::config::{Memory, load_memory};
@@ -8,7 +8,7 @@ use crate::session::{SessionSummary, truncate_str};
 use ratatui::{
     Frame,
     layout::{Constraint, Direction, Layout, Rect},
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span},
     widgets::{Clear, List, ListItem, Paragraph, Widget, Wrap},
 };
@@ -95,16 +95,6 @@ fn tab_styles(
     }
 }
 
-/// Style for a single tab in the `Status` modal header (active = bold + underline).
-fn status_tab_style(active: bool, color: Color) -> Style {
-    if active {
-        Style::default()
-            .fg(color)
-            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
-    } else {
-        Style::default().fg(theme::TAB_INACTIVE)
-    }
-}
 
 fn selection_style(selected: bool, active: bool) -> (&'static str, Style) {
     let prefix = if selected { ">> " } else { "   " };
@@ -195,7 +185,7 @@ impl TuiApp {
             }
             ActiveModal::ModelSelect => rects.push(centered_rect(65, 45, screen)),
             ActiveModal::Memory => rects.push(centered_rect(75, 60, screen)),
-            ActiveModal::Status => rects.push(centered_rect(72, 62, screen)),
+            ActiveModal::State => rects.push(centered_rect(72, 62, screen)),
         }
         if let Some(ref menu) = self.context_menu {
             rects.push(menu.rect(screen));
@@ -654,35 +644,14 @@ impl TuiApp {
         );
     }
 
-    /// Renders the floating status panel that replaces the old sidebar: a single
-    /// modal with four switchable views (Config / Tools / Pinned / Images).
-    pub(super) fn draw_status_modal(&mut self, f: &mut Frame) {
+    /// Renders the floating state panel — a single view selected by `/state <panel>`
+    /// (Config / Tools / Pinned / Images). No tab switching; each panel is its own command.
+    pub(super) fn draw_state_modal(&mut self, f: &mut Frame) {
         let area = centered_rect(72, 62, f.area());
         f.render_widget(Clear, area);
 
-        let active_idx = match self.status_view {
-            StatusView::Config => 0,
-            StatusView::Tools => 1,
-            StatusView::PinnedPages => 2,
-            StatusView::Images => 3,
-        };
-        let tab = |i: u8| status_tab_style(i == active_idx, theme::MODAL_TITLE_ACCENT);
-
-        let header = Line::from(vec![
-            Span::styled("Status ", Style::default().fg(theme::MODAL_TITLE_ACCENT)),
-            Span::raw("│ View: ["),
-            Span::styled("Config", tab(0)),
-            Span::raw(" | "),
-            Span::styled("Tools", tab(1)),
-            Span::raw(" | "),
-            Span::styled("Pinned", tab(2)),
-            Span::raw(" | "),
-            Span::styled("Images", tab(3)),
-            Span::raw("]"),
-        ]);
-
         let footer_lines = vec![hint_line(
-            " [Tab/←/→] Switch View   [↑/↓] Scroll (Tools)   [Esc] Close",
+            " [Esc] Close   /state config · tools · pinned · images",
         )];
 
         let chunks = Layout::default()
@@ -695,34 +664,34 @@ impl TuiApp {
             .split(area);
 
         f.render_widget(
-            Paragraph::new(header).block(titled_block(" Status (^B) ")),
+            Paragraph::new("").block(titled_block(" State (^B) ")),
             chunks[0],
         );
 
         let accent = Style::default().fg(theme::BORDER_MODAL_ACCENT);
 
-        match self.status_view {
-            StatusView::Config => {
-                let (title, lines) = self.build_status_config_lines();
+        match self.state_panel {
+            StatePanel::Config => {
+                let (title, lines) = self.build_state_config_lines();
                 f.render_widget(
                     Paragraph::new(lines).block(chat_block(title).border_style(accent)),
                     chunks[1],
                 );
             }
-            StatusView::Tools => {
-                let (title, tool_lines) = self.build_status_tool_lines();
+            StatePanel::Tools => {
+                let (title, tool_lines) = self.build_state_tool_lines();
                 let block = chat_block(title).border_style(accent);
                 let inner_h = usize::from(block.inner(chunks[1]).height).max(1);
                 let max_scroll = tool_lines.len().saturating_sub(inner_h);
-                self.status_tools_scroll = self.status_tools_scroll.min(max_scroll);
+                self.state_scroll = self.state_scroll.min(max_scroll);
                 let visible: Vec<Line<'static>> = tool_lines
                     .into_iter()
-                    .skip(self.status_tools_scroll)
+                    .skip(self.state_scroll)
                     .take(inner_h)
                     .collect();
                 f.render_widget(Paragraph::new(visible).block(block), chunks[1]);
             }
-            StatusView::PinnedPages => {
+            StatePanel::Pinned => {
                 let items: Vec<ListItem> = if self.pinned_pages.is_empty() {
                     vec![
                         ListItem::new("No pinned pages yet — run /pin <url>.")
@@ -750,7 +719,7 @@ impl TuiApp {
                     chunks[1],
                 );
             }
-            StatusView::Images => {
+            StatePanel::Images => {
                 let items: Vec<ListItem> = if self.attachments.is_empty() {
                     vec![
                         ListItem::new("No images attached")

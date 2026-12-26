@@ -1,4 +1,4 @@
-use super::{ActiveModal, TuiApp, create_text_area, create_text_area_with};
+use super::{ActiveModal, StatePanel, TuiApp, create_text_area, create_text_area_with};
 use crate::{
     config::{Memory, clean_memory_item, load_memory},
     engine::{EngineCommand, PlanSource, SessionKnowledgeAction, SessionToolsAction},
@@ -24,6 +24,7 @@ pub(super) enum SlashCommand {
     Rename,
     Reset,
     Run,
+    State,
     Tools,
     Unpin,
 }
@@ -44,6 +45,7 @@ impl SlashCommand {
         ("rename", Self::Rename),
         ("reset", Self::Reset),
         ("run", Self::Run),
+        ("state", Self::State),
         ("tools", Self::Tools),
         ("unpin", Self::Unpin),
     ];
@@ -440,6 +442,27 @@ impl TuiApp {
         self.push_error_message("Usage: /jobs [list | cancel <id|all> | clear]".into());
     }
 
+    /// Opens the floating state panel for a specific `/state <panel>` view.
+    /// Bare `/state` defaults to the Config overview.
+    fn handle_state_slash_command(&mut self, raw_prompt: &str, args: &str) {
+        self.record_prompt_and_clear(raw_prompt);
+        let panel = match args.trim().to_ascii_lowercase().as_str() {
+            "" | "config" | "cfg" => StatePanel::Config,
+            "tools" => StatePanel::Tools,
+            "pinned" | "pins" => StatePanel::Pinned,
+            "images" | "img" => StatePanel::Images,
+            other => {
+                self.push_error_message(format!(
+                    "Unknown state panel '{other}'. Usage: /state [config|tools|pinned|images]"
+                ));
+                return;
+            }
+        };
+        self.state_panel = panel;
+        self.state_scroll = 0;
+        self.modal = ActiveModal::State;
+    }
+
     fn handle_cd_slash_command(&mut self, raw_prompt: &str, args: &str) {
         self.record_prompt_and_clear(raw_prompt);
         self.scroll_to_bottom();
@@ -576,6 +599,10 @@ impl TuiApp {
             }
             Some(SlashCommand::Jobs) => {
                 self.handle_jobs_slash_command(raw_prompt, args);
+                false
+            }
+            Some(SlashCommand::State) => {
+                self.handle_state_slash_command(raw_prompt, args);
                 false
             }
             Some(_) if !args.is_empty() => false,
@@ -1236,6 +1263,44 @@ mod tests {
             app.messages
                 .last()
                 .is_some_and(|m| m.role == "error" && m.content.contains("Usage: /jobs"))
+        );
+    }
+
+    #[test]
+    fn state_slash_command_opens_panel_and_rejects_unknown() {
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = TuiApp::new(
+            "test-model".into(),
+            crate::config::Config::default(),
+            cmd_tx,
+        );
+
+        // Bare /state defaults to the Config overview.
+        app.handle_state_slash_command("/state", "");
+        assert_eq!(app.modal, ActiveModal::State);
+        assert_eq!(app.state_panel, StatePanel::Config);
+
+        // Each panel is selectable by name (with aliases).
+        for (arg, panel) in [
+            ("config", StatePanel::Config),
+            ("tools", StatePanel::Tools),
+            ("pinned", StatePanel::Pinned),
+            ("images", StatePanel::Images),
+            ("img", StatePanel::Images),
+        ] {
+            app.handle_state_slash_command(&format!("/state {arg}"), arg);
+            assert_eq!(app.modal, ActiveModal::State);
+            assert_eq!(app.state_panel, panel, "wrong panel for `{arg}`");
+        }
+
+        // Unknown panels emit a usage error and do not open the modal.
+        app.modal = ActiveModal::None;
+        app.handle_state_slash_command("/state bogus", "bogus");
+        assert_eq!(app.modal, ActiveModal::None);
+        assert!(
+            app.messages
+                .last()
+                .is_some_and(|m| m.role == "error" && m.content.contains("Usage: /state"))
         );
     }
 
