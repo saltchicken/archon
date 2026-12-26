@@ -161,9 +161,6 @@ impl CoreEngine {
     pub(super) async fn start_user_turn(&mut self, turn: &TurnConfig) {
         self.inflight.flags.user_declined_tool_in_turn = false;
         self.inflight.flags.loop_guard.reset();
-        // Mark this as a user-initiated turn so its payload is dumped to
-        // `last_payload.json` (debug-only). Consumed once when the turn streams.
-        self.inflight.flags.pending_payload_dump = true;
         let context_msgs = self.active_context_messages().to_vec();
         let hooks = skills::collect_due_hooks(
             &self.config,
@@ -298,12 +295,6 @@ impl CoreEngine {
         let session_id_for_turn = self.session.id.clone();
         let session_tools = self.session.tools.clone();
         let pinned_pages = self.session.pinned_pages.clone();
-        // Consume the pending payload-dump flag (set only for user-initiated
-        // turns) so the debug snapshot is written exactly once. It survives a
-        // pre-flight auto-compaction because we only reach this point after the
-        // resumed turn restarts here.
-        let dump_payload = self.inflight.flags.pending_payload_dump;
-        self.inflight.flags.pending_payload_dump = false;
 
         self.spawn_with_tx(move |internal_tx| async move {
             provider
@@ -316,7 +307,6 @@ impl CoreEngine {
                     Some(session_id_for_turn),
                     session_tools,
                     pinned_pages,
-                    dump_payload,
                     internal_tx,
                 )
                 .await;
@@ -407,9 +397,6 @@ impl CoreEngine {
         self.abort_workflow_if_active("cancelled by user").await;
         self.restore_turn_model_if_needed();
         let had_pending_auto_compact = self.inflight.compact.pending_auto_compact.take().is_some();
-        // Always clear the pending payload-dump flag on cancel (even when nothing
-        // is active) so a stale dump is never written by a later turn.
-        self.inflight.flags.pending_payload_dump = false;
         if !had_task
             && !had_pending_auto_compact
             && self.inflight.tools.pending_truncated.is_none()
@@ -996,46 +983,6 @@ mod tests {
             "plan tasks should remain intact when autoloop pauses"
         );
         engine.finish_active_task();
-    }
-
-    #[test]
-    fn abort_all_clears_pending_payload_dump_flag() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut cfg = Config::default();
-        cfg.app.history_dir = tmp.path().to_string_lossy().into_owned();
-
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut engine = CoreEngine::new("qwen3.8:27b".into(), cfg, tx).unwrap();
-
-        // Simulate a pending user-initiated turn dump, then abort (as on
-        // session load/fork/reset or workspace switch).
-        engine.inflight.flags.pending_payload_dump = true;
-        engine.abort_active_state();
-        assert!(
-            !engine.inflight.flags.pending_payload_dump,
-            "abort_all must clear the pending payload-dump flag"
-        );
-    }
-
-    #[tokio::test]
-    async fn cancel_stream_clears_pending_payload_dump_flag() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut cfg = Config::default();
-        cfg.app.history_dir = tmp.path().to_string_lossy().into_owned();
-
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut engine = CoreEngine::new("qwen3.8:27b".into(), cfg, tx).unwrap();
-        engine.set_save_session(false);
-
-        // A user-initiated turn is pending (flag set) with an active task; cancel
-        // must clear the flag so a stale dump is never written later.
-        engine.inflight.flags.pending_payload_dump = true;
-        engine.inflight.buffers.stream_buffer = "partial".into();
-        engine.handle_cancel_stream().await;
-        assert!(
-            !engine.inflight.flags.pending_payload_dump,
-            "cancelling a stream must clear the pending payload-dump flag"
-        );
     }
 
     #[tokio::test]

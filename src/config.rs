@@ -855,6 +855,10 @@ pub struct AppSettings {
     /// a separate session before compaction replaces the context. This allows
     /// reviewing the pre-compaction history later via `/sessions`.
     pub auto_compact_snapshot: bool,
+    /// When `true`, enables debug-only features (e.g. writing the latest
+    /// user-initiated turn's wire payload to `<history_dir>/logs/last_payload.json`).
+    /// Also enabled automatically when `RUST_LOG=debug`. Default is `false`.
+    pub debug: bool,
     #[serde(alias = "include_hidden")]
     pub allow_hidden: bool,
     /// When `true` (default), anchor file scans at the nearest `.git` ancestor
@@ -1129,6 +1133,7 @@ impl Default for AppSettings {
             compact_recent_tool_keep: 3,
             compact_state_anchor: true,
             auto_compact_snapshot: true,
+            debug: false,
             allow_hidden: false,
             git_root: true,
             exclude: [

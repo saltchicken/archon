@@ -467,7 +467,6 @@ async fn collect_stream(
             None,
             tools::SessionToolState::default(),
             Vec::new(),
-            false,
             tx,
         )
         .await;

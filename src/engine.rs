@@ -236,12 +236,6 @@ struct TurnFlags {
     last_preflight_raw_tokens: Option<u64>,
     user_declined_tool_in_turn: bool,
     loop_guard: crate::tools::loop_guard::LoopGuard,
-    /// Set when a user-initiated turn starts; consumed (and reset) exactly once
-    /// when that turn's payload is streamed so the debug snapshot is written for
-    /// user turns only — never for tool follow-ups, plan autoloop, compaction,
-    /// or condensation. Survives a pre-flight auto-compaction because it is only
-    /// consumed at the `stream_turn` call site (after the resumed turn resumes).
-    pending_payload_dump: bool,
     /// Model to restore after a standalone leaf-skill turn with a `model`
     /// override completes or is cancelled.
     restore_model_after_turn: Option<String>,
@@ -275,7 +269,6 @@ impl InFlightState {
         self.flags.last_preflight_raw_tokens = None;
         self.flags.user_declined_tool_in_turn = false;
         self.flags.loop_guard.reset();
-        self.flags.pending_payload_dump = false;
         self.flags.restore_model_after_turn = None;
     }
 }

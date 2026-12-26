@@ -573,7 +573,6 @@ impl Provider {
         session_id: Option<String>,
         session_tools: tools::SessionToolState,
         pinned_pages: Vec<PinnedPage>,
-        dump_payload: bool,
         tx: UnboundedSender<EngineEvent>,
     ) {
         let payload = self.build_turn_payload(
@@ -586,11 +585,12 @@ impl Provider {
             &pinned_pages,
         );
 
-        // Debug-only: snapshot the latest user-initiated turn's wire payload to
+        // Snapshot the latest turn's wire payload to
         // `<history_dir>/logs/last_payload.json` (images stripped) so it can be
-        // inspected without polluting `archon.log`. Gated on `RUST_LOG=debug` so
-        // there is zero clone, serialization, or disk I/O under default levels.
-        if dump_payload && tracing::enabled!(tracing::Level::DEBUG) {
+        // inspected without polluting `archon.log`. Gated on config debug flag or
+        // `RUST_LOG=debug` so there is zero clone, serialization, or disk I/O
+        // under default settings.
+        if config.app.debug || tracing::enabled!(tracing::Level::DEBUG) {
             let history_dir = config.app.history_dir.clone();
             let provider = *self;
             let snapshot = strip_images_for_dump(provider, &payload);
