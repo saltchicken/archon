@@ -2629,23 +2629,46 @@ async fn run_ref2vid(args: &VideoGenArgs, ctx: &ToolContext) -> Result<String> {
             .as_deref()
             .and_then(|sid| last_generated_video_entry_for_path(sid, first_vid_path));
         let probed = video_probes.first().and_then(Option::as_ref);
-        let synthetic_prev = LastGeneratedVideo {
-            video_path: Some(first_vid_path.clone()),
-            last_frame_path: None,
-            width: recorded
-                .as_ref()
-                .and_then(|r| r.width)
-                .or_else(|| probed.and_then(|p| p.width)),
-            height: recorded
-                .as_ref()
-                .and_then(|r| r.height)
-                .or_else(|| probed.and_then(|p| p.height)),
-            fps: recorded
-                .as_ref()
-                .and_then(|r| r.fps)
-                .or_else(|| probed.and_then(|p| p.fps)),
-        };
-        inherit_last_video_settings(args, &mut base_params, &synthetic_prev)?;
+        let prev_w = recorded
+            .as_ref()
+            .and_then(|r| r.width)
+            .or_else(|| probed.and_then(|p| p.width));
+        let prev_h = recorded
+            .as_ref()
+            .and_then(|r| r.height)
+            .or_else(|| probed.and_then(|p| p.height));
+        let prev_fps = recorded
+            .as_ref()
+            .and_then(|r| r.fps)
+            .or_else(|| probed.and_then(|p| p.fps));
+
+        // Derive 768p dimensions from the reference video's aspect ratio
+        // (shorter side fixed at 768px, longer side snapped to ×32).
+        if !base_params.use_custom_size
+            && let (Some(w), Some(h)) = (prev_w, prev_h)
+            && w >= MIN_DIM
+            && h >= MIN_DIM
+        {
+            let (tw, th) = compute_768p_dims(w, h);
+            base_params.width = tw;
+            base_params.height = th;
+            base_params.use_custom_size = true;
+        }
+
+        // Inherit fps and recalculate frame length.
+        if args.fps.is_none()
+            && let Some(prev_fps) = prev_fps
+            && prev_fps.is_finite()
+            && prev_fps > 0.0
+            && prev_fps <= 120.0
+            && (prev_fps - base_params.fps).abs() > 1e-6
+        {
+            let (length, effective_duration) =
+                resolve_frame_length(args.length, args.duration, prev_fps)?;
+            base_params.fps = prev_fps;
+            base_params.length = length;
+            base_params.effective_duration = effective_duration;
+        }
     }
     // `MiniMaxH3ReferenceToVideo` always uses explicit integer dimensions.
     base_params.use_custom_size = true;
@@ -5019,7 +5042,7 @@ mod tests {
             },
         );
 
-        // Run 1: auto-discovers `ref2va` UNET, uploads image + video + audio, inherits 832x1248.
+        // Run 1: auto-discovers `ref2va` UNET, uploads image + video + audio, derives 768p dims from ref video.
         let args1: VideoGenArgs = serde_json::from_value(json!({
             "action": "ref2vid",
             "prompt": "subject_definitions:\n<Video 1> continues from the portrait clip.",
@@ -5035,7 +5058,7 @@ mod tests {
             out1.contains("Generated 1 video(s) via MiniMax H3 (ref2vid / ref2va)."),
             "{out1}"
         );
-        assert!(out1.contains("size: 832x1248"), "{out1}");
+        assert!(out1.contains("size: 768x1152"), "{out1}");
         assert!(
             out1.contains("minimax_h3/10Eros_Max_raw_v1.0_ref2va_int8.safetensors"),
             "{out1}"
@@ -5060,8 +5083,8 @@ mod tests {
                 .values()
                 .find(|v| v["class_type"] == "MiniMaxH3ReferenceToVideo")
                 .unwrap();
-            assert_eq!(h3["inputs"]["width"], 832);
-            assert_eq!(h3["inputs"]["height"], 1248);
+            assert_eq!(h3["inputs"]["width"], 768);
+            assert_eq!(h3["inputs"]["height"], 1152);
             assert!(h3["inputs"].get("ref_images.ref_image_0").is_some());
             assert!(h3["inputs"].get("ref_videos.ref_video_0").is_some());
             assert!(
