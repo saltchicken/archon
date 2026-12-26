@@ -162,6 +162,25 @@ impl ToolMeta for Tool {
         }
     }
 
+    fn apply_positional_arg(token: &str, map: &mut serde_json::Map<String, serde_json::Value>) {
+        if !map.contains_key("action") {
+            map.insert(
+                "action".into(),
+                serde_json::Value::String(token.to_ascii_lowercase()),
+            );
+            return;
+        }
+        match map.get_mut("item") {
+            Some(serde_json::Value::String(existing)) if !existing.is_empty() => {
+                existing.push(' ');
+                existing.push_str(token);
+            }
+            _ => {
+                map.insert("item".into(), serde_json::Value::String(token.to_string()));
+            }
+        }
+    }
+
     fn format_approval(
         out: &mut String,
         args: &serde_json::Value,
@@ -241,5 +260,27 @@ mod tests {
         let (_, mem) = load_memory_file(&mem_path).unwrap();
         assert!(mem.enabled);
         assert!(mem.items.is_empty());
+    }
+
+    #[test]
+    fn positional_manual_invocations_normalize_action_and_join_words() {
+        let parse = |raw: &str| -> MemoryArgs {
+            let (call, _) = crate::tools::parse_manual_tool_call(raw)
+                .unwrap_or_else(|e| panic!("failed to parse `{raw}`: {e}"));
+            assert_eq!(call.function.name, "memory");
+            serde_json::from_value(call.function.arguments)
+                .unwrap_or_else(|e| panic!("failed to deserialize `{raw}`: {e}"))
+        };
+
+        let listed = parse("memory LIST");
+        assert!(listed.action == MemoryAction::List);
+
+        let removed = parse("memory remove Uses Cargo workspace");
+        assert!(removed.action == MemoryAction::Remove);
+        assert_eq!(removed.item, "Uses Cargo workspace");
+
+        let set_args = parse("memory:set Always use Rust");
+        assert!(set_args.action == MemoryAction::Set);
+        assert_eq!(set_args.item, "Always use Rust");
     }
 }

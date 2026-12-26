@@ -477,7 +477,7 @@ impl TuiApp {
                     }
                     if cmd.eq_ignore_ascii_case("memory") {
                         return Some(
-                            " Prompt — /memory [list | read | add | remove | set | clear | on | off | <fact>] ".into(),
+                            " Prompt — /memory [list | remove <idx|text> | clear | on | off | add <fact> | <fact>] (or /memory:set) ".into(),
                         );
                     }
                     if cmd.eq_ignore_ascii_case("pin") {

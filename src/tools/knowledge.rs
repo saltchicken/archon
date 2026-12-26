@@ -3736,7 +3736,11 @@ impl ToolMeta for Tool {
         token: &str,
         map: &serde_json::Map<String, serde_json::Value>,
     ) -> &'static [&'static str] {
-        if !map.contains_key("action") && Self::SUBACTIONS.contains(&token) {
+        if !map.contains_key("action")
+            && Self::SUBACTIONS
+                .iter()
+                .any(|&sub| sub.eq_ignore_ascii_case(token))
+        {
             &["action"]
         } else {
             match map
@@ -3753,6 +3757,20 @@ impl ToolMeta for Tool {
                 "remove" => &["id"],
                 _ => &["collection"],
             }
+        }
+    }
+
+    fn apply_positional_arg(token: &str, map: &mut serde_json::Map<String, serde_json::Value>) {
+        if let Some(&k) = Self::positional_keys(token, map)
+            .iter()
+            .find(|&&k| !map.contains_key(k))
+        {
+            let value = if k == "action" {
+                token.to_ascii_lowercase()
+            } else {
+                token.to_string()
+            };
+            map.insert(k.into(), serde_json::Value::String(value));
         }
     }
 }
@@ -4524,10 +4542,16 @@ SSRF checks run before requests.
     }
 
     #[test]
-    fn positional_keys_support_manual_hash_invocation() {
+    fn positional_keys_support_manual_slash_invocation() {
         let (call, _) =
             crate::tools::parse_manual_tool_call("knowledge query \"fts5 bm25\" docs").unwrap();
         assert_eq!(call.function.name, "knowledge");
+        assert_eq!(call.function.arguments["action"], "query");
+        assert_eq!(call.function.arguments["query"], "fts5 bm25");
+        assert_eq!(call.function.arguments["collection"], "docs");
+
+        let (call, _) =
+            crate::tools::parse_manual_tool_call("knowledge QUERY \"fts5 bm25\" docs").unwrap();
         assert_eq!(call.function.arguments["action"], "query");
         assert_eq!(call.function.arguments["query"], "fts5 bm25");
         assert_eq!(call.function.arguments["collection"], "docs");

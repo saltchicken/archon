@@ -450,6 +450,53 @@ impl ToolMeta for Tool {
 
     type Args = PlanArgs;
 
+    fn positional_keys(
+        token: &str,
+        map: &serde_json::Map<String, serde_json::Value>,
+    ) -> &'static [&'static str] {
+        if !map.contains_key("action")
+            && Self::SUBACTIONS
+                .iter()
+                .any(|&sub| sub.eq_ignore_ascii_case(token))
+        {
+            return &["action"];
+        }
+        match map
+            .get("action")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+        {
+            "add" => &["title", "notes"],
+            "update" => &["id", "title", "notes"],
+            "remove" => &["id"],
+            _ => &[],
+        }
+    }
+
+    fn apply_positional_arg(token: &str, map: &mut serde_json::Map<String, serde_json::Value>) {
+        if let Some(&k) = Self::positional_keys(token, map)
+            .iter()
+            .find(|&&k| !map.contains_key(k))
+        {
+            let value = match k {
+                "action" => serde_json::Value::String(token.to_ascii_lowercase()),
+                "id" => {
+                    let trimmed = token.trim();
+                    trimmed
+                        .strip_prefix('#')
+                        .unwrap_or(trimmed)
+                        .parse::<i64>()
+                        .map_or_else(
+                            |_| serde_json::Value::String(token.to_string()),
+                            |n| serde_json::Value::Number(n.into()),
+                        )
+                }
+                _ => serde_json::Value::String(token.to_string()),
+            };
+            map.insert(k.into(), value);
+        }
+    }
+
     fn header_label(args: &serde_json::Value) -> Option<String> {
         let action = args
             .get("action")
@@ -919,5 +966,55 @@ mod tests {
         );
         assert_eq!(Tool::header_label(&json!({ "action": "list" })), None);
         assert_eq!(Tool::header_label(&json!({ "action": "clear" })), None);
+    }
+
+    #[test]
+    fn positional_manual_invocations_parse_and_deserialize() {
+        let parse = |raw: &str| -> PlanArgs {
+            let (call, _) = crate::tools::parse_manual_tool_call(raw)
+                .unwrap_or_else(|e| panic!("failed to parse `{raw}`: {e}"));
+            assert_eq!(call.function.name, "plan");
+            serde_json::from_value(call.function.arguments)
+                .unwrap_or_else(|e| panic!("failed to deserialize `{raw}`: {e}"))
+        };
+
+        let listed = parse("plan");
+        assert_eq!(listed.action, Action::List);
+
+        let cleared = parse("plan CLEAR");
+        assert_eq!(cleared.action, Action::Clear);
+
+        let added = parse(r#"plan add "Write tests" "cover edge cases""#);
+        assert_eq!(added.action, Action::Add);
+        assert_eq!(added.title.as_deref(), Some("Write tests"));
+        assert_eq!(added.notes.as_deref(), Some("cover edge cases"));
+
+        let added_named = parse(r#"plan add title="Ship fix""#);
+        assert_eq!(added_named.action, Action::Add);
+        assert_eq!(added_named.title.as_deref(), Some("Ship fix"));
+
+        let added_colon = parse(r#"plan:add "Colon step""#);
+        assert_eq!(added_colon.action, Action::Add);
+        assert_eq!(added_colon.title.as_deref(), Some("Colon step"));
+
+        let removed = parse("plan remove 3");
+        assert_eq!(removed.action, Action::Remove);
+        assert_eq!(removed.id, Some(3));
+
+        // Note: unquoted `#` starts a shell comment in `shlex::split`, so `#4` must be quoted.
+        let removed_hash = parse("plan remove '#4'");
+        assert_eq!(removed_hash.action, Action::Remove);
+        assert_eq!(removed_hash.id, Some(4));
+
+        let updated = parse(r#"plan update 2 "New title" "Extra note""#);
+        assert_eq!(updated.action, Action::Update);
+        assert_eq!(updated.id, Some(2));
+        assert_eq!(updated.title.as_deref(), Some("New title"));
+        assert_eq!(updated.notes.as_deref(), Some("Extra note"));
+
+        let updated_hash = parse(r#"plan update '#5' "Hash title""#);
+        assert_eq!(updated_hash.action, Action::Update);
+        assert_eq!(updated_hash.id, Some(5));
+        assert_eq!(updated_hash.title.as_deref(), Some("Hash title"));
     }
 }

@@ -91,6 +91,13 @@ fn should_dispatch_knowledge_tool(args: &str) -> bool {
     )
 }
 
+fn is_memory_tool_named_arg(token: &str) -> bool {
+    const KEYS: &[&str] = &[
+        "item=", "items=", "fact=", "text=", "content=", "facts=", "entries=", "action=",
+    ];
+    KEYS.iter().any(|prefix| token.starts_with(prefix))
+}
+
 fn should_dispatch_memory_tool(args: &str) -> bool {
     let trimmed = args.trim();
     if trimmed.is_empty() {
@@ -101,20 +108,12 @@ fn should_dispatch_memory_tool(args: &str) -> bool {
     }
     let mut parts = trimmed.split_whitespace();
     let first = parts.next().unwrap_or("").to_ascii_lowercase();
-    if matches!(
-        first.as_str(),
-        "list" | "read" | "get" | "remove" | "delete" | "rm" | "set"
-    ) {
-        return true;
+    match first.as_str() {
+        "list" | "read" | "get" => parts.next().is_none(),
+        "remove" | "delete" | "rm" => true,
+        "add" | "set" => parts.next().is_some_and(is_memory_tool_named_arg),
+        _ => false,
     }
-    if first == "add"
-        && let Some(next) = parts.next()
-    {
-        return next.starts_with("item=")
-            || next.starts_with("items=")
-            || next.starts_with("action=");
-    }
-    false
 }
 
 fn should_dispatch_plan_tool(args: &str) -> bool {
@@ -214,7 +213,9 @@ impl TuiApp {
                 .into_iter()
                 .next()
                 .map(|m| format!("{m} "))
-        } else if let Some(cmd_prefix) = line.strip_prefix('/') {
+        } else if !line.starts_with("///")
+            && let Some(cmd_prefix) = line.strip_prefix('/')
+        {
             matching_unified_slash_triggers(cmd_prefix)
                 .into_iter()
                 .next()
@@ -261,7 +262,11 @@ impl TuiApp {
                 mem.enabled = false;
             }
             _ => {
-                let fact = clean_memory_item(args.strip_prefix("add ").unwrap_or(args));
+                let stripped = args
+                    .split_once(char::is_whitespace)
+                    .filter(|(first, _)| first.eq_ignore_ascii_case("add"))
+                    .map_or(args, |(_, rest)| rest);
+                let fact = clean_memory_item(stripped);
                 if !fact.is_empty() {
                     let mut items = mem.items;
                     items.push(fact.to_string());
@@ -627,6 +632,10 @@ impl TuiApp {
             return false;
         }
 
+        if raw_prompt == "/" || raw_prompt == "//" {
+            return false;
+        }
+
         if let Some((include_in_context, tool_input)) =
             crate::tools::parse_slash_tool_prefix(&raw_prompt)
         {
@@ -896,7 +905,8 @@ fn parse_pin_slash_args(args: &str) -> Result<PinSlashAction, String> {
 /// Supports `--replace` in any position and quoted paths containing spaces
 /// (delegating tokenization to [`split_pin_args`], which handles quoting).
 fn parse_plan_slash_args(args: &str) -> Result<(PlanSource, bool), String> {
-    let usage = "Usage: /plan <file.md|clipboard> [--replace]";
+    let usage =
+        "Usage: /plan [list|add|update|remove|clear ...] | [import] <file.md|clipboard> [--replace]";
     let mut replace = false;
     let mut source: Option<PlanSource> = None;
 
@@ -1329,6 +1339,16 @@ mod tests {
                 .last()
                 .is_some_and(|m| m.role == "error" && m.content.contains("/not_a_real_cmd"))
         );
+
+        // Bare `/` and `//` do not submit to the model.
+        for bare in ["/", "//"] {
+            app.text_area = create_text_area_with(bare);
+            assert!(!app.submit_prompt());
+            assert!(
+                cmd_rx.try_recv().is_err(),
+                "bare `{bare}` must not emit an engine command"
+            );
+        }
     }
 
     #[test]
@@ -1348,23 +1368,24 @@ mod tests {
             Ok(EngineCommand::ManageKnowledge(SessionKnowledgeAction::Status))
         ));
 
-        for cmd in [
-            "/knowledge list",
-            "/knowledge query fts5",
-            "/knowledge:get 123",
+        for (cmd, expected_action) in [
+            ("/knowledge list", "list"),
+            ("/knowledge query fts5", "query"),
+            ("/knowledge QUERY fts5", "query"),
+            ("/knowledge:get 123", "get"),
         ] {
             app.text_area = create_text_area_with(cmd);
             app.submit_prompt();
-            assert!(
-                matches!(
-                    cmd_rx.try_recv(),
-                    Ok(EngineCommand::RunManualTool {
-                        include_in_context: false,
-                        ..
-                    })
-                ),
-                "expected RunManualTool for {cmd}"
-            );
+            let Ok(EngineCommand::RunManualTool {
+                raw_input,
+                include_in_context: false,
+            }) = cmd_rx.try_recv()
+            else {
+                panic!("expected RunManualTool for {cmd}");
+            };
+            let (call, _) = crate::tools::parse_manual_tool_call(&raw_input)
+                .unwrap_or_else(|e| panic!("failed to parse `{cmd}`: {e}"));
+            assert_eq!(call.function.arguments["action"], expected_action);
         }
 
         // /memory: bare -> modal, tool subactions -> RunManualTool, //memory -> +CTX.
@@ -1373,18 +1394,41 @@ mod tests {
         assert_eq!(app.modal, ActiveModal::Memory);
         assert!(cmd_rx.try_recv().is_err());
 
-        for cmd in ["/memory list", "/memory remove 1", "/memory:add item=foo"] {
+        for (cmd, expected_action) in [
+            ("/memory list", "list"),
+            ("/memory LIST", "list"),
+            ("/memory remove 1", "remove"),
+            ("/memory set item=\"only fact\"", "set"),
+            ("/memory:set only fact", "set"),
+            ("/memory:add item=foo", "add"),
+            ("/memory add fact=bar", "add"),
+        ] {
+            app.text_area = create_text_area_with(cmd);
+            app.submit_prompt();
+            let Ok(EngineCommand::RunManualTool {
+                raw_input,
+                include_in_context: false,
+            }) = cmd_rx.try_recv()
+            else {
+                panic!("expected RunManualTool for {cmd}");
+            };
+            let (call, _) = crate::tools::parse_manual_tool_call(&raw_input)
+                .unwrap_or_else(|e| panic!("failed to parse `{cmd}`: {e}"));
+            assert_eq!(call.function.arguments["action"], expected_action);
+        }
+
+        // Freeform facts starting with "Set" / "Read" / "ADD" save via SetMemory
+        // instead of wiping memory or silently listing.
+        for cmd in [
+            "/memory Set default editor to helix",
+            "/memory Read the README first",
+            "/memory ADD Uses Fish shell",
+        ] {
             app.text_area = create_text_area_with(cmd);
             app.submit_prompt();
             assert!(
-                matches!(
-                    cmd_rx.try_recv(),
-                    Ok(EngineCommand::RunManualTool {
-                        include_in_context: false,
-                        ..
-                    })
-                ),
-                "expected RunManualTool for {cmd}"
+                matches!(cmd_rx.try_recv(), Ok(EngineCommand::SetMemory(_))),
+                "expected SetMemory for freeform `{cmd}`"
             );
         }
 
@@ -1398,19 +1442,30 @@ mod tests {
             })
         ));
 
-        // /plan: bare & CRUD -> RunManualTool, file/import -> ImportPlan.
-        for cmd in ["/plan", "/plan list", "/plan add \"step\"", "/plan:clear"] {
+        // /plan: bare & CRUD -> RunManualTool (verifying parsed action end-to-end).
+        for (cmd, expected_action) in [
+            ("/plan", "list"),
+            ("/plan list", "list"),
+            ("/plan add \"step\"", "add"),
+            ("/plan remove 1", "remove"),
+            ("/plan update 1 \"renamed\"", "update"),
+            ("/plan clear", "clear"),
+            ("/plan:clear", "clear"),
+        ] {
             app.text_area = create_text_area_with(cmd);
             app.submit_prompt();
-            assert!(
-                matches!(
-                    cmd_rx.try_recv(),
-                    Ok(EngineCommand::RunManualTool {
-                        include_in_context: false,
-                        ..
-                    })
-                ),
-                "expected RunManualTool for {cmd}"
+            let Ok(EngineCommand::RunManualTool {
+                raw_input,
+                include_in_context: false,
+            }) = cmd_rx.try_recv()
+            else {
+                panic!("expected RunManualTool for {cmd}");
+            };
+            let (call, _) = crate::tools::parse_manual_tool_call(&raw_input)
+                .unwrap_or_else(|e| panic!("failed to parse `{cmd}`: {e}"));
+            assert_eq!(
+                call.function.arguments["action"], expected_action,
+                "wrong parsed action for `{cmd}`"
             );
         }
 

@@ -45,7 +45,12 @@ pub fn parse_manual_tool_call(raw_after_slash: &str) -> Result<(ToolCall, String
     };
 
     let (raw_name, colon_action) = match tool_token.split_once(':') {
-        Some((n, a)) => (n.trim(), Some(a.trim()).filter(|s| !s.is_empty())),
+        Some((n, a)) => (
+            n.trim(),
+            Some(a.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_lowercase),
+        ),
         None => (tool_token.trim(), None),
     };
 
@@ -62,8 +67,8 @@ pub fn parse_manual_tool_call(raw_after_slash: &str) -> Result<(ToolCall, String
             .with_context(|| format!("Invalid JSON arguments for /{tool_name}"))?
     } else {
         let mut m = Map::new();
-        if let Some(act) = colon_action {
-            m.insert("action".into(), Value::String(act.to_string()));
+        if let Some(ref act) = colon_action {
+            m.insert("action".into(), Value::String(act.clone()));
         }
         if !args_str.is_empty() {
             let tokens = shlex::split(args_str)
@@ -84,7 +89,7 @@ pub fn parse_manual_tool_call(raw_after_slash: &str) -> Result<(ToolCall, String
 
     if let Some(act) = colon_action {
         map.entry("action".to_string())
-            .or_insert_with(|| Value::String(act.to_string()));
+            .or_insert_with(|| Value::String(act));
     }
 
     if !map.contains_key("action")
