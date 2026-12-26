@@ -1899,6 +1899,44 @@ async fn run_txt2vid(args: &VideoGenArgs, ctx: &ToolContext) -> Result<String> {
     .await
 }
 
+/// Read an image's display pixel dimensions, applying EXIF orientation so
+/// rotated portrait JPEGs/WebPs/TIFFs swap width and height (matching
+/// ComfyUI's `LoadImage` transpose).
+fn read_image_dims_with_orientation<R: std::io::BufRead + std::io::Seek>(
+    reader: R,
+) -> Option<(u32, u32)> {
+    use image::ImageDecoder as _;
+    use image::metadata::Orientation;
+
+    let mut decoder = image::ImageReader::new(reader)
+        .with_guessed_format()
+        .ok()?
+        .into_decoder()
+        .ok()?;
+    let (w, h) = decoder.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let orient = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    match orient {
+        Orientation::Rotate90
+        | Orientation::Rotate270
+        | Orientation::Rotate90FlipH
+        | Orientation::Rotate270FlipH => Some((h, w)),
+        _ => Some((w, h)),
+    }
+}
+
+async fn probe_local_image_dims(path: &Path) -> Option<(u32, u32)> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let file = std::fs::File::open(path).ok()?;
+        read_image_dims_with_orientation(std::io::BufReader::new(file))
+    })
+    .await
+    .ok()?
+}
+
 async fn probe_server_image_dims(
     client: &reqwest::Client,
     base: &Url,
@@ -1930,12 +1968,7 @@ async fn probe_server_image_dims(
         }
         bytes.extend_from_slice(&chunk);
     }
-    let (w, h) = image::ImageReader::new(std::io::Cursor::new(&bytes))
-        .with_guessed_format()
-        .ok()?
-        .into_dimensions()
-        .ok()?;
-    (w > 0 && h > 0).then_some((w, h))
+    read_image_dims_with_orientation(std::io::Cursor::new(&bytes))
 }
 
 async fn run_img2vid(args: &VideoGenArgs, ctx: &ToolContext) -> Result<String> {
@@ -1967,18 +2000,13 @@ async fn run_img2vid(args: &VideoGenArgs, ctx: &ToolContext) -> Result<String> {
     // input aspect ratio.
     if !params.use_custom_size {
         let probe_src = first_source.as_ref().or(last_source.as_ref());
-        if let Some(InputImageSource::LocalUpload(path)) = probe_src {
-            if let Ok(probe) = probe_video(path, 10, "img2vid").await {
-                if let (Some(w), Some(h)) = (probe.width, probe.height)
-                    && w > 0
-                    && h > 0
-                {
-                    let (tw, th) = compute_768p_dims(w, h);
-                    params.width = tw;
-                    params.height = th;
-                    params.use_custom_size = true;
-                }
-            }
+        if let Some(InputImageSource::LocalUpload(path)) = probe_src
+            && let Some((w, h)) = probe_local_image_dims(path).await
+        {
+            let (tw, th) = compute_768p_dims(w, h);
+            params.width = tw;
+            params.height = th;
+            params.use_custom_size = true;
         }
     }
 
@@ -2629,45 +2657,45 @@ async fn run_ref2vid(args: &VideoGenArgs, ctx: &ToolContext) -> Result<String> {
             .as_deref()
             .and_then(|sid| last_generated_video_entry_for_path(sid, first_vid_path));
         let probed = video_probes.first().and_then(Option::as_ref);
-        let prev_w = recorded
-            .as_ref()
-            .and_then(|r| r.width)
-            .or_else(|| probed.and_then(|p| p.width));
-        let prev_h = recorded
-            .as_ref()
-            .and_then(|r| r.height)
-            .or_else(|| probed.and_then(|p| p.height));
         let prev_fps = recorded
             .as_ref()
             .and_then(|r| r.fps)
             .or_else(|| probed.and_then(|p| p.fps));
 
-        // Derive 768p dimensions from the reference video's aspect ratio
-        // (shorter side fixed at 768px, longer side snapped to ×32).
-        if !base_params.use_custom_size
-            && let (Some(w), Some(h)) = (prev_w, prev_h)
-            && w >= MIN_DIM
-            && h >= MIN_DIM
-        {
-            let (tw, th) = compute_768p_dims(w, h);
-            base_params.width = tw;
-            base_params.height = th;
-            base_params.use_custom_size = true;
-        }
-
-        // Inherit fps and recalculate frame length.
-        if args.fps.is_none()
-            && let Some(prev_fps) = prev_fps
-            && prev_fps.is_finite()
-            && prev_fps > 0.0
-            && prev_fps <= 120.0
-            && (prev_fps - base_params.fps).abs() > 1e-6
-        {
-            let (length, effective_duration) =
-                resolve_frame_length(args.length, args.duration, prev_fps)?;
-            base_params.fps = prev_fps;
-            base_params.length = length;
-            base_params.effective_duration = effective_duration;
+        // Preserve exact ×32 dimensions when continuing a session-recorded clip
+        // (matching `img2vid` continuation and keeping `stitch` seamless). For
+        // external/unrecorded reference videos, derive 768p dimensions from the
+        // video's aspect ratio (shorter side fixed at 768px, capped at
+        // MAX_AUTO_DIM, snapped to ×32).
+        if let Some((w, h)) = recorded.as_ref().and_then(|r| r.width.zip(r.height)) {
+            let prev = LastGeneratedVideo {
+                video_path: Some(first_vid_path.clone()),
+                last_frame_path: None,
+                width: Some(w),
+                height: Some(h),
+                fps: prev_fps,
+            };
+            inherit_last_video_settings(args, &mut base_params, &prev)?;
+        } else {
+            if !base_params.use_custom_size
+                && let Some(p) = probed
+                && let (Some(w), Some(h)) = (p.width, p.height)
+                && w >= MIN_DIM
+                && h >= MIN_DIM
+            {
+                let (tw, th) = compute_768p_dims(w, h);
+                base_params.width = tw;
+                base_params.height = th;
+                base_params.use_custom_size = true;
+            }
+            let prev_fps_only = LastGeneratedVideo {
+                video_path: Some(first_vid_path.clone()),
+                last_frame_path: None,
+                width: None,
+                height: None,
+                fps: prev_fps,
+            };
+            inherit_last_video_settings(args, &mut base_params, &prev_fps_only)?;
         }
     }
     // `MiniMaxH3ReferenceToVideo` always uses explicit integer dimensions.
@@ -3183,6 +3211,59 @@ mod tests {
         assert!(resolve_video_dimensions(None, None, "wide").is_err());
     }
 
+    fn jpeg_with_exif_orientation(width: u32, height: u32, orientation: u16) -> Vec<u8> {
+        let mut raw_jpeg = Vec::new();
+        image::RgbImage::new(width, height)
+            .write_to(
+                &mut std::io::Cursor::new(&mut raw_jpeg),
+                image::ImageFormat::Jpeg,
+            )
+            .unwrap();
+        assert_eq!(&raw_jpeg[..2], b"\xff\xd8");
+
+        // Little-endian TIFF IFD containing a single Orientation tag (0x0112).
+        let mut exif = Vec::new();
+        exif.extend_from_slice(b"Exif\0\0");
+        exif.extend_from_slice(b"II*\0");
+        exif.extend_from_slice(&8u32.to_le_bytes()); // IFD0 offset
+        exif.extend_from_slice(&1u16.to_le_bytes()); // entry count
+        exif.extend_from_slice(&0x0112u16.to_le_bytes()); // Orientation tag
+        exif.extend_from_slice(&3u16.to_le_bytes()); // SHORT
+        exif.extend_from_slice(&1u32.to_le_bytes()); // count
+        exif.extend_from_slice(&orientation.to_le_bytes()); // value
+        exif.extend_from_slice(&0u16.to_le_bytes()); // padding
+        exif.extend_from_slice(&0u32.to_le_bytes()); // next IFD
+
+        let seg_len = (exif.len() + 2) as u16;
+        let mut out = Vec::with_capacity(raw_jpeg.len() + exif.len() + 4);
+        out.extend_from_slice(&raw_jpeg[..2]); // SOI
+        out.extend_from_slice(b"\xff\xe1"); // APP1
+        out.extend_from_slice(&seg_len.to_be_bytes());
+        out.extend_from_slice(&exif);
+        out.extend_from_slice(&raw_jpeg[2..]);
+        out
+    }
+
+    #[tokio::test]
+    async fn probe_image_dims_respects_exif_orientation() {
+        let rotated_jpeg = jpeg_with_exif_orientation(64, 48, 6); // Rotate90 -> 48x64
+        let unrotated_jpeg = jpeg_with_exif_orientation(64, 48, 1);
+
+        assert_eq!(
+            read_image_dims_with_orientation(std::io::Cursor::new(&rotated_jpeg)),
+            Some((48, 64))
+        );
+        assert_eq!(
+            read_image_dims_with_orientation(std::io::Cursor::new(&unrotated_jpeg)),
+            Some((64, 48))
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rotated.jpg");
+        std::fs::write(&path, &rotated_jpeg).unwrap();
+        assert_eq!(probe_local_image_dims(&path).await, Some((48, 64)));
+    }
+
     #[tokio::test]
     async fn probe_server_image_dims_reads_view_endpoint_and_handles_errors() {
         use axum::{Router, extract::Query, http::StatusCode, routing::get};
@@ -3195,17 +3276,23 @@ mod tests {
                 image::ImageFormat::Png,
             )
             .unwrap();
+        let rotated_jpeg = jpeg_with_exif_orientation(64, 48, 6);
 
         let app = Router::new().route(
             "/view",
             get(move |Query(q): Query<HashMap<String, String>>| {
                 let bytes = png_bytes.clone();
+                let rotated = rotated_jpeg.clone();
                 async move {
                     if q.get("type").map(String::as_str) == Some("input")
                         && q.get("subfolder").map(String::as_str) == Some("sub")
                         && q.get("filename").map(String::as_str) == Some("portrait.png")
                     {
                         (StatusCode::OK, bytes)
+                    } else if q.get("type").map(String::as_str) == Some("input")
+                        && q.get("filename").map(String::as_str) == Some("rotated.jpg")
+                    {
+                        (StatusCode::OK, rotated)
                     } else {
                         (StatusCode::NOT_FOUND, Vec::new())
                     }
@@ -3225,6 +3312,10 @@ mod tests {
         assert_eq!(
             probe_server_image_dims(&client, &base, "sub/portrait.png").await,
             Some((800, 1200))
+        );
+        assert_eq!(
+            probe_server_image_dims(&client, &base, "rotated.jpg").await,
+            Some((48, 64))
         );
         assert_eq!(
             probe_server_image_dims(&client, &base, "missing.png").await,
@@ -5003,6 +5094,32 @@ mod tests {
                 }),
             )
             .route(
+                "/history/h3-ref-3",
+                get(|| async {
+                    axum::Json(json!({
+                        "h3-ref-3": {
+                            "outputs": {
+                                "17": {
+                                    "animated": [true],
+                                    "images": [{
+                                        "filename": "MiniMax_H3_ref_00003_.mp4",
+                                        "subfolder": "video",
+                                        "type": "output"
+                                    }]
+                                },
+                                "19": {
+                                    "images": [{
+                                        "filename": "MiniMax_H3_ref_lastframe_00003_.png",
+                                        "subfolder": "video",
+                                        "type": "output"
+                                    }]
+                                }
+                            }
+                        }
+                    }))
+                }),
+            )
+            .route(
                 "/view",
                 get(|Query(params): Query<HashMap<String, String>>| async move {
                     let fname = params.get("filename").cloned().unwrap_or_default();
@@ -5042,7 +5159,7 @@ mod tests {
             },
         );
 
-        // Run 1: auto-discovers `ref2va` UNET, uploads image + video + audio, derives 768p dims from ref video.
+        // Run 1: auto-discovers `ref2va` UNET, uploads image + video + audio, preserves recorded 832x1248.
         let args1: VideoGenArgs = serde_json::from_value(json!({
             "action": "ref2vid",
             "prompt": "subject_definitions:\n<Video 1> continues from the portrait clip.",
@@ -5058,7 +5175,7 @@ mod tests {
             out1.contains("Generated 1 video(s) via MiniMax H3 (ref2vid / ref2va)."),
             "{out1}"
         );
-        assert!(out1.contains("size: 768x1152"), "{out1}");
+        assert!(out1.contains("size: 832x1248"), "{out1}");
         assert!(
             out1.contains("minimax_h3/10Eros_Max_raw_v1.0_ref2va_int8.safetensors"),
             "{out1}"
@@ -5083,8 +5200,8 @@ mod tests {
                 .values()
                 .find(|v| v["class_type"] == "MiniMaxH3ReferenceToVideo")
                 .unwrap();
-            assert_eq!(h3["inputs"]["width"], 768);
-            assert_eq!(h3["inputs"]["height"], 1152);
+            assert_eq!(h3["inputs"]["width"], 832);
+            assert_eq!(h3["inputs"]["height"], 1248);
             assert!(h3["inputs"].get("ref_images.ref_image_0").is_some());
             assert!(h3["inputs"].get("ref_videos.ref_video_0").is_some());
             assert!(
@@ -5134,6 +5251,47 @@ mod tests {
                     .get("ref_video_audios.ref_video_audio_0")
                     .is_none()
             );
+        }
+
+        // Run 3: external (unrecorded) 1280x720 reference video derives 768p dims (1376x768).
+        let ext_clip = out_dir.path().join("external_720p.mp4");
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=1280x720:r=24:d=0.2",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                &ext_clip.to_string_lossy(),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success(), "failed to synthesize external 720p clip");
+        let args3: VideoGenArgs = serde_json::from_value(json!({
+            "action": "ref2vid",
+            "prompt": "Follow motion from external 720p clip.",
+            "ref_videos": [ext_clip.to_string_lossy()],
+            "wait": true,
+            "server_url": format!("http://{addr}")
+        }))
+        .unwrap();
+        let out3 = run_ref2vid(&args3, &ctx).await.unwrap();
+        assert!(out3.contains("size: 1376x768"), "{out3}");
+        {
+            let graphs = submitted_graphs.lock().unwrap();
+            let g3 = graphs[2].as_object().unwrap();
+            let h3 = g3
+                .values()
+                .find(|v| v["class_type"] == "MiniMaxH3ReferenceToVideo")
+                .unwrap();
+            assert_eq!(h3["inputs"]["width"], 1376);
+            assert_eq!(h3["inputs"]["height"], 768);
         }
 
         server.abort();
