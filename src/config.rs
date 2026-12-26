@@ -201,11 +201,12 @@ pub const DEFAULT_COMFYUI_URL: &str = "http://localhost:8188";
 pub const DEFAULT_COMFYUI_REQUEST_TIMEOUT_SECS: u64 = 30;
 pub const DEFAULT_COMFYUI_POLL_TIMEOUT_SECS: u64 = 180;
 pub const DEFAULT_COMFYUI_VIDEO_POLL_TIMEOUT_SECS: u64 = 900;
+pub const DEFAULT_COMFYUI_AUDIO_POLL_TIMEOUT_SECS: u64 = 600;
 pub const DEFAULT_COMFYUI_POLL_INTERVAL_MS: u64 = 1000;
 const MIN_COMFYUI_POLL_INTERVAL_MS: u64 = 50;
 
-/// Settings for connecting `comfyui`, `image_gen`, and `video_gen` to a local
-/// or remote ComfyUI instance.
+/// Settings for connecting `comfyui`, `image_gen`, `video_gen`, and `audio_gen`
+/// to a local or remote ComfyUI instance.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ComfyUiSettings {
@@ -238,6 +239,10 @@ pub struct ComfyUiSettings {
     /// omitted from a `video_gen` call. `0` falls back to
     /// [`DEFAULT_COMFYUI_VIDEO_POLL_TIMEOUT_SECS`]. Default is `900`.
     pub video_poll_timeout_secs: u64,
+    /// Default generation polling timeout in seconds when `timeout_secs` is
+    /// omitted from an `audio_gen` call. `0` falls back to
+    /// [`DEFAULT_COMFYUI_AUDIO_POLL_TIMEOUT_SECS`]. Default is `600`.
+    pub audio_poll_timeout_secs: u64,
     /// Interval in milliseconds between `/history/{id}` poll requests. `0`
     /// falls back to [`DEFAULT_COMFYUI_POLL_INTERVAL_MS`]; non-zero values are
     /// clamped to at least 50 ms. Default is `1000`.
@@ -252,6 +257,11 @@ pub struct ComfyUiSettings {
     /// `~/...` and `$VAR` expansion; relative paths are resolved against the
     /// active workspace root.
     pub video_output_dir: String,
+    /// Directory where generated audio and transcribed `.abc` scores are saved.
+    /// Blank (default) resolves to `$XDG_CACHE_HOME/archon/audio` or
+    /// `~/.cache/archon/audio`. Supports `~/...` and `$VAR` expansion; relative
+    /// paths are resolved against the active workspace root.
+    pub audio_output_dir: String,
     /// Optional default MiniMax H3 Full-Reference (`ref2va`) UNET filename for
     /// `video_gen ref2vid` (e.g. `"minimax_h3/10Eros_Max_raw_v1.0_ref2va_int8.safetensors"`).
     /// When blank (default), `video_gen ref2vid` auto-discovers a `*ref2va*`
@@ -297,9 +307,11 @@ impl std::fmt::Debug for ComfyUiSettings {
             .field("request_timeout_secs", &self.request_timeout_secs)
             .field("poll_timeout_secs", &self.poll_timeout_secs)
             .field("video_poll_timeout_secs", &self.video_poll_timeout_secs)
+            .field("audio_poll_timeout_secs", &self.audio_poll_timeout_secs)
             .field("poll_interval_ms", &self.poll_interval_ms)
             .field("output_dir", &self.output_dir)
             .field("video_output_dir", &self.video_output_dir)
+            .field("audio_output_dir", &self.audio_output_dir)
             .field("ref_unet_name", &self.ref_unet_name)
             .field("image_preset", &self.image_preset)
             .field("video_model_prefixes", &self.video_model_prefixes)
@@ -360,9 +372,11 @@ impl Default for ComfyUiSettings {
             request_timeout_secs: DEFAULT_COMFYUI_REQUEST_TIMEOUT_SECS,
             poll_timeout_secs: DEFAULT_COMFYUI_POLL_TIMEOUT_SECS,
             video_poll_timeout_secs: DEFAULT_COMFYUI_VIDEO_POLL_TIMEOUT_SECS,
+            audio_poll_timeout_secs: DEFAULT_COMFYUI_AUDIO_POLL_TIMEOUT_SECS,
             poll_interval_ms: DEFAULT_COMFYUI_POLL_INTERVAL_MS,
             output_dir: String::new(),
             video_output_dir: String::new(),
+            audio_output_dir: String::new(),
             ref_unet_name: String::new(),
             image_preset: String::new(),
             video_model_prefixes: Vec::new(),
@@ -425,6 +439,15 @@ impl ComfyUiSettings {
             DEFAULT_COMFYUI_VIDEO_POLL_TIMEOUT_SECS
         } else {
             self.video_poll_timeout_secs
+        }
+    }
+
+    /// Effective audio generation poll timeout in seconds (`0` falls back to default).
+    pub fn resolved_audio_poll_timeout_secs(&self) -> u64 {
+        if self.audio_poll_timeout_secs == 0 {
+            DEFAULT_COMFYUI_AUDIO_POLL_TIMEOUT_SECS
+        } else {
+            self.audio_poll_timeout_secs
         }
     }
 
@@ -2596,9 +2619,14 @@ collections = ["coder"]
             def.video_poll_timeout_secs,
             DEFAULT_COMFYUI_VIDEO_POLL_TIMEOUT_SECS
         );
+        assert_eq!(
+            def.audio_poll_timeout_secs,
+            DEFAULT_COMFYUI_AUDIO_POLL_TIMEOUT_SECS
+        );
         assert_eq!(def.poll_interval_ms, DEFAULT_COMFYUI_POLL_INTERVAL_MS);
         assert!(def.output_dir.is_empty());
         assert!(def.video_output_dir.is_empty());
+        assert!(def.audio_output_dir.is_empty());
         assert_eq!(def.resolve_api_key_with(|_| None), None);
         assert_eq!(
             def.resolve_api_key_with(|k| (k == "COMFYUI_PASSWORD").then(|| "  from-pw  ".into())),
@@ -2642,10 +2670,15 @@ CF-Access-Client-Id = "abc"
             partial.comfyui.video_poll_timeout_secs,
             DEFAULT_COMFYUI_VIDEO_POLL_TIMEOUT_SECS
         );
+        assert_eq!(
+            partial.comfyui.audio_poll_timeout_secs,
+            DEFAULT_COMFYUI_AUDIO_POLL_TIMEOUT_SECS
+        );
         // Non-zero poll_interval_ms is clamped to at least 50 ms.
         assert_eq!(partial.comfyui.resolved_poll_interval_ms(), 50);
         assert_eq!(partial.comfyui.output_dir, "~/Pictures/comfy");
         assert!(partial.comfyui.video_output_dir.is_empty());
+        assert!(partial.comfyui.audio_output_dir.is_empty());
         assert_eq!(
             partial.comfyui.headers.get("CF-Access-Client-Id"),
             Some(&"abc".to_string())
@@ -2660,9 +2693,11 @@ CF-Access-Client-Id = "abc"
             request_timeout_secs: 0,
             poll_timeout_secs: 0,
             video_poll_timeout_secs: 0,
+            audio_poll_timeout_secs: 0,
             poll_interval_ms: 0,
             output_dir: String::new(),
             video_output_dir: String::new(),
+            audio_output_dir: String::new(),
             ref_unet_name: String::new(),
             image_preset: String::new(),
             video_model_prefixes: Vec::new(),
@@ -2670,6 +2705,10 @@ CF-Access-Client-Id = "abc"
         assert_eq!(
             blank.resolved_video_poll_timeout_secs(),
             DEFAULT_COMFYUI_VIDEO_POLL_TIMEOUT_SECS
+        );
+        assert_eq!(
+            blank.resolved_audio_poll_timeout_secs(),
+            DEFAULT_COMFYUI_AUDIO_POLL_TIMEOUT_SECS
         );
         assert_eq!(blank.resolved_server_url(), DEFAULT_COMFYUI_URL);
         assert_eq!(blank.resolve_api_key_with(|_| None), None);

@@ -1,6 +1,6 @@
 //! Shared ComfyUI HTTP client, media upload/download, polling, cancellation,
-//! input-image resolution, and background job helpers used by `image_gen` and
-//! `video_gen`.
+//! input-media resolution, and background job helpers used by `image_gen`,
+//! `video_gen`, and `audio_gen`.
 
 use crate::tools::{
     ToolContext,
@@ -65,6 +65,17 @@ pub(crate) fn resolve_video_output_dir(
     workspace_root: &Path,
 ) -> PathBuf {
     resolve_media_output_dir(&settings.video_output_dir, "videos", workspace_root)
+}
+
+/// Resolve the audio output directory from ComfyUI settings.
+///
+/// Mirrors [`resolve_image_output_dir`], falling back to
+/// `$XDG_CACHE_HOME/archon/audio` (or `~/.cache/archon/audio`).
+pub(crate) fn resolve_audio_output_dir(
+    settings: &ComfyUiSettings,
+    workspace_root: &Path,
+) -> PathBuf {
+    resolve_media_output_dir(&settings.audio_output_dir, "audio", workspace_root)
 }
 
 // ── Shared LoRA types ────────────────────────────────────────────────────────
@@ -213,6 +224,20 @@ impl ComfyTimeouts {
         Self {
             request_secs,
             // Videos can be tens of megabytes; allow at least 120s for `/view` transfer.
+            download_secs: request_secs.max(120),
+            poll_secs,
+            poll_interval_ms: settings.resolved_poll_interval_ms(),
+        }
+    }
+
+    pub(in crate::tools) fn for_audio(timeout_secs: Option<u64>, settings: &ComfyUiSettings) -> Self {
+        let request_secs = settings.resolved_request_timeout_secs();
+        let poll_secs = timeout_secs
+            .filter(|&t| t > 0)
+            .unwrap_or_else(|| settings.resolved_audio_poll_timeout_secs());
+        Self {
+            request_secs,
+            // Lossless FLAC tracks can be tens of megabytes; allow at least 120s for `/view`.
             download_secs: request_secs.max(120),
             poll_secs,
             poll_interval_ms: settings.resolved_poll_interval_ms(),
@@ -516,14 +541,50 @@ pub(in crate::tools) fn extract_outputs(outputs: &Value, keys: &[&str]) -> Vec<O
     out
 }
 
+/// Combined media + text outputs returned from a completed ComfyUI `/history`
+/// poll (e.g. `SaveAudioAdvanced` audio files plus `PreviewAny` text nodes such
+/// as SheetSage2 ABC notation or YuE2 generated duration).
+#[derive(Debug, Default)]
+pub(in crate::tools) struct PollResult {
+    pub media: Vec<SavedMedia>,
+    pub texts: HashMap<String, Vec<String>>,
+}
+
+/// Extract text UI outputs (`"text": [...]`) emitted by nodes such as
+/// `PreviewAny` from a ComfyUI `/history` `outputs` object.
+pub(in crate::tools) fn extract_text_outputs(outputs: &Value) -> HashMap<String, Vec<String>> {
+    let mut out = HashMap::new();
+    let Some(nodes) = outputs.as_object() else {
+        return out;
+    };
+    for (node_id, node) in nodes {
+        if let Some(items) = node.get("text").and_then(Value::as_array) {
+            let texts: Vec<String> = items
+                .iter()
+                .filter_map(|v| match v {
+                    Value::String(s) => Some(s.clone()),
+                    Value::Number(n) => Some(n.to_string()),
+                    Value::Bool(b) => Some(b.to_string()),
+                    _ => None,
+                })
+                .collect();
+            if !texts.is_empty() {
+                out.insert(node_id.clone(), texts);
+            }
+        }
+    }
+    out
+}
+
 /// Poll ComfyUI `/history/{prompt_id}` until the generation finishes (or times
-/// out), then download all matched outputs to the configured output directory.
+/// out), then download all matched media outputs and return them together with
+/// any `PreviewAny`-style text outputs.
 ///
-/// `on_progress` receives periodic human-readable status updates (routed either
-/// to `TOOL_PROGRESS_TX` for synchronous calls or `BackgroundProgress` for
-/// background tasks).
+/// When `output_keys` is empty (text-only workflows such as SheetSage2
+/// transcription), polling finishes as soon as any text output appears or
+/// `status.completed == true`.
 #[allow(clippy::too_many_arguments)]
-pub(in crate::tools) async fn poll_and_download<F>(
+pub(in crate::tools) async fn poll_history_and_download<F>(
     client: &Client,
     base: &Url,
     prompt_id: &str,
@@ -532,7 +593,7 @@ pub(in crate::tools) async fn poll_and_download<F>(
     output_keys: &[&str],
     media_noun: &str,
     mut on_progress: F,
-) -> Result<Vec<SavedMedia>>
+) -> Result<PollResult>
 where
     F: FnMut(String),
 {
@@ -570,49 +631,69 @@ where
                 };
                 bail!("ComfyUI generation failed (prompt_id={prompt_id}): {detail}");
             }
+            let completed = entry
+                .get("status")
+                .and_then(|s| s.get("completed"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             if let Some(outputs) = entry.get("outputs") {
-                let items = extract_outputs(outputs, output_keys);
-                if !items.is_empty() {
-                    let mut saved: Vec<SavedMedia> = Vec::with_capacity(items.len());
-                    for item in items {
-                        match download_and_save(
-                            client,
-                            base,
-                            &item.filename,
-                            &item.subfolder,
-                            &item.typ,
-                            output_dir,
-                            timeouts.download_secs,
-                        )
-                        .await
-                        {
-                            Ok(path) => saved.push(SavedMedia {
-                                node_id: item.node_id,
-                                filename: item.filename,
-                                subfolder: item.subfolder,
-                                typ: item.typ,
-                                local_path: Some(path),
-                                download_error: None,
-                                metadata: item.metadata,
-                            }),
-                            Err(e) => saved.push(SavedMedia {
-                                node_id: item.node_id,
-                                filename: item.filename,
-                                subfolder: item.subfolder,
-                                typ: item.typ,
-                                local_path: None,
-                                download_error: Some(format!("{e:#}")),
-                                metadata: item.metadata,
-                            }),
-                        }
+                let texts = extract_text_outputs(outputs);
+                if output_keys.is_empty() {
+                    if !texts.is_empty() || completed {
+                        return Ok(PollResult {
+                            media: Vec::new(),
+                            texts,
+                        });
                     }
-                    return Ok(saved);
+                } else {
+                    let items = extract_outputs(outputs, output_keys);
+                    if !items.is_empty() {
+                        let mut saved: Vec<SavedMedia> = Vec::with_capacity(items.len());
+                        for item in items {
+                            match download_and_save(
+                                client,
+                                base,
+                                &item.filename,
+                                &item.subfolder,
+                                &item.typ,
+                                output_dir,
+                                timeouts.download_secs,
+                            )
+                            .await
+                            {
+                                Ok(path) => saved.push(SavedMedia {
+                                    node_id: item.node_id,
+                                    filename: item.filename,
+                                    subfolder: item.subfolder,
+                                    typ: item.typ,
+                                    local_path: Some(path),
+                                    download_error: None,
+                                    metadata: item.metadata,
+                                }),
+                                Err(e) => saved.push(SavedMedia {
+                                    node_id: item.node_id,
+                                    filename: item.filename,
+                                    subfolder: item.subfolder,
+                                    typ: item.typ,
+                                    local_path: None,
+                                    download_error: Some(format!("{e:#}")),
+                                    metadata: item.metadata,
+                                }),
+                            }
+                        }
+                        return Ok(PollResult {
+                            media: saved,
+                            texts,
+                        });
+                    }
                 }
+            } else if output_keys.is_empty() && completed {
+                return Ok(PollResult::default());
             }
         }
         if Instant::now() >= deadline {
             bail!(
-                "Timed out after {}s waiting for ComfyUI to finish (prompt_id={prompt_id}). The {media_noun} may still be rendering — check the ComfyUI UI or retry. You can raise `timeout_secs` for high-resolution or many-step runs.",
+                "Timed out after {}s waiting for ComfyUI to finish (prompt_id={prompt_id}). The {media_noun} may still be rendering — check the ComfyUI UI or retry. You can raise `timeout_secs` for longer runs.",
                 timeouts.poll_secs
             );
         }
@@ -626,9 +707,9 @@ where
     }
 }
 
-/// Submit a workflow graph to ComfyUI, poll until completion, and download all
-/// outputs synchronously.
-pub(in crate::tools) async fn submit_and_collect(
+/// Submit a workflow graph to ComfyUI, poll until completion, and return both
+/// downloaded media and any `PreviewAny` text outputs synchronously.
+pub(in crate::tools) async fn submit_and_collect_full(
     client: &Client,
     base: &Url,
     graph: Value,
@@ -636,10 +717,10 @@ pub(in crate::tools) async fn submit_and_collect(
     output_dir: &Path,
     output_keys: &[&str],
     media_noun: &str,
-) -> Result<Vec<SavedMedia>> {
+) -> Result<PollResult> {
     let prompt_id = submit_prompt(client, base, graph, timeouts.request_secs).await?;
     emit_progress(format!("submitted (prompt_id={prompt_id})"));
-    poll_and_download(
+    poll_history_and_download(
         client,
         base,
         &prompt_id,
@@ -753,14 +834,16 @@ pub(in crate::tools) struct SubmitSpec<'a> {
     pub record_last_image: bool,
 }
 
-/// Shared execution pipeline for ComfyUI workflows (`image_gen` & `video_gen`).
+/// Shared execution pipeline for ComfyUI workflows (`image_gen`, `video_gen`,
+/// and `audio_gen`), delivering both downloaded media and `PreviewAny` text
+/// outputs to `format_result`.
 ///
 /// Submits to `/prompt` synchronously so validation/connectivity errors fail
 /// fast; when an engine [`crate::engine::BackgroundTaskSpawner`] is available
 /// and `wait != Some(true)`, hands off polling/download to a background task
 /// wired with a ComfyUI cancellation hook.
 #[allow(clippy::too_many_arguments)]
-pub(in crate::tools) async fn submit_with_bg_support<F>(
+pub(in crate::tools) async fn submit_with_bg_support_full<F>(
     client: Client,
     base: Url,
     graph: Value,
@@ -771,7 +854,7 @@ pub(in crate::tools) async fn submit_with_bg_support<F>(
     format_result: F,
 ) -> Result<String>
 where
-    F: FnOnce(&Url, &[SavedMedia]) -> String + Send + 'static,
+    F: FnOnce(&Url, PollResult) -> Result<String> + Send + 'static,
 {
     let run_in_background = !wait.unwrap_or(false);
     if run_in_background
@@ -802,7 +885,7 @@ where
             })),
             move |progress| async move {
                 progress.report(format!("submitted (prompt_id={prompt_id_bg})"));
-                let saved = poll_and_download(
+                let poll = poll_history_and_download(
                     &client,
                     &base,
                     &prompt_id_bg,
@@ -814,9 +897,9 @@ where
                 )
                 .await?;
                 if record_last_image {
-                    record_generated_images(Some(&session_id_bg), &saved);
+                    record_generated_images(Some(&session_id_bg), &poll.media);
                 }
-                Ok(format_result(&base, &saved))
+                format_result(&base, poll)
             },
         );
 
@@ -826,7 +909,7 @@ where
         ));
     }
 
-    let saved = submit_and_collect(
+    let poll = submit_and_collect_full(
         &client,
         &base,
         graph,
@@ -837,9 +920,40 @@ where
     )
     .await?;
     if spec.record_last_image {
-        record_generated_images(ctx.session_id.as_deref(), &saved);
+        record_generated_images(ctx.session_id.as_deref(), &poll.media);
     }
-    Ok(format_result(&base, &saved))
+    format_result(&base, poll)
+}
+
+/// Shared execution pipeline for ComfyUI workflows (`image_gen` & `video_gen`).
+///
+/// Thin wrapper around [`submit_with_bg_support_full`] for workflows that only
+/// consume downloaded media outputs.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::tools) async fn submit_with_bg_support<F>(
+    client: Client,
+    base: Url,
+    graph: Value,
+    timeouts: ComfyTimeouts,
+    wait: Option<bool>,
+    ctx: &ToolContext,
+    spec: SubmitSpec<'_>,
+    format_result: F,
+) -> Result<String>
+where
+    F: FnOnce(&Url, &[SavedMedia]) -> String + Send + 'static,
+{
+    submit_with_bg_support_full(
+        client,
+        base,
+        graph,
+        timeouts,
+        wait,
+        ctx,
+        spec,
+        move |base, poll| Ok(format_result(base, &poll.media)),
+    )
+    .await
 }
 
 // ── Input image resolution & session generated-image tracking ────────────────
@@ -982,6 +1096,84 @@ pub(in crate::tools) fn last_generated_video_entry_for_path(
         .cloned()
 }
 
+static LAST_GENERATED_AUDIOS: OnceLock<Mutex<HashMap<String, Vec<PathBuf>>>> = OnceLock::new();
+static LAST_GENERATED_ABCS: OnceLock<Mutex<HashMap<String, Vec<PathBuf>>>> = OnceLock::new();
+const MAX_AUDIOS_PER_SESSION: usize = 32;
+
+pub(in crate::tools) fn record_generated_audio_path(session_id: Option<&str>, path: PathBuf) {
+    let Some(sid) = session_id else {
+        return;
+    };
+    let map = LAST_GENERATED_AUDIOS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut guard) = map.lock() {
+        if guard.len() >= MAX_TRACKED_SESSIONS && !guard.contains_key(sid) {
+            guard.clear();
+        }
+        let history = guard.entry(sid.to_string()).or_default();
+        if history.len() >= MAX_AUDIOS_PER_SESSION {
+            history.remove(0);
+        }
+        history.push(path);
+    }
+}
+
+pub(in crate::tools) fn last_generated_audio_file(session_id: &str) -> Option<PathBuf> {
+    let map = LAST_GENERATED_AUDIOS.get()?;
+    let guard = map.lock().ok()?;
+    let history = guard.get(session_id)?;
+    history.iter().rev().find(|p| p.is_file()).cloned()
+}
+
+pub(in crate::tools) fn session_generated_audio_files(session_id: &str) -> Vec<PathBuf> {
+    let Some(map) = LAST_GENERATED_AUDIOS.get() else {
+        return Vec::new();
+    };
+    let Ok(guard) = map.lock() else {
+        return Vec::new();
+    };
+    let Some(history) = guard.get(session_id) else {
+        return Vec::new();
+    };
+    history.iter().filter(|p| p.is_file()).cloned().collect()
+}
+
+pub(in crate::tools) fn record_generated_abc_path(session_id: Option<&str>, path: PathBuf) {
+    let Some(sid) = session_id else {
+        return;
+    };
+    let map = LAST_GENERATED_ABCS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut guard) = map.lock() {
+        if guard.len() >= MAX_TRACKED_SESSIONS && !guard.contains_key(sid) {
+            guard.clear();
+        }
+        let history = guard.entry(sid.to_string()).or_default();
+        if history.len() >= MAX_AUDIOS_PER_SESSION {
+            history.remove(0);
+        }
+        history.push(path);
+    }
+}
+
+pub(in crate::tools) fn last_generated_abc_file(session_id: &str) -> Option<PathBuf> {
+    let map = LAST_GENERATED_ABCS.get()?;
+    let guard = map.lock().ok()?;
+    let history = guard.get(session_id)?;
+    history.iter().rev().find(|p| p.is_file()).cloned()
+}
+
+pub(in crate::tools) fn session_generated_abc_files(session_id: &str) -> Vec<PathBuf> {
+    let Some(map) = LAST_GENERATED_ABCS.get() else {
+        return Vec::new();
+    };
+    let Ok(guard) = map.lock() else {
+        return Vec::new();
+    };
+    let Some(history) = guard.get(session_id) else {
+        return Vec::new();
+    };
+    history.iter().filter(|p| p.is_file()).cloned().collect()
+}
+
 /// Returns `true` if `raw` is a `"last_video"` / `"last_video:last_frame"`
 /// session selector (with optional leading `@`, case-insensitive).
 pub(in crate::tools) fn is_last_video_selector(raw: &str) -> bool {
@@ -1044,6 +1236,13 @@ pub(in crate::tools) fn has_audio_extension(path: &Path) -> bool {
                     | "mov"
             )
         })
+}
+
+/// Extensions accepted for local ABC notation files (`.abc` and `.txt`).
+pub(in crate::tools) fn has_abc_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "abc" | "txt"))
 }
 
 fn is_single_normal_filename(s: &str) -> bool {
@@ -1327,6 +1526,88 @@ fn resolve_session_video_token(trimmed: &str, ctx: &ToolContext) -> Option<Resul
     None
 }
 
+fn resolve_session_audio_token(trimmed: &str, ctx: &ToolContext) -> Option<Result<PathBuf>> {
+    let token = trimmed.strip_prefix('@').unwrap_or(trimmed);
+    let lower = token.to_ascii_lowercase();
+
+    if lower == "last_audio" || lower == "audio:last" {
+        return Some(
+            ctx.session_id
+                .as_deref()
+                .and_then(last_generated_audio_file)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "No previously generated audio found in this session for `{trimmed}`. Generate audio with `audio_gen` first, or pass a local audio path or ComfyUI server filename."
+                    )
+                }),
+        );
+    }
+
+    if let Some(idx_str) = lower.strip_prefix("audio:") {
+        let parsed = idx_str.parse::<usize>().ok().filter(|&n| n >= 1);
+        return Some(match parsed {
+            Some(n) => {
+                let audios = ctx
+                    .session_id
+                    .as_deref()
+                    .map(session_generated_audio_files)
+                    .unwrap_or_default();
+                audios.into_iter().nth(n - 1).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Audio selector `{trimmed}` not found (1-based index out of range; this session currently has fewer than {n} generated audio file(s))."
+                    )
+                })
+            }
+            None => Err(anyhow::anyhow!(
+                "Invalid audio selector `{trimmed}`. Use `last_audio` (latest) or a 1-based index like `audio:1`, `audio:2` (oldest-first)."
+            )),
+        });
+    }
+
+    None
+}
+
+fn resolve_session_abc_token(trimmed: &str, ctx: &ToolContext) -> Option<Result<PathBuf>> {
+    let token = trimmed.strip_prefix('@').unwrap_or(trimmed);
+    let lower = token.to_ascii_lowercase();
+
+    if lower == "last_abc" || lower == "abc:last" {
+        return Some(
+            ctx.session_id
+                .as_deref()
+                .and_then(last_generated_abc_file)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "No previously saved `.abc` score found in this session for `{trimmed}`. Run `audio_gen` (`transcribe`, `cover`, or `txt2music`) first, or pass a local `.abc` file path."
+                    )
+                }),
+        );
+    }
+
+    if let Some(idx_str) = lower.strip_prefix("abc:") {
+        let parsed = idx_str.parse::<usize>().ok().filter(|&n| n >= 1);
+        return Some(match parsed {
+            Some(n) => {
+                let abcs = ctx
+                    .session_id
+                    .as_deref()
+                    .map(session_generated_abc_files)
+                    .unwrap_or_default();
+                abcs.into_iter().nth(n - 1).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "ABC selector `{trimmed}` not found (1-based index out of range; this session currently has fewer than {n} saved `.abc` file(s))."
+                    )
+                })
+            }
+            None => Err(anyhow::anyhow!(
+                "Invalid ABC selector `{trimmed}`. Use `last_abc` (latest) or a 1-based index like `abc:1`, `abc:2` (oldest-first)."
+            )),
+        });
+    }
+
+    None
+}
+
 fn resolve_local_or_server_media(
     trimmed: &str,
     ctx: &ToolContext,
@@ -1334,9 +1615,17 @@ fn resolve_local_or_server_media(
     has_ext: fn(&Path) -> bool,
     allow_server_fallback: bool,
 ) -> Result<InputImageSource> {
+    let audio_output_dir = resolve_audio_output_dir(&ctx.config.comfyui, &ctx.root);
     let video_output_dir = resolve_video_output_dir(&ctx.config.comfyui, &ctx.root);
 
     if is_single_normal_filename(trimmed) {
+        let aud_candidate = audio_output_dir.join(trimmed);
+        if let Some(canon) = canonical_if_under_root(&aud_candidate, &audio_output_dir) {
+            if !has_ext(&canon) {
+                bail!("Not a supported {noun} file: {}", canon.display());
+            }
+            return Ok(InputImageSource::LocalUpload(canon));
+        }
         let vid_candidate = video_output_dir.join(trimmed);
         if let Some(canon) = canonical_if_under_root(&vid_candidate, &video_output_dir) {
             if !has_ext(&canon) {
@@ -1363,11 +1652,12 @@ fn resolve_local_or_server_media(
             return Ok(InputImageSource::ServerFilename(trimmed.to_string()));
         }
         bail!(
-            "{} file not found: '{trimmed}' (checked {}, temp dir, and workspace).",
+            "{} file not found: '{trimmed}' (checked {}, {}, temp dir, and workspace).",
             noun.chars()
                 .next()
                 .map(|c| format!("{}{}", c.to_ascii_uppercase(), &noun[c.len_utf8()..]))
                 .unwrap_or_else(|| noun.to_string()),
+            audio_output_dir.display(),
             video_output_dir.display()
         );
     }
@@ -1376,13 +1666,16 @@ fn resolve_local_or_server_media(
     let candidate = Path::new(expanded.as_ref());
     let is_explicit = is_explicit_local_path(trimmed) || candidate.is_absolute();
 
-    let allowed_video_dir_path = if candidate.is_absolute() {
-        canonical_if_under_root(candidate, &video_output_dir)
+    let allowed_media_dir_path = if candidate.is_absolute() {
+        canonical_if_under_root(candidate, &audio_output_dir)
+            .or_else(|| canonical_if_under_root(candidate, &video_output_dir))
             .or_else(|| canonical_if_under_root(candidate, &std::env::temp_dir()))
     } else {
-        canonical_if_under_root(&ctx.root.join(candidate), &video_output_dir)
+        let joined = ctx.root.join(candidate);
+        canonical_if_under_root(&joined, &audio_output_dir)
+            .or_else(|| canonical_if_under_root(&joined, &video_output_dir))
     };
-    if let Some(canon) = allowed_video_dir_path {
+    if let Some(canon) = allowed_media_dir_path {
         if !has_ext(&canon) {
             bail!("Not a supported {noun} file: {}", canon.display());
         }
@@ -1413,7 +1706,7 @@ fn resolve_local_or_server_media(
             }
             Err(err).with_context(|| {
                 format!(
-                    "Local {noun} path '{trimmed}' is not readable (must be inside the workspace, configured video output directory, temp directory, or configured read_roots)"
+                    "Local {noun} path '{trimmed}' is not readable (must be inside the workspace, configured audio/video output directory, temp directory, or configured read_roots)"
                 )
             })
         }
@@ -1451,22 +1744,52 @@ pub(in crate::tools) fn resolve_input_video_or_server(
     resolve_local_or_server_media(trimmed, ctx, "video", has_video_extension, true)
 }
 
-/// Resolve a standalone reference audio file for ComfyUI `LoadAudio` (`ref2vid`),
-/// accepting audio files, video files (whose audio track PyAV extracts), session
-/// video selectors (`"last_video"`, `"video:N"`), or filenames already in
-/// ComfyUI's `input/` directory.
+/// Resolve a standalone reference audio file for ComfyUI `LoadAudio`
+/// (`video_gen ref2vid`, `audio_gen cover` / `transcribe`), accepting audio
+/// files, video files (whose audio track PyAV extracts), session selectors
+/// (`"last_audio"`, `"audio:N"`, `"last_video"`, `"video:N"`), or filenames
+/// already in ComfyUI's `input/` directory.
 pub(in crate::tools) fn resolve_input_audio_or_server(
     raw_audio: &str,
     ctx: &ToolContext,
 ) -> Result<InputImageSource> {
     let trimmed = raw_audio.trim();
     if trimmed.is_empty() {
-        bail!("Empty entry in `ref_audios`. Pass an audio/video path, ComfyUI filename, or `last_video` / `video:N`.");
+        bail!("Empty audio reference. Pass an audio/video path, ComfyUI filename, or `last_audio` / `audio:N` / `last_video` / `video:N`.");
+    }
+    if let Some(resolved) = resolve_session_audio_token(trimmed, ctx) {
+        return resolved.map(InputImageSource::LocalUpload);
     }
     if let Some(resolved) = resolve_session_video_token(trimmed, ctx) {
         return resolved.map(InputImageSource::LocalUpload);
     }
     resolve_local_or_server_media(trimmed, ctx, "audio", has_audio_extension, true)
+}
+
+/// Resolve a local `.abc` (or `.txt`) notation file for `audio_gen`, accepting
+/// session selectors (`"last_abc"`, `"abc:last"`, `"abc:N"`), bare filenames in
+/// `audio_output_dir` / temp dir / workspace, or local paths in workspace,
+/// `audio_output_dir`, temp dir, or configured `read_roots`.
+pub(in crate::tools) fn resolve_input_abc_file(
+    raw_abc: &str,
+    ctx: &ToolContext,
+) -> Result<PathBuf> {
+    let trimmed = raw_abc.trim();
+    if trimmed.is_empty() {
+        bail!("Empty `abc_file`. Pass a local `.abc` path or a session selector like `last_abc` / `abc:1`.");
+    }
+    if let Some(resolved) = resolve_session_abc_token(trimmed, ctx) {
+        return resolved;
+    }
+    if has_audio_extension(Path::new(trimmed)) {
+        bail!(
+            "'{trimmed}' looks like an audio/video file, not an ABC score. Pass it to `audio=` instead of `abc_file=`."
+        );
+    }
+    match resolve_local_or_server_media(trimmed, ctx, "ABC score", has_abc_extension, false)? {
+        InputImageSource::LocalUpload(path) => Ok(path),
+        InputImageSource::ServerFilename(name) => bail!("Local ABC score file not found: {name}"),
+    }
 }
 
 // ── Download / view URL helpers ──────────────────────────────────────────────

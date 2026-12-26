@@ -391,6 +391,7 @@ enum LinkKind {
     Url,
     Image,
     Video,
+    Audio,
 }
 
 /// True if `t` looks like a local media file reference ending in one of `exts`
@@ -418,6 +419,13 @@ fn is_image_ref(t: &str) -> bool {
 /// ending in a known video extension with a real filename stem).
 fn is_video_ref(t: &str) -> bool {
     const EXTS: [&str; 5] = [".mp4", ".mov", ".webm", ".m4v", ".mkv"];
+    is_media_ref(t, &EXTS)
+}
+
+/// True if `t` looks like a local audio file reference (a path or bare filename
+/// ending in a known audio extension with a real filename stem).
+fn is_audio_ref(t: &str) -> bool {
+    const EXTS: [&str; 7] = [".flac", ".mp3", ".opus", ".wav", ".ogg", ".m4a", ".aac"];
     is_media_ref(t, &EXTS)
 }
 
@@ -594,6 +602,8 @@ fn find_link_ranges(text: &str) -> Vec<(usize, usize, LinkKind)> {
             ranges.push((s + rel_s, s + rel_e, LinkKind::Image));
         } else if let Some((rel_s, rel_e)) = find_media_in_token(token, is_video_ref) {
             ranges.push((s + rel_s, s + rel_e, LinkKind::Video));
+        } else if let Some((rel_s, rel_e)) = find_media_in_token(token, is_audio_ref) {
+            ranges.push((s + rel_s, s + rel_e, LinkKind::Audio));
         }
     }
     ranges
@@ -712,6 +722,16 @@ fn restyle_links(spans: Vec<Span<'static>>) -> Vec<StyledSegment> {
                         Some(&target),
                         Some((InlineMediaKind::Video, full_target)),
                     );
+                }
+                LinkKind::Audio => {
+                    // Local audio files are clickable links that open in the OS
+                    // default audio handler without emitting an inline visual grid.
+                    let link_style = span
+                        .style
+                        .fg(theme::HYPERLINK)
+                        .add_modifier(Modifier::UNDERLINED);
+                    let target = LinkTarget::LocalFile(full_target.to_string());
+                    push_merged_segment(&mut out, &full[s..e], link_style, Some(&target), None);
                 }
                 LinkKind::Image => {
                     // Local raster images are embedded inline in the conversation
@@ -2810,6 +2830,21 @@ mod tests {
                 .any(|s| s.style.fg == Some(theme::HYPERLINK)
                     && s.style.add_modifier.contains(Modifier::UNDERLINED))
         );
+    }
+
+    #[test]
+    fn audio_extensions_detected_as_clickable_links_without_inline_media() {
+        let opts = textwrap::Options::new(120);
+        for ext in [".flac", ".mp3", ".opus", ".wav", ".ogg", ".m4a", ".aac"] {
+            let path = format!("/tmp/YuE2_cover_00001{ext}");
+            let rendered = render_markdown_with_links(&format!("  audio: {path}"), &opts);
+            assert_eq!(rendered.links.len(), 1, "ext={ext} got: {:?}", rendered.links);
+            assert_eq!(rendered.links[0].target, LinkTarget::LocalFile(path));
+            assert!(
+                rendered.media.is_empty(),
+                "audio links should not schedule inline visual media"
+            );
+        }
     }
 
     #[test]

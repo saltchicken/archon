@@ -1,4 +1,5 @@
 pub(crate) mod ask_user;
+mod audio_gen;
 pub(crate) mod browser;
 mod cargo;
 mod clipboard;
@@ -1411,6 +1412,7 @@ macro_rules! register_tools {
 
 register_tools! {
     blocking: ask_user,
+    async: audio_gen,
     async: browser,
     async: cargo,
     blocking: clipboard,

@@ -1,14 +1,16 @@
 //! `comfyui` — inspect and manage a ComfyUI server (`history`, `queue`,
 //! `models`, `system_stats`, `free`, `interrupt`, `fetch_output`), plus the
-//! shared ComfyUI HTTP/media helpers in [`client`] used by `image_gen` and
-//! `video_gen`.
+//! shared ComfyUI HTTP/media helpers in [`client`] used by `image_gen`,
+//! `video_gen`, and `audio_gen`.
 
 mod client;
 mod control;
 mod inspect;
 
 pub use client::LoraSpec;
-pub(crate) use client::{resolve_image_output_dir, resolve_video_output_dir};
+pub(crate) use client::{
+    resolve_audio_output_dir, resolve_image_output_dir, resolve_video_output_dir,
+};
 #[allow(unused_imports)]
 pub(super) use client::*;
 

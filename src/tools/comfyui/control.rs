@@ -6,8 +6,8 @@ use super::{
     client::{
         SavedMedia, api_url, build_client, comfy_queue_contains_running, comfy_queue_prompt_ids,
         comfy_task_key, download_and_save, format_saved_media, has_audio_extension,
-        has_video_extension, record_generated_images, resolve_image_output_dir,
-        resolve_video_output_dir,
+        has_video_extension, record_generated_audio_path, record_generated_images,
+        resolve_audio_output_dir, resolve_image_output_dir, resolve_video_output_dir,
     },
     inspect::{parse_history_entry, parse_history_map, validate_path_segment},
 };
@@ -341,6 +341,7 @@ pub(super) async fn run_fetch_output(args: &ComfyUiArgs, ctx: &ToolContext) -> R
 
     let image_dir = resolve_image_output_dir(&ctx.config.comfyui, &ctx.root);
     let video_dir = resolve_video_output_dir(&ctx.config.comfyui, &ctx.root);
+    let audio_dir = resolve_audio_output_dir(&ctx.config.comfyui, &ctx.root);
 
     let mut saved_images: Vec<SavedMedia> = Vec::new();
     let mut saved_videos: Vec<SavedMedia> = Vec::new();
@@ -350,7 +351,8 @@ pub(super) async fn run_fetch_output(args: &ComfyUiArgs, ctx: &ToolContext) -> R
         let kind = classify_output(&item.filename);
         let dest_dir = match kind {
             OutputKind::Image | OutputKind::Other => &image_dir,
-            OutputKind::Video | OutputKind::Audio => &video_dir,
+            OutputKind::Video => &video_dir,
+            OutputKind::Audio => &audio_dir,
         };
         let saved = match download_and_save(
             &client,
@@ -393,6 +395,13 @@ pub(super) async fn run_fetch_output(args: &ComfyUiArgs, ctx: &ToolContext) -> R
 
     if !saved_images.is_empty() {
         record_generated_images(ctx.session_id.as_deref(), &saved_images);
+    }
+    for (noun, item) in &saved_other {
+        if noun == "audio"
+            && let Some(path) = item.local_path.as_ref()
+        {
+            record_generated_audio_path(ctx.session_id.as_deref(), path.clone());
+        }
     }
 
     let total = saved_images.len() + saved_videos.len() + saved_other.len();

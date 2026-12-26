@@ -184,6 +184,7 @@ pub(super) fn summarize_workflow_graph(graph: &Value) -> WorkflowSummary {
             ("clip_name1", "clip"),
             ("clip_name2", "clip"),
             ("vae_name", "vae"),
+            ("audio_encoder_name", "audio_encoder"),
             ("control_net_name", "controlnet"),
             ("model_name", "model"),
         ] {
@@ -229,20 +230,33 @@ pub(super) fn summarize_workflow_graph(graph: &Value) -> WorkflowSummary {
             _ => {}
         }
 
-        // Prompts: capture string `text` / `prompt` inputs from text-encoding or
-        // prompt-bearing nodes (skipping node-link arrays and empty strings).
+        // Prompts: capture string `text` / `prompt` / `style` / `lyrics` inputs
+        // from text-encoding or prompt-bearing nodes (skipping node-link arrays
+        // and empty strings).
         let is_prompt_node = class_type.contains("TextEncode")
             || class_type.contains("MiniMaxH3")
+            || class_type.contains("YuE2")
             || class_type.contains("Prompt")
             || class_type.contains("CLIPText");
-        for prompt_key in ["prompt", "text"] {
+        for prompt_key in ["prompt", "text", "style", "lyrics"] {
             if let Some(val) = inputs.get(prompt_key).and_then(Value::as_str) {
                 let trimmed = val.trim();
-                if !trimmed.is_empty() && (is_prompt_node || prompt_key == "prompt") {
-                    let label = title.unwrap_or(class_type);
-                    let label = if label.is_empty() { "prompt" } else { label };
+                let should_capture = !trimmed.is_empty()
+                    && (is_prompt_node || prompt_key == "prompt")
+                    && (prompt_key == "prompt"
+                        || prompt_key == "text"
+                        || class_type.contains("YuE2"));
+                if should_capture {
+                    let base_label = title.unwrap_or(class_type);
+                    let label = if base_label.is_empty() {
+                        prompt_key.to_string()
+                    } else if matches!(prompt_key, "style" | "lyrics") {
+                        format!("{base_label}.{prompt_key}")
+                    } else {
+                        base_label.to_string()
+                    };
                     if !summary.prompts.iter().any(|(_, existing)| existing == trimmed) {
-                        summary.prompts.push((label.to_string(), trimmed.to_string()));
+                        summary.prompts.push((label, trimmed.to_string()));
                     }
                 }
             }
