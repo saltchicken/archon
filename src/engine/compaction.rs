@@ -561,6 +561,7 @@ impl CoreEngine {
                 // while keeping session-level use counts and nudge dedup intact.
                 self.session.briefed_knowledge_tools.clear();
                 self.session.injected_knowledge_sources.clear();
+                self.session.surfaced_knowledge_chunks.clear();
                 // Save a snapshot of the full pre-compaction context before it's replaced.
                 self.save_compaction_snapshot().await;
                 if let Some(pending) = pending_auto {
@@ -1006,6 +1007,10 @@ mod tests {
             .insert("src-pinned".into());
         engine
             .session
+            .surfaced_knowledge_chunks
+            .insert(("src-doc".into(), "[image_gen | Roslen]".into()));
+        engine
+            .session
             .knowledge_tool_use_counts
             .insert("image_gen".into(), 2);
         engine
@@ -1028,6 +1033,7 @@ mod tests {
         assert_eq!(engine.session.turns_since_auto_compact, 0);
         assert!(engine.session.briefed_knowledge_tools.is_empty());
         assert!(engine.session.injected_knowledge_sources.is_empty());
+        assert!(engine.session.surfaced_knowledge_chunks.is_empty());
         assert_eq!(
             engine.session.knowledge_tool_use_counts.get("image_gen"),
             Some(&2)

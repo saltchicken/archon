@@ -540,6 +540,7 @@ impl CoreEngine {
                 self.refresh_knowledge_collections().await;
                 self.session.briefed_knowledge_tools.clear();
                 self.session.injected_knowledge_sources.clear();
+                self.session.surfaced_knowledge_chunks.clear();
                 affects_prompt = true;
                 let count = self.config.knowledge_collections.len();
                 let word = if count == 1 {

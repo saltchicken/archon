@@ -455,13 +455,22 @@ impl CoreEngine {
         if effect.tool_name == <tools::knowledge::Tool as tools::ToolMeta>::NAME
             && !effect.is_error
             && effect.include_in_context
-            && let Some(id) = tools::knowledge::extract_full_get_source_id(
+        {
+            if let Some(id) = tools::knowledge::extract_full_get_source_id(
                 effect.arguments,
                 effect.output,
                 effect.truncated,
-            )
-        {
-            self.session.injected_knowledge_sources.insert(id);
+            ) {
+                self.session.injected_knowledge_sources.insert(id);
+            }
+            let chunk_keys = tools::knowledge::extract_query_chunk_keys(
+                effect.arguments,
+                effect.output,
+                effect.truncated,
+            );
+            if !chunk_keys.is_empty() {
+                self.session.surfaced_knowledge_chunks.extend(chunk_keys);
+            }
         }
         self.maybe_attach_browser_screenshot(
             effect.tool_name,
@@ -541,14 +550,22 @@ impl CoreEngine {
             }
         }
 
-        // 2. Argument-aware FTS5 lookup on non-error calls, deduplicated by `source_id`.
+        // 2. Argument-aware FTS5 lookup on non-error calls, deduplicated by
+        //    full-source `source_id` and previously queried `(source_id, header)` chunks.
         if cfg.lookup_on_use && !failed {
             let settings = self.config.knowledge.clone();
             let tool = tool_name.to_string();
             let args = arguments.clone();
             let excluded = self.session.injected_knowledge_sources.clone();
+            let excluded_chunks = self.session.surfaced_knowledge_chunks.clone();
             if let Ok(Some(hints)) = tokio::task::spawn_blocking(move || {
-                tools::knowledge::format_tool_use_hints(&settings, &tool, &args, &excluded)
+                tools::knowledge::format_tool_use_hints_excluding_chunks(
+                    &settings,
+                    &tool,
+                    &args,
+                    &excluded,
+                    &excluded_chunks,
+                )
             })
             .await
             {
@@ -2852,6 +2869,143 @@ Coder."#,
         assert!(
             engine.session.injected_knowledge_sources.contains(&doc_id),
             "full verbatim knowledge:get should record its source ID for session dedup"
+        );
+    }
+
+    #[tokio::test]
+    async fn query_chunks_dedup_lookup_on_use_without_excluding_full_source() {
+        use crate::tools::{AsyncTool, SessionToolState, ToolContext, knowledge};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = config::Config::default();
+        cfg.app.history_dir = tmp.path().join("sessions").to_string_lossy().into_owned();
+        cfg.workspace = Some(tmp.path().to_string_lossy().into_owned());
+        cfg.knowledge.tool_knowledge = true;
+        cfg.knowledge.db_path = tmp
+            .path()
+            .join("knowledge.db")
+            .to_string_lossy()
+            .into_owned();
+        cfg.knowledge.tools.insert(
+            "image_gen".into(),
+            config::ToolKnowledgeConfig {
+                collections: vec!["image_gen".into()],
+                brief_on_load: false,
+                brief_on_use: false,
+                lookup_on_use: true,
+                nudge_on_recovery: false,
+                nudge_on_use: false,
+                ..config::ToolKnowledgeConfig::default()
+            },
+        );
+        let kb_ctx = ToolContext {
+            root: tmp.path().to_path_buf(),
+            max_output_size: 16_384,
+            active_skill: None,
+            session_id: None,
+            session_tools: SessionToolState::default(),
+            config: cfg.clone(),
+            attachments: None,
+            bg_tasks: None,
+        };
+
+        let add_out = <knowledge::Tool as AsyncTool>::execute(
+            knowledge::KnowledgeArgs {
+                action: knowledge::KnowledgeAction::Add,
+                collection: Some("image_gen".into()),
+                title: Some("Character LoRA: Roslen".into()),
+                content: Some(
+                    "## MOSS-Image example\n\nroslen moss_image portrait wearing leatherjacket.\n\n## Krea2 example\n\nroslen krea2 portrait wearing denimjacket."
+                        .into(),
+                ),
+                kind: Some(knowledge::KnowledgeKind::Lesson),
+                pinned: Some(false),
+                ..Default::default()
+            },
+            &kb_ctx,
+        )
+        .await
+        .unwrap();
+        let roslen_id = add_out
+            .split("note '")
+            .nth(1)
+            .and_then(|s| s.split('\'').next())
+            .unwrap()
+            .to_string();
+
+        let (tx, _rx) = unbounded_channel();
+        let mut engine = CoreEngine::new("test-model".to_string(), cfg, tx).unwrap();
+        engine.set_save_session(false);
+
+        // 1. Simulate a `knowledge(query)` that returned only the MOSS-Image example chunk.
+        let query_out = format!(
+            "Found 1 matching knowledge chunk(s):\n\n1. [image_gen | Character LoRA: Roslen > MOSS-Image example] (id: {roslen_id} | bm25: -6.18 | note:character-lora-roslen | lesson)\nroslen moss_image portrait wearing leatherjacket."
+        );
+        engine
+            .complete_tool_exec(
+                ToolExecSource::Model {
+                    tool_name: "knowledge".into(),
+                    summary: "knowledge query".into(),
+                    arguments: json!({"action": "query", "collection": "image_gen", "query": "roslen moss_image"}),
+                },
+                query_out,
+                false,
+                false,
+                Some(false),
+            )
+            .await;
+
+        assert!(
+            !engine
+                .session
+                .injected_knowledge_sources
+                .contains(&roslen_id),
+            "partial knowledge:query must NOT mark the entire source as inlined"
+        );
+        assert!(engine.session.surfaced_knowledge_chunks.contains(&(
+            roslen_id.clone(),
+            "[image_gen | Character LoRA: Roslen > MOSS-Image example]".to_string()
+        )));
+
+        // 2. Subsequent `image_gen` matching the already-queried chunk produces NO duplicate hint.
+        engine
+            .complete_tool_exec(
+                ToolExecSource::Model {
+                    tool_name: "image_gen".into(),
+                    summary: "image_gen moss".into(),
+                    arguments: json!({"action": "txt2img", "preset": "moss_image", "prompt": "leatherjacket portrait"}),
+                },
+                "Queued generation.".into(),
+                false,
+                false,
+                Some(false),
+            )
+            .await;
+        let ig_dup = &engine.session.messages.last().unwrap().content;
+        assert!(
+            !ig_dup.contains("MOSS-Image example"),
+            "already-queried chunk must NOT be duplicated by lookup_on_use:\n{ig_dup}"
+        );
+
+        // 3. Subsequent `image_gen` matching the UNSEEN sibling chunk from the same source
+        //    CAN still surface that chunk.
+        engine
+            .complete_tool_exec(
+                ToolExecSource::Model {
+                    tool_name: "image_gen".into(),
+                    summary: "image_gen krea".into(),
+                    arguments: json!({"action": "txt2img", "preset": "krea2", "prompt": "denimjacket portrait"}),
+                },
+                "Queued generation.".into(),
+                false,
+                false,
+                Some(false),
+            )
+            .await;
+        let ig_new = &engine.session.messages.last().unwrap().content;
+        assert!(
+            ig_new.contains("Krea2 example"),
+            "unseen sibling chunk from same source should still surface:\n{ig_new}"
         );
     }
 }

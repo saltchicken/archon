@@ -80,6 +80,11 @@ struct ActiveSessionState {
     /// Knowledge `source_id`s already inlined in a brief or injected via
     /// `lookup_on_use` in this session, preventing duplicate injections.
     injected_knowledge_sources: HashSet<String>,
+    /// Individual `(source_id, hit_header)` chunks already surfaced verbatim
+    /// by `knowledge(action: "query")` in this session, preventing
+    /// `lookup_on_use` from re-injecting the same snippet without marking
+    /// multi-chunk sources as fully inlined in `injected_knowledge_sources`.
+    surfaced_knowledge_chunks: HashSet<(String, String)>,
     /// Count of completed successful uses per opted-in tool in this session
     /// (used to trigger `nudge_on_use` at `nudge_on_use_after`).
     knowledge_tool_use_counts: HashMap<String, u32>,
@@ -141,6 +146,7 @@ impl ActiveSessionState {
             errored_knowledge_tools: HashSet::new(),
             briefed_knowledge_tools: HashSet::new(),
             injected_knowledge_sources: HashSet::new(),
+            surfaced_knowledge_chunks: HashSet::new(),
             knowledge_tool_use_counts: HashMap::new(),
             nudged_knowledge_tools: HashSet::new(),
             auto_plan_turns: 0,
@@ -157,6 +163,7 @@ impl ActiveSessionState {
         self.errored_knowledge_tools.clear();
         self.briefed_knowledge_tools.clear();
         self.injected_knowledge_sources.clear();
+        self.surfaced_knowledge_chunks.clear();
         self.knowledge_tool_use_counts.clear();
         self.nudged_knowledge_tools.clear();
     }

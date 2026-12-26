@@ -915,6 +915,9 @@ fn query_chunks(
     Ok(hits)
 }
 
+/// Formats a compact pointer-list fallback for `knowledge(action: "query")` when
+/// every matching chunk belongs to a source already inlined in full earlier in
+/// this session.
 fn format_inlined_only_query_pointers(hits: &[QueryHit]) -> String {
     let mut out = String::from(
         "No new knowledge chunks found. Matching source(s) already inlined earlier in this session:\n",
@@ -2454,12 +2457,35 @@ fn extract_argument_signal_tokens(arguments: &serde_json::Value) -> Vec<String> 
 /// Runs a high-precision, read-only FTS5 lookup against `tool_name`'s bound
 /// collections using distinctive tokens from `arguments`, skipping any source
 /// IDs already injected earlier in the session.
+#[cfg(test)]
 #[must_use]
 pub fn format_tool_use_hints(
     settings: &KnowledgeSettings,
     tool_name: &str,
     arguments: &serde_json::Value,
     exclude_source_ids: &HashSet<String>,
+) -> Option<ToolUseHints> {
+    format_tool_use_hints_excluding_chunks(
+        settings,
+        tool_name,
+        arguments,
+        exclude_source_ids,
+        &HashSet::new(),
+    )
+}
+
+/// Formats argument-matched working-knowledge hints from `tool_name`'s mapped
+/// collections using distinctive tokens from `arguments`, skipping both
+/// full-source IDs already inlined in the session (`exclude_source_ids`) and
+/// individual `(source_id, hit_header)` chunks already surfaced verbatim by
+/// earlier `knowledge(action: "query")` calls (`exclude_chunk_keys`).
+#[must_use]
+pub fn format_tool_use_hints_excluding_chunks(
+    settings: &KnowledgeSettings,
+    tool_name: &str,
+    arguments: &serde_json::Value,
+    exclude_source_ids: &HashSet<String>,
+    exclude_chunk_keys: &HashSet<(String, String)>,
 ) -> Option<ToolUseHints> {
     let cfg = settings.tool_config(tool_name)?;
     if !cfg.lookup_on_use {
@@ -2500,6 +2526,7 @@ pub fn format_tool_use_hints(
         .into_iter()
         .filter(|hit| {
             !exclude_source_ids.contains(&hit.source_id)
+                && !exclude_chunk_keys.contains(&(hit.source_id.clone(), format_hit_header(hit)))
                 && hit_passes_error_precision(hit, &tokens)
                 && seen_sources.insert(hit.source_id.clone())
         })
@@ -3836,6 +3863,82 @@ pub fn extract_full_get_source_id(
     let (id, _) = rest.split_once(" | locator:")?;
     let id = id.trim();
     (!id.is_empty()).then(|| id.to_string())
+}
+
+/// If a completed, non-truncated `knowledge(action: "query", ...)` call
+/// returned matching chunks, extracts each chunk's `(source_id, hit_header)`
+/// pair from the rendered result headers so `CoreEngine` can skip re-injecting
+/// those exact chunks via `lookup_on_use` without marking multi-chunk sources
+/// as fully inlined in `injected_knowledge_sources`.
+#[must_use]
+pub fn extract_query_chunk_keys(
+    arguments: &serde_json::Value,
+    output: &str,
+    truncated: bool,
+) -> Vec<(String, String)> {
+    if truncated {
+        return Vec::new();
+    }
+    if arguments.get("action").and_then(serde_json::Value::as_str) != Some("query") {
+        return Vec::new();
+    }
+    let body = match output.rfind("\n\n[User attached a message]: ") {
+        Some(idx) => &output[..idx],
+        None => output,
+    };
+
+    let mut keys = Vec::new();
+    let mut seen = HashSet::new();
+    let mut open_fence: Option<(char, usize)> = None;
+
+    for line in body.lines() {
+        if let Some((fence_ch, fence_len)) = open_fence {
+            if let Some(rest) = strip_up_to_3_spaces(line) {
+                let count = rest.chars().take_while(|&c| c == fence_ch).count();
+                if count >= fence_len && rest[count * fence_ch.len_utf8()..].trim().is_empty() {
+                    open_fence = None;
+                }
+            }
+            continue;
+        }
+        if let Some(fence) = parse_opening_fence(line) {
+            open_fence = Some(fence);
+            continue;
+        }
+
+        let digit_len = line.bytes().take_while(u8::is_ascii_digit).count();
+        if digit_len == 0 {
+            continue;
+        }
+        let Some(after_num) = line[digit_len..].strip_prefix(". ") else {
+            continue;
+        };
+        let Some(without_close_paren) = after_num.strip_suffix(')') else {
+            continue;
+        };
+        let Some((header, meta)) = without_close_paren.rsplit_once(" (id: ") else {
+            continue;
+        };
+        if !(header.starts_with('[') && header.ends_with(']')) {
+            continue;
+        }
+        let Some((id_raw, bm25_rest)) = meta.split_once(" | bm25:") else {
+            continue;
+        };
+        let id = id_raw.trim();
+        let Some((score_str, _)) = bm25_rest.trim_start().split_once(" | ") else {
+            continue;
+        };
+        if id.is_empty() || score_str.parse::<f64>().is_err() {
+            continue;
+        }
+        let key = (id.to_string(), header.to_string());
+        if seen.insert(key.clone()) {
+            keys.push(key);
+        }
+    }
+
+    keys
 }
 
 pub(crate) async fn execute_with_injected_sources(
@@ -6739,5 +6842,44 @@ Fix line C.";
             .is_none()
         );
         assert!(format_tool_recovery_nudge(&ctx.config.knowledge, "cargo").is_none());
+    }
+
+    #[test]
+    fn extract_query_chunk_keys_parses_headers_ignores_fences_and_truncation() {
+        let query_args = serde_json::json!({"action": "query", "query": "Roslen"});
+        let output = "\
+Found 2 matching knowledge chunk(s):
+
+1. [image_gen | Character LoRA: Roslen > MOSS-Image example] (id: 9a64148247ed27f9 | bm25: -6.18 | note:krea2-character-lora-roslen | lesson)
+```markdown
+1. [fake | Inside Fence] (id: fake123 | bm25: -1.00 | note:fake)
+```
+
+2. [image_gen | Krea2 Refusal-Reduction LoRA > Example invocation] (id: b87c459186b5115c | bm25: -5.26 | note:krea2-refusal-reduction-lora | lesson)
+Body line here.
+
+[User attached a message]: looks good";
+
+        let keys = extract_query_chunk_keys(&query_args, output, false);
+        assert_eq!(
+            keys,
+            vec![
+                (
+                    "9a64148247ed27f9".to_string(),
+                    "[image_gen | Character LoRA: Roslen > MOSS-Image example]".to_string()
+                ),
+                (
+                    "b87c459186b5115c".to_string(),
+                    "[image_gen | Krea2 Refusal-Reduction LoRA > Example invocation]".to_string()
+                ),
+            ]
+        );
+        assert!(extract_query_chunk_keys(&query_args, output, true).is_empty());
+        assert!(
+            extract_query_chunk_keys(&serde_json::json!({"action": "get"}), output, false)
+                .is_empty()
+        );
+        let pointers = "No new knowledge chunks found. Matching source(s) already inlined earlier in this session:\n- [image_gen | Playbook] (id: abc | lesson) — refer to the earlier brief/playbook.";
+        assert!(extract_query_chunk_keys(&query_args, pointers, false).is_empty());
     }
 }
