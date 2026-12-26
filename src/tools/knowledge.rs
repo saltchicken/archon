@@ -34,7 +34,7 @@ const MAX_AUTO_TITLE_CHARS: usize = 80;
 /// Default combined byte budget for pinned playbooks inlined in briefs/prompts.
 pub const DEFAULT_MAX_PINNED_BRIEF_BYTES: usize = 32_768;
 /// Maximum number of recent source titles shown in a working-knowledge brief.
-const MAX_TOOL_BRIEF_SOURCES: usize = 8;
+const MAX_TOOL_BRIEF_SOURCES: usize = 50;
 /// Maximum number of pinned playbook sources whose bodies are inlined in a brief.
 const MAX_TOOL_BRIEF_PINNED_SOURCES: usize = 8;
 /// Maximum bytes spent on a single outline fallback when a pinned playbook
@@ -5214,7 +5214,8 @@ SSRF checks run before requests.
             pinned_pos < lesson_pos,
             "pinned playbook must sort before unpinned lesson:\n{brief}"
         );
-        assert!(brief.contains("... and 4 more"), "{brief}");
+        // All 12 sources (1 pinned + 1 lesson + 10 docs) fit within the cap, so no truncation.
+        assert!(!brief.contains("... and"), "all sources should be listed:\n{brief}");
 
         // Error hint lookup ranks the `lesson` above bulk `doc` entries matching the same tokens.
         let hint = format_tool_error_hints(
