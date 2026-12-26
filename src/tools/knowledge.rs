@@ -1838,6 +1838,30 @@ pub fn effective_pinned_brief_budget(
     }
 }
 
+/// Header prefix emitted at the start of every per-tool working-knowledge brief.
+const TOOL_BRIEF_HEADER_PREFIX: &str = "Working knowledge for `";
+
+/// Splits a trailing working-knowledge brief section (produced by
+/// [`format_tool_brief_inner`] / [`surface_briefs_for_loaded_tools`]) from the
+/// leading command/tool summary so UIs can fold the brief independently.
+///
+/// Only splits at a `\n\n` paragraph boundary whose line starts with
+/// `Working knowledge for \``. Returns `(text, None)` when no brief tail is
+/// present.
+#[must_use]
+pub fn split_trailing_working_knowledge(text: &str) -> (&str, Option<&str>) {
+    let mut search_from = 0;
+    while let Some(rel_idx) = text[search_from..].find("\n\nWorking knowledge for `") {
+        let split_at = search_from + rel_idx;
+        let tail = &text[split_at + 2..];
+        if tail.starts_with(TOOL_BRIEF_HEADER_PREFIX) {
+            return (&text[..split_at], Some(tail));
+        }
+        search_from = split_at + 2;
+    }
+    (text, None)
+}
+
 fn format_tool_brief_inner(
     settings: &KnowledgeSettings,
     workspace_key: &str,
@@ -1874,7 +1898,7 @@ fn format_tool_brief_inner(
         format!("collections {joined}")
     };
 
-    let mut out = format!("Working knowledge for `{tool_name}` ({col_desc}):\n");
+    let mut out = format!("{TOOL_BRIEF_HEADER_PREFIX}{tool_name}` ({col_desc}):\n");
     let mut inlined_count = 0usize;
     let mut inlined_bytes = 0usize;
     let mut inlined_source_ids = Vec::new();
@@ -6197,6 +6221,31 @@ Fix line C.";
         assert!(titles_only.inlined_source_ids.is_empty());
         assert!(titles_only.text.contains("Media Playbook"));
         assert!(!titles_only.text.contains("Shared Media Rules"));
+    }
+
+    #[test]
+    fn split_trailing_working_knowledge_handles_single_multiple_and_non_brief_text() {
+        let single = "Activated tool schema(s) for next turn: image_gen.\n\nWorking knowledge for `image_gen` (collection `image_gen`):\n- Playbook";
+        let (body, kb) = split_trailing_working_knowledge(single);
+        assert_eq!(body, "Activated tool schema(s) for next turn: image_gen.");
+        assert_eq!(
+            kb,
+            Some("Working knowledge for `image_gen` (collection `image_gen`):\n- Playbook")
+        );
+
+        let multi = "Loaded/enabled: image_gen, video_gen\n\nWorking knowledge for `image_gen` (collection `image_gen`):\n- A\n\nWorking knowledge for `video_gen` (collection `video_gen`):\n- B";
+        let (body, kb) = split_trailing_working_knowledge(multi);
+        assert_eq!(body, "Loaded/enabled: image_gen, video_gen");
+        assert_eq!(
+            kb,
+            Some(
+                "Working knowledge for `image_gen` (collection `image_gen`):\n- A\n\nWorking knowledge for `video_gen` (collection `video_gen`):\n- B"
+            )
+        );
+
+        // No paragraph break before the prefix -> not split.
+        let plain = "Just text mentioning Working knowledge for `image_gen` inline.";
+        assert_eq!(split_trailing_working_knowledge(plain), (plain, None));
     }
 
     #[test]

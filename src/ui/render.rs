@@ -1,6 +1,6 @@
 use super::{
-    ActiveModal, CodeCopyButton, ForkButton, Link, LinkTarget, MsgUiState, PreserveButton,
-    SlashCommand, TuiApp, images,
+    ActiveModal, CodeCopyButton, ForkButton, KnowledgeFoldButton, Link, LinkTarget, MsgUiState,
+    PreserveButton, SlashCommand, StyledMessage, TuiApp, images,
     markdown::{
         RenderedMarkdown, extract_code_block_from, is_opening_code_fence,
         render_markdown_with_links, spans_display_width,
@@ -28,6 +28,15 @@ const MESSAGE_BODY_INDENT_WIDTH: usize = 2;
 
 pub(super) fn sanitize_line(s: &str) -> String {
     s.replace(['\r', '\u{fe0f}'], "").replace('\t', "    ")
+}
+
+fn message_can_carry_tool_brief(m: &ChatMessage) -> bool {
+    (m.role == "local" && m.tool_name.as_deref() == Some("/tools"))
+        || (m.role == "tool" && m.tool_name.as_deref() == Some(tools::LOAD_TOOLS_NAME))
+        || (m.role == "local"
+            && m.tool_name
+                .as_deref()
+                .is_some_and(|s| s == tools::LOAD_TOOLS_NAME || s.starts_with("load_tools ")))
 }
 
 fn format_tool_display(messages: &[ChatMessage], tool_msg_idx: usize, m: &ChatMessage) -> String {
@@ -116,7 +125,7 @@ impl TuiApp {
                 && self
                     .styled_messages
                     .get(j)
-                    .is_some_and(RenderedMarkdown::is_empty)
+                    .is_some_and(StyledMessage::is_empty)
             {
                 continue;
             }
@@ -221,12 +230,23 @@ impl TuiApp {
                     sanitize_line(&m.content)
                 };
 
-                if formatted.trim().is_empty() {
-                    self.styled_messages.push(RenderedMarkdown::default());
+                let (body_raw, knowledge_raw) = if message_can_carry_tool_brief(m) {
+                    let (body, kb) = tools::knowledge::split_trailing_working_knowledge(&formatted);
+                    (body, kb)
                 } else {
-                    self.styled_messages
-                        .push(render_markdown_with_links(&formatted, options));
-                }
+                    (formatted.as_str(), None)
+                };
+
+                let body = if body_raw.trim().is_empty() {
+                    RenderedMarkdown::default()
+                } else {
+                    render_markdown_with_links(body_raw, options)
+                };
+                let knowledge = knowledge_raw
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| render_markdown_with_links(s, options));
+
+                self.styled_messages.push(StyledMessage { body, knowledge });
             }
         }
     }
@@ -587,10 +607,134 @@ impl TuiApp {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn render_markdown_lines(
+        &mut self,
+        idx: usize,
+        content_idx_offset: usize,
+        rendered: &RenderedMarkdown,
+        lines: &mut Vec<Line<'static>>,
+        image_bounds: Size,
+        workspace_root: &Path,
+    ) {
+        let styled_content = &rendered.lines;
+        let styled_links = &rendered.links;
+        let styled_media = &rendered.media;
+
+        let flash_target = self
+            .copied_code_flash
+            .filter(|&(_, exp)| std::time::Instant::now() < exp)
+            .map(|(target, _)| target);
+
+        let mut link_cursor = 0usize;
+        let mut img_cursor = 0usize;
+
+        for (content_idx, line) in styled_content.iter().enumerate() {
+            let visual_y = lines.len();
+
+            while link_cursor < styled_links.len()
+                && styled_links[link_cursor].line_idx < content_idx
+            {
+                link_cursor += 1;
+            }
+            while link_cursor < styled_links.len()
+                && styled_links[link_cursor].line_idx == content_idx
+            {
+                let link = &styled_links[link_cursor];
+                // Resolve local media file links (e.g. generated videos) to an
+                // absolute path against the workspace root / $HOME so the OS
+                // handler can open them regardless of the TUI's current CWD.
+                let target = match &link.target {
+                    LinkTarget::LocalFile(raw) => {
+                        images::resolve_local_media_path(raw, workspace_root)
+                            .map(|p| LinkTarget::LocalFile(p.to_string_lossy().into_owned()))
+                            .unwrap_or_else(|| link.target.clone())
+                    }
+                    other => other.clone(),
+                };
+                self.links.push(Link {
+                    visual_y,
+                    x_range: link.x_range.clone(),
+                    target,
+                });
+                link_cursor += 1;
+            }
+
+            let flash_idx = content_idx_offset.saturating_add(content_idx);
+            if is_opening_code_fence(line) {
+                let is_flashed = flash_target == Some((idx, flash_idx));
+                let mut rendered_line = line.clone();
+                if is_flashed && let Some(last_span) = rendered_line.spans.last_mut() {
+                    *last_span = Span::styled(
+                        "󰄬",
+                        Style::default()
+                            .fg(theme::BADGE_FLASH_SUCCESS)
+                            .add_modifier(Modifier::BOLD),
+                    );
+                }
+                let prefix_w = spans_display_width(
+                    &rendered_line.spans[..rendered_line.spans.len().saturating_sub(1)],
+                );
+                let badge_w = rendered_line
+                    .spans
+                    .last()
+                    .map_or(1, |s| display_width(s.content.as_ref()).max(2));
+                self.code_copy_buttons.push(CodeCopyButton {
+                    msg_idx: idx,
+                    content_idx: flash_idx,
+                    visual_y,
+                    x_range: prefix_w.saturating_sub(1)..(prefix_w + badge_w + 1),
+                    code: extract_code_block_from(styled_content, content_idx),
+                });
+                lines.push(rendered_line);
+            } else {
+                lines.push(line.clone());
+            }
+
+            while img_cursor < styled_media.len()
+                && styled_media[img_cursor].line_idx < content_idx
+            {
+                img_cursor += 1;
+            }
+            while img_cursor < styled_media.len()
+                && styled_media[img_cursor].line_idx == content_idx
+            {
+                let media_ref = &styled_media[img_cursor];
+                let raw_path = &media_ref.raw_path;
+                let kind = media_ref.kind;
+                img_cursor += 1;
+                let Some(resolved) = images::resolve_local_media_path(raw_path, workspace_root)
+                else {
+                    continue;
+                };
+                if let Some(size) =
+                    self.inline_images
+                        .layout_size_for_media(&resolved, kind, image_bounds)
+                {
+                    lines.push(Line::from(""));
+                    let img_visual_y = lines.len();
+                    for _ in 0..usize::from(size.height) {
+                        lines.push(Line::from(""));
+                    }
+                    lines.push(Line::from(""));
+                    self.embedded_images.push(images::EmbeddedImagePlacement {
+                        visual_y: img_visual_y,
+                        x_offset: MESSAGE_BODY_INDENT_WIDTH as u16,
+                        width: size.width,
+                        height: size.height,
+                        bounds: image_bounds,
+                        path: resolved,
+                        kind,
+                    });
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn render_message_block(
         &mut self,
         idx: usize,
-        mut header_spans: Vec<Span<'static>>,
+        header_spans: Vec<Span<'static>>,
         truncated: bool,
         rendered: &RenderedMarkdown,
         lines: &mut Vec<Line<'static>>,
@@ -598,12 +742,35 @@ impl TuiApp {
         image_bounds: Size,
         workspace_root: &Path,
     ) {
+        self.render_message_block_with_knowledge(
+            idx,
+            header_spans,
+            truncated,
+            rendered,
+            None,
+            lines,
+            compact,
+            image_bounds,
+            workspace_root,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_message_block_with_knowledge(
+        &mut self,
+        idx: usize,
+        mut header_spans: Vec<Span<'static>>,
+        truncated: bool,
+        rendered: &RenderedMarkdown,
+        knowledge: Option<&RenderedMarkdown>,
+        lines: &mut Vec<Line<'static>>,
+        compact: bool,
+        image_bounds: Size,
+        workspace_root: &Path,
+    ) {
         let start_visual = lines.len();
-        let state = &self.msg_states[idx];
-        let styled_content = &rendered.lines;
-        let styled_links = &rendered.links;
-        let styled_media = &rendered.media;
-        let total_content = styled_content.len();
+        let state = self.msg_states[idx];
+        let total_content = rendered.lines.len() + knowledge.map_or(0, |k| k.lines.len());
         if truncated {
             header_spans.push(Span::styled(
                 "⚠ TRUNCATED ",
@@ -624,112 +791,46 @@ impl TuiApp {
 
         if !state.collapsed {
             lines.push(Line::from(""));
+            self.render_markdown_lines(idx, 0, rendered, lines, image_bounds, workspace_root);
 
-            let flash_target = self
-                .copied_code_flash
-                .filter(|&(_, exp)| std::time::Instant::now() < exp)
-                .map(|(target, _)| target);
-
-            let mut link_cursor = 0usize;
-            let mut img_cursor = 0usize;
-
-            for (content_idx, line) in styled_content.iter().enumerate() {
-                let visual_y = lines.len();
-
-                while link_cursor < styled_links.len()
-                    && styled_links[link_cursor].line_idx < content_idx
-                {
-                    link_cursor += 1;
-                }
-                while link_cursor < styled_links.len()
-                    && styled_links[link_cursor].line_idx == content_idx
-                {
-                    let link = &styled_links[link_cursor];
-                    // Resolve local media file links (e.g. generated videos) to an
-                    // absolute path against the workspace root / $HOME so the OS
-                    // handler can open them regardless of the TUI's current CWD.
-                    let target = match &link.target {
-                        LinkTarget::LocalFile(raw) => {
-                            images::resolve_local_media_path(raw, workspace_root)
-                                .map(|p| LinkTarget::LocalFile(p.to_string_lossy().into_owned()))
-                                .unwrap_or_else(|| link.target.clone())
-                        }
-                        other => other.clone(),
-                    };
-                    self.links.push(Link {
-                        visual_y,
-                        x_range: link.x_range.clone(),
-                        target,
-                    });
-                    link_cursor += 1;
-                }
-
-                if is_opening_code_fence(line) {
-                    let is_flashed = flash_target == Some((idx, content_idx));
-                    let mut rendered_line = line.clone();
-                    if is_flashed && let Some(last_span) = rendered_line.spans.last_mut() {
-                        *last_span = Span::styled(
-                            "󰄬",
+            if let Some(kb) = knowledge {
+                lines.push(Line::from(""));
+                let fold_y = lines.len();
+                self.knowledge_fold_buttons.push(KnowledgeFoldButton {
+                    msg_idx: idx,
+                    visual_y: fold_y,
+                });
+                if state.knowledge_collapsed {
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            "  ▸ Working knowledge ",
                             Style::default()
-                                .fg(theme::BADGE_FLASH_SUCCESS)
+                                .fg(theme::HEADER_LOCAL)
                                 .add_modifier(Modifier::BOLD),
-                        );
-                    }
-                    let prefix_w = spans_display_width(
-                        &rendered_line.spans[..rendered_line.spans.len().saturating_sub(1)],
-                    );
-                    let badge_w = rendered_line
-                        .spans
-                        .last()
-                        .map_or(1, |s| display_width(s.content.as_ref()).max(2));
-                    self.code_copy_buttons.push(CodeCopyButton {
-                        msg_idx: idx,
-                        content_idx,
-                        visual_y,
-                        x_range: prefix_w.saturating_sub(1)..(prefix_w + badge_w + 1),
-                        code: extract_code_block_from(styled_content, content_idx),
-                    });
-                    lines.push(rendered_line);
+                        ),
+                        Span::styled(
+                            format!("+{}", kb.lines.len()),
+                            Style::default()
+                                .fg(theme::BADGE_COLLAPSED)
+                                .add_modifier(Modifier::ITALIC),
+                        ),
+                    ]));
                 } else {
-                    lines.push(line.clone());
-                }
-
-                while img_cursor < styled_media.len()
-                    && styled_media[img_cursor].line_idx < content_idx
-                {
-                    img_cursor += 1;
-                }
-                while img_cursor < styled_media.len()
-                    && styled_media[img_cursor].line_idx == content_idx
-                {
-                    let media_ref = &styled_media[img_cursor];
-                    let raw_path = &media_ref.raw_path;
-                    let kind = media_ref.kind;
-                    img_cursor += 1;
-                    let Some(resolved) = images::resolve_local_media_path(raw_path, workspace_root)
-                    else {
-                        continue;
-                    };
-                    if let Some(size) =
-                        self.inline_images
-                            .layout_size_for_media(&resolved, kind, image_bounds)
-                    {
-                        lines.push(Line::from(""));
-                        let img_visual_y = lines.len();
-                        for _ in 0..usize::from(size.height) {
-                            lines.push(Line::from(""));
-                        }
-                        lines.push(Line::from(""));
-                        self.embedded_images.push(images::EmbeddedImagePlacement {
-                            visual_y: img_visual_y,
-                            x_offset: MESSAGE_BODY_INDENT_WIDTH as u16,
-                            width: size.width,
-                            height: size.height,
-                            bounds: image_bounds,
-                            path: resolved,
-                            kind,
-                        });
-                    }
+                    lines.push(Line::from(vec![Span::styled(
+                        "  ▾ Working knowledge",
+                        Style::default()
+                            .fg(theme::HEADER_LOCAL)
+                            .add_modifier(Modifier::BOLD),
+                    )]));
+                    lines.push(Line::from(""));
+                    self.render_markdown_lines(
+                        idx,
+                        rendered.lines.len(),
+                        kb,
+                        lines,
+                        image_bounds,
+                        workspace_root,
+                    );
                 }
             }
         } else {
@@ -1107,6 +1208,7 @@ impl TuiApp {
         self.code_copy_buttons.clear();
         self.fork_buttons.clear();
         self.preserve_buttons.clear();
+        self.knowledge_fold_buttons.clear();
         self.links.clear();
         self.embedded_images.clear();
 
@@ -1133,11 +1235,12 @@ impl TuiApp {
             let compact = matches!(self.messages[i].role.as_str(), "tool" | "hook")
                 && self.next_rendered_is_tool(i);
 
-            self.render_message_block(
+            self.render_message_block_with_knowledge(
                 i,
                 header_spans,
                 truncated,
-                &styled,
+                &styled.body,
+                styled.knowledge.as_ref(),
                 &mut lines,
                 compact,
                 image_bounds,
@@ -1708,5 +1811,180 @@ mod tests {
         );
         assert_eq!(app.links.len(), 1);
         assert!(app.embedded_images.is_empty());
+    }
+
+    #[test]
+    fn working_knowledge_brief_folds_independently_for_slash_tools_and_load_tools() {
+        use crate::engine::EngineEvent;
+
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let mut app = TuiApp::new("test-model".into(), Config::default(), cmd_tx);
+
+        let slash_tools_msg = ChatMessage {
+            include_in_context: true,
+            tool_name: Some("/tools".into()),
+            ..ChatMessage::new(
+                "local",
+                "Loaded/enabled: image_gen\n\nWorking knowledge for `image_gen` (collection `image_gen`):\n- Playbook line\nhttps://example.com/brief",
+            )
+        };
+        let load_tools_msg = ChatMessage::new_tool(
+            tools::LOAD_TOOLS_NAME,
+            "Activated tool schema(s) for next turn: image_gen.\n\nWorking knowledge for `image_gen` (collection `image_gen`):\n- Brief body line",
+            false,
+            false,
+        );
+        let read_file_msg = ChatMessage::new_tool(
+            "read_file",
+            "source code\n\nWorking knowledge for `image_gen` inside a string literal",
+            false,
+            false,
+        );
+
+        app.handle_engine_event(EngineEvent::ChatUpdated {
+            session_id: "sess-fold".into(),
+            session_title: "Fold".into(),
+            is_fork: false,
+            is_pinned: false,
+            messages: vec![slash_tools_msg, load_tools_msg, read_file_msg],
+            queued_messages: Vec::new(),
+            num_ctx: 8192,
+            system_prompt: String::new(),
+        });
+
+        // `/tools`: outer message expanded, inner knowledge folded by default.
+        assert!(!app.msg_states[0].collapsed);
+        assert!(app.msg_states[0].knowledge_collapsed);
+        // `load_tools`: outer tool message stays collapsed by default, inner knowledge also folded.
+        assert!(app.msg_states[1].collapsed);
+        assert!(app.msg_states[1].knowledge_collapsed);
+
+        let opts = textwrap::Options::new(80).break_words(true);
+        app.rebuild_styled_messages(80, &opts);
+        assert!(app.styled_messages[0].knowledge.is_some());
+        assert!(app.styled_messages[1].knowledge.is_some());
+        // `read_file` must NOT be split/folded even if its content mentions the brief prefix.
+        assert!(app.styled_messages[2].knowledge.is_none());
+
+        let bounds = Size::new(80, 24);
+        let ws = Path::new(".");
+
+        // Render `/tools` with folded knowledge: shows fold button, hides brief link.
+        let mut lines = Vec::new();
+        app.knowledge_fold_buttons.clear();
+        app.links.clear();
+        let s0 = app.styled_messages[0].clone();
+        app.render_message_block_with_knowledge(
+            0,
+            vec![Span::raw("▸ TOOL [/tools] [+CTX] ")],
+            false,
+            &s0.body,
+            s0.knowledge.as_ref(),
+            &mut lines,
+            false,
+            bounds,
+            ws,
+        );
+        let rendered_folded: String = lines
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered_folded.contains("Loaded/enabled: image_gen"));
+        assert!(rendered_folded.contains("▸ Working knowledge +"));
+        assert!(!rendered_folded.contains("Playbook line"));
+        assert!(app.links.is_empty());
+        assert_eq!(app.knowledge_fold_buttons.len(), 1);
+        assert_eq!(app.knowledge_fold_buttons[0].msg_idx, 0);
+
+        // Expand inner knowledge for `/tools`: shows brief body and registers its link.
+        app.msg_states[0].knowledge_collapsed = false;
+        lines.clear();
+        app.knowledge_fold_buttons.clear();
+        app.links.clear();
+        app.render_message_block_with_knowledge(
+            0,
+            vec![Span::raw("▸ TOOL [/tools] [+CTX] ")],
+            false,
+            &s0.body,
+            s0.knowledge.as_ref(),
+            &mut lines,
+            false,
+            bounds,
+            ws,
+        );
+        let rendered_expanded: String = lines
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered_expanded.contains("▾ Working knowledge"));
+        assert!(rendered_expanded.contains("Playbook line"));
+        assert_eq!(app.links.len(), 1);
+        assert_eq!(
+            app.links[0].target,
+            super::super::LinkTarget::Url("https://example.com/brief".to_string())
+        );
+
+        // `load_tools` collapsed badge counts both summary and brief lines.
+        lines.clear();
+        app.knowledge_fold_buttons.clear();
+        let s1 = app.styled_messages[1].clone();
+        let expected_total = s1.body.lines.len() + s1.knowledge.as_ref().unwrap().lines.len();
+        app.render_message_block_with_knowledge(
+            1,
+            vec![Span::raw("  ⚙ load_tools image_gen ")],
+            false,
+            &s1.body,
+            s1.knowledge.as_ref(),
+            &mut lines,
+            false,
+            bounds,
+            ws,
+        );
+        let header_line: String = lines[0].spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(
+            header_line.contains(&format!("+{expected_total}")),
+            "expected +{expected_total} in collapsed header: {header_line}"
+        );
+        assert!(app.knowledge_fold_buttons.is_empty());
+
+        // Expanding `load_tools` reveals summary while keeping the brief folded.
+        app.msg_states[1].collapsed = false;
+        lines.clear();
+        app.render_message_block_with_knowledge(
+            1,
+            vec![Span::raw("  ⚙ load_tools image_gen ")],
+            false,
+            &s1.body,
+            s1.knowledge.as_ref(),
+            &mut lines,
+            false,
+            bounds,
+            ws,
+        );
+        let load_expanded: String = lines
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(load_expanded.contains("Activated tool schema(s) for next turn: image_gen."));
+        assert!(load_expanded.contains("▸ Working knowledge +"));
+        assert!(!load_expanded.contains("Brief body line"));
     }
 }

@@ -130,11 +130,43 @@ impl StatusView {
 
 /// Per-message display state. A message is either shown in **full** (all of
 /// its content lines) or **collapsed** (header only, with a `+N` badge showing
-/// how many lines are hidden). There is no intermediate "folded"/scrollable
-/// state.
-#[derive(Default, Clone, Copy)]
+/// how many lines are hidden). Any trailing working-knowledge brief section on
+/// `/tools` or `load_tools` messages also has its own independent fold toggle
+/// (folded by default).
+#[derive(Clone, Copy)]
 pub(super) struct MsgUiState {
     pub collapsed: bool,
+    pub knowledge_collapsed: bool,
+}
+
+impl Default for MsgUiState {
+    fn default() -> Self {
+        Self {
+            collapsed: false,
+            knowledge_collapsed: true,
+        }
+    }
+}
+
+#[derive(Default, Clone)]
+pub(super) struct StyledMessage {
+    pub body: markdown::RenderedMarkdown,
+    pub knowledge: Option<markdown::RenderedMarkdown>,
+}
+
+impl StyledMessage {
+    pub fn is_empty(&self) -> bool {
+        self.body.is_empty()
+            && self
+                .knowledge
+                .as_ref()
+                .is_none_or(markdown::RenderedMarkdown::is_empty)
+    }
+}
+
+pub(super) struct KnowledgeFoldButton {
+    pub msg_idx: usize,
+    pub visual_y: usize,
 }
 
 pub(super) struct CodeCopyButton {
@@ -242,7 +274,7 @@ pub struct TuiApp {
     pub(super) pinned_pages: Vec<PinnedPage>,
     pub(super) messages: Vec<ChatMessage>,
     pub(super) queued_messages: Vec<ChatMessage>,
-    pub(super) styled_messages: Vec<markdown::RenderedMarkdown>,
+    pub(super) styled_messages: Vec<StyledMessage>,
     pub(super) stream_cache: markdown::MarkdownStreamCache,
     pub(super) stream_dirty: bool,
     /// Wall-clock start of the current streaming turn, used to derive the
@@ -289,6 +321,7 @@ pub struct TuiApp {
     pub(super) fork_flash: Option<(usize, std::time::Instant)>,
     pub(super) preserve_buttons: Vec<PreserveButton>,
     pub(super) preserve_flash: Option<(usize, std::time::Instant)>,
+    pub(super) knowledge_fold_buttons: Vec<KnowledgeFoldButton>,
     pub(super) links: Vec<Link>,
     pub(super) inline_images: images::InlineImageCache,
     pub(super) embedded_images: Vec<images::EmbeddedImagePlacement>,
@@ -439,6 +472,7 @@ impl TuiApp {
             fork_flash: None,
             preserve_buttons: Vec::new(),
             preserve_flash: None,
+            knowledge_fold_buttons: Vec::new(),
             links: Vec::new(),
             inline_images,
             embedded_images: Vec::new(),
