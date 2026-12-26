@@ -362,6 +362,21 @@ pub struct ToolBriefOutput {
     pub inlined_bytes: usize,
 }
 
+/// Result of surfacing read-only working-knowledge briefs for a batch of newly
+/// loaded or enabled tools.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LoadedToolBriefs {
+    /// Formatted briefs joined with `\n\n` (empty when no briefs were produced).
+    pub text: String,
+    /// Pinned source IDs whose full bodies were inlined in `text` (for
+    /// session-wide dedup across `load_tools`, `/tools +`, `brief_on_use`,
+    /// `lookup_on_use`, and `knowledge:query`).
+    pub inlined_source_ids: Vec<String>,
+    /// Tool names for which a working-knowledge brief was actually surfaced
+    /// (for `briefed_knowledge_tools` so `brief_on_use` does not duplicate it).
+    pub briefed_tools: Vec<String>,
+}
+
 /// Rendered argument-matched working-knowledge hints for a tool invocation
 /// plus the source IDs injected (for per-session deduplication).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2209,123 +2224,82 @@ pub fn format_tool_load_brief(
     format_tool_load_brief_with_ids(settings, workspace_key, tool_name).map(|b| b.text)
 }
 
-/// Lightweight ID-only counterpart to [`format_tool_load_brief_with_budget_and_excluded`]
-/// for recording session dedup state in `CoreEngine` without re-reading and
-/// formatting multi-kilobyte playbook bodies from SQLite.
+/// Surfaces read-only working-knowledge briefs for a batch of newly loaded or
+/// enabled tools, sharing a single pinned-byte budget (scaled by
+/// `max_tool_output_size`) and cumulative output-byte budget (`max_output_bytes`)
+/// across all tools, and skipping full re-inlining for any source IDs already
+/// in `already_inlined` or inlined by an earlier tool in this same batch.
+///
+/// When a tool's full brief does not fit in the remaining output budget, it
+/// degrades cleanly to a titles-only brief (`pinned_budget = 0`) if that fits.
 #[must_use]
-pub fn pinned_brief_inlined_source_ids_for_load_excluding(
+pub fn surface_briefs_for_loaded_tools(
     settings: &KnowledgeSettings,
     workspace_key: &str,
     tool_names: &[String],
-    total_pinned_budget: usize,
+    max_tool_output_size: Option<usize>,
+    max_output_bytes: usize,
     already_inlined: &HashSet<String>,
-) -> Vec<String> {
-    if !settings.tool_knowledge || tool_names.is_empty() || total_pinned_budget == 0 {
-        return Vec::new();
+) -> LoadedToolBriefs {
+    if !settings.tool_knowledge || tool_names.is_empty() || max_output_bytes == 0 {
+        return LoadedToolBriefs::default();
     }
-    let Some(conn) = open_readonly_knowledge_db(settings) else {
-        return Vec::new();
-    };
-    let mut remaining_shared = total_pinned_budget;
+
+    let mut remaining_output = max_output_bytes;
+    let mut remaining_pinned =
+        effective_pinned_brief_budget(settings.max_pinned_brief_bytes, max_tool_output_size);
     let mut seen_inlined = already_inlined.clone();
-    let mut out = Vec::new();
+    let mut inlined_source_ids = Vec::new();
+    let mut briefed_tools = Vec::new();
+    let mut briefs = Vec::new();
 
     for tool_name in tool_names {
-        let Some(cfg) = settings.tool_config(tool_name) else {
-            continue;
-        };
-        if !cfg.brief_on_load || !cfg.inline_pinned {
-            continue;
-        }
-        let collections = settings.resolved_tool_collections(tool_name);
-        if collections.is_empty() {
-            continue;
-        }
-        let Ok((_, rows)) =
-            load_tool_brief_sources(&conn, &collections, workspace_key, MAX_TOOL_BRIEF_SOURCES)
-        else {
-            continue;
-        };
-        let mut inlined_count = 0usize;
-        let mut tool_used = 0usize;
-        for row in rows {
-            if !row.pinned {
-                break;
-            }
-            if seen_inlined.contains(&row.id) {
-                continue;
-            }
-            if inlined_count >= MAX_TOOL_BRIEF_PINNED_SOURCES || tool_used >= remaining_shared {
-                break;
-            }
-            let remaining = remaining_shared - tool_used;
-            if remaining < 40 {
-                break;
-            }
-            // Fast path: inspect trimmed byte length in SQLite without transferring
-            // the full playbook body when it fits inside the remaining budget.
-            let raw_len: Option<usize> = conn
-                .query_row(
-                    "SELECT LENGTH(CAST(TRIM(raw_content, char(9, 10, 13, 32)) AS BLOB))
-                     FROM knowledge_sources
-                     WHERE id = ?1",
-                    params![&row.id],
-                    |r| r.get::<_, i64>(0),
-                )
-                .optional()
-                .ok()
-                .flatten()
-                .and_then(|n| usize::try_from(n).ok());
-
-            if let Some(len) = raw_len
-                && len > 0
-                && len <= remaining
-            {
-                tool_used = tool_used.saturating_add(len);
-                inlined_count += 1;
-                seen_inlined.insert(row.id.clone());
-                out.push(row.id);
-                continue;
-            }
-
-            // Oversized playbook: compute exact outline length for shared budget accounting.
-            if let Ok(Some(body)) = load_source_body(&conn, &row.id)
-                && let Some(rendered) = render_pinned_body_or_outline(&row.id, &body, remaining)
-            {
-                tool_used = tool_used.saturating_add(rendered.as_str().len());
-                inlined_count += 1;
-                if rendered.is_full() {
-                    seen_inlined.insert(row.id.clone());
-                    out.push(row.id);
+        // Keep enough output headroom for brief headers/footers and
+        // indentation overhead so the rendered text fits cleanly.
+        let output_pinned_cap = remaining_output.saturating_sub(256);
+        let tool_pinned_budget = remaining_pinned.min(output_pinned_cap);
+        if let Some(brief) = format_tool_load_brief_with_budget_and_excluded(
+            settings,
+            workspace_key,
+            tool_name,
+            tool_pinned_budget,
+            &seen_inlined,
+        ) {
+            let needed = brief.text.len().saturating_add(2);
+            if needed <= remaining_output {
+                remaining_output = remaining_output.saturating_sub(needed);
+                remaining_pinned = remaining_pinned.saturating_sub(brief.inlined_bytes);
+                for id in brief.inlined_source_ids {
+                    if seen_inlined.insert(id.clone()) {
+                        inlined_source_ids.push(id);
+                    }
                 }
+                briefed_tools.push(tool_name.clone());
+                briefs.push(brief.text);
+            } else if tool_pinned_budget > 0
+                && let Some(titles_brief) = format_tool_load_brief_with_budget_and_excluded(
+                    settings,
+                    workspace_key,
+                    tool_name,
+                    0,
+                    &seen_inlined,
+                )
+                && titles_brief.text.len().saturating_add(2) <= remaining_output
+            {
+                remaining_output =
+                    remaining_output.saturating_sub(titles_brief.text.len().saturating_add(2));
+                remaining_pinned = 0;
+                briefed_tools.push(tool_name.clone());
+                briefs.push(titles_brief.text);
             }
-        }
-        remaining_shared = remaining_shared.saturating_sub(tool_used);
-        if remaining_shared < 40 {
-            break;
         }
     }
 
-    out
-}
-
-/// Lightweight ID-only counterpart to [`format_tool_load_brief_with_budget`]
-/// for recording session dedup state in `CoreEngine` without re-reading and
-/// formatting multi-kilobyte playbook bodies from SQLite.
-#[must_use]
-pub fn pinned_brief_inlined_source_ids_for_load(
-    settings: &KnowledgeSettings,
-    workspace_key: &str,
-    tool_names: &[String],
-    total_pinned_budget: usize,
-) -> Vec<String> {
-    pinned_brief_inlined_source_ids_for_load_excluding(
-        settings,
-        workspace_key,
-        tool_names,
-        total_pinned_budget,
-        &HashSet::new(),
-    )
+    LoadedToolBriefs {
+        text: briefs.join("\n\n"),
+        inlined_source_ids,
+        briefed_tools,
+    }
 }
 
 /// Formats a read-only working-knowledge brief for `tool_name` on its first
@@ -6118,23 +6092,111 @@ Fix line C.";
             "outlined playbook must NOT be marked fully inlined for lookup_on_use dedup"
         );
 
-        // Lightweight ID-only helper agrees with outline exclusion.
-        let ids = pinned_brief_inlined_source_ids_for_load(
-            &ctx.config.knowledge,
+        // Batch helper agrees with outline exclusion when the pinned budget is tight.
+        let mut tight_settings = ctx.config.knowledge.clone();
+        tight_settings.max_pinned_brief_bytes = 1024;
+        let tight_batch = surface_briefs_for_loaded_tools(
+            &tight_settings,
             &ws_key,
             &["image_gen".to_string()],
-            1024,
-        );
-        assert!(ids.is_empty());
-
-        // With generous budget, both report the source ID as fully inlined.
-        let ids_full = pinned_brief_inlined_source_ids_for_load(
-            &ctx.config.knowledge,
-            &ws_key,
-            &["image_gen".to_string()],
+            None,
             32_768,
+            &HashSet::new(),
         );
-        assert_eq!(ids_full.len(), 1);
+        assert!(tight_batch.inlined_source_ids.is_empty());
+        assert_eq!(tight_batch.briefed_tools, vec!["image_gen".to_string()]);
+        assert!(tight_batch.text.contains("Outline:"));
+
+        // With generous budget, the batch helper reports the source ID as fully inlined.
+        let mut generous_settings = ctx.config.knowledge.clone();
+        generous_settings.max_pinned_brief_bytes = 32_768;
+        let full_batch = surface_briefs_for_loaded_tools(
+            &generous_settings,
+            &ws_key,
+            &["image_gen".to_string()],
+            None,
+            32_768,
+            &HashSet::new(),
+        );
+        assert_eq!(full_batch.inlined_source_ids.len(), 1);
+        assert_eq!(full_batch.briefed_tools, vec!["image_gen".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn surface_briefs_for_loaded_tools_dedups_shared_collection_and_falls_back_to_titles() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut ctx = test_ctx(&tmp);
+        ctx.config.knowledge.tools.insert(
+            "image_gen".into(),
+            crate::config::ToolKnowledgeConfig {
+                collections: vec!["media".into()],
+                ..crate::config::ToolKnowledgeConfig::default()
+            },
+        );
+        ctx.config.knowledge.tools.insert(
+            "video_gen".into(),
+            crate::config::ToolKnowledgeConfig {
+                collections: vec!["media".into()],
+                ..crate::config::ToolKnowledgeConfig::default()
+            },
+        );
+
+        let body = format!(
+            "## Shared Media Rules\n\n{}",
+            "Media rule detail. ".repeat(30)
+        );
+        <Tool as AsyncTool>::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Add,
+                collection: Some("media".into()),
+                scope: Some(KnowledgeScope::Global),
+                title: Some("Media Playbook".into()),
+                content: Some(body),
+                pinned: Some(true),
+                ..Default::default()
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+        let ws_key = ctx.config.workspace_key();
+        let tools = vec!["image_gen".to_string(), "video_gen".to_string()];
+
+        // Generous output budget: first tool inlines the shared playbook, second tool dedups it.
+        let batch = surface_briefs_for_loaded_tools(
+            &ctx.config.knowledge,
+            &ws_key,
+            &tools,
+            Some(16_384),
+            16_384,
+            &HashSet::new(),
+        );
+        assert_eq!(batch.briefed_tools, tools);
+        assert_eq!(batch.inlined_source_ids.len(), 1);
+        assert_eq!(batch.text.matches("Shared Media Rules").count(), 1);
+        assert!(
+            batch
+                .text
+                .contains("Already inlined earlier in this session"),
+            "second tool in same batch should dedup already-inlined source:\n{}",
+            batch.text
+        );
+
+        // Tight output budget: cannot fit the inlined body, so degrades to titles-only
+        // without marking the source ID as inlined.
+        let titles_only = surface_briefs_for_loaded_tools(
+            &ctx.config.knowledge,
+            &ws_key,
+            &["image_gen".to_string()],
+            Some(16_384),
+            360,
+            &HashSet::new(),
+        );
+        assert_eq!(titles_only.briefed_tools, vec!["image_gen".to_string()]);
+        assert!(titles_only.inlined_source_ids.is_empty());
+        assert!(titles_only.text.contains("Media Playbook"));
+        assert!(!titles_only.text.contains("Shared Media Rules"));
     }
 
     #[test]

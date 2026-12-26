@@ -1191,6 +1191,7 @@ mod tests {
                 raw_bytes: 100,
                 truncated: false,
                 is_error: false,
+                surfaced_briefs: None,
             },
         );
         let wire = WireEvent::from(event);

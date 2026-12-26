@@ -253,11 +253,16 @@ impl ToolMeta for Tool {
     }
 }
 
-pub(crate) fn execute_with_injected_sources(
+pub(crate) struct LoadToolsExecution {
+    pub output: String,
+    pub briefs: crate::tools::knowledge::LoadedToolBriefs,
+}
+
+pub(crate) fn execute_with_briefs(
     args: LoadToolsArgs,
     ctx: &ToolContext,
     injected_sources: Option<&HashSet<String>>,
-) -> Result<String> {
+) -> Result<LoadToolsExecution> {
     let res = resolve_load_tools_request(
         &args.names,
         &ctx.config,
@@ -304,66 +309,42 @@ pub(crate) fn execute_with_injected_sources(
     // `load_tools` never trips the truncation modal, and skipping full
     // re-inlining for any pinned sources already inlined earlier in the
     // session or by an earlier tool in this same batch.
-    let mut briefs = Vec::new();
-    if !res.newly_loaded.is_empty()
+    let briefs = if !res.newly_loaded.is_empty()
         && crate::tools::is_tool_enabled_for_turn(
             crate::tools::knowledge::Tool::NAME,
             &ctx.config,
             &ctx.session_tools,
             ctx.active_skill.as_deref(),
-        )
-    {
+        ) {
         let ws_key = ctx.config.workspace_key();
-        let mut remaining_output = ctx.max_output_size.saturating_sub(summary.len() + 64);
-        let mut remaining_pinned = crate::tools::knowledge::effective_pinned_brief_budget(
-            ctx.config.knowledge.max_pinned_brief_bytes,
+        let remaining_output = ctx.max_output_size.saturating_sub(summary.len() + 64);
+        let empty = HashSet::new();
+        crate::tools::knowledge::surface_briefs_for_loaded_tools(
+            &ctx.config.knowledge,
+            &ws_key,
+            &res.newly_loaded,
             Some(ctx.max_output_size),
-        );
-        let mut seen_inlined = injected_sources.cloned().unwrap_or_default();
-        for tool_name in &res.newly_loaded {
-            // Keep enough output headroom for brief headers/footers and
-            // indentation overhead so the rendered text fits cleanly.
-            let output_pinned_cap = remaining_output.saturating_sub(256);
-            let tool_pinned_budget = remaining_pinned.min(output_pinned_cap);
-            if let Some(brief) =
-                crate::tools::knowledge::format_tool_load_brief_with_budget_and_excluded(
-                    &ctx.config.knowledge,
-                    &ws_key,
-                    tool_name,
-                    tool_pinned_budget,
-                    &seen_inlined,
-                )
-            {
-                let needed = brief.text.len().saturating_add(2);
-                if needed <= remaining_output {
-                    remaining_output = remaining_output.saturating_sub(needed);
-                    remaining_pinned = remaining_pinned.saturating_sub(brief.inlined_bytes);
-                    seen_inlined.extend(brief.inlined_source_ids);
-                    briefs.push(brief.text);
-                } else if tool_pinned_budget > 0
-                    && let Some(titles_brief) =
-                        crate::tools::knowledge::format_tool_load_brief_with_budget_and_excluded(
-                            &ctx.config.knowledge,
-                            &ws_key,
-                            tool_name,
-                            0,
-                            &seen_inlined,
-                        )
-                    && titles_brief.text.len().saturating_add(2) <= remaining_output
-                {
-                    remaining_output = remaining_output.saturating_sub(titles_brief.text.len() + 2);
-                    remaining_pinned = 0;
-                    briefs.push(titles_brief.text);
-                }
-            }
-        }
-    }
-
-    if briefs.is_empty() {
-        Ok(summary)
+            remaining_output,
+            injected_sources.unwrap_or(&empty),
+        )
     } else {
-        Ok(format!("{summary}\n\n{}", briefs.join("\n\n")))
-    }
+        crate::tools::knowledge::LoadedToolBriefs::default()
+    };
+
+    let output = if briefs.text.is_empty() {
+        summary
+    } else {
+        format!("{summary}\n\n{}", briefs.text)
+    };
+    Ok(LoadToolsExecution { output, briefs })
+}
+
+pub(crate) fn execute_with_injected_sources(
+    args: LoadToolsArgs,
+    ctx: &ToolContext,
+    injected_sources: Option<&HashSet<String>>,
+) -> Result<String> {
+    execute_with_briefs(args, ctx, injected_sources).map(|res| res.output)
 }
 
 impl BlockingTool for Tool {

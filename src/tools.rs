@@ -1324,7 +1324,7 @@ macro_rules! register_tools {
             env: ToolExecEnv<'_>,
             max_output_size: usize,
             filter: ToolFilter,
-        ) -> Result<String> {
+        ) -> Result<(String, Option<knowledge::LoadedToolBriefs>)> {
             let allowed = match filter {
                 ToolFilter::Turn => is_tool_enabled_for_turn(
                     name,
@@ -1350,26 +1350,29 @@ macro_rules! register_tools {
             if name == LOAD_TOOLS_NAME {
                 let parsed: load_tools::LoadToolsArgs = parse_args(args, LOAD_TOOLS_NAME)?;
                 let injected = env.injected_knowledge_sources.cloned();
-                return tokio::task::spawn_blocking(move || {
-                    load_tools::execute_with_injected_sources(parsed, &ctx, injected.as_ref())
+                let exec = tokio::task::spawn_blocking(move || {
+                    load_tools::execute_with_briefs(parsed, &ctx, injected.as_ref())
                 })
                 .await
-                .map_err(|e| anyhow::anyhow!("Tool task panicked: {e}"))?;
+                .map_err(|e| anyhow::anyhow!("Tool task panicked: {e}"))??;
+                return Ok((exec.output, Some(exec.briefs)));
             }
             if name == knowledge::Tool::NAME {
                 let parsed: knowledge::KnowledgeArgs =
                     parse_args(args, knowledge::Tool::NAME)?;
-                return knowledge::execute_with_injected_sources(
+                let out = knowledge::execute_with_injected_sources(
                     parsed,
                     &ctx,
                     env.injected_knowledge_sources,
                 )
-                .await;
+                .await?;
+                return Ok((out, None));
             }
-            match name {
+            let out = match name {
                 $( $mod::Tool::NAME => register_tools!(@run $kind, $mod::Tool, args, ctx), )*
                 _ => bail!("Unknown tool: '{name}'"),
-            }
+            }?;
+            Ok((out, None))
         }
     };
     (@subactions $mod:ident) => {
@@ -1456,6 +1459,10 @@ pub struct ToolExecutionOutput {
     pub raw_bytes: usize,
     pub truncated: bool,
     pub is_error: bool,
+    /// Structured working-knowledge brief metadata produced by `load_tools`
+    /// so `CoreEngine` records exact briefed tools and inlined source IDs
+    /// without re-querying SQLite.
+    pub surfaced_briefs: Option<knowledge::LoadedToolBriefs>,
 }
 
 impl ToolExecutionOutput {
@@ -1467,6 +1474,7 @@ impl ToolExecutionOutput {
             raw_bytes,
             truncated: false,
             is_error: true,
+            surfaced_briefs: None,
         }
     }
 }
@@ -1502,6 +1510,7 @@ fn package_tool_output(raw: String, max_size: usize, full_cap: usize) -> ToolExe
         raw_bytes,
         truncated,
         is_error: false,
+        surfaced_briefs: None,
     }
 }
 
@@ -1673,7 +1682,7 @@ async fn execute_with_filter(
     debug!("Tool arguments: {args}");
 
     match Box::pin(dispatch_tool(name, args, env, tool_output_budget, filter)).await {
-        Ok(out) => {
+        Ok((out, surfaced_briefs)) => {
             let soft_failed =
                 should_lookup_error && knowledge::output_indicates_failure(&out, false);
             let error_hint = if soft_failed {
@@ -1683,6 +1692,7 @@ async fn execute_with_filter(
                 None
             };
             let mut packaged = package_tool_output(out, env.max_size, env.full_cap);
+            packaged.surfaced_briefs = surfaced_briefs;
             if let Some(hint) = error_hint {
                 let _ = write!(packaged.truncated_output, "\n\n{hint}");
                 let _ = write!(packaged.full_output, "\n\n{hint}");

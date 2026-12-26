@@ -4,7 +4,7 @@ use super::{
 };
 use crate::config::{self, Config, Memory, MemoryScope};
 use crate::session::ChatMessage;
-use crate::tools;
+use crate::tools::{self, ToolMeta};
 use std::fmt::Write as _;
 use tracing::{error, info};
 
@@ -137,6 +137,17 @@ impl CoreEngine {
                     }
                 };
 
+                // Capture which tools are already active before this change so we
+                // can identify genuinely new ones for brief surfacing.
+                let was_active: std::collections::HashSet<String> = tools::TurnToolSet::new(
+                    &self.config,
+                    &self.session.tools,
+                    self.active_turn_skill(),
+                )
+                .active()
+                .into_iter()
+                .collect();
+
                 if !expanded_add.is_empty() {
                     self.session.tools.enable_tools(&expanded_add, &self.config);
                 }
@@ -146,6 +157,57 @@ impl CoreEngine {
                 let _ = self
                     .tx
                     .send(EngineEvent::SessionToolsUpdated(self.session.tools.clone()));
+
+                // Surface working-knowledge briefs for newly active tools using
+                // the same shared helper as `load_tools` so the model has
+                // playbooks in context before its first tool call. Exclude any
+                // tools that were removed in the same command or remain hidden
+                // by an active skill.
+                let mut seen_new = std::collections::HashSet::new();
+                let newly_enabled: Vec<String> = expanded_add
+                    .iter()
+                    .filter(|name| {
+                        !was_active.contains(name.as_str())
+                            && tools::is_tool_enabled_for_turn(
+                                name,
+                                &self.config,
+                                &self.session.tools,
+                                self.active_turn_skill(),
+                            )
+                            && seen_new.insert(name.as_str())
+                    })
+                    .cloned()
+                    .collect();
+                let mut surfaced_brief_text = String::new();
+                if !newly_enabled.is_empty()
+                    && tools::is_tool_enabled_for_turn(
+                        tools::knowledge::Tool::NAME,
+                        &self.config,
+                        &self.session.tools,
+                        self.active_turn_skill(),
+                    )
+                {
+                    self.ensure_prompt_playbooks_recorded();
+                    let settings = self.config.knowledge.clone();
+                    let ws_key = self.config.workspace_key();
+                    let max_output = self.active_max_tool_output_size;
+                    let already_inlined = self.session.injected_knowledge_sources.clone();
+                    if let Ok(briefs) = tokio::task::spawn_blocking(move || {
+                        tools::knowledge::surface_briefs_for_loaded_tools(
+                            &settings,
+                            &ws_key,
+                            &newly_enabled,
+                            Some(max_output),
+                            max_output,
+                            &already_inlined,
+                        )
+                    })
+                    .await
+                    {
+                        self.record_surfaced_tool_briefs(&briefs);
+                        surfaced_brief_text = briefs.text;
+                    }
+                }
 
                 let mut notes = Vec::new();
                 if !expanded_add.is_empty() {
@@ -181,11 +243,16 @@ impl CoreEngine {
                         self.format_session_tools_summary()
                     )
                 } else {
-                    format!(
+                    let mut report = format!(
                         "{}\n\n{}",
                         notes.join("\n"),
                         self.format_session_tools_summary()
-                    )
+                    );
+                    if !surfaced_brief_text.is_empty() {
+                        report.push_str("\n\n");
+                        report.push_str(&surfaced_brief_text);
+                    }
+                    report
                 }
             }
         };
@@ -1110,5 +1177,156 @@ mod tests {
         assert!(status.contains("arg-lookup"), "{status}");
         assert!(status.contains("nudge-recovery"), "{status}");
         assert!(status.contains("nudge-use(>=3)"), "{status}");
+    }
+
+    #[tokio::test]
+    async fn manage_session_tools_surfaces_briefs_and_respects_dedup_and_active_filters() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = test_config(&tmp);
+        cfg.workspace = Some(tmp.path().to_string_lossy().into_owned());
+        cfg.knowledge.db_path = tmp
+            .path()
+            .join("knowledge.db")
+            .to_string_lossy()
+            .into_owned();
+        cfg.knowledge.tools.insert(
+            "edit_file".into(),
+            crate::config::ToolKnowledgeConfig {
+                collections: vec!["shared".into()],
+                ..crate::config::ToolKnowledgeConfig::default()
+            },
+        );
+        cfg.knowledge.tools.insert(
+            "image_gen".into(),
+            crate::config::ToolKnowledgeConfig {
+                collections: vec!["shared".into(), "image_gen".into()],
+                ..crate::config::ToolKnowledgeConfig::default()
+            },
+        );
+        let restricted = crate::skills::parse_skill_markdown(
+            r#"+++
+name = "restricted"
+command = "restricted"
+tools = ["read_file", "knowledge"]
++++
+Restricted."#,
+            tmp.path(),
+        )
+        .unwrap();
+        cfg.skills = crate::skills::resolve_skills(vec![restricted]);
+
+        let kb_ctx = tools::ToolContext {
+            root: tmp.path().to_path_buf(),
+            max_output_size: 16_384,
+            active_skill: None,
+            session_id: None,
+            session_tools: tools::SessionToolState::default(),
+            config: cfg.clone(),
+            attachments: None,
+            bg_tasks: None,
+        };
+        <tools::knowledge::Tool as tools::AsyncTool>::execute(
+            tools::knowledge::KnowledgeArgs {
+                action: tools::knowledge::KnowledgeAction::Add,
+                collection: Some("shared".into()),
+                scope: Some(tools::knowledge::KnowledgeScope::Global),
+                title: Some("Shared Core Playbook".into()),
+                content: Some("SHARED_PROMPT_BODY_MARKER".into()),
+                pinned: Some(true),
+                ..Default::default()
+            },
+            &kb_ctx,
+        )
+        .await
+        .unwrap();
+        let ig_add = <tools::knowledge::Tool as tools::AsyncTool>::execute(
+            tools::knowledge::KnowledgeArgs {
+                action: tools::knowledge::KnowledgeAction::Add,
+                collection: Some("image_gen".into()),
+                scope: Some(tools::knowledge::KnowledgeScope::Global),
+                title: Some("Image Gen Playbook".into()),
+                content: Some("IMAGE_GEN_BODY_MARKER".into()),
+                pinned: Some(true),
+                ..Default::default()
+            },
+            &kb_ctx,
+        )
+        .await
+        .unwrap();
+        let ig_id = ig_add
+            .split("note '")
+            .nth(1)
+            .and_then(|s| s.split('\'').next())
+            .unwrap()
+            .to_string();
+
+        // Populate prompt snapshot as `CoreEngine` startup would so `edit_file`'s
+        // shared playbook is already in `<tool_playbooks>`.
+        let ws_key = cfg.workspace_key();
+        cfg.tool_playbooks =
+            tools::knowledge::load_tool_playbooks_snapshot(&cfg.knowledge, &ws_key);
+
+        let (tx, _rx) = unbounded_channel();
+        let mut engine = CoreEngine::new("test-model".to_string(), cfg, tx).unwrap();
+        engine.set_save_session(false);
+
+        // 1. Adding and removing the same tool in one `/tools` command must not surface a brief.
+        engine
+            .handle_manage_session_tools(SessionToolsAction::Update {
+                add: vec!["image_gen".into()],
+                remove: vec!["image_gen".into()],
+            })
+            .await;
+        let report_noop = &engine.session.messages.last().unwrap().content;
+        assert!(
+            !report_noop.contains("IMAGE_GEN_BODY_MARKER"),
+            "{report_noop}"
+        );
+        assert!(!engine.session.briefed_knowledge_tools.contains("image_gen"));
+
+        // 2. Enabling a tool hidden by the active skill must not surface a brief or mark it briefed.
+        engine.turn.skill.name = Some("restricted".into());
+        engine
+            .handle_manage_session_tools(SessionToolsAction::Update {
+                add: vec!["image_gen".into()],
+                remove: Vec::new(),
+            })
+            .await;
+        let report_blocked = &engine.session.messages.last().unwrap().content;
+        assert!(
+            report_blocked.contains("still hidden by active skill"),
+            "{report_blocked}"
+        );
+        assert!(
+            !report_blocked.contains("IMAGE_GEN_BODY_MARKER"),
+            "skill-blocked tool must not surface brief: {report_blocked}"
+        );
+        assert!(!engine.session.briefed_knowledge_tools.contains("image_gen"));
+
+        // 3. Clearing the skill + disabling/re-enabling surfaces the brief, dedups the
+        //    playbook already in `<tool_playbooks>`, and records session dedup state.
+        engine.turn.skill.name = None;
+        engine.session.tools.reset();
+        engine
+            .handle_manage_session_tools(SessionToolsAction::Update {
+                add: vec!["image_gen".into()],
+                remove: Vec::new(),
+            })
+            .await;
+        let report_loaded = &engine.session.messages.last().unwrap().content;
+        assert!(
+            report_loaded.contains("IMAGE_GEN_BODY_MARKER"),
+            "expected image_gen playbook in /tools report:\n{report_loaded}"
+        );
+        assert!(
+            !report_loaded.contains("SHARED_PROMPT_BODY_MARKER"),
+            "playbook already in <tool_playbooks> must be deduped on first /tools +:\n{report_loaded}"
+        );
+        assert!(
+            report_loaded.contains("Already inlined earlier in this session"),
+            "expected already-inlined marker for shared playbook:\n{report_loaded}"
+        );
+        assert!(engine.session.briefed_knowledge_tools.contains("image_gen"));
+        assert!(engine.session.injected_knowledge_sources.contains(&ig_id));
     }
 }

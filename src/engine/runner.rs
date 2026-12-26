@@ -19,6 +19,7 @@ pub(super) struct PendingTruncatedTool {
     pub(super) had_failure: bool,
     pub(super) index: usize,
     pub(super) total: usize,
+    pub(super) surfaced_briefs: Option<tools::knowledge::LoadedToolBriefs>,
 }
 
 fn parse_plan_arg_id(val: Option<&serde_json::Value>) -> Option<i64> {
@@ -101,6 +102,16 @@ fn parse_plan_update_kind(arguments: &serde_json::Value, output: &str) -> PlanUp
         }
         _ => PlanUpdateKind::Listed,
     }
+}
+
+struct ToolSideEffect<'a> {
+    tool_name: &'a str,
+    arguments: &'a serde_json::Value,
+    output: &'a str,
+    truncated: bool,
+    is_error: bool,
+    include_in_context: bool,
+    surfaced_briefs: Option<tools::knowledge::LoadedToolBriefs>,
 }
 
 impl CoreEngine {
@@ -290,7 +301,7 @@ impl CoreEngine {
     /// turn 1 via `<tool_playbooks>` in the system prompt so `load_tools`,
     /// `brief_on_use`, `lookup_on_use`, and `knowledge:query` never duplicate
     /// them (metadata-only, no XML build).
-    fn ensure_prompt_playbooks_recorded(&mut self) {
+    pub(super) fn ensure_prompt_playbooks_recorded(&mut self) {
         if !self.turn.enable_tools
             || self.config.tool_playbooks.is_empty()
             || !tools::is_tool_enabled_for_turn(
@@ -324,11 +335,31 @@ impl CoreEngine {
             .extend(prompt_inlined_ids);
     }
 
+    /// Records briefed tool names and fully-inlined pinned source IDs into
+    /// session state so subsequent `brief_on_use`, `lookup_on_use`, and
+    /// `knowledge:query` calls do not duplicate already-surfaced content.
+    pub(super) fn record_surfaced_tool_briefs(
+        &mut self,
+        briefs: &tools::knowledge::LoadedToolBriefs,
+    ) {
+        self.session
+            .briefed_knowledge_tools
+            .extend(briefs.briefed_tools.iter().cloned());
+        self.session
+            .injected_knowledge_sources
+            .extend(briefs.inlined_source_ids.iter().cloned());
+    }
+
     /// Marks tools whose `load_tools` call already surfaced a working-knowledge
     /// brief in context so `brief_on_use` never duplicates it, and records any
     /// pinned source IDs whose full bodies were inlined for session-wide dedup
-    /// across `load_tools`, `lookup_on_use`, and `knowledge:query`.
-    async fn record_load_tools_briefed(&mut self, newly_loaded: &[String], truncated: bool) {
+    /// across `load_tools`, `/tools +`, `lookup_on_use`, and `knowledge:query`.
+    async fn record_load_tools_briefed(
+        &mut self,
+        newly_loaded: &[String],
+        truncated: bool,
+        surfaced_briefs: Option<tools::knowledge::LoadedToolBriefs>,
+    ) {
         if truncated
             || newly_loaded.is_empty()
             || !tools::is_tool_enabled_for_turn(
@@ -341,40 +372,28 @@ impl CoreEngine {
             return;
         }
         self.ensure_prompt_playbooks_recorded();
-        let mut inline_tools = Vec::new();
-        for tool_name in newly_loaded {
-            if let Some(cfg) = self.config.knowledge.tool_config(tool_name)
-                && cfg.brief_on_load
-            {
-                self.session
-                    .briefed_knowledge_tools
-                    .insert(tool_name.clone());
-                if cfg.inline_pinned {
-                    inline_tools.push(tool_name.clone());
-                }
-            }
+        if let Some(briefs) = surfaced_briefs {
+            self.record_surfaced_tool_briefs(&briefs);
+            return;
         }
-        if !inline_tools.is_empty() {
-            let settings = self.config.knowledge.clone();
-            let ws_key = self.config.workspace_key();
-            let shared_budget = tools::knowledge::effective_pinned_brief_budget(
-                settings.max_pinned_brief_bytes,
-                Some(self.active_max_tool_output_size),
-            );
-            let already_inlined = self.session.injected_knowledge_sources.clone();
-            if let Ok(ids) = tokio::task::spawn_blocking(move || {
-                tools::knowledge::pinned_brief_inlined_source_ids_for_load_excluding(
-                    &settings,
-                    &ws_key,
-                    &inline_tools,
-                    shared_budget,
-                    &already_inlined,
-                )
-            })
-            .await
-            {
-                self.session.injected_knowledge_sources.extend(ids);
-            }
+        let settings = self.config.knowledge.clone();
+        let ws_key = self.config.workspace_key();
+        let tools_to_brief = newly_loaded.to_vec();
+        let max_output = self.active_max_tool_output_size;
+        let already_inlined = self.session.injected_knowledge_sources.clone();
+        if let Ok(briefs) = tokio::task::spawn_blocking(move || {
+            tools::knowledge::surface_briefs_for_loaded_tools(
+                &settings,
+                &ws_key,
+                &tools_to_brief,
+                Some(max_output),
+                max_output,
+                &already_inlined,
+            )
+        })
+        .await
+        {
+            self.record_surfaced_tool_briefs(&briefs);
         }
     }
 
@@ -429,35 +448,44 @@ impl CoreEngine {
         let _ = self.tx.send(EngineEvent::PlanUpdated { kind, tasks });
     }
 
-    async fn apply_tool_side_effects(
-        &mut self,
-        tool_name: &str,
-        arguments: &serde_json::Value,
-        output: &str,
-        truncated: bool,
-        is_error: bool,
-        include_in_context: bool,
-    ) {
-        if tool_name == tools::LOAD_TOOLS_NAME && !is_error {
-            let newly_loaded = self.apply_load_tools_side_effect(arguments);
-            if include_in_context {
-                self.record_load_tools_briefed(&newly_loaded, truncated)
-                    .await;
+    async fn apply_tool_side_effects(&mut self, effect: ToolSideEffect<'_>) {
+        if effect.tool_name == tools::LOAD_TOOLS_NAME && !effect.is_error {
+            let newly_loaded = self.apply_load_tools_side_effect(effect.arguments);
+            if effect.include_in_context {
+                self.record_load_tools_briefed(
+                    &newly_loaded,
+                    effect.truncated,
+                    effect.surfaced_briefs,
+                )
+                .await;
             }
         }
-        if tool_name == <tools::knowledge::Tool as tools::ToolMeta>::NAME
-            && !is_error
-            && include_in_context
-            && let Some(id) =
-                tools::knowledge::extract_full_get_source_id(arguments, output, truncated)
+        if effect.tool_name == <tools::knowledge::Tool as tools::ToolMeta>::NAME
+            && !effect.is_error
+            && effect.include_in_context
+            && let Some(id) = tools::knowledge::extract_full_get_source_id(
+                effect.arguments,
+                effect.output,
+                effect.truncated,
+            )
         {
             self.session.injected_knowledge_sources.insert(id);
         }
-        self.maybe_attach_browser_screenshot(tool_name, arguments, output, is_error)
-            .await;
-        self.maybe_emit_plan_update(tool_name, arguments, output, is_error)
-            .await;
-        self.sync_tool_side_effects(tool_name);
+        self.maybe_attach_browser_screenshot(
+            effect.tool_name,
+            effect.arguments,
+            effect.output,
+            effect.is_error,
+        )
+        .await;
+        self.maybe_emit_plan_update(
+            effect.tool_name,
+            effect.arguments,
+            effect.output,
+            effect.is_error,
+        )
+        .await;
+        self.sync_tool_side_effects(effect.tool_name);
     }
 
     /// Attaches session-deduplicated working-knowledge recall hooks (`brief_on_use`
@@ -613,10 +641,30 @@ impl CoreEngine {
     async fn complete_tool_exec(
         &mut self,
         source: ToolExecSource,
+        output: String,
+        truncated: bool,
+        is_error: bool,
+        knowledge_failed_outcome: Option<bool>,
+    ) {
+        self.complete_tool_exec_with_briefs(
+            source,
+            output,
+            truncated,
+            is_error,
+            knowledge_failed_outcome,
+            None,
+        )
+        .await;
+    }
+
+    async fn complete_tool_exec_with_briefs(
+        &mut self,
+        source: ToolExecSource,
         mut output: String,
         truncated: bool,
         is_error: bool,
         knowledge_failed_outcome: Option<bool>,
+        surfaced_briefs: Option<tools::knowledge::LoadedToolBriefs>,
     ) {
         let is_model_tool = matches!(source, ToolExecSource::Model { .. });
         let affects_context = source.include_in_context()
@@ -635,9 +683,15 @@ impl CoreEngine {
                     .flags
                     .loop_guard
                     .record_outcome(&tool_name, &arguments, is_error);
-                self.apply_tool_side_effects(
-                    &tool_name, &arguments, &output, truncated, is_error, true,
-                )
+                self.apply_tool_side_effects(ToolSideEffect {
+                    tool_name: &tool_name,
+                    arguments: &arguments,
+                    output: &output,
+                    truncated,
+                    is_error,
+                    include_in_context: true,
+                    surfaced_briefs,
+                })
                 .await;
                 if let Some(failed) = knowledge_failed_outcome {
                     self.attach_tool_knowledge_recall(&tool_name, &arguments, failed, &mut output)
@@ -672,14 +726,15 @@ impl CoreEngine {
                 arguments,
                 include_in_context,
             } => {
-                self.apply_tool_side_effects(
-                    &tool_name,
-                    &arguments,
-                    &output,
+                self.apply_tool_side_effects(ToolSideEffect {
+                    tool_name: &tool_name,
+                    arguments: &arguments,
+                    output: &output,
                     truncated,
                     is_error,
                     include_in_context,
-                )
+                    surfaced_briefs,
+                })
                 .await;
                 self.session.messages.push(ChatMessage {
                     truncated,
@@ -1162,12 +1217,13 @@ impl CoreEngine {
             }
             TruncatedToolAction::ProceedFull => {
                 let still_truncated = pending.raw_bytes > pending.full_cap_bytes;
-                self.complete_tool_exec(
+                self.complete_tool_exec_with_briefs(
                     pending.source,
                     pending.full_output,
                     still_truncated,
                     false,
                     Some(pending.had_failure),
+                    pending.surfaced_briefs,
                 )
                 .await;
             }
@@ -1342,6 +1398,7 @@ impl CoreEngine {
                 had_failure,
                 index,
                 total,
+                surfaced_briefs: res.surfaced_briefs,
             });
             let _ = self.tx.send(EngineEvent::TruncatedToolResolutionRequested {
                 tool_name,
@@ -1356,12 +1413,13 @@ impl CoreEngine {
             return;
         }
 
-        self.complete_tool_exec(
+        self.complete_tool_exec_with_briefs(
             source,
             res.truncated_output,
             res.truncated,
             res.is_error,
             Some(had_failure),
+            res.surfaced_briefs,
         )
         .await;
     }
@@ -2089,6 +2147,7 @@ Coder."#,
             raw_bytes: 79,
             truncated: false,
             is_error: false,
+            surfaced_briefs: None,
         };
         engine
             .on_tool_exec_finished(model_source(), fail_with_feedback)
