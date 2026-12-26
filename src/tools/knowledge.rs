@@ -1776,13 +1776,24 @@ fn format_tool_brief_inner(
     let mut inlined_bytes = 0usize;
     let mut inlined_source_ids = Vec::new();
 
+    let single_collection = collections.len() == 1;
     for row in &rows {
         let meta_tag = format_source_meta_tag(row.kind, row.pinned);
-        let _ = writeln!(
-            out,
-            "- [{}{meta_tag}] \"{}\" (id: {})",
-            row.collection, row.title, row.id
-        );
+        if single_collection {
+            // Strip the leading " | " separator; omit brackets entirely when no tag.
+            let tag = meta_tag.trim_start_matches(" | ");
+            if tag.is_empty() {
+                let _ = writeln!(out, "- \"{}\" (id: {})", row.title, row.id);
+            } else {
+                let _ = writeln!(out, "- [{tag}] \"{}\" (id: {})", row.title, row.id);
+            }
+        } else {
+            let _ = writeln!(
+                out,
+                "- [{}{meta_tag}] \"{}\" (id: {})",
+                row.collection, row.title, row.id
+            );
+        }
         if inline_pinned && row.pinned {
             if already_inlined.contains(&row.id) {
                 let _ = writeln!(
@@ -4977,7 +4988,7 @@ SSRF checks run before requests.
         // 1. Load brief lists titles and respects brief_on_load toggle.
         let brief = format_tool_load_brief(&ctx.config.knowledge, "image_gen").unwrap();
         assert!(brief.contains("Working knowledge for `image_gen` (collection `image_gen`):"));
-        assert!(brief.contains("[image_gen] \"Krea2 Turbo Defaults\""));
+        assert!(brief.contains("\"Krea2 Turbo Defaults\""));
         assert!(brief.contains("collection: \"image_gen\""));
 
         let mut no_brief = ctx.config.knowledge.clone();
@@ -5207,10 +5218,10 @@ SSRF checks run before requests.
         // Load brief must surface pinned playbook first, then lesson, despite 10 newer docs!
         let brief = format_tool_load_brief(&ctx.config.knowledge, "cargo").unwrap();
         let pinned_pos = brief
-            .find("[rust | pinned] \"Pinned Verification Playbook\"")
+            .find("[pinned] \"Pinned Verification Playbook\"")
             .expect("pinned playbook should appear in load brief");
         let lesson_pos = brief
-            .find("[rust | lesson] \"Lesson: draw_text E0308\"")
+            .find("[lesson] \"Lesson: draw_text E0308\"")
             .expect("lesson should appear in load brief");
         assert!(
             pinned_pos < lesson_pos,
@@ -5227,8 +5238,8 @@ SSRF checks run before requests.
         capped_settings.max_tool_brief_sources = 4;
         let capped_brief = format_tool_load_brief(&capped_settings, "cargo").unwrap();
         assert!(
-            capped_brief.contains("[rust | pinned] \"Pinned Verification Playbook\"")
-                && capped_brief.contains("[rust | lesson] \"Lesson: draw_text E0308\"")
+            capped_brief.contains("[pinned] \"Pinned Verification Playbook\"")
+                && capped_brief.contains("[lesson] \"Lesson: draw_text E0308\"")
                 && capped_brief.contains("... and 8 more"),
             "capped brief should keep pinned+lesson and report 8 omitted:\n{capped_brief}"
         );
@@ -5237,7 +5248,7 @@ SSRF checks run before requests.
         capped_settings.max_tool_brief_sources = 0;
         let min_brief = format_tool_load_brief(&capped_settings, "cargo").unwrap();
         assert!(
-            min_brief.contains("[rust | pinned] \"Pinned Verification Playbook\"")
+            min_brief.contains("[pinned] \"Pinned Verification Playbook\"")
                 && min_brief.contains("... and 11 more"),
             "zero cap should clamp to 1 source:\n{min_brief}"
         );
@@ -5350,7 +5361,7 @@ SSRF checks run before requests.
         assert!(
             brief
                 .text
-                .contains("[image_gen | pinned] \"image_gen Playbook\"")
+                .contains("[pinned] \"image_gen Playbook\"")
         );
         assert!(
             brief
@@ -5362,7 +5373,7 @@ SSRF checks run before requests.
         assert!(
             brief
                 .text
-                .contains("[image_gen | lesson] \"Krea2 Turbo Recipe\"")
+                .contains("[lesson] \"Krea2 Turbo Recipe\"")
         );
         assert!(
             !brief.text.contains("For krea2_turbo generations"),
