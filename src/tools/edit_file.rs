@@ -80,7 +80,7 @@ impl From<RawEditFileArgs> for EditFileArgs {
 
 #[derive(JsonSchema)]
 pub struct EditFileArgs {
-    /// Relative path to the file in the workspace.
+    /// Path to the file (relative to CWD, or absolute/`~/` under `app.write_roots`).
     file_path: String,
     /// Disjoint search/replace hunks to apply atomically to the file in a single pass.
     edits: Vec<EditHunk>,
@@ -103,7 +103,7 @@ fn preview_edits(
         bail!("'edits' array cannot be empty");
     }
 
-    let target_path = ctx.resolve_existing_path(&args.file_path)?;
+    let target_path = ctx.resolve_existing_writable_path(&args.file_path)?;
     let original = fs::read_to_string(&target_path).context("Error reading file")?;
     let applied = apply_hunks_detailed(&original, args.file_path.trim(), &args.edits)?;
 

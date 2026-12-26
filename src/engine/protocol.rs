@@ -1,7 +1,7 @@
 use super::BackgroundTaskSnapshot;
 use crate::{
     attachments::ImageAttachment,
-    config::{Config, Memory, MemoryScope},
+    config::Memory,
     session::{ChatMessage, PinnedPage, SessionSummary, ThoughtPart},
     skills::SkillDefinition,
     tools::{SessionToolState, ToolCall, ToolExecutionOutput, browser::CaptureMode},
@@ -160,12 +160,9 @@ pub enum EngineCommand {
         num_ctx: u32,
         max_tool_output_size: usize,
     },
-    SwitchWorkspace(String),
+    ChangeDir(String),
     SetTurnConfig(TurnConfig),
-    SetMemory {
-        scope: MemoryScope,
-        memory: Memory,
-    },
+    SetMemory(Memory),
     /// Toggle blanket auto-approval of all tool calls (except interactive
     /// `ask_user`) for the current session. Runtime-only; not persisted to disk.
     SetAutoApproveAll(bool),
@@ -335,21 +332,13 @@ pub enum EngineEvent {
     },
     SessionsListed(Vec<SessionSummary>),
     SkillsUpdated(Vec<SkillDefinition>),
-    MemoryUpdated {
-        global_memory: Memory,
-        workspace_memory: Memory,
-    },
+    MemoryUpdated(Memory),
     ModelConfigUpdated {
         model: String,
         num_ctx: u32,
         max_tool_output_size: usize,
     },
-    WorkspaceSwitched {
-        config: Box<Config>,
-        model: String,
-        num_ctx: u32,
-        max_tool_output_size: usize,
-    },
+    CwdChanged(String),
     SessionToolsUpdated(SessionToolState),
     PinnedPagesUpdated(Vec<PinnedPage>),
     /// Targeted update: a message's `preserve_on_compact` flag was toggled.

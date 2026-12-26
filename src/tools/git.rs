@@ -58,6 +58,9 @@ pub struct GitArgs {
     /// Commit message (required when `action` is `commit`, optional description when `action` is `stash`).
     #[serde(default)]
     message: String,
+    /// Optional working directory (relative to CWD, or absolute/`~/` under allowed roots). Defaults to CWD.
+    #[serde(default)]
+    dir: Option<String>,
 }
 
 fn validate_git_target(raw: &str, allow_staged: bool) -> Result<Option<&str>> {
@@ -84,28 +87,49 @@ fn validate_git_target(raw: &str, allow_staged: bool) -> Result<Option<&str>> {
     Ok(Some(trimmed))
 }
 
-fn require_scoped_path(raw: &str, must_exist: bool, ctx: &ToolContext) -> Result<String> {
+fn require_scoped_path(
+    raw: &str,
+    must_exist: bool,
+    work_dir: &std::path::Path,
+    ctx: &ToolContext,
+) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         bail!("'path' is required for this git action (use '.' for all)");
     }
     if must_exist {
-        let canon = ctx.resolve_existing_path(trimmed)?;
-        Ok(pathdiff::diff_paths(&canon, &ctx.root)
+        let target = work_dir.join(super::executor::utils::path::validate_relative_path(
+            trimmed,
+        )?);
+        if !target.exists() {
+            bail!("Target path does not exist: '{trimmed}'");
+        }
+        let canon = super::executor::utils::path::ensure_within_root(&target, work_dir, trimmed)?;
+        let skip_hidden = work_dir != ctx.root;
+        ctx.ensure_not_excluded_under_opts(&canon, work_dir, skip_hidden)?;
+        Ok(pathdiff::diff_paths(&canon, work_dir)
             .unwrap_or(canon)
             .to_string_lossy()
             .into_owned())
     } else {
         Ok(ctx
-            .validate_scoped_relative_path(trimmed)?
+            .validate_scoped_relative_path_under(work_dir, trimmed)?
             .to_string_lossy()
             .into_owned())
     }
 }
 
-fn push_optional_path(cmd_args: &mut Vec<String>, raw_path: &str, ctx: &ToolContext) -> Result<()> {
+fn push_optional_path(
+    cmd_args: &mut Vec<String>,
+    raw_path: &str,
+    work_dir: &std::path::Path,
+    ctx: &ToolContext,
+) -> Result<()> {
     if !raw_path.trim().is_empty() {
-        cmd_args.extend(["--".into(), require_scoped_path(raw_path, false, ctx)?]);
+        cmd_args.extend([
+            "--".into(),
+            require_scoped_path(raw_path, false, work_dir, ctx)?,
+        ]);
     }
     Ok(())
 }
@@ -191,12 +215,22 @@ impl ToolMeta for Tool {
 
 impl AsyncTool for Tool {
     async fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {
+        let require_write = !matches!(
+            args.action,
+            GitAction::Status
+                | GitAction::Diff
+                | GitAction::Log
+                | GitAction::Show
+                | GitAction::Blame
+                | GitAction::Branch
+        );
+        let work_dir = ctx.resolve_command_dir(args.dir.as_deref(), require_write)?;
         let mut cmd_args: Vec<String> = vec!["--no-pager".into()];
 
         let empty_msg = match args.action {
             GitAction::Status => {
                 cmd_args.extend(["status".into(), "--short".into(), "--branch".into()]);
-                push_optional_path(&mut cmd_args, &args.path, ctx)?;
+                push_optional_path(&mut cmd_args, &args.path, &work_dir, ctx)?;
                 "Working tree clean."
             }
             GitAction::Diff => {
@@ -204,7 +238,7 @@ impl AsyncTool for Tool {
                 if let Some(t) = validate_git_target(&args.target, true)? {
                     cmd_args.push(t.into());
                 }
-                push_optional_path(&mut cmd_args, &args.path, ctx)?;
+                push_optional_path(&mut cmd_args, &args.path, &work_dir, ctx)?;
                 "No differences found."
             }
             GitAction::Log => {
@@ -218,17 +252,17 @@ impl AsyncTool for Tool {
                 if let Some(t) = validate_git_target(&args.target, false)? {
                     cmd_args.push(t.into());
                 }
-                push_optional_path(&mut cmd_args, &args.path, ctx)?;
+                push_optional_path(&mut cmd_args, &args.path, &work_dir, ctx)?;
                 "No commits found."
             }
             GitAction::Show => {
                 let target = validate_git_target(&args.target, false)?.unwrap_or("HEAD");
                 cmd_args.extend(["show".into(), "--no-ext-diff".into(), target.into()]);
-                push_optional_path(&mut cmd_args, &args.path, ctx)?;
+                push_optional_path(&mut cmd_args, &args.path, &work_dir, ctx)?;
                 "No commit output."
             }
             GitAction::Blame => {
-                let path = require_scoped_path(&args.path, true, ctx)?;
+                let path = require_scoped_path(&args.path, true, &work_dir, ctx)?;
                 cmd_args.push("blame".into());
                 if let Some(t) = validate_git_target(&args.target, false)? {
                     cmd_args.push(t.into());
@@ -241,12 +275,12 @@ impl AsyncTool for Tool {
                 "No branches found."
             }
             GitAction::Add => {
-                let path = require_scoped_path(&args.path, false, ctx)?;
+                let path = require_scoped_path(&args.path, false, &work_dir, ctx)?;
                 cmd_args.extend(["add".into(), "--".into(), path]);
                 "Files staged successfully."
             }
             GitAction::Unstage => {
-                let path = require_scoped_path(&args.path, false, ctx)?;
+                let path = require_scoped_path(&args.path, false, &work_dir, ctx)?;
                 cmd_args.extend(["restore".into(), "--staged".into(), "--".into(), path]);
                 "Files unstaged successfully."
             }
@@ -264,7 +298,7 @@ impl AsyncTool for Tool {
                 if !msg.is_empty() {
                     cmd_args.extend(["-m".into(), msg.to_string()]);
                 }
-                push_optional_path(&mut cmd_args, &args.path, ctx)?;
+                push_optional_path(&mut cmd_args, &args.path, &work_dir, ctx)?;
                 "Changes stashed."
             }
             GitAction::StashPop => {
@@ -305,6 +339,7 @@ impl AsyncTool for Tool {
             }
         };
 
-        ctx.run_command("git", &cmd_args, empty_msg).await
+        ctx.run_command_in(&work_dir, "git", &cmd_args, empty_msg)
+            .await
     }
 }

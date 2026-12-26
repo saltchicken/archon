@@ -199,6 +199,73 @@ pub fn open_tasks_db(config: &Config) -> Result<Connection> {
     )
     .context("Failed to initialize tasks table")?;
 
+    // Migrate any legacy workspace-scoped `todo` rows into the unified global
+    // backlog (`scope_key = ''`), renumbering IDs safely to avoid PK collisions.
+    let legacy_count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM tasks WHERE kind = 'todo' AND scope_key != ''",
+        [],
+        |row| row.get(0),
+    )?;
+    if legacy_count > 0 {
+        struct LegacyTodoRow {
+            scope_key: String,
+            id: i64,
+            title: String,
+            status: String,
+            priority: String,
+            notes: String,
+            created_at: String,
+            updated_at: String,
+        }
+        let mut stmt = conn.prepare(
+            "SELECT scope_key, id, title, status, priority, notes, created_at, updated_at
+             FROM tasks
+             WHERE kind = 'todo' AND scope_key != ''
+             ORDER BY created_at ASC, id ASC",
+        )?;
+        let legacy_rows: Vec<LegacyTodoRow> = stmt
+            .query_map([], |row| {
+                Ok(LegacyTodoRow {
+                    scope_key: row.get(0)?,
+                    id: row.get(1)?,
+                    title: row.get(2)?,
+                    status: row.get(3)?,
+                    priority: row.get(4)?,
+                    notes: row.get(5)?,
+                    created_at: row.get(6)?,
+                    updated_at: row.get(7)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        drop(stmt);
+
+        let mut next_id: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(id), 0) FROM tasks WHERE kind = 'todo' AND scope_key = ''",
+            [],
+            |row| row.get(0),
+        )?;
+        for row in legacy_rows {
+            next_id += 1;
+            conn.execute(
+                "INSERT INTO tasks (kind, scope_key, id, title, status, priority, notes, created_at, updated_at)
+                 VALUES ('todo', '', ?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    next_id,
+                    row.title,
+                    row.status,
+                    row.priority,
+                    row.notes,
+                    row.created_at,
+                    row.updated_at
+                ],
+            )?;
+            conn.execute(
+                "DELETE FROM tasks WHERE kind = 'todo' AND scope_key = ?1 AND id = ?2",
+                params![row.scope_key, row.id],
+            )?;
+        }
+    }
+
     Ok(conn)
 }
 
@@ -576,7 +643,7 @@ mod tests {
             &cfg,
             ExecParams {
                 kind: TaskKind::Todo,
-                scope_key: "shared-scope".into(),
+                scope_key: String::new(),
                 action: Action::Add,
                 id: None,
                 title: Some("Todo item".into()),
@@ -586,8 +653,8 @@ mod tests {
                 notes: None,
                 show_priority: true,
                 show_status: true,
-                header_label: "Workspace todos",
-                empty_message: "No workspace todos found.",
+                header_label: "Todos",
+                empty_message: "No todos found.",
                 noun: "todo",
             },
         )
@@ -595,13 +662,27 @@ mod tests {
 
         let conn = open_tasks_db(&cfg).unwrap();
         let plan_rows = fetch_tasks(&conn, TaskKind::Plan, "shared-scope", None).unwrap();
-        let todo_rows = fetch_tasks(&conn, TaskKind::Todo, "shared-scope", None).unwrap();
+        let todo_rows = fetch_tasks(&conn, TaskKind::Todo, "", None).unwrap();
 
         assert_eq!(plan_rows.len(), 1);
         assert_eq!(plan_rows[0].title, "Plan step");
         assert_eq!(todo_rows.len(), 1);
         assert_eq!(todo_rows[0].title, "Todo item");
         assert_eq!(todo_rows[0].priority, TaskPriority::High);
+
+        // Legacy workspace-scoped todo rows are migrated safely into scope_key = '' on open.
+        conn.execute(
+            "INSERT INTO tasks (kind, scope_key, id, title, status, priority, notes, created_at, updated_at)
+             VALUES ('todo', '/old/ws', 1, 'Legacy WS todo', 'pending', 'medium', '', '2026-01-01', '2026-01-01')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let conn2 = open_tasks_db(&cfg).unwrap();
+        let migrated = fetch_tasks(&conn2, TaskKind::Todo, "", None).unwrap();
+        assert_eq!(migrated.len(), 2);
+        assert!(migrated.iter().any(|t| t.title == "Legacy WS todo"));
     }
 
     #[test]

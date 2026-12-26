@@ -135,16 +135,10 @@ where
     for entry in collections.iter().take(MAX_PROMPT_KNOWLEDGE_COLLECTIONS) {
         let tools = bound_tools(&entry.name);
         if tools.is_empty() {
-            let _ = writeln!(body, "- {} ({})", entry.name, entry.scope_label());
+            let _ = writeln!(body, "- {}", entry.name);
         } else {
             has_bound_tools = true;
-            let _ = writeln!(
-                body,
-                "- {} ({}; tools: {})",
-                entry.name,
-                entry.scope_label(),
-                tools.join(", ")
-            );
+            let _ = writeln!(body, "- {} (tools: {})", entry.name, tools.join(", "));
         }
     }
     let mut out = String::from(

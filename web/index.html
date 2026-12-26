@@ -599,10 +599,6 @@ body {
 <div class="modal-overlay" id="modal-memory">
   <div class="modal">
     <h2>🧠 Memory Editor</h2>
-    <div class="scope-toggle">
-      <button class="scope-btn active" data-scope="global">Global</button>
-      <button class="scope-btn" data-scope="workspace">Workspace</button>
-    </div>
     <label class="memory-enabled-row">
       <input type="checkbox" id="memory-enabled" checked> Memory enabled
     </label>
@@ -645,8 +641,7 @@ let currentThoughtText = '';
 let sessions = [];
 let sessionView = 'recent'; // 'recent' | 'pinned'
 let skills = [];
-let globalMemory = { enabled: true, items: [] };
-let workspaceMemory = { enabled: true, items: [] };
+let memory = { enabled: true, items: [] };
 let modelInfo = { model: '', num_ctx: 0, max_tool_output_size: 0 };
 let currentSystemPrompt = '';
 let sessionTools = { loaded: [], force_enabled: [], force_disabled: [] };
@@ -725,7 +720,7 @@ function handleEvent(ev) {
     case 'skills_updated': skills = ev.skills; break;
     case 'memory_updated': onMemoryUpdated(ev); break;
     case 'model_config_updated': onModelConfig(ev); break;
-    case 'workspace_switched': onWorkspaceSwitched(ev); break;
+    case 'cwd_changed': onCwdChanged(ev); break;
     case 'session_tools_updated': sessionTools = ev.state; renderStatusTab(); break;
     case 'pinned_pages_updated': pinnedPages = ev.pages; renderPinnedTab(); break;
     case 'message_preserve_updated': onMessagePreserveUpdated(ev); break;
@@ -1043,8 +1038,7 @@ function onSessionsListed(list) {
 }
 
 function onMemoryUpdated(ev) {
-  globalMemory = ev.global_memory;
-  workspaceMemory = ev.workspace_memory;
+  memory = ev.memory;
 }
 
 function onModelConfig(ev) {
@@ -1053,11 +1047,9 @@ function onModelConfig(ev) {
   renderStatusTab();
 }
 
-function onWorkspaceSwitched(ev) {
-  modelInfo = { model: ev.model, num_ctx: ev.num_ctx, max_tool_output_size: ev.max_tool_output_size };
-  document.getElementById('model-name').textContent = ev.model;
+function onCwdChanged(ev) {
   renderStatusTab();
-  appendMessage({ role: 'local', content: `🔄 Switched workspace` }, true);
+  appendMessage({ role: 'local', content: `📁 Changed directory to ${ev.path}` }, true);
 }
 
 function onPlanUpdated(ev) {
@@ -1393,7 +1385,7 @@ const SLASH_COMMANDS = [
   { cmd: '/compact', desc: 'Compact chat history (optional @skill + focus)' },
   { cmd: '/fork', desc: 'Fork from last assistant response' },
   { cmd: '/rename', desc: 'Rename current session' },
-  { cmd: '/memory', desc: 'Edit memory (global|workspace)' },
+  { cmd: '/memory', desc: 'Edit persistent memory' },
   { cmd: '/model', desc: 'Switch model' },
   { cmd: '/tools', desc: 'Manage tools (+name / -name / reset)' },
   { cmd: '/auto-approve', desc: 'Toggle auto-approve all tools' },
@@ -1403,7 +1395,7 @@ const SLASH_COMMANDS = [
   { cmd: '/unpin', desc: 'Unpin a page (/unpin [id])' },
   { cmd: '/jobs', desc: 'List or cancel background jobs (/jobs [list | cancel <id|all> | clear])' },
   { cmd: '/plan', desc: 'Import plan (/plan <file.md|clipboard> [--replace])' },
-  { cmd: '/workspace', desc: 'Switch workspace (/workspace <name|path>) or list' },
+  { cmd: '/cd', desc: 'Change working directory (/cd <path>)' },
   { cmd: '/clear-images', desc: 'Clear attached images' },
 ];
 
@@ -1558,13 +1550,12 @@ function handleSlashCommand(text) {
       send({ type: 'import_plan', source, replace });
       break;
     }
-    case '/workspace':
     case '/cd': {
       const trimmed = arg.trim();
       if (trimmed) {
-        send({ type: 'switch_workspace', path: trimmed });
+        send({ type: 'change_dir', path: trimmed });
       } else {
-        appendMessage({ role: 'local', content: 'Usage: /workspace <name|path>  (alias: /cd)' }, true);
+        appendMessage({ role: 'local', content: 'Usage: /cd <path>' }, true);
       }
       break;
     }
@@ -1604,26 +1595,11 @@ function parsePinArgs(arg) {
 }
 
 // ── Memory Modal ─────────────────────────────────────────────────────
-let memoryScope = 'global';
-
 function openMemoryModal() {
-  memoryScope = 'global';
-  updateMemoryEditor();
+  document.getElementById('memory-text').value = memory.items.join('\n');
+  document.getElementById('memory-enabled').checked = memory.enabled !== false;
   document.getElementById('modal-memory').classList.add('active');
 }
-
-function updateMemoryEditor() {
-  const mem = memoryScope === 'global' ? globalMemory : workspaceMemory;
-  document.getElementById('memory-text').value = mem.items.join('\n');
-  document.getElementById('memory-enabled').checked = mem.enabled !== false;
-  document.querySelectorAll('.scope-btn').forEach(b => {
-    b.classList.toggle('active', b.dataset.scope === memoryScope);
-  });
-}
-
-document.querySelectorAll('.scope-btn').forEach(btn => {
-  btn.onclick = () => { memoryScope = btn.dataset.scope; updateMemoryEditor(); };
-});
 
 document.getElementById('memory-save').onclick = () => {
   const text = document.getElementById('memory-text').value;
@@ -1631,7 +1607,6 @@ document.getElementById('memory-save').onclick = () => {
   const enabled = document.getElementById('memory-enabled').checked;
   send({
     type: 'set_memory',
-    scope: memoryScope === 'global' ? 'global' : 'workspace',
     memory: { enabled, items }
   });
   document.getElementById('modal-memory').classList.remove('active');

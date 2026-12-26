@@ -303,6 +303,17 @@ fn resolve_output(
     ctx: &ToolContext,
 ) -> Result<PathBuf> {
     if args.in_place {
+        let out_dir = image_gen::resolve_image_output_dir(&ctx.config.comfyui, &ctx.root);
+        let in_media_dir = image_gen::canonical_if_under_image_dirs(input, &out_dir).is_some();
+        let in_write_root = dunce::canonicalize(input)
+            .ok()
+            .is_some_and(|c| ctx.matching_write_root(&c).is_some());
+        if !in_media_dir && !in_write_root {
+            bail!(
+                "Security violation: cannot edit '{}' in place because it is outside current directory, configured write_roots, and image output directory",
+                input.display()
+            );
+        }
         return Ok(input.to_path_buf());
     }
 

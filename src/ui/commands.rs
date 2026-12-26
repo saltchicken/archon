@@ -1,6 +1,6 @@
 use super::{ActiveModal, TuiApp, create_text_area, create_text_area_with};
 use crate::{
-    config::{Memory, MemoryScope, clean_memory_item, load_scoped_memory},
+    config::{Memory, clean_memory_item, load_memory},
     engine::{EngineCommand, PlanSource, SessionKnowledgeAction, SessionToolsAction},
     session::ChatMessage,
     skills,
@@ -11,6 +11,7 @@ use ratatui_textarea::CursorMove;
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub(super) enum SlashCommand {
     AutoApproveAll,
+    Cd,
     Compact,
     Exit,
     Fork,
@@ -25,13 +26,12 @@ pub(super) enum SlashCommand {
     Run,
     Tools,
     Unpin,
-    Workspace,
 }
 
 impl SlashCommand {
     pub const ALL: &[(&str, Self)] = &[
         ("auto_approve_all", Self::AutoApproveAll),
-        ("cd", Self::Workspace),
+        ("cd", Self::Cd),
         ("compact", Self::Compact),
         ("exit", Self::Exit),
         ("fork", Self::Fork),
@@ -46,7 +46,6 @@ impl SlashCommand {
         ("run", Self::Run),
         ("tools", Self::Tools),
         ("unpin", Self::Unpin),
-        ("workspace", Self::Workspace),
     ];
 
     pub fn from_name(name: &str) -> Option<Self> {
@@ -127,27 +126,7 @@ impl TuiApp {
             return false;
         }
 
-        if let Some((cmd_token, arg_rest)) = line.split_once(char::is_whitespace) {
-            if let Some(cmd_name) = cmd_token.strip_prefix('/')
-                && SlashCommand::from_name(cmd_name) == Some(SlashCommand::Workspace)
-            {
-                let arg_prefix = arg_rest.trim_start();
-                if !arg_prefix.contains(char::is_whitespace)
-                    && let Ok(workspaces) = crate::config::list_configured_workspaces()
-                {
-                    let lower = arg_prefix.to_ascii_lowercase();
-                    if let Some(ws_name) = workspaces
-                        .iter()
-                        .filter_map(|w| w.name.as_deref())
-                        .find(|name| name.to_ascii_lowercase().starts_with(&lower))
-                    {
-                        let new_text = format!("{cmd_token} {ws_name}");
-                        self.prompt_history_idx = None;
-                        self.text_area = create_text_area_with(&new_text);
-                        return true;
-                    }
-                }
-            }
+        if line.contains(char::is_whitespace) {
             return false;
         }
 
@@ -195,33 +174,9 @@ impl TuiApp {
             self.open_memory_modal();
             return;
         }
-        let lower_args = args.to_ascii_lowercase();
-        if matches!(lower_args.as_str(), "global") {
-            self.memory_scope = MemoryScope::Global;
-            self.open_memory_modal();
-            return;
-        }
-        if matches!(lower_args.as_str(), "workspace" | "ws") {
-            self.memory_scope = MemoryScope::Workspace;
-            self.open_memory_modal();
-            return;
-        }
 
-        let (scope, sub_args) = if let Some(rest_args) = args
-            .strip_prefix("workspace ")
-            .or_else(|| args.strip_prefix("ws "))
-        {
-            (MemoryScope::Workspace, rest_args.trim())
-        } else if let Some(rest_args) = args.strip_prefix("global ") {
-            (MemoryScope::Global, rest_args.trim())
-        } else {
-            (MemoryScope::Global, args)
-        };
-
-        let ws_key = self.config.workspace_key();
-        let mut mem = load_scoped_memory(scope, &self.config.app.history_dir, &ws_key)
-            .unwrap_or_else(|_| self.config.scoped_memory(scope).clone());
-        match sub_args.to_ascii_lowercase().as_str() {
+        let mut mem = load_memory();
+        match args.to_ascii_lowercase().as_str() {
             "clear" => {
                 mem.items.clear();
             }
@@ -232,7 +187,7 @@ impl TuiApp {
                 mem.enabled = false;
             }
             _ => {
-                let fact = clean_memory_item(sub_args.strip_prefix("add ").unwrap_or(sub_args));
+                let fact = clean_memory_item(args.strip_prefix("add ").unwrap_or(args));
                 if !fact.is_empty() {
                     let mut items = mem.items;
                     items.push(fact.to_string());
@@ -240,10 +195,8 @@ impl TuiApp {
                 }
             }
         }
-        self.config.set_scoped_memory(scope, mem.clone());
-        let _ = self
-            .cmd_tx
-            .send(EngineCommand::SetMemory { scope, memory: mem });
+        self.config.memory = mem.clone();
+        let _ = self.cmd_tx.send(EngineCommand::SetMemory(mem));
     }
 
     fn handle_tools_slash_command(&mut self, raw_prompt: &str, args: &str) {
@@ -408,23 +361,27 @@ impl TuiApp {
         self.push_error_message("Usage: /jobs [list | cancel <id|all> | clear]".into());
     }
 
-    fn handle_workspace_slash_command(&mut self, raw_prompt: &str, args: &str) {
+    fn handle_cd_slash_command(&mut self, raw_prompt: &str, args: &str) {
         self.record_prompt_and_clear(raw_prompt);
         self.scroll_to_bottom();
 
         let target = args.trim();
         if target.is_empty() {
-            let report = format_workspace_list_report(
-                &self.config,
-                &crate::config::workspaces_config_path(),
-            );
-            self.push_local_message("/workspace", report);
+            let current = self
+                .config
+                .workspace
+                .as_deref()
+                .map(|p| crate::config::format_tilde_path(std::path::Path::new(p)))
+                .unwrap_or_else(|| {
+                    std::env::current_dir()
+                        .map(|p| crate::config::format_tilde_path(&p))
+                        .unwrap_or_else(|_| "unknown".into())
+                });
+            self.push_local_message("/cd", format!("Current directory: {current}\nUsage: /cd <path>"));
             return;
         }
 
-        let _ = self
-            .cmd_tx
-            .send(EngineCommand::SwitchWorkspace(target.to_string()));
+        let _ = self.cmd_tx.send(EngineCommand::ChangeDir(target.to_string()));
     }
 
     fn handle_plan_slash_command(&mut self, raw_prompt: &str, args: &str) {
@@ -449,8 +406,8 @@ impl TuiApp {
             None => (rest, ""),
         };
         match SlashCommand::from_name(cmd_token) {
-            Some(SlashCommand::Workspace) => {
-                self.handle_workspace_slash_command(raw_prompt, args);
+            Some(SlashCommand::Cd) => {
+                self.handle_cd_slash_command(raw_prompt, args);
                 false
             }
             Some(SlashCommand::Plan) => {
@@ -677,68 +634,7 @@ impl TuiApp {
     }
 }
 
-fn format_workspace_list_report(
-    config: &crate::config::Config,
-    workspaces_path: &std::path::Path,
-) -> String {
-    use std::fmt::Write as _;
 
-    let current_key = config.workspace_key();
-    let current_path = std::path::Path::new(&current_key);
-    let current_display = if current_key.is_empty() {
-        "unknown".to_string()
-    } else {
-        crate::config::format_tilde_path(current_path)
-    };
-
-    let mut out = String::new();
-    match config.workspace_name.as_deref() {
-        Some(name) => {
-            let _ = writeln!(out, "Current workspace: {name} ({current_display})");
-        }
-        None => {
-            let _ = writeln!(out, "Current workspace: {current_display}");
-        }
-    }
-
-    let ws_cfg_display = crate::config::format_tilde_path(workspaces_path);
-    match crate::config::list_configured_workspaces_from(workspaces_path) {
-        Ok(list) => {
-            let named: Vec<_> = list.iter().filter(|w| w.name.is_some()).collect();
-            let unnamed: Vec<_> = list.iter().filter(|w| w.name.is_none()).collect();
-            if named.is_empty() && unnamed.is_empty() {
-                let _ = writeln!(out, "\nNo workspaces configured in {ws_cfg_display}.");
-            } else {
-                let _ = writeln!(out, "\nConfigured workspaces ({ws_cfg_display}):");
-                for ws in &named {
-                    let name = ws.name.as_deref().unwrap_or("");
-                    let path_disp = crate::config::format_tilde_path(&ws.path);
-                    let active = if ws.path == current_path {
-                        " [active]"
-                    } else {
-                        ""
-                    };
-                    let _ = writeln!(out, "  • {name}  {path_disp}{active}");
-                }
-                for ws in &unnamed {
-                    let path_disp = crate::config::format_tilde_path(&ws.path);
-                    let active = if ws.path == current_path {
-                        " [active]"
-                    } else {
-                        ""
-                    };
-                    let _ = writeln!(out, "  • {path_disp}{active}");
-                }
-            }
-        }
-        Err(e) => {
-            let _ = writeln!(out, "\nFailed to read {ws_cfg_display}: {e}");
-        }
-    }
-
-    let _ = write!(out, "\nUsage: /workspace <name|path>  (alias: /cd)");
-    out
-}
 
 #[derive(Debug, PartialEq, Eq)]
 enum PinSlashAction {
@@ -1096,46 +992,11 @@ mod tests {
     }
 
     #[test]
-    fn workspace_slash_command_aliases_and_listing_report() {
-        assert_eq!(
-            SlashCommand::from_name("workspace"),
-            Some(SlashCommand::Workspace)
-        );
-        assert_eq!(SlashCommand::from_name("cd"), Some(SlashCommand::Workspace));
-        assert_eq!(SlashCommand::from_name("CD"), Some(SlashCommand::Workspace));
-        assert!(SlashCommand::matching_triggers("work").contains(&"/workspace".to_string()));
+    fn cd_slash_command_is_registered() {
+        assert_eq!(SlashCommand::from_name("cd"), Some(SlashCommand::Cd));
+        assert_eq!(SlashCommand::from_name("CD"), Some(SlashCommand::Cd));
+        assert_eq!(SlashCommand::from_name("workspace"), None);
         assert!(SlashCommand::matching_triggers("cd").contains(&"/cd".to_string()));
-
-        let root = tempfile::tempdir().unwrap();
-        let ws_a = root.path().join("alpha");
-        let ws_b = root.path().join("beta");
-        std::fs::create_dir_all(&ws_a).unwrap();
-        std::fs::create_dir_all(&ws_b).unwrap();
-        let canon_a = dunce::canonicalize(&ws_a).unwrap();
-        let canon_b = dunce::canonicalize(&ws_b).unwrap();
-        let ws_toml = root.path().join("workspaces.toml");
-        std::fs::write(
-            &ws_toml,
-            format!(
-                "[insight]\nworkspace = \"{}\"\n\n[fractals]\nworkspace = \"{}\"\n",
-                canon_a.display(),
-                canon_b.display()
-            ),
-        )
-        .unwrap();
-
-        let cfg = crate::config::Config {
-            workspace: Some(canon_a.to_string_lossy().into_owned()),
-            workspace_name: Some("insight".into()),
-            ..Default::default()
-        };
-
-        let report = format_workspace_list_report(&cfg, &ws_toml);
-        assert!(report.contains("Current workspace: insight"), "{report}");
-        assert!(report.contains("• fractals"), "{report}");
-        assert!(report.contains("• insight"), "{report}");
-        assert!(report.contains("[active]"), "{report}");
-        assert!(report.contains("/cd"), "{report}");
     }
 
     #[test]

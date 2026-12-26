@@ -284,12 +284,9 @@ pub struct CoreEngine {
     model: String,
     provider: Provider,
     config: Config,
-    /// Snapshot of `config.knowledge` as loaded from disk/workspace config,
+    /// Snapshot of `config.knowledge` as loaded from disk,
     /// used by `/knowledge reset` to revert runtime overrides cleanly.
     default_knowledge: crate::config::KnowledgeSettings,
-    config_path: PathBuf,
-    workspaces_path: PathBuf,
-    profile_path: Option<PathBuf>,
     client: Client,
     attachments: Arc<ImageStaging>,
     sessions: Arc<SessionManager>,
@@ -315,10 +312,7 @@ impl CoreEngine {
     ) -> anyhow::Result<Self> {
         let provider = config.provider_for(&model);
         let attachments = Arc::new(ImageStaging::new()?);
-        let sessions = Arc::new(SessionManager::new(
-            &config.app.history_dir,
-            config.workspace.as_deref(),
-        )?);
+        let sessions = Arc::new(SessionManager::new(&config.app.history_dir)?);
         let client = provider.build_client(&config)?;
         let num_ctx = config.context_for_model(&model);
         let active_max_tool_output_size = config.max_tool_output_for_model(&model);
@@ -328,8 +322,6 @@ impl CoreEngine {
                 Some(active_max_tool_output_size),
             ));
         let default_knowledge = config.knowledge.clone();
-        let config_path = crate::config::archon_config_root().join("config.toml");
-        let workspaces_path = crate::config::workspaces_config_path();
         let (bg_spawner, bg_rx) = BackgroundTaskSpawner::new();
 
         Ok(Self {
@@ -337,9 +329,6 @@ impl CoreEngine {
             provider,
             config,
             default_knowledge,
-            config_path,
-            workspaces_path,
-            profile_path: None,
             client,
             attachments,
             sessions,
@@ -376,17 +365,6 @@ impl CoreEngine {
 
     pub(super) fn background_spawner(&self) -> Option<BackgroundTaskSpawner> {
         self.allow_background_tasks.then(|| self.bg_spawner.clone())
-    }
-
-    pub fn set_config_paths(&mut self, config_path: PathBuf, workspaces_path: PathBuf) {
-        self.config_path = config_path;
-        self.workspaces_path = workspaces_path;
-    }
-
-    /// Sets the active config profile (if any) so that runtime workspace
-    /// switches re-apply the same profile overrides.
-    pub fn set_profile_path(&mut self, profile_path: Option<PathBuf>) {
-        self.profile_path = profile_path;
     }
 
     fn finish_active_task(&mut self) -> bool {
@@ -632,7 +610,7 @@ impl CoreEngine {
             | EngineCommand::DeleteSession(_)
             | EngineCommand::ResetChat => self.dispatch_session(cmd).await,
             // Config & memory
-            EngineCommand::SetMemory { .. }
+            EngineCommand::SetMemory(_)
             | EngineCommand::TogglePreserveOnCompact(_)
             | EngineCommand::SetAutoApproveAll(_)
             | EngineCommand::ManageKnowledge(_) => self.dispatch_config(cmd).await,
@@ -645,8 +623,8 @@ impl CoreEngine {
             | EngineCommand::ListPinnedPages
             | EngineCommand::ListBackgroundTasks
             | EngineCommand::CancelBackgroundTask(_) => self.dispatch_ui(cmd).await,
-            // Workspace
-            EngineCommand::SwitchWorkspace(_) => self.dispatch_workspace(cmd).await,
+            // Working directory
+            EngineCommand::ChangeDir(_) => self.dispatch_workspace(cmd).await,
             // Plan import
             EngineCommand::ImportPlan { .. } => self.dispatch_plan(cmd).await,
         }
@@ -750,8 +728,8 @@ impl CoreEngine {
 
     async fn dispatch_config(&mut self, cmd: EngineCommand) {
         match cmd {
-            EngineCommand::SetMemory { scope, memory } => {
-                self.handle_set_memory(scope, memory).await;
+            EngineCommand::SetMemory(memory) => {
+                self.handle_set_memory(memory).await;
             }
             EngineCommand::TogglePreserveOnCompact(msg_idx) => {
                 self.handle_toggle_preserve_on_compact(msg_idx).await;
@@ -807,10 +785,10 @@ impl CoreEngine {
 
     async fn dispatch_workspace(&mut self, cmd: EngineCommand) {
         match cmd {
-            EngineCommand::SwitchWorkspace(target) => {
-                self.handle_switch_workspace(target).await;
+            EngineCommand::ChangeDir(target) => {
+                self.handle_change_dir(target).await;
             }
-            _ => unreachable!("dispatch_workspace called with non-workspace command"),
+            _ => unreachable!("dispatch_workspace called with non-cwd command"),
         }
     }
 

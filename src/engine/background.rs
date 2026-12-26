@@ -612,12 +612,10 @@ impl CoreEngine {
                         };
                         if let Some(err_text) = error_text {
                             let settings = self.config.knowledge.clone();
-                            let ws_key = self.config.workspace_key();
                             let tool = base_tool.to_string();
                             if let Some(hint) = tokio::task::spawn_blocking(move || {
                                 crate::tools::knowledge::format_tool_error_hints_with_extra_collections(
                                     &settings,
-                                    &ws_key,
                                     &tool,
                                     &err_text,
                                     &skill_collections,
@@ -1536,7 +1534,6 @@ mod tests {
             knowledge::KnowledgeArgs {
                 action: knowledge::KnowledgeAction::Add,
                 collection: Some("image_gen".into()),
-                scope: Some(knowledge::KnowledgeScope::Global),
                 content: Some(
                     "Flux Krea2 Turbo requires cfg=1.0 and 4 to 8 steps in ComfyUI.".into(),
                 ),

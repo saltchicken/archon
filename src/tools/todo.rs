@@ -1,26 +1,14 @@
-//! The `todo` tool: a persistent workspace or global backlog.
+//! The `todo` tool: a persistent global todo backlog.
 //!
-//! CRUD is delegated to the shared [`super::tasks`] engine; this module adds the
-//! backlog-specific behavior — `workspace`/`global` scoping and priority.
+//! CRUD is delegated to the shared [`super::tasks`] engine.
 
 use super::tasks::{self, Action, NewTask, TaskKind, TaskPriority, TaskStatus};
 use super::{BlockingTool, ToolContext, ToolMeta};
-use crate::config::{Config, expand_tilde};
 use anyhow::Result;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
 pub struct Tool;
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum TodoScope {
-    /// Current workspace backlog (default).
-    #[default]
-    Workspace,
-    /// Global user backlog shared across all workspaces.
-    Global,
-}
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct NewTodoTask {
@@ -42,9 +30,6 @@ pub struct TodoArgs {
     /// Operation to perform: `list` (default), `add`, `update`, `remove`, or `clear`.
     #[serde(default)]
     pub action: Action,
-    /// Backlog scope: `workspace` (default) or `global`.
-    #[serde(default)]
-    pub scope: TodoScope,
     /// Todo ID (for `update` or `remove`).
     #[serde(default)]
     pub id: Option<i64>,
@@ -65,43 +50,17 @@ pub struct TodoArgs {
     pub notes: Option<String>,
 }
 
-fn scope_key(config: &Config, scope: TodoScope) -> String {
-    match scope {
-        TodoScope::Global => String::new(),
-        TodoScope::Workspace => config
-            .workspace
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(expand_tilde)
-            .or_else(|| std::env::current_dir().ok())
-            .map(|p| {
-                dunce::canonicalize(&p)
-                    .unwrap_or(p)
-                    .to_string_lossy()
-                    .into_owned()
-            })
-            .unwrap_or_default(),
-    }
-}
-
 impl ToolMeta for Tool {
     const NAME: &'static str = "todo";
-    const DESCRIPTION: &'static str = "Manage a persistent workspace or global todo backlog (`list`, `add`, `update`, `remove`, `clear`). Passive tracker — does not trigger autoloop or inject into the system prompt.";
+    const DESCRIPTION: &'static str = "Manage a persistent global todo backlog (`list`, `add`, `update`, `remove`, `clear`). Passive tracker — does not trigger autoloop or inject into the system prompt.";
     const SUBACTIONS: &'static [&'static str] = &["list", "add", "update", "remove", "clear"];
-    const PARAM_HINT: &'static str =
-        "<list|add|update|remove|clear> [scope=workspace|global] [id=...] [title=...]";
-    const SHORT_SUMMARY: &'static str = "Manage a persistent workspace or global todo backlog.";
+    const PARAM_HINT: &'static str = "<list|add|update|remove|clear> [id=...] [title=...]";
+    const SHORT_SUMMARY: &'static str = "Manage a persistent global todo backlog.";
     type Args = TodoArgs;
 }
 
 impl BlockingTool for Tool {
     fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {
-        let scope_key = scope_key(&ctx.config, args.scope);
-        let (header_label, empty_message) = match args.scope {
-            TodoScope::Workspace => ("Workspace todos", "No workspace todos found."),
-            TodoScope::Global => ("Global todos", "No global todos found."),
-        };
         let tasks: Vec<NewTask> = args
             .tasks
             .into_iter()
@@ -117,7 +76,7 @@ impl BlockingTool for Tool {
             &ctx.config,
             tasks::ExecParams {
                 kind: TaskKind::Todo,
-                scope_key,
+                scope_key: String::new(),
                 action: args.action,
                 id: args.id,
                 title: args.title,
@@ -127,8 +86,8 @@ impl BlockingTool for Tool {
                 notes: args.notes,
                 show_priority: true,
                 show_status: true,
-                header_label,
-                empty_message,
+                header_label: "Todos",
+                empty_message: "No todos found.",
                 noun: "todo",
             },
         )
@@ -139,6 +98,7 @@ impl BlockingTool for Tool {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
+    use crate::config::Config;
 
     fn test_ctx(tmp: &tempfile::TempDir) -> ToolContext {
         let mut cfg = Config::default();
@@ -164,7 +124,6 @@ mod tests {
         let added = Tool::execute(
             TodoArgs {
                 action: Action::Add,
-                scope: TodoScope::Workspace,
                 id: None,
                 title: None,
                 tasks: vec![
@@ -194,7 +153,6 @@ mod tests {
         let updated = Tool::execute(
             TodoArgs {
                 action: Action::Update,
-                scope: TodoScope::Workspace,
                 id: Some(1),
                 title: None,
                 tasks: vec![],
@@ -211,7 +169,6 @@ mod tests {
         let removed = Tool::execute(
             TodoArgs {
                 action: Action::Remove,
-                scope: TodoScope::Workspace,
                 id: Some(1),
                 title: None,
                 tasks: vec![],
@@ -229,7 +186,6 @@ mod tests {
         let cleared = Tool::execute(
             TodoArgs {
                 action: Action::Clear,
-                scope: TodoScope::Workspace,
                 id: None,
                 title: None,
                 tasks: vec![],

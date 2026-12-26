@@ -442,11 +442,8 @@ impl CliApp {
             Some(id) if !id.is_empty() => id.to_string(),
             // `--session` present but no ID given: resume the most recent session.
             _ if self.args.session_specified => {
-                let mgr = crate::session::SessionManager::new(
-                    &self.config.app.history_dir,
-                    self.config.workspace.as_deref(),
-                )
-                .map_err(|e| anyhow::anyhow!("Failed to open session database: {e}"))?;
+                let mgr = crate::session::SessionManager::new(&self.config.app.history_dir)
+                    .map_err(|e| anyhow::anyhow!("Failed to open session database: {e}"))?;
                 let sessions = mgr.list();
                 match sessions.first() {
                     Some(s) => s.id.clone(),

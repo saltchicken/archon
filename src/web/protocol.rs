@@ -6,7 +6,7 @@
 
 use crate::{
     attachments::ImageAttachment,
-    config::{Config, Memory, MemoryScope, ModelPreset},
+    config::{Config, Memory, ModelPreset},
     engine::{
         BackgroundTaskSnapshot,
         protocol::{
@@ -583,14 +583,13 @@ pub enum WireCommand {
         #[serde(default)]
         max_tool_output_size: usize,
     },
-    SwitchWorkspace {
+    ChangeDir {
         path: String,
     },
     SetTurnConfig {
         config: WireTurnConfig,
     },
     SetMemory {
-        scope: MemoryScope,
         memory: WireMemory,
     },
     SetAutoApproveAll {
@@ -689,12 +688,9 @@ impl WireCommand {
                 num_ctx,
                 max_tool_output_size,
             },
-            Self::SwitchWorkspace { path } => EngineCommand::SwitchWorkspace(path),
+            Self::ChangeDir { path } => EngineCommand::ChangeDir(path),
             Self::SetTurnConfig { config } => EngineCommand::SetTurnConfig(config.into()),
-            Self::SetMemory { scope, memory } => EngineCommand::SetMemory {
-                scope,
-                memory: memory.into(),
-            },
+            Self::SetMemory { memory } => EngineCommand::SetMemory(memory.into()),
             Self::SetAutoApproveAll { value } => EngineCommand::SetAutoApproveAll(value),
             Self::RunShellCommand {
                 command,
@@ -881,19 +877,15 @@ pub enum WireEvent {
         skills: Vec<WireSkillDefinition>,
     },
     MemoryUpdated {
-        global_memory: WireMemory,
-        workspace_memory: WireMemory,
+        memory: WireMemory,
     },
     ModelConfigUpdated {
         model: String,
         num_ctx: u32,
         max_tool_output_size: usize,
     },
-    WorkspaceSwitched {
-        config: WireConfig,
-        model: String,
-        num_ctx: u32,
-        max_tool_output_size: usize,
+    CwdChanged {
+        path: String,
     },
     SessionToolsUpdated {
         state: WireSessionToolState,
@@ -1064,12 +1056,8 @@ impl From<EngineEvent> for WireEvent {
             EngineEvent::SkillsUpdated(skills) => Self::SkillsUpdated {
                 skills: skills.iter().map(WireSkillDefinition::from).collect(),
             },
-            EngineEvent::MemoryUpdated {
-                global_memory,
-                workspace_memory,
-            } => Self::MemoryUpdated {
-                global_memory: WireMemory::from(&global_memory),
-                workspace_memory: WireMemory::from(&workspace_memory),
+            EngineEvent::MemoryUpdated(memory) => Self::MemoryUpdated {
+                memory: WireMemory::from(&memory),
             },
             EngineEvent::ModelConfigUpdated {
                 model,
@@ -1080,17 +1068,7 @@ impl From<EngineEvent> for WireEvent {
                 num_ctx,
                 max_tool_output_size,
             },
-            EngineEvent::WorkspaceSwitched {
-                config,
-                model,
-                num_ctx,
-                max_tool_output_size,
-            } => Self::WorkspaceSwitched {
-                config: WireConfig::from(config.as_ref()),
-                model,
-                num_ctx,
-                max_tool_output_size,
-            },
+            EngineEvent::CwdChanged(path) => Self::CwdChanged { path },
             EngineEvent::SessionToolsUpdated(state) => Self::SessionToolsUpdated {
                 state: WireSessionToolState::from(&state),
             },
@@ -1217,16 +1195,10 @@ mod tests {
 
     #[test]
     fn wire_event_memory_updated() {
-        let event = EngineEvent::MemoryUpdated {
-            global_memory: Memory {
-                enabled: true,
-                items: vec!["fact one".into()],
-            },
-            workspace_memory: Memory {
-                enabled: false,
-                items: vec![],
-            },
-        };
+        let event = EngineEvent::MemoryUpdated(Memory {
+            enabled: true,
+            items: vec!["fact one".into()],
+        });
         let wire = WireEvent::from(event);
         let json = serde_json::to_string(&wire).unwrap();
         assert!(json.contains("\"type\":\"memory_updated\""));
@@ -1314,23 +1286,12 @@ mod tests {
     }
 
     #[test]
-    fn wire_event_workspace_switched() {
-        let config = Config::default();
-        let event = EngineEvent::WorkspaceSwitched {
-            config: Box::new(config),
-            model: "test-model".into(),
-            num_ctx: 4096,
-            max_tool_output_size: 1024,
-        };
+    fn wire_event_cwd_changed() {
+        let event = EngineEvent::CwdChanged("/home/user/project".into());
         let wire = WireEvent::from(event);
         let json = serde_json::to_string(&wire).unwrap();
-        assert!(json.contains("\"type\":\"workspace_switched\""));
-        assert!(json.contains("test-model"));
-        // Verify no API keys leak into the wire payload.
-        assert!(
-            !json.contains("api_key"),
-            "API key leaked in WorkspaceSwitched event!"
-        );
+        assert!(json.contains("\"type\":\"cwd_changed\""));
+        assert!(json.contains("/home/user/project"));
     }
 
     // ── Comprehensive WireCommand coverage ──────────────────────────────
@@ -1388,7 +1349,7 @@ mod tests {
                 num_ctx: 16384,
                 max_tool_output_size: 2048,
             },
-            WireCommand::SwitchWorkspace {
+            WireCommand::ChangeDir {
                 path: "/home/user/project".into(),
             },
             WireCommand::SetTurnConfig {
@@ -1400,7 +1361,6 @@ mod tests {
                 },
             },
             WireCommand::SetMemory {
-                scope: MemoryScope::Workspace,
                 memory: WireMemory {
                     enabled: true,
                     items: vec!["fact".into()],

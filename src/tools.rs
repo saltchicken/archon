@@ -178,7 +178,14 @@ const DEFAULT_EXCLUDE_PATTERNS: &[&str] = &[
     "**/*.pem",
     "**/*.key",
     "**/id_rsa*",
+    "**/id_ed25519*",
     "**/secrets.json",
+    "**/.ssh/**",
+    "**/.gnupg/**",
+    "**/.aws/**",
+    "**/.kube/**",
+    "**/.netrc",
+    "**/gh/hosts.yml",
 ];
 
 /// Shared metadata and display helpers for all tools (blocking and async).
@@ -384,29 +391,128 @@ impl ToolContext {
         ensure_within_root(path, &self.root, label)
     }
 
-    /// Canonicalized, existing directories the user has explicitly allowed
-    /// `read_file`/`search` to read, in addition to the workspace root.
-    pub fn extra_read_roots(&self) -> Vec<PathBuf> {
-        self.config
-            .app
-            .read_roots
-            .iter()
-            .map(|s| expand_tilde(s))
-            .filter_map(|p| dunce::canonicalize(p).ok())
-            .collect()
+    /// Canonicalized, existing directories from `app.write_roots` that mutating
+    /// tools are explicitly allowed to modify, in addition to CWD (`self.root`).
+    pub fn extra_write_roots(&self) -> Vec<PathBuf> {
+        let mut roots = Vec::new();
+        for s in &self.config.app.write_roots {
+            if let Ok(canon) = dunce::canonicalize(expand_tilde(s))
+                && canon.is_dir()
+                && !roots.contains(&canon)
+            {
+                roots.push(canon);
+            }
+        }
+        roots
     }
 
-    /// `app.read_roots` entries that currently fail to resolve to an existing
-    /// path (a typo, or a lazy directory like `~/.cargo/registry/src` before
-    /// the first dependency fetch), as a comma-joined list. Surfaced in
-    /// rejection messages so a misconfigured entry is not silently ignored.
+    /// Canonicalized, existing directories the user has explicitly allowed
+    /// read tools to access in addition to CWD (`self.root`). Automatically
+    /// includes `app.write_roots` so writable directories are always readable.
+    pub fn extra_read_roots(&self) -> Vec<PathBuf> {
+        let mut roots = self.extra_write_roots();
+        for s in &self.config.app.read_roots {
+            if let Ok(canon) = dunce::canonicalize(expand_tilde(s))
+                && canon.is_dir()
+                && !roots.contains(&canon)
+            {
+                roots.push(canon);
+            }
+        }
+        roots
+    }
+
+    /// All writable roots: CWD (`self.root`) plus `app.write_roots`.
+    pub fn all_write_roots(&self) -> Vec<PathBuf> {
+        let mut roots = vec![self.root.clone()];
+        for r in self.extra_write_roots() {
+            if !roots.contains(&r) {
+                roots.push(r);
+            }
+        }
+        roots
+    }
+
+    /// All readable roots: CWD (`self.root`) plus `app.write_roots` and `app.read_roots`.
+    pub fn all_read_roots(&self) -> Vec<PathBuf> {
+        let mut roots = vec![self.root.clone()];
+        for r in self.extra_read_roots() {
+            if !roots.contains(&r) {
+                roots.push(r);
+            }
+        }
+        roots
+    }
+
+    /// Returns the most specific (longest-prefix) root in `roots` that contains `canon_path`.
+    fn longest_matching_root(roots: &[PathBuf], canon_path: &Path) -> Option<PathBuf> {
+        roots
+            .iter()
+            .filter(|r| canon_path.starts_with(r))
+            .max_by_key(|r| r.as_os_str().len())
+            .cloned()
+    }
+
+    /// Returns the most specific readable root (CWD, `write_roots`, or `read_roots`)
+    /// containing `canon_path`, if any.
+    pub fn matching_read_root(&self, canon_path: &Path) -> Option<PathBuf> {
+        Self::longest_matching_root(&self.all_read_roots(), canon_path)
+    }
+
+    /// Returns the most specific writable root (CWD or `write_roots`)
+    /// containing `canon_path`, if any.
+    pub fn matching_write_root(&self, canon_path: &Path) -> Option<PathBuf> {
+        Self::longest_matching_root(&self.all_write_roots(), canon_path)
+    }
+
+    /// Returns `true` if `canon_path` is a protected root directory (CWD, any
+    /// configured `read_roots`/`write_roots`, `$HOME`, or filesystem root `/`)
+    /// that must never be deleted or moved by `fs`.
+    pub fn is_protected_root(&self, canon_path: &Path) -> bool {
+        if canon_path.parent().is_none() || canon_path == self.root {
+            return true;
+        }
+        if let Some(home) = dirs::home_dir() {
+            let canon_home = dunce::canonicalize(&home).unwrap_or(home);
+            if canon_path == canon_home {
+                return true;
+            }
+        }
+        self.all_read_roots().iter().any(|r| r == canon_path)
+    }
+
+    /// Unresolved entries in `app.read_roots` / `app.write_roots`, surfaced in
+    /// read rejection messages so a misconfigured entry is not silently ignored.
     fn read_roots_hint(&self) -> Option<String> {
         let unresolved: Vec<&str> = self
             .config
             .app
             .read_roots
             .iter()
-            .filter(|raw| dunce::canonicalize(expand_tilde(raw)).is_err())
+            .chain(self.config.app.write_roots.iter())
+            .filter(|raw| {
+                dunce::canonicalize(expand_tilde(raw))
+                    .map(|p| !p.is_dir())
+                    .unwrap_or(true)
+            })
+            .map(String::as_str)
+            .collect();
+        (!unresolved.is_empty()).then(|| unresolved.join(", "))
+    }
+
+    /// Unresolved entries in `app.write_roots`, surfaced in write rejection
+    /// messages so a misconfigured entry is not silently ignored.
+    fn write_roots_hint(&self) -> Option<String> {
+        let unresolved: Vec<&str> = self
+            .config
+            .app
+            .write_roots
+            .iter()
+            .filter(|raw| {
+                dunce::canonicalize(expand_tilde(raw))
+                    .map(|p| !p.is_dir())
+                    .unwrap_or(true)
+            })
             .map(String::as_str)
             .collect();
         (!unresolved.is_empty()).then(|| unresolved.join(", "))
@@ -421,11 +527,20 @@ impl ToolContext {
     }
 
     pub fn validate_scoped_relative_path<'a>(&self, raw: &'a str) -> Result<&'a Path> {
+        self.validate_scoped_relative_path_under(&self.root, raw)
+    }
+
+    pub fn validate_scoped_relative_path_under<'a>(
+        &self,
+        base_root: &Path,
+        raw: &'a str,
+    ) -> Result<&'a Path> {
         let rel = validate_relative_path(raw)?;
-        let target = self.root.join(rel);
-        let resolved = self.ensure_path_or_ancestor_within_workspace(&target, raw.trim())?;
-        self.ensure_not_excluded(&target)?;
-        self.ensure_not_excluded(&resolved)?;
+        let target = base_root.join(rel);
+        let resolved = ensure_ancestor_within_root(&target, base_root, raw.trim())?;
+        let skip_hidden = base_root != self.root;
+        self.ensure_not_excluded_under_opts(&target, base_root, skip_hidden)?;
+        self.ensure_not_excluded_under_opts(&resolved, base_root, skip_hidden)?;
         Ok(rel)
     }
 
@@ -466,10 +581,11 @@ impl ToolContext {
     }
 
     /// Variant of [`Self::check_rel_path_allowed`] for paths under explicitly
-    /// configured `read_roots`.  Skips the hidden-file check because
-    /// `read_roots` is an explicit permission grant — dot-named files and
-    /// directories under the root are readable without `app.allow_hidden`.
-    /// The `.git` and exclude-pattern checks still apply.
+    /// configured `read_roots` / `write_roots`. Skips the hidden-file check
+    /// because the root is an explicit permission grant — dot-named files and
+    /// directories under the root are accessible without `app.allow_hidden`.
+    /// The `.git` and exclude-pattern checks (including sensitive paths like
+    /// `.ssh`, `.gnupg`, `.aws`, `.env*`, keys) still apply.
     pub fn check_rel_path_allowed_read_root(
         &self,
         rel: &Path,
@@ -516,10 +632,19 @@ impl ToolContext {
         Ok(())
     }
 
-    pub fn ensure_not_excluded_under(&self, path: &Path, base_root: &Path) -> Result<()> {
+    pub fn ensure_not_excluded_under_opts(
+        &self,
+        path: &Path,
+        base_root: &Path,
+        skip_hidden: bool,
+    ) -> Result<()> {
         let rel = diff_paths(path, base_root).unwrap_or_else(|| path.to_path_buf());
         let (exclude_set, neg_exclude_set) = self.build_exclude_globsets(&[], true)?;
-        self.check_rel_path_allowed(&rel, &exclude_set, &neg_exclude_set)
+        self.check_rel_path_allowed_impl(&rel, &exclude_set, &neg_exclude_set, skip_hidden)
+    }
+
+    pub fn ensure_not_excluded_under(&self, path: &Path, base_root: &Path) -> Result<()> {
+        self.ensure_not_excluded_under_opts(path, base_root, false)
     }
 
     pub fn ensure_not_excluded(&self, canon_path: &Path) -> Result<()> {
@@ -538,7 +663,9 @@ impl ToolContext {
         Ok(canon)
     }
 
-    pub fn resolve_readable_path(&self, raw: &str) -> Result<PathBuf> {
+    /// Resolves an existing path under CWD, `app.write_roots`, `app.read_roots`,
+    /// or the active skill directory, returning `(matched_root, canonical_path)`.
+    pub fn resolve_readable_path_with_root(&self, raw: &str) -> Result<(PathBuf, PathBuf)> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             bail!("Security violation: path cannot be empty");
@@ -557,19 +684,29 @@ impl ToolContext {
         }
         let canon = dunce::canonicalize(&candidate)?;
 
-        if let Some(root) = self
-            .extra_read_roots()
-            .iter()
-            .find(|r| canon.starts_with(r))
-        {
-            // Enforce `.git` and default-exclude checks on the path relative
-            // to the read root.  `read_roots` is an explicit permission grant,
-            // so hidden files/dirs under the root are readable without
-            // `app.allow_hidden = true`.
-            let rel = diff_paths(&canon, root).unwrap_or_else(|| canon.clone());
+        // Check explicitly configured extra roots (read_roots + write_roots) first
+        // if canon is not inside self.root, or pick the longest matching root.
+        if let Some(root) = self.matching_read_root(&canon) {
+            if root == self.root {
+                let neg_ancestors = self.build_neg_exclude_ancestor_globset()?;
+                if !is_absolute {
+                    let cand_rel =
+                        diff_paths(&candidate, &self.root).unwrap_or_else(|| candidate.clone());
+                    if !(candidate.is_dir() && neg_ancestors.is_match(&cand_rel)) {
+                        self.ensure_not_excluded(&candidate)?;
+                    }
+                }
+                let canon_rel = diff_paths(&canon, &self.root).unwrap_or_else(|| canon.clone());
+                if !(canon.is_dir() && neg_ancestors.is_match(&canon_rel)) {
+                    self.ensure_not_excluded(&canon)?;
+                }
+                return Ok((root, canon));
+            }
+            // Matched an explicit `read_roots` or `write_roots` entry.
+            let rel = diff_paths(&canon, &root).unwrap_or_else(|| canon.clone());
             let (exclude_set, neg_exclude_set) = self.build_exclude_globsets(&[], true)?;
             self.check_rel_path_allowed_read_root(&rel, &exclude_set, &neg_exclude_set)?;
-            return Ok(canon);
+            return Ok((root, canon));
         }
 
         let skills_root = expand_tilde(&self.config.app.skills_dir);
@@ -597,26 +734,80 @@ impl ToolContext {
                     "Security violation: cannot read skill file '{trimmed}' because its skill is not active."
                 );
             }
-            return Ok(canon);
+            return Ok((canon_skills, canon));
         }
 
-        if !candidate.starts_with(&canon_skills) {
-            self.ensure_not_excluded(&candidate)?;
+        let base_err = format!(
+            "Security violation: '{trimmed}' escapes current directory and configured read_roots/write_roots"
+        );
+        if is_absolute && let Some(hint) = self.read_roots_hint() {
+            bail!("{base_err} (unresolved `app.read_roots`/`app.write_roots` entries: {hint})");
         }
-        let canon = match self.ensure_within_workspace(&canon, trimmed) {
-            Ok(canon) => canon,
-            Err(err) => {
-                // An absolute path was rejected while a configured read root
-                // failed to resolve: name the misconfigured entry instead of
-                // letting it fail silently.
-                if is_absolute && let Some(hint) = self.read_roots_hint() {
-                    bail!("{err} (unresolved `app.read_roots` entries: {hint})");
-                }
-                return Err(err);
-            }
+        bail!("{base_err}");
+    }
+
+    pub fn resolve_readable_path(&self, raw: &str) -> Result<PathBuf> {
+        Ok(self.resolve_readable_path_with_root(raw)?.1)
+    }
+
+    /// Resolves a readable directory (or file target) for listing (`fs:list`),
+    /// treating empty or `"."` as CWD (`self.root`), and allowing paths under
+    /// CWD, `app.read_roots`, or `app.write_roots`.
+    pub fn resolve_readable_dir_with_root(&self, raw: &str) -> Result<(PathBuf, PathBuf)> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed == "." {
+            return Ok((self.root.clone(), self.root.clone()));
+        }
+        self.resolve_readable_path_with_root(trimmed)
+    }
+
+    /// Resolves an existing path that may be mutated (under CWD or `app.write_roots`),
+    /// returning `(matched_write_root, canonical_path)`.
+    pub fn resolve_existing_writable_path_with_root(&self, raw: &str) -> Result<(PathBuf, PathBuf)> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            bail!("Security violation: path cannot be empty");
+        }
+
+        let expanded = expand_tilde(trimmed);
+        let is_absolute = expanded.is_absolute();
+        let candidate = if is_absolute {
+            expanded
+        } else {
+            self.root.join(validate_relative_path(trimmed)?)
         };
-        self.ensure_not_excluded(&canon)?;
-        Ok(canon)
+
+        if !candidate.exists() {
+            bail!("Target path does not exist: '{trimmed}'");
+        }
+        let canon = dunce::canonicalize(&candidate)?;
+
+        let Some(root) = self.matching_write_root(&canon) else {
+            let base_err = format!(
+                "Security violation: '{trimmed}' is outside current directory and configured write_roots"
+            );
+            if is_absolute && let Some(hint) = self.write_roots_hint() {
+                bail!("{base_err} (unresolved `app.write_roots` entries: {hint})");
+            }
+            bail!("{base_err}");
+        };
+
+        if root == self.root {
+            if !is_absolute {
+                self.ensure_not_excluded(&candidate)?;
+            }
+            self.ensure_not_excluded(&canon)?;
+        } else {
+            let rel = diff_paths(&canon, &root).unwrap_or_else(|| canon.clone());
+            let (exclude_set, neg_exclude_set) = self.build_exclude_globsets(&[], true)?;
+            self.check_rel_path_allowed_read_root(&rel, &exclude_set, &neg_exclude_set)?;
+        }
+
+        Ok((root, canon))
+    }
+
+    pub fn resolve_existing_writable_path(&self, raw: &str) -> Result<PathBuf> {
+        Ok(self.resolve_existing_writable_path_with_root(raw)?.1)
     }
 
     pub fn resolve_new_path(&self, raw: &str) -> Result<PathBuf> {
@@ -624,12 +815,35 @@ impl ToolContext {
         Ok(resolved)
     }
 
-    pub fn resolve_writable_path(&self, raw: &str, overwrite: bool) -> Result<(PathBuf, bool)> {
+    /// Resolves a new or overwritable path under CWD or `app.write_roots`,
+    /// returning `(matched_write_root, resolved_path, already_existed)`.
+    pub fn resolve_writable_path_with_root(
+        &self,
+        raw: &str,
+        overwrite: bool,
+    ) -> Result<(PathBuf, PathBuf, bool)> {
         let trimmed = raw.trim();
-        let target = self.root.join(validate_relative_path(trimmed)?);
-        let exists = target.exists() || target.symlink_metadata().is_ok();
+        if trimmed.is_empty() {
+            bail!("Security violation: path cannot be empty");
+        }
+
+        let expanded = expand_tilde(trimmed);
+        let is_absolute = expanded.is_absolute();
+        let candidate = if is_absolute {
+            if expanded
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                bail!("Security violation: path traversal blocked for '{trimmed}'");
+            }
+            expanded
+        } else {
+            self.root.join(validate_relative_path(trimmed)?)
+        };
+
+        let exists = candidate.exists() || candidate.symlink_metadata().is_ok();
         if exists {
-            if target.is_dir() {
+            if candidate.is_dir() {
                 bail!("Target path is a directory, not a file: {trimmed}");
             }
             if !overwrite {
@@ -638,13 +852,66 @@ impl ToolContext {
                 );
             }
         }
-        let resolved = self.ensure_path_or_ancestor_within_workspace(&target, trimmed)?;
+
+        let Some(existing_anc) = candidate
+            .ancestors()
+            .find(|p| p.exists() || p.symlink_metadata().is_ok())
+        else {
+            bail!("Security violation: '{trimmed}' has no existing ancestor directory");
+        };
+        let canon_anc = dunce::canonicalize(existing_anc)?;
+        let Some(matched_root) = self.matching_write_root(&canon_anc) else {
+            let base_err = format!(
+                "Security violation: '{trimmed}' is outside current directory and configured write_roots"
+            );
+            if is_absolute && let Some(hint) = self.write_roots_hint() {
+                bail!("{base_err} (unresolved `app.write_roots` entries: {hint})");
+            }
+            bail!("{base_err}");
+        };
+
+        let resolved = match candidate.strip_prefix(existing_anc) {
+            Ok(rem) if !rem.as_os_str().is_empty() => canon_anc.join(rem),
+            _ => canon_anc,
+        };
         if resolved.is_dir() {
             bail!("Target path is a directory, not a file: {trimmed}");
         }
-        self.ensure_not_excluded(&target)?;
-        self.ensure_not_excluded(&resolved)?;
+
+        if matched_root == self.root {
+            if !is_absolute {
+                self.ensure_not_excluded(&candidate)?;
+            }
+            self.ensure_not_excluded(&resolved)?;
+        } else {
+            self.ensure_not_excluded_under_opts(&resolved, &matched_root, true)?;
+        }
+
+        Ok((matched_root, resolved, exists))
+    }
+
+    pub fn resolve_writable_path(&self, raw: &str, overwrite: bool) -> Result<(PathBuf, bool)> {
+        let (_, resolved, exists) = self.resolve_writable_path_with_root(raw, overwrite)?;
         Ok((resolved, exists))
+    }
+
+    /// Resolves an optional working directory (`dir`/`cwd`) for command-running
+    /// tools (`git`, `cargo`, `lua`, `process_runner`). Defaults to CWD when
+    /// omitted or `"."`. Validates against `write_roots` when `require_write`
+    /// is true, or `read_roots` (which includes `write_roots`) otherwise.
+    pub fn resolve_command_dir(&self, raw_dir: Option<&str>, require_write: bool) -> Result<PathBuf> {
+        let Some(trimmed) = raw_dir.map(str::trim).filter(|s| !s.is_empty() && *s != ".") else {
+            return Ok(self.root.clone());
+        };
+        let canon = if require_write {
+            self.resolve_existing_writable_path(trimmed)?
+        } else {
+            self.resolve_readable_path(trimmed)?
+        };
+        if !canon.is_dir() {
+            bail!("Target directory is not a directory: '{trimmed}'");
+        }
+        Ok(canon)
     }
 
     pub fn resolve_scan_roots(
@@ -652,23 +919,32 @@ impl ToolContext {
         target_path: &str,
         escape_label: &str,
     ) -> Result<(PathBuf, PathBuf)> {
-        // Allow searching an explicitly-configured extra root (e.g.
-        // ~/.cargo/registry/src) by passing its absolute path as `path`.
+        // Allow searching an explicitly-configured extra root (read_roots or
+        // write_roots) or CWD by passing its absolute or `~/` path as `path`.
         let expanded = expand_tilde(target_path.trim());
         if expanded.is_absolute()
             && let Ok(canon) = dunce::canonicalize(&expanded)
-            && let Some(root) = self
-                .extra_read_roots()
-                .iter()
-                .find(|r| canon.starts_with(r))
+            && let Some(root) = self.matching_read_root(&canon)
         {
-            // Anchor the display `base_root` at the configured read root rather
-            // than at `canon` itself. When `canon` is a single file, returning
-            // `(canon, canon)` would make `diff_paths(scan_root, base_root)`
-            // empty and `walk_filtered_files` would emit a blank filename; keying
-            // off the read root keeps the relative path (and the workspace-style
-            // exclude/hidden checks) well-defined for both file and dir targets.
-            return Ok((root.clone(), canon));
+            // When scanning inside an extra root (not CWD), anchor `base_root`
+            // at the matched root so `diff_paths(scan_root, base_root)` stays
+            // non-empty for both single-file and directory targets.
+            // When scanning inside CWD and `git_root` is enabled, keep `.git`
+            // anchoring consistent with relative scans.
+            if root != self.root {
+                return Ok((root, canon));
+            }
+            let base_root = if self.config.app.git_root {
+                canon
+                    .ancestors()
+                    .find(|a| a.join(".git").exists())
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| self.root.clone())
+            } else {
+                self.root.clone()
+            };
+            let base_root = dunce::canonicalize(&base_root).unwrap_or(base_root);
+            return Ok((base_root, canon));
         }
 
         let base_root = if self.config.app.git_root {
@@ -684,12 +960,10 @@ impl ToolContext {
         let scan_root = match self.resolve_under_base(&base_root, target_path, escape_label) {
             Ok(scan_root) => scan_root,
             Err(err) => {
-                // See the matching note in `resolve_readable_path`: name the
-                // misconfigured entry instead of failing opaquely.
                 if expanded.is_absolute()
                     && let Some(hint) = self.read_roots_hint()
                 {
-                    bail!("{err} (unresolved `app.read_roots` entries: {hint})");
+                    bail!("{err} (unresolved `app.read_roots`/`app.write_roots` entries: {hint})");
                 }
                 return Err(err);
             }
@@ -844,7 +1118,22 @@ impl ToolContext {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        self.run_command_with_timeout(program, args, empty_msg, COMMAND_TIMEOUT_SECS)
+        self.run_command_in_with_timeout(&self.root, program, args, empty_msg, COMMAND_TIMEOUT_SECS)
+            .await
+    }
+
+    pub async fn run_command_in<I, S>(
+        &self,
+        dir: &Path,
+        program: &str,
+        args: I,
+        empty_msg: &str,
+    ) -> Result<String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        self.run_command_in_with_timeout(dir, program, args, empty_msg, COMMAND_TIMEOUT_SECS)
             .await
     }
 
@@ -859,8 +1148,24 @@ impl ToolContext {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
+        self.run_command_in_with_timeout(&self.root, program, args, empty_msg, timeout_secs)
+            .await
+    }
+
+    pub async fn run_command_in_with_timeout<I, S>(
+        &self,
+        dir: &Path,
+        program: &str,
+        args: I,
+        empty_msg: &str,
+        timeout_secs: u64,
+    ) -> Result<String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
         let mut cmd = Command::new(program);
-        cmd.current_dir(&self.root).args(args);
+        cmd.current_dir(dir).args(args);
         let cap = (self.max_output_size as u64).saturating_add(1);
         let (out_bytes, err_bytes, status) =
             run_captured_command(cmd, program, cap, timeout_secs).await?;
@@ -1623,13 +1928,11 @@ async fn lookup_tool_error_hints_async(
     extra_collections: Vec<String>,
 ) -> Option<String> {
     let settings = config.knowledge.clone();
-    let ws_key = config.workspace_key();
     let tool = tool_name.to_string();
     let err = error_text.to_string();
     tokio::task::spawn_blocking(move || {
         knowledge::format_tool_error_hints_with_extra_collections(
             &settings,
-            &ws_key,
             &tool,
             &err,
             &extra_collections,
@@ -1946,6 +2249,216 @@ mod tests {
             err.to_string().contains("excluded pattern"),
             "unexpected error: {err}"
         );
+
+        // Sensitive home-directory paths (.ssh, .gnupg, .aws, .kube, .netrc, id_ed25519)
+        // must also be blocked inside configured read_roots / write_roots.
+        for rel in [
+            ".ssh/config",
+            ".ssh/id_ed25519",
+            ".gnupg/secring.gpg",
+            ".aws/credentials",
+            ".kube/config",
+            ".netrc",
+            "gh/hosts.yml",
+        ] {
+            let p = read_root.join(rel);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&p, "sensitive").unwrap();
+            let err = ctx
+                .resolve_readable_path(p.to_str().unwrap())
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("excluded pattern"),
+                "expected {rel} to be blocked, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn write_roots_implies_read_and_supports_fs_create_edit_and_root_guard() {
+        use super::BlockingTool as _;
+        let cwd_dir = tempfile::tempdir().unwrap();
+        let ro_dir = tempfile::tempdir().unwrap();
+        let rw_dir = tempfile::tempdir().unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+
+        let cwd = dunce::canonicalize(cwd_dir.path()).unwrap();
+        let ro = dunce::canonicalize(ro_dir.path()).unwrap();
+        let rw = dunce::canonicalize(rw_dir.path()).unwrap();
+        let outside = dunce::canonicalize(outside_dir.path()).unwrap();
+
+        std::fs::write(ro.join("ref.txt"), "reference data\n").unwrap();
+        std::fs::write(outside.join("nope.txt"), "blocked\n").unwrap();
+
+        let mut config = Config {
+            workspace: Some(cwd.to_string_lossy().into_owned()),
+            ..Config::default()
+        };
+        config.app.read_roots = vec![ro.to_string_lossy().into_owned()];
+        config.app.write_roots = vec![rw.to_string_lossy().into_owned()];
+        let ctx = test_tool_ctx(&config);
+
+        // 1. write_roots implies read access (no need to duplicate in read_roots).
+        let new_file = rw.join("sub/hello.txt");
+        let create_res = super::create_file::Tool::execute(
+            serde_json::from_value(serde_json::json!({
+                "file_path": new_file.to_string_lossy(),
+                "content": "hello world\n"
+            }))
+            .unwrap(),
+            &ctx,
+        )
+        .unwrap();
+        assert!(create_res.contains("Successfully created"), "{create_res}");
+        assert_eq!(
+            ctx.resolve_readable_path(new_file.to_str().unwrap()).unwrap(),
+            new_file
+        );
+
+        // 2. edit_file works in write_roots, rejected in read_roots and outside.
+        super::edit_file::Tool::execute(
+            serde_json::from_value(serde_json::json!({
+                "file_path": new_file.to_string_lossy(),
+                "edits": [{ "search_string": "world", "replace_string": "archon" }]
+            }))
+            .unwrap(),
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&new_file).unwrap(), "hello archon\n");
+
+        assert!(
+            super::edit_file::Tool::execute(
+                serde_json::from_value(serde_json::json!({
+                    "file_path": ro.join("ref.txt").to_string_lossy(),
+                    "edits": [{ "search_string": "reference", "replace_string": "hacked" }]
+                }))
+                .unwrap(),
+                &ctx,
+            )
+            .is_err()
+        );
+
+        // 3. fs:list works in BOTH read_roots and write_roots, rejected outside.
+        let list_ro = super::fs::Tool::execute(
+            serde_json::from_value(serde_json::json!({
+                "action": "list",
+                "path": ro.to_string_lossy()
+            }))
+            .unwrap(),
+            &ctx,
+        )
+        .unwrap();
+        assert!(list_ro.contains("ref.txt"), "{list_ro}");
+
+        let list_rw = super::fs::Tool::execute(
+            serde_json::from_value(serde_json::json!({
+                "action": "list",
+                "path": rw.to_string_lossy()
+            }))
+            .unwrap(),
+            &ctx,
+        )
+        .unwrap();
+        assert!(list_rw.contains("sub"), "{list_rw}");
+
+        assert!(
+            super::fs::Tool::execute(
+                serde_json::from_value(serde_json::json!({
+                    "action": "list",
+                    "path": outside.to_string_lossy()
+                }))
+                .unwrap(),
+                &ctx,
+            )
+            .is_err()
+        );
+
+        // 4. fs:copy from read_root into write_root succeeds; fs:rename from read_root fails.
+        let copied = rw.join("copied_ref.txt");
+        super::fs::Tool::execute(
+            serde_json::from_value(serde_json::json!({
+                "action": "copy",
+                "path": ro.join("ref.txt").to_string_lossy(),
+                "destination": copied.to_string_lossy()
+            }))
+            .unwrap(),
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&copied).unwrap(), "reference data\n");
+
+        assert!(
+            super::fs::Tool::execute(
+                serde_json::from_value(serde_json::json!({
+                    "action": "rename",
+                    "path": ro.join("ref.txt").to_string_lossy(),
+                    "destination": rw.join("stolen.txt").to_string_lossy()
+                }))
+                .unwrap(),
+                &ctx,
+            )
+            .is_err()
+        );
+
+        // 5. fs:rename & fs:remove inside write_root succeed, but removing a configured root is blocked!
+        let moved = rw.join("moved_ref.txt");
+        super::fs::Tool::execute(
+            serde_json::from_value(serde_json::json!({
+                "action": "rename",
+                "path": copied.to_string_lossy(),
+                "destination": moved.to_string_lossy()
+            }))
+            .unwrap(),
+            &ctx,
+        )
+        .unwrap();
+        assert!(moved.exists());
+
+        super::fs::Tool::execute(
+            serde_json::from_value(serde_json::json!({
+                "action": "remove",
+                "path": moved.to_string_lossy()
+            }))
+            .unwrap(),
+            &ctx,
+        )
+        .unwrap();
+        assert!(!moved.exists());
+
+        let rm_root_err = super::fs::Tool::execute(
+            serde_json::from_value(serde_json::json!({
+                "action": "remove",
+                "path": rw.to_string_lossy(),
+                "recursive": true
+            }))
+            .unwrap(),
+            &ctx,
+        )
+        .unwrap_err();
+        assert!(
+            rm_root_err.to_string().contains("protected root"),
+            "expected protected root guard, got: {rm_root_err}"
+        );
+
+        // 6. resolve_command_dir enforces read vs write roots.
+        assert_eq!(
+            ctx.resolve_command_dir(Some(ro.to_str().unwrap()), false)
+                .unwrap(),
+            ro
+        );
+        assert!(ctx.resolve_command_dir(Some(ro.to_str().unwrap()), true).is_err());
+        assert_eq!(
+            ctx.resolve_command_dir(Some(rw.to_str().unwrap()), true)
+                .unwrap(),
+            rw
+        );
+        assert!(
+            ctx.resolve_command_dir(Some(outside.to_str().unwrap()), false)
+                .is_err()
+        );
     }
 
     #[test]
@@ -1967,9 +2480,22 @@ mod tests {
             .resolve_readable_path(base.path().to_str().unwrap())
             .unwrap_err()
             .to_string();
-        assert!(msg.contains("escapes workspace"), "unexpected error: {msg}");
+        assert!(
+            msg.contains("escapes current directory"),
+            "unexpected error: {msg}"
+        );
         assert!(msg.contains("`app.read_roots`"), "unexpected error: {msg}");
         assert!(msg.contains("missing-root"), "unexpected error: {msg}");
+
+        // `write_roots`: unresolved entries surface in write rejections too.
+        config.app.write_roots = vec![broken.to_string_lossy().into_owned()];
+        let ctx_w = test_tool_ctx(&config);
+        let wmsg = ctx_w
+            .resolve_writable_path(&base.path().join("new.txt").to_string_lossy(), false)
+            .unwrap_err()
+            .to_string();
+        assert!(wmsg.contains("`app.write_roots`"), "unexpected error: {wmsg}");
+        assert!(wmsg.contains("missing-root"), "unexpected error: {wmsg}");
 
         // `search`: the same path must get the same actionable hint instead of
         // just "path must be relative".
@@ -2232,18 +2758,12 @@ mod tests {
         cfg.knowledge_collections = vec![
             KnowledgeCollectionEntry {
                 name: "archon-implementation".into(),
-                has_global: false,
-                has_workspace: true,
             },
             KnowledgeCollectionEntry {
                 name: "coder".into(),
-                has_global: true,
-                has_workspace: true,
             },
             KnowledgeCollectionEntry {
                 name: "image_gen".into(),
-                has_global: true,
-                has_workspace: false,
             },
         ];
 
@@ -2260,9 +2780,9 @@ mod tests {
             &[],
         );
         assert!(sys_enabled.contains("<knowledge>"));
-        assert!(sys_enabled.contains("- archon-implementation (workspace)"));
-        assert!(sys_enabled.contains("- coder (global, workspace)"));
-        assert!(sys_enabled.contains("- image_gen (global)"));
+        assert!(sys_enabled.contains("- archon-implementation"));
+        assert!(sys_enabled.contains("- coder"));
+        assert!(sys_enabled.contains("- image_gen"));
 
         // Loading `knowledge` via `load_tools` keeps the system prompt byte-identical.
         st.apply_loaded(&["knowledge".into()], 1, cfg.app.max_loaded_tools);
@@ -2357,18 +2877,16 @@ mod tests {
             ..crate::skills::MAX_PROMPT_KNOWLEDGE_COLLECTIONS + 3)
             .map(|i| KnowledgeCollectionEntry {
                 name: format!("topic-{i:02}"),
-                has_global: true,
-                has_workspace: false,
             })
             .collect();
         let capped = crate::skills::format_knowledge_collections_for_prompt(&many).unwrap();
-        assert!(capped.contains("- topic-00 (global)"));
+        assert!(capped.contains("- topic-00"));
         assert!(capped.contains(&format!(
-            "- topic-{:02} (global)",
+            "- topic-{:02}",
             crate::skills::MAX_PROMPT_KNOWLEDGE_COLLECTIONS - 1
         )));
         assert!(!capped.contains(&format!(
-            "- topic-{:02} (global)",
+            "- topic-{:02}",
             crate::skills::MAX_PROMPT_KNOWLEDGE_COLLECTIONS
         )));
         assert!(capped.contains("... and 3 more"));
@@ -2398,7 +2916,7 @@ mod tests {
             &st,
             &[],
         );
-        assert!(sys_tagged.contains("- coder (global, workspace; tools: git)"));
+        assert!(sys_tagged.contains("- coder (tools: git)"));
         assert!(!sys_tagged.contains("browser"));
     }
 
@@ -2666,8 +3184,7 @@ mod tests {
             knowledge::KnowledgeArgs {
                 action: knowledge::KnowledgeAction::Add,
                 collection: Some("cargo-notes".into()),
-                scope: Some(knowledge::KnowledgeScope::Global),
-                content: Some("Always run fmt before clippy.".into()),
+                                content: Some("Always run fmt before clippy.".into()),
                 title: Some("Cargo Verification Order".into()),
                 ..Default::default()
             },
@@ -2770,8 +3287,7 @@ mod tests {
             knowledge::KnowledgeArgs {
                 action: knowledge::KnowledgeAction::Add,
                 collection: Some("read-notes".into()),
-                scope: Some(knowledge::KnowledgeScope::Global),
-                content: Some(
+                                content: Some(
                     "When missing_alpha_fixture fails to resolve, generate it under fixtures/ first."
                         .into(),
                 ),
@@ -2786,8 +3302,7 @@ mod tests {
             knowledge::KnowledgeArgs {
                 action: knowledge::KnowledgeAction::Add,
                 collection: Some("git-notes".into()),
-                scope: Some(knowledge::KnowledgeScope::Global),
-                content: Some(
+                                content: Some(
                     "If git reports 'not a git repository', initialize with git init or verify workspace root."
                         .into(),
                 ),
@@ -2915,8 +3430,7 @@ mod tests {
             knowledge::KnowledgeArgs {
                 action: knowledge::KnowledgeAction::Add,
                 collection: Some("coder".into()),
-                scope: Some(knowledge::KnowledgeScope::Global),
-                kind: Some(knowledge::KnowledgeKind::Lesson),
+                                kind: Some(knowledge::KnowledgeKind::Lesson),
                 content: Some("When skill_fixture_missing fails, run generator first.".into()),
                 title: Some("skill_fixture_missing fix".into()),
                 ..Default::default()
@@ -3035,8 +3549,7 @@ mod tests {
                 knowledge::KnowledgeArgs {
                     action: knowledge::KnowledgeAction::Add,
                     collection: Some(col.into()),
-                    scope: Some(knowledge::KnowledgeScope::Global),
-                    title: Some(title.into()),
+                                        title: Some(title.into()),
                     content: Some(body),
                     pinned: Some(true),
                     ..Default::default()
@@ -3113,8 +3626,7 @@ mod tests {
             knowledge::KnowledgeArgs {
                 action: knowledge::KnowledgeAction::Add,
                 collection: Some("shared".into()),
-                scope: Some(knowledge::KnowledgeScope::Global),
-                title: Some("Shared Playbook".into()),
+                                title: Some("Shared Playbook".into()),
                 content: Some("UNIQUE_SHARED_BODY_MARKER: always verify before pushing.".into()),
                 pinned: Some(true),
                 ..Default::default()

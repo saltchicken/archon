@@ -456,7 +456,7 @@ impl TuiApp {
             .map_or("", |l| l.trim_start());
 
         if let Some(cmd_prefix) = first_trimmed.strip_prefix('/') {
-            if let Some((cmd, rest)) = cmd_prefix.split_once(char::is_whitespace) {
+            if let Some((cmd, _rest)) = cmd_prefix.split_once(char::is_whitespace) {
                 if cmd.eq_ignore_ascii_case("tools") {
                     return Some(
                         " Prompt — /tools [list | +<name|@group> | -<name|@group> | reset] ".into(),
@@ -481,26 +481,8 @@ impl TuiApp {
                 if cmd.eq_ignore_ascii_case("plan") {
                     return Some(" Prompt — /plan <file.md> [--replace] ".into());
                 }
-                if cmd.eq_ignore_ascii_case("workspace") || cmd.eq_ignore_ascii_case("cd") {
-                    let arg_prefix = rest.trim_start();
-                    if !arg_prefix.contains(char::is_whitespace)
-                        && let Ok(workspaces) = crate::config::list_configured_workspaces()
-                    {
-                        let lower = arg_prefix.to_ascii_lowercase();
-                        let matches: Vec<&str> = workspaces
-                            .iter()
-                            .filter_map(|w| w.name.as_deref())
-                            .filter(|name| name.to_ascii_lowercase().starts_with(&lower))
-                            .take(5)
-                            .collect();
-                        if !matches.is_empty() {
-                            return Some(format!(
-                                " Prompt — /{cmd} <name|path>: {} ",
-                                matches.join(" │ ")
-                            ));
-                        }
-                    }
-                    return Some(format!(" Prompt — /{cmd} <name|path> "));
+                if cmd.eq_ignore_ascii_case("cd") {
+                    return Some(" Prompt — /cd <path> ".into());
                 }
                 return None;
             }
@@ -1042,10 +1024,8 @@ impl TuiApp {
                 Span::raw(" (/auto_approve_all)"),
             ]),
             Line::from(vec![
-                Span::raw("Memory:  G:"),
-                mem_badge(&self.config.global_memory),
-                Span::raw(" WS:"),
-                mem_badge(&self.config.workspace_memory),
+                Span::raw("Memory:  "),
+                mem_badge(&self.config.memory),
                 Span::raw(" (^P)"),
             ]),
             Line::from(vec![

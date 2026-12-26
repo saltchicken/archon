@@ -1,8 +1,6 @@
 use super::{ActiveModal, MsgUiState, PendingTruncatedUi, SessionView, TuiApp};
-use crate::config::Config;
 use crate::engine::EngineEvent;
 use crate::session::{ChatMessage, SessionSummary, ThoughtPart};
-use crate::tools::SessionToolState;
 
 impl TuiApp {
     pub(super) fn handle_engine_event(&mut self, ev: EngineEvent) {
@@ -144,12 +142,8 @@ impl TuiApp {
             EngineEvent::SkillsUpdated(skills) => {
                 self.config.skills = skills;
             }
-            EngineEvent::MemoryUpdated {
-                global_memory,
-                workspace_memory,
-            } => {
-                self.config.global_memory = global_memory;
-                self.config.workspace_memory = workspace_memory;
+            EngineEvent::MemoryUpdated(memory) => {
+                self.config.memory = memory;
             }
             EngineEvent::ModelConfigUpdated {
                 model,
@@ -163,13 +157,8 @@ impl TuiApp {
                     self.model_idx = idx;
                 }
             }
-            EngineEvent::WorkspaceSwitched {
-                config,
-                model,
-                num_ctx,
-                max_tool_output_size,
-            } => {
-                self.on_workspace_switched(*config, model, num_ctx, max_tool_output_size);
+            EngineEvent::CwdChanged(path) => {
+                self.config.workspace = Some(path);
             }
             EngineEvent::SessionToolsUpdated(session_tools) => {
                 self.session_tools = session_tools;
@@ -389,121 +378,37 @@ impl TuiApp {
         self.auto_scroll_if_at_bottom();
     }
 
-    fn on_workspace_switched(
-        &mut self,
-        config: Config,
-        model: String,
-        num_ctx: u32,
-        max_tool_output_size: usize,
-    ) {
-        self.config = config;
-        self.inline_images
-            .set_video_preview(self.config.ui.video_preview.clone());
-        self.model = model;
-        self.num_ctx = num_ctx;
-        self.max_tool_output_size = max_tool_output_size;
-        self.model_idx = self
-            .config
-            .models
-            .iter()
-            .position(|m| m.name == self.model)
-            .unwrap_or(0);
-
-        self.global_memory_draft = self.config.global_memory.clone();
-        self.workspace_memory_draft = self.config.workspace_memory.clone();
-        self.load_active_memory_scope_draft();
-
-        self.sessions.clear();
-        self.session_idx = 0;
-        self.session_view = SessionView::Recent;
-        self.sessions_modal_just_opened = false;
-
-        self.active_turn_skill = None;
-        self.session_tools = SessionToolState::default();
-        self.pinned_pages.clear();
-        self.attachments.clear();
-        self.status_tools_scroll = 0;
-        self.context_menu = None;
-        self.modal = ActiveModal::None;
-        self.used_tokens = 0;
-        self.used_tokens_estimated = true;
-        self.session_input_tokens = 0;
-        self.session_output_tokens = 0;
-        self.styled_messages.clear();
-        self.msg_states.clear();
-        self.inline_images.clear();
-        self.embedded_images.clear();
-        self.copied_code_flash = None;
-        self.fork_flash = None;
-        self.preserve_flash = None;
-    }
 }
 
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
-    use crate::config::{Memory, ModelPreset};
+    use crate::config::{Config, Memory};
     use tokio::sync::mpsc;
 
     #[test]
-    fn workspace_switched_event_updates_tui_state_and_drafts() {
-        let cfg_a = Config {
-            workspace: Some("/tmp/ws-a".into()),
-            workspace_name: Some("alpha".into()),
-            global_memory: Memory::new(vec!["global fact".into()], true),
-            workspace_memory: Memory::new(vec!["alpha fact".into()], true),
+    fn cwd_changed_event_updates_config_without_resetting_session_state() {
+        let cfg = Config {
+            workspace: Some("/tmp/dir-a".into()),
+            memory: Memory::new(vec!["global fact".into()], true),
             ..Default::default()
         };
 
         let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
-        let mut app = TuiApp::new("qwen3.8:27b".into(), cfg_a, cmd_tx);
+        let mut app = TuiApp::new("qwen3.8:27b".into(), cfg, cmd_tx);
         app.sessions.push(SessionSummary {
-            id: "old_sess".into(),
-            title: "Old".into(),
+            id: "existing_sess".into(),
+            title: "Existing".into(),
             messages: 3,
             pinned: false,
         });
 
-        let mut cfg_b = Config {
-            workspace: Some("/tmp/ws-b".into()),
-            workspace_name: Some("beta".into()),
-            global_memory: Memory::new(vec!["global fact".into()], true),
-            workspace_memory: Memory::new(vec!["beta fact".into()], true),
-            ..Default::default()
-        };
-        cfg_b.models.push(ModelPreset {
-            name: "custom-beta:14b".into(),
-            context: 65536,
-            max_tool_output_size: 262_144,
-            base_url: None,
-            api_model: None,
-            num_predict: None,
-            temperature: None,
-            repeat_penalty: None,
-            num_batch: None,
-            think: None,
-            cost_per_million_input: None,
-            cost_per_million_output: None,
-            provider: None,
-        });
+        app.handle_engine_event(EngineEvent::CwdChanged("/tmp/dir-b".into()));
 
-        app.handle_engine_event(EngineEvent::WorkspaceSwitched {
-            config: Box::new(cfg_b),
-            model: "custom-beta:14b".into(),
-            num_ctx: 65536,
-            max_tool_output_size: 262_144,
-        });
-
-        assert_eq!(app.config.workspace.as_deref(), Some("/tmp/ws-b"));
-        assert_eq!(app.config.workspace_name.as_deref(), Some("beta"));
-        assert_eq!(app.model, "custom-beta:14b");
-        assert_eq!(app.num_ctx, 65536);
-        assert_eq!(app.max_tool_output_size, 262_144);
-        assert_eq!(app.workspace_memory_draft.items, vec!["beta fact"]);
-        assert_eq!(app.global_memory_draft.items, vec!["global fact"]);
-        assert!(app.sessions.is_empty());
-        assert_eq!(app.config.models[app.model_idx].name, "custom-beta:14b");
+        assert_eq!(app.config.workspace.as_deref(), Some("/tmp/dir-b"));
+        assert_eq!(app.sessions.len(), 1);
+        assert_eq!(app.memory_draft.items, vec!["global fact"]);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use crate::{attachments::ImageStaging, config::expand_tilde};
+use crate::attachments::ImageStaging;
 use anyhow::{Context, Result};
 use chrono::Local;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -12,24 +12,10 @@ use super::{
 
 pub struct SessionManager {
     conn: Mutex<Connection>,
-    workspace: String,
 }
 
 impl SessionManager {
-    pub fn new(raw_dir: &str, workspace: Option<&str>) -> Result<Self> {
-        let workspace = workspace
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(expand_tilde)
-            .or_else(|| std::env::current_dir().ok())
-            .map(|p| {
-                dunce::canonicalize(&p)
-                    .unwrap_or(p)
-                    .to_string_lossy()
-                    .into_owned()
-            })
-            .unwrap_or_default();
-
+    pub fn new(raw_dir: &str) -> Result<Self> {
         let conn = crate::db::open_archon_db(raw_dir)?;
 
         conn.execute_batch(
@@ -82,7 +68,6 @@ impl SessionManager {
 
         Ok(Self {
             conn: Mutex::new(conn),
-            workspace,
         })
     }
 
@@ -150,7 +135,7 @@ impl SessionManager {
                  messages_json = excluded.messages_json",
             params![
                 id,
-                self.workspace,
+                "",
                 title,
                 model,
                 updated_at,
@@ -231,41 +216,24 @@ impl SessionManager {
         Ok(final_title)
     }
 
-    pub fn list_filtered(
-        &self,
-        all_workspaces: bool,
-        pinned_only: bool,
-        limit: usize,
-    ) -> Vec<SessionDetails> {
+    pub fn list_filtered(&self, pinned_only: bool, limit: usize) -> Vec<SessionDetails> {
         let conn = self.lock_conn();
-        let sql = match (all_workspaces, pinned_only) {
-            (true, true) => {
-                "SELECT id, workspace, title, model, updated_at, message_count, pinned
-                 FROM sessions WHERE pinned = 1
-                 ORDER BY updated_at DESC, id DESC LIMIT ?1"
-            }
-            (true, false) => {
-                "SELECT id, workspace, title, model, updated_at, message_count, pinned
-                 FROM sessions
-                 ORDER BY pinned DESC, updated_at DESC, id DESC LIMIT ?1"
-            }
-            (false, true) => {
-                "SELECT id, workspace, title, model, updated_at, message_count, pinned
-                 FROM sessions WHERE workspace = ?1 AND pinned = 1
-                 ORDER BY updated_at DESC, id DESC LIMIT ?2"
-            }
-            (false, false) => {
-                "SELECT id, workspace, title, model, updated_at, message_count, pinned
-                 FROM sessions WHERE workspace = ?1
-                 ORDER BY pinned DESC, updated_at DESC, id DESC LIMIT ?2"
-            }
+        let sql = if pinned_only {
+            "SELECT id, workspace, title, model, updated_at, message_count, pinned
+             FROM sessions WHERE pinned = 1
+             ORDER BY updated_at DESC, id DESC LIMIT ?1"
+        } else {
+            "SELECT id, workspace, title, model, updated_at, message_count, pinned
+             FROM sessions
+             ORDER BY pinned DESC, updated_at DESC, id DESC LIMIT ?1"
         };
 
         let Ok(mut stmt) = conn.prepare(sql) else {
             return Vec::new();
         };
 
-        let map_row = |row: &rusqlite::Row<'_>| {
+        let limit_i64 = limit as i64;
+        stmt.query_map(params![limit_i64], |row| {
             Ok(SessionDetails {
                 id: row.get(0)?,
                 workspace: row.get(1)?,
@@ -275,29 +243,17 @@ impl SessionManager {
                 messages: row.get::<_, i64>(5)?.max(0) as usize,
                 pinned: row.get::<_, i64>(6).unwrap_or(0) != 0,
             })
-        };
-
-        let limit_i64 = limit as i64;
-        if all_workspaces {
-            stmt.query_map(params![limit_i64], map_row)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .collect()
-        } else {
-            stmt.query_map(params![self.workspace, limit_i64], map_row)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .collect()
-        }
+        })
+        .into_iter()
+        .flatten()
+        .flatten()
+        .collect()
     }
 
     pub fn search(
         &self,
         query: &str,
         is_regex: bool,
-        all_workspaces: bool,
         pinned_only: bool,
         limit: usize,
     ) -> Result<Vec<SessionSearchHit>> {
@@ -319,32 +275,19 @@ impl SessionManager {
         };
 
         let conn = self.lock_conn();
-        let sql = match (all_workspaces, pinned_only) {
-            (true, true) => {
-                "SELECT id, workspace, title, model, updated_at, message_count, pinned, messages_json
-                 FROM sessions WHERE pinned = 1
-                 ORDER BY updated_at DESC, id DESC"
-            }
-            (true, false) => {
-                "SELECT id, workspace, title, model, updated_at, message_count, pinned, messages_json
-                 FROM sessions
-                 ORDER BY pinned DESC, updated_at DESC, id DESC"
-            }
-            (false, true) => {
-                "SELECT id, workspace, title, model, updated_at, message_count, pinned, messages_json
-                 FROM sessions WHERE workspace = ?1 AND pinned = 1
-                 ORDER BY updated_at DESC, id DESC"
-            }
-            (false, false) => {
-                "SELECT id, workspace, title, model, updated_at, message_count, pinned, messages_json
-                 FROM sessions WHERE workspace = ?1
-                 ORDER BY pinned DESC, updated_at DESC, id DESC"
-            }
+        let sql = if pinned_only {
+            "SELECT id, workspace, title, model, updated_at, message_count, pinned, messages_json
+             FROM sessions WHERE pinned = 1
+             ORDER BY updated_at DESC, id DESC"
+        } else {
+            "SELECT id, workspace, title, model, updated_at, message_count, pinned, messages_json
+             FROM sessions
+             ORDER BY pinned DESC, updated_at DESC, id DESC"
         };
 
         let mut stmt = conn.prepare(sql)?;
-        let rows = if all_workspaces {
-            stmt.query_map([], |row| {
+        let rows = stmt
+            .query_map([], |row| {
                 Ok((
                     SessionDetails {
                         id: row.get(0)?,
@@ -359,25 +302,7 @@ impl SessionManager {
                 ))
             })?
             .flatten()
-            .collect::<Vec<_>>()
-        } else {
-            stmt.query_map(params![self.workspace], |row| {
-                Ok((
-                    SessionDetails {
-                        id: row.get(0)?,
-                        workspace: row.get(1)?,
-                        title: row.get(2)?,
-                        model: row.get(3)?,
-                        updated_at: row.get(4)?,
-                        messages: row.get::<_, i64>(5)?.max(0) as usize,
-                        pinned: row.get::<_, i64>(6).unwrap_or(0) != 0,
-                    },
-                    row.get::<_, String>(7)?,
-                ))
-            })?
-            .flatten()
-            .collect::<Vec<_>>()
-        };
+            .collect::<Vec<_>>();
 
         let mut hits = Vec::new();
         for (details, messages_json) in rows {
@@ -424,48 +349,26 @@ impl SessionManager {
         Ok(hits)
     }
 
-    pub fn stats(&self, all_workspaces: bool) -> Result<SessionStats> {
+    pub fn stats(&self) -> Result<SessionStats> {
         let conn = self.lock_conn();
-        let (total_sessions, pinned_sessions, total_messages): (i64, i64, i64) = if all_workspaces {
-            conn.query_row(
-                "SELECT COUNT(*), COALESCE(SUM(pinned), 0), COALESCE(SUM(message_count), 0) FROM sessions",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )?
-        } else {
-            conn.query_row(
-                "SELECT COUNT(*), COALESCE(SUM(pinned), 0), COALESCE(SUM(message_count), 0)
-                 FROM sessions WHERE workspace = ?1",
-                params![self.workspace],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )?
-        };
+        let (total_sessions, pinned_sessions, total_messages): (i64, i64, i64) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(pinned), 0), COALESCE(SUM(message_count), 0) FROM sessions",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
 
-        let model_sql = if all_workspaces {
-            "SELECT model, COUNT(*) FROM sessions GROUP BY model ORDER BY COUNT(*) DESC, model ASC"
-        } else {
-            "SELECT model, COUNT(*) FROM sessions WHERE workspace = ?1 GROUP BY model ORDER BY COUNT(*) DESC, model ASC"
-        };
-        let mut stmt = conn.prepare(model_sql)?;
-        let models: Vec<(String, usize)> = if all_workspaces {
-            stmt.query_map([], |row| {
+        let mut stmt = conn.prepare(
+            "SELECT model, COUNT(*) FROM sessions GROUP BY model ORDER BY COUNT(*) DESC, model ASC",
+        )?;
+        let models: Vec<(String, usize)> = stmt
+            .query_map([], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, i64>(1)?.max(0) as usize,
                 ))
             })?
             .flatten()
-            .collect()
-        } else {
-            stmt.query_map(params![self.workspace], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?.max(0) as usize,
-                ))
-            })?
-            .flatten()
-            .collect()
-        };
+            .collect();
 
         Ok(SessionStats {
             total_sessions: total_sessions.max(0) as usize,
@@ -480,13 +383,12 @@ impl SessionManager {
         let Ok(mut stmt) = conn.prepare(
             "SELECT id, title, message_count, pinned
              FROM sessions
-             WHERE workspace = ?1
              ORDER BY updated_at DESC, id DESC",
         ) else {
             return Vec::new();
         };
 
-        stmt.query_map(params![self.workspace], |row| {
+        stmt.query_map([], |row| {
             Ok(SessionSummary {
                 id: row.get(0)?,
                 title: row.get(1)?,

@@ -117,6 +117,9 @@ pub struct CargoArgs {
     /// `check`, `clippy`, `test`, `build`, `doc`, `tree`, and `add`.
     #[serde(default)]
     no_default_features: bool,
+    /// Optional project directory (relative to CWD, or absolute/`~/` under allowed roots). Defaults to CWD.
+    #[serde(default)]
+    dir: Option<String>,
 }
 
 fn validate_identifier<'a>(raw: &'a str, field: &str) -> Result<Option<&'a str>> {
@@ -240,6 +243,11 @@ impl ToolMeta for Tool {
 
 impl AsyncTool for Tool {
     async fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {
+        let require_write = !matches!(
+            args.action,
+            CargoAction::Metadata | CargoAction::Info | CargoAction::Tree | CargoAction::FmtCheck
+        );
+        let work_dir = ctx.resolve_command_dir(args.dir.as_deref(), require_write)?;
         let (cmd_args, empty_msg) = build_command_args(&args)?;
 
         let has_extra_features = args.all_features || !args.features.trim().is_empty();
@@ -255,7 +263,7 @@ impl AsyncTool for Tool {
 
         if matches!(args.action, CargoAction::Test) && !args.raw {
             let mut cmd = tokio::process::Command::new("cargo");
-            cmd.current_dir(&ctx.root).args(&cmd_args);
+            cmd.current_dir(&work_dir).args(&cmd_args);
             let cap = (CARGO_TEST_RAW_CAPTURE_BYTES as u64).saturating_add(1);
             let (out_bytes, err_bytes, status) =
                 super::run_captured_command(cmd, "cargo", cap, timeout_secs).await?;
@@ -271,7 +279,7 @@ impl AsyncTool for Tool {
             ));
         }
 
-        ctx.run_command_with_timeout("cargo", &cmd_args, empty_msg, timeout_secs)
+        ctx.run_command_in_with_timeout(&work_dir, "cargo", &cmd_args, empty_msg, timeout_secs)
             .await
     }
 }
@@ -1001,6 +1009,7 @@ mod tests {
             features: features.into(),
             all_features: false,
             no_default_features: false,
+            dir: None,
         }
     }
 
@@ -1021,7 +1030,7 @@ mod tests {
         );
         assert!(
             msg.contains(
-                "unknown field `crate_name`, expected one of `action`, `package`, `bin`, `filter`, `raw`, `version`, `dev`, `build_dep`, `features`, `all_features`, `no_default_features`"
+                "unknown field `crate_name`, expected one of `action`, `package`, `bin`, `filter`, `raw`, `version`, `dev`, `build_dep`, `features`, `all_features`, `no_default_features`, `dir`"
             ),
             "unexpected error: {msg}"
         );

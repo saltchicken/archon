@@ -18,7 +18,7 @@ pub struct Tool;
 
 #[derive(Deserialize, JsonSchema)]
 pub struct CreateFileArgs {
-    /// Relative path for the file in the workspace.
+    /// Path for the file (relative to CWD, or absolute/`~/` under `app.write_roots`).
     file_path: String,
     /// Complete contents to write to the file.
     content: String,
@@ -98,11 +98,12 @@ impl ToolMeta for Tool {
 
 impl BlockingTool for Tool {
     fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {
-        let (target_path, existed) = ctx.resolve_writable_path(&args.file_path, args.overwrite)?;
+        let (matched_root, target_path, existed) =
+            ctx.resolve_writable_path_with_root(&args.file_path, args.overwrite)?;
         let old_content = existed
             .then(|| fs::read_to_string(&target_path).ok())
             .flatten();
-        ensure_parent_dir(&target_path, &ctx.root, "created path")?;
+        ensure_parent_dir(&target_path, &matched_root, "created path")?;
         atomic_write_file(&target_path, &args.content).context("Error writing file")?;
 
         let path = args.file_path.trim();

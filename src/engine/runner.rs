@@ -170,13 +170,9 @@ impl CoreEngine {
         if tool_name == "skill" {
             self.refresh_skills();
         } else if tool_name == "memory" {
-            let (global_memory, workspace_memory) = config::reload_memories(&self.config);
-            self.config.global_memory = global_memory.clone();
-            self.config.workspace_memory = workspace_memory.clone();
-            let _ = self.tx.send(EngineEvent::MemoryUpdated {
-                global_memory,
-                workspace_memory,
-            });
+            let memory = config::load_memory();
+            self.config.memory = memory.clone();
+            let _ = self.tx.send(EngineEvent::MemoryUpdated(memory));
         } else if tool_name == "session" {
             if let Ok(data) = self.sessions.load(&self.session.id) {
                 self.session.custom_title = data.custom_title();
@@ -377,14 +373,12 @@ impl CoreEngine {
             return;
         }
         let settings = self.config.knowledge.clone();
-        let ws_key = self.config.workspace_key();
         let tools_to_brief = newly_loaded.to_vec();
         let max_output = self.active_max_tool_output_size;
         let already_inlined = self.session.injected_knowledge_sources.clone();
         if let Ok(briefs) = tokio::task::spawn_blocking(move || {
             tools::knowledge::surface_briefs_for_loaded_tools(
                 &settings,
-                &ws_key,
                 &tools_to_brief,
                 Some(max_output),
                 max_output,
@@ -523,7 +517,6 @@ impl CoreEngine {
                 .insert(tool_name.to_string())
         {
             let settings = self.config.knowledge.clone();
-            let ws_key = self.config.workspace_key();
             let tool = tool_name.to_string();
             let max_pinned_bytes = tools::knowledge::effective_pinned_brief_budget(
                 settings.max_pinned_brief_bytes,
@@ -533,7 +526,6 @@ impl CoreEngine {
             if let Ok(Some(brief)) = tokio::task::spawn_blocking(move || {
                 tools::knowledge::format_tool_use_brief_with_budget_and_excluded(
                     &settings,
-                    &ws_key,
                     &tool,
                     max_pinned_bytes,
                     &already_inlined,
@@ -554,12 +546,11 @@ impl CoreEngine {
         // 2. Argument-aware FTS5 lookup on non-error calls, deduplicated by `source_id`.
         if cfg.lookup_on_use && !failed {
             let settings = self.config.knowledge.clone();
-            let ws_key = self.config.workspace_key();
             let tool = tool_name.to_string();
             let args = arguments.clone();
             let excluded = self.session.injected_knowledge_sources.clone();
             if let Ok(Some(hints)) = tokio::task::spawn_blocking(move || {
-                tools::knowledge::format_tool_use_hints(&settings, &ws_key, &tool, &args, &excluded)
+                tools::knowledge::format_tool_use_hints(&settings, &tool, &args, &excluded)
             })
             .await
             {
@@ -2236,7 +2227,6 @@ Coder."#,
             knowledge::KnowledgeArgs {
                 action: knowledge::KnowledgeAction::Add,
                 collection: Some("edit_file".into()),
-                scope: Some(knowledge::KnowledgeScope::Global),
                 title: Some("edit_file Playbook".into()),
                 content: Some(
                     "Prefer minimal unique hunks and pass start_line on duplicates.".into(),
@@ -2252,7 +2242,6 @@ Coder."#,
             knowledge::KnowledgeArgs {
                 action: knowledge::KnowledgeAction::Add,
                 collection: Some("image_gen".into()),
-                scope: Some(knowledge::KnowledgeScope::Global),
                 title: Some("image_gen Playbook".into()),
                 content: Some(
                     "Keep prompts concise and avoid over-saturated bloom on krea2_turbo runs."
@@ -2269,7 +2258,6 @@ Coder."#,
             knowledge::KnowledgeArgs {
                 action: knowledge::KnowledgeAction::Add,
                 collection: Some("image_gen".into()),
-                scope: Some(knowledge::KnowledgeScope::Global),
                 title: Some("Krea2 Turbo Defaults".into()),
                 content: Some("krea2_turbo works best with cfg=1.0 and 6 steps.".into()),
                 kind: Some(knowledge::KnowledgeKind::Lesson),
@@ -2283,7 +2271,6 @@ Coder."#,
             knowledge::KnowledgeArgs {
                 action: knowledge::KnowledgeAction::Add,
                 collection: Some("image_gen".into()),
-                scope: Some(knowledge::KnowledgeScope::Global),
                 title: Some("Upscale 4x Settings".into()),
                 content: Some("upscale_4x needs denoise=0.25 to preserve skin texture.".into()),
                 kind: Some(knowledge::KnowledgeKind::Lesson),
@@ -2489,7 +2476,6 @@ Coder."#,
             knowledge::KnowledgeArgs {
                 action: knowledge::KnowledgeAction::Add,
                 collection: Some("edit_file".into()),
-                scope: Some(knowledge::KnowledgeScope::Global),
                 title: Some("edit_file Core Playbook".into()),
                 content: Some(
                     "## Hunk Rules\n\nUse unique context around replace_all_hunk_marker edits."
@@ -2506,7 +2492,6 @@ Coder."#,
             knowledge::KnowledgeArgs {
                 action: knowledge::KnowledgeAction::Add,
                 collection: Some("edit_file".into()),
-                scope: Some(knowledge::KnowledgeScope::Global),
                 title: Some("Atomic Hunk Gotcha".into()),
                 content: Some(
                     "When editing replace_all_hunk_marker targets, pass start_line on duplicates."
@@ -2655,7 +2640,6 @@ Coder."#,
             knowledge::KnowledgeArgs {
                 action: knowledge::KnowledgeAction::Add,
                 collection: Some("cargo".into()),
-                scope: Some(knowledge::KnowledgeScope::Global),
                 title: Some("Cargo Large Playbook".into()),
                 content: Some(cargo_body),
                 pinned: Some(true),
@@ -2669,7 +2653,6 @@ Coder."#,
             knowledge::KnowledgeArgs {
                 action: knowledge::KnowledgeAction::Add,
                 collection: Some("image_gen".into()),
-                scope: Some(knowledge::KnowledgeScope::Global),
                 title: Some("Image Outlined Playbook".into()),
                 content: Some(image_body),
                 pinned: Some(true),
@@ -2751,7 +2734,6 @@ Coder."#,
             knowledge::KnowledgeArgs {
                 action: knowledge::KnowledgeAction::Add,
                 collection: Some("cargo".into()),
-                scope: Some(knowledge::KnowledgeScope::Global),
                 title: Some("Cargo Playbook".into()),
                 content: Some("Run fmt, clippy, test, build.".into()),
                 pinned: Some(true),
@@ -2772,7 +2754,6 @@ Coder."#,
             knowledge::KnowledgeArgs {
                 action: knowledge::KnowledgeAction::Add,
                 collection: Some("cargo".into()),
-                scope: Some(knowledge::KnowledgeScope::Global),
                 title: Some("Extra Doc".into()),
                 content: Some("# Intro\nHello.\n\n## Details\nMore details.".into()),
                 pinned: Some(false),

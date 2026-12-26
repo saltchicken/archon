@@ -13,7 +13,7 @@ use commands::SlashCommand;
 
 use crate::{
     attachments::ImageAttachment,
-    config::{Config, Memory, MemoryScope},
+    config::{Config, Memory},
     engine::{BackgroundTaskSnapshot, EngineCommand, EngineEvent, SkillState, TurnConfig},
     ipc::InjectMessage,
     session::{ChatMessage, PinnedPage, SessionSummary},
@@ -289,11 +289,9 @@ pub struct TuiApp {
     pub(super) background_tasks: Vec<BackgroundTaskSnapshot>,
 
     pub(super) model_idx: usize,
-    pub(super) memory_scope: MemoryScope,
     pub(super) memory_area: TextArea<'static>,
     pub(super) memory_enabled_draft: bool,
-    pub(super) global_memory_draft: Memory,
-    pub(super) workspace_memory_draft: Memory,
+    pub(super) memory_draft: Memory,
     pub(super) enable_tools: bool,
     pub(super) num_ctx: u32,
     pub(super) max_tool_output_size: usize,
@@ -387,12 +385,11 @@ pub(super) fn create_text_area_with(initial: &str) -> TextArea<'static> {
     ta
 }
 
-pub(super) fn create_memory_area(scope: MemoryScope, initial: &str) -> TextArea<'static> {
-    let title = match scope {
-        MemoryScope::Global => " Global Persistent Facts / Environment Context (One per line) ",
-        MemoryScope::Workspace => " Workspace Persistent Facts / Project Context (One per line) ",
-    };
-    create_editor_area(title, initial)
+pub(super) fn create_memory_area(initial: &str) -> TextArea<'static> {
+    create_editor_area(
+        " Persistent Facts / Environment Context (One per line) ",
+        initial,
+    )
 }
 
 pub(super) fn titled_block<'a>(title: impl Into<Line<'a>>) -> Block<'a> {
@@ -415,11 +412,9 @@ impl TuiApp {
             .iter()
             .position(|m| m.name == model)
             .unwrap_or(0);
-        let memory_scope = MemoryScope::Global;
-        let memory_initial = config.global_memory.to_editor_text();
-        let memory_enabled_draft = config.global_memory.enabled;
-        let global_memory_draft = config.global_memory.clone();
-        let workspace_memory_draft = config.workspace_memory.clone();
+        let memory_initial = config.memory.to_editor_text();
+        let memory_enabled_draft = config.memory.enabled;
+        let memory_draft = config.memory.clone();
 
         let mut inline_images = images::InlineImageCache::default();
         inline_images.set_video_preview(config.ui.video_preview.clone());
@@ -443,11 +438,9 @@ impl TuiApp {
             active_tool_status: None,
             background_tasks: Vec::new(),
             model_idx,
-            memory_scope,
-            memory_area: create_memory_area(memory_scope, &memory_initial),
+            memory_area: create_memory_area(&memory_initial),
             memory_enabled_draft,
-            global_memory_draft,
-            workspace_memory_draft,
+            memory_draft,
             enable_tools: true,
             num_ctx,
             max_tool_output_size,

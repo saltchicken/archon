@@ -26,7 +26,7 @@ pub enum SessionAction {
     Search,
     /// Read messages from a specific session by ID (supports 1-based message slicing).
     Read,
-    /// Show aggregate statistics (total sessions, messages, models used) for the workspace or globally.
+    /// Show aggregate statistics (total sessions, messages, models used).
     Stats,
     /// Rename a saved session's title.
     Rename,
@@ -47,9 +47,6 @@ pub struct SessionArgs {
     /// Treat `query` as a regular expression instead of a case-insensitive substring (default: false).
     #[serde(default)]
     pub regex: bool,
-    /// Include sessions across all workspaces instead of only the current workspace (default: false).
-    #[serde(default)]
-    pub all_workspaces: bool,
     /// Only include pinned sessions in `list` or `search` (default: false).
     #[serde(default)]
     pub pinned_only: bool,
@@ -198,7 +195,7 @@ fn format_message_for_read(
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "session";
-    const DESCRIPTION: &'static str = "Inspect and search past Archon chat sessions stored in archon.db. Supports listing, searching transcripts, reading message slices, viewing workspace stats, and renaming or pinning sessions.";
+    const DESCRIPTION: &'static str = "Inspect and search past Archon chat sessions stored in archon.db. Supports listing, searching transcripts, reading message slices, viewing stats, and renaming or pinning sessions.";
     const SUBACTIONS: &'static [&'static str] =
         &["list", "search", "read", "stats", "rename", "pin"];
     const PARAM_HINT: &'static str = "<list|search|read|stats|rename|pin> [id=...] [query=...]";
@@ -209,34 +206,23 @@ impl ToolMeta for Tool {
 
 impl BlockingTool for Tool {
     fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {
-        let mgr =
-            SessionManager::new(&ctx.config.app.history_dir, ctx.config.workspace.as_deref())?;
+        let mgr = SessionManager::new(&ctx.config.app.history_dir)?;
         let limit = args.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
 
         match args.action {
             SessionAction::List => {
-                let sessions = mgr.list_filtered(args.all_workspaces, args.pinned_only, limit);
+                let sessions = mgr.list_filtered(args.pinned_only, limit);
                 if sessions.is_empty() {
                     return Ok("No matching sessions found.".into());
                 }
 
-                let scope = if args.all_workspaces {
-                    "all workspaces"
-                } else {
-                    "current workspace"
-                };
-                let mut out = format!("Sessions ({scope}, showing {}):\n", sessions.len());
+                let mut out = format!("Sessions (showing {}):\n", sessions.len());
                 for s in sessions {
                     let pin = if s.pinned { " [pinned]" } else { "" };
-                    let ws = if args.all_workspaces && !s.workspace.is_empty() {
-                        format!(" | ws: {}", s.workspace)
-                    } else {
-                        String::new()
-                    };
                     let _ = writeln!(
                         out,
-                        "- {} | \"{}\"{} ({} msgs, {}, {}){}",
-                        s.id, s.title, pin, s.messages, s.model, s.updated_at, ws
+                        "- {} | \"{}\"{} ({} msgs, {}, {})",
+                        s.id, s.title, pin, s.messages, s.model, s.updated_at
                     );
                 }
                 Ok(out.trim_end().to_string())
@@ -250,13 +236,7 @@ impl BlockingTool for Tool {
                     .filter(|s| !s.is_empty())
                     .context("'query' is required for session:search")?;
 
-                let hits = mgr.search(
-                    query,
-                    args.regex,
-                    args.all_workspaces,
-                    args.pinned_only,
-                    limit,
-                )?;
+                let hits = mgr.search(query, args.regex, args.pinned_only, limit)?;
                 if hits.is_empty() {
                     return Ok(format!("No sessions matched query '{query}'."));
                 }
@@ -353,14 +333,9 @@ impl BlockingTool for Tool {
             }
 
             SessionAction::Stats => {
-                let stats = mgr.stats(args.all_workspaces)?;
-                let scope = if args.all_workspaces {
-                    "all workspaces"
-                } else {
-                    "current workspace"
-                };
+                let stats = mgr.stats()?;
                 let mut out = format!(
-                    "Session stats ({scope}):\n- Total sessions: {}\n- Pinned sessions: {}\n- Total messages: {}\n",
+                    "Session stats:\n- Total sessions: {}\n- Pinned sessions: {}\n- Total messages: {}\n",
                     stats.total_sessions, stats.pinned_sessions, stats.total_messages
                 );
                 if !stats.models.is_empty() {
@@ -421,8 +396,7 @@ mod tests {
     }
 
     fn seed_session(history_dir: &std::path::Path, id: &str, messages: &[ChatMessage]) {
-        let mgr =
-            SessionManager::new(&history_dir.to_string_lossy(), Some("/tmp/ws-test")).unwrap();
+        let mgr = SessionManager::new(&history_dir.to_string_lossy()).unwrap();
         mgr.save(
             id,
             Some("Test Session"),

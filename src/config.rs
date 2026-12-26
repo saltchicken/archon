@@ -1,9 +1,8 @@
 mod memory;
 
 pub use memory::{
-    Memory, MemoryScope, archon_config_root, clean_memory_item, global_memory_path, load_memories,
-    load_scoped_memory, load_scoped_memory_file, load_workspace_memory_db, reload_memories,
-    save_memory_file, save_scoped_memory, save_workspace_memory_db,
+    Memory, archon_config_root, clean_memory_item, global_memory_path, load_memory,
+    load_memory_file, save_memory, save_memory_file,
 };
 
 use crate::provider::Provider;
@@ -17,7 +16,6 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{self, BufRead, IsTerminal, Write},
     path::{Path, PathBuf},
 };
 
@@ -107,9 +105,7 @@ pub struct Config {
     pub ui: UiSettings,
     pub dotfiles: DotfilesSettings,
     #[serde(skip)]
-    pub global_memory: Memory,
-    #[serde(skip)]
-    pub workspace_memory: Memory,
+    pub memory: Memory,
     pub browser: BrowserSettings,
     pub comfyui: ComfyUiSettings,
     pub knowledge: KnowledgeSettings,
@@ -134,23 +130,15 @@ pub struct Config {
     pub skills: Vec<SkillDefinition>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
-    #[serde(skip)]
-    pub workspace_name: Option<String>,
     /// Active profile name (stem of the loaded profile file), if any.
     #[serde(skip)]
     pub profile_name: Option<String>,
     /// True when the model was forced via `--model` (CLI override).
     #[serde(skip)]
     pub cli_model_override: bool,
-    /// True when `app.default_model` was set by a workspace config entry.
-    #[serde(skip)]
-    pub default_model_from_workspace: bool,
     /// Tools allowed via `--allowed-tools` (CLI), if any.
     #[serde(skip)]
     pub cli_allowed_tools: Option<Vec<String>>,
-    /// True when a workspace config entry exists for the current directory.
-    #[serde(skip)]
-    pub has_workspace_config: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -901,14 +889,25 @@ pub struct AppSettings {
     /// loopback, and otherwise reserved IP addresses (e.g. `127.0.0.1`,
     /// `10.x.x.x`, `192.168.x.x`). Default is `false` (SSRF protection on).
     pub http_allow_private: bool,
-    /// Extra directories (absolute, or relative to CWD) that `read_file` and
-    /// `search` are additionally allowed to read, beyond the workspace root.
-    /// Entries that do not resolve to an existing directory are ignored, but
-    /// listed in rejection messages (e.g. `~/.cargo/registry/src` does not
-    /// exist until the first dependency fetch). Default is empty.
+    /// Extra directories (absolute or `~/...`) that read tools (`read_file`,
+    /// `search`, `repo_map`, `fs:list`, `sqlite`, `knowledge:ingest`, media
+    /// inputs, read-only `git`/`cargo`/`lua`) may read, in addition to the
+    /// current working directory and `write_roots`. Entries that do not
+    /// resolve to an existing directory are ignored, but listed in rejection
+    /// messages (e.g. `~/.cargo/registry/src` does not exist until the first
+    /// dependency fetch). Default is empty.
     ///
     /// Example: `read_roots = ["~/.cargo/registry/src"]`
     pub read_roots: Vec<String>,
+    /// Extra directories (absolute or `~/...`) that write tools (`create_file`,
+    /// `edit_file`, `fs`, media/download outputs, `git`, `cargo`, `lua`,
+    /// `process_runner`) may modify, in addition to the current working
+    /// directory. Entries in `write_roots` automatically grant read access too.
+    /// Default is empty.
+    ///
+    /// Example: `write_roots = ["~/projects", "/tmp"]`
+    #[serde(default)]
+    pub write_roots: Vec<String>,
 
     /// Fine-grained CIDR ranges to allow (e.g. `["192.168.1.0/24", "10.0.0.0/8"]`).
     /// When non-empty, only IPs within these ranges are permitted;
@@ -1227,6 +1226,7 @@ impl Default for AppSettings {
             auto_approve_all: false,
             http_allow_private: false,
             read_roots: Vec::new(),
+            write_roots: Vec::new(),
             http_allowed_cidrs: Vec::new(),
             plan_autoloop: true,
             plan_autoloop_max_turns: 25,
@@ -1256,8 +1256,7 @@ impl Default for Config {
             app: AppSettings::default(),
             ui: UiSettings::default(),
             dotfiles: DotfilesSettings::default(),
-            global_memory: Memory::default(),
-            workspace_memory: Memory::empty(),
+            memory: Memory::default(),
             browser: BrowserSettings::default(),
             comfyui: ComfyUiSettings::default(),
             knowledge: KnowledgeSettings::default(),
@@ -1313,33 +1312,11 @@ impl Default for Config {
             ],
             skills: Vec::new(),
             workspace: None,
-            workspace_name: None,
             profile_name: None,
             cli_model_override: false,
-            default_model_from_workspace: false,
             cli_allowed_tools: None,
-            has_workspace_config: false,
         }
     }
-}
-
-const DEFAULT_WORKSPACES_TOML: &str = concat!(
-    "# Archon per-project workspace configuration\n",
-    "# Declare project-specific overrides to ~/.config/archon/config.toml here.\n",
-    "# Directories without a matching entry use the global config.toml defaults.\n",
-    "#\n",
-    "# Example:\n",
-    "# [my-project]\n",
-    "# workspace = \"~/Projects/my-project\"\n",
-    "#\n",
-    "# [my-project.app]\n",
-    "# allow_hidden = false\n",
-    "# enabled_tools = [\"read_file\", \"edit_file\", \"create_file\", \"search\", \"repo_map\", \"plan\"]\n",
-    "# exclude = [\"target/**\", \"Cargo.lock\", \"!.gitignore\"]\n",
-);
-
-pub fn workspaces_config_path() -> PathBuf {
-    archon_config_root().join("workspaces.toml")
 }
 
 /// Directory holding named profile config files (`~/.config/archon/profiles/`).
@@ -1399,12 +1376,6 @@ pub fn list_profiles() -> Vec<String> {
     list_profiles_in(&profiles_dir())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConfiguredWorkspace {
-    pub name: Option<String>,
-    pub path: PathBuf,
-}
-
 fn strip_matching_quotes(s: &str) -> &str {
     s.strip_prefix('"')
         .and_then(|inner| inner.strip_suffix('"'))
@@ -1415,470 +1386,25 @@ fn strip_matching_quotes(s: &str) -> &str {
         .unwrap_or(s)
 }
 
-/// Lists all workspaces declared in the given `workspaces.toml` file,
-/// sorted with named entries first (case-insensitively by name) followed by
-/// path-keyed entries. Returns an empty list if the file does not exist.
-pub fn list_configured_workspaces_from(workspaces_path: &Path) -> Result<Vec<ConfiguredWorkspace>> {
-    let raw = match fs::read_to_string(workspaces_path) {
-        Ok(s) => s,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => {
-            return Err(e).with_context(|| format!("Failed to read {}", workspaces_path.display()));
-        }
-    };
-    let entries = parse_workspaces_toml(&raw)?;
-    let mut workspaces: Vec<ConfiguredWorkspace> = entries
-        .into_iter()
-        .map(|e| ConfiguredWorkspace {
-            name: e.name,
-            path: e.path,
-        })
-        .collect();
-    workspaces.sort_by(|a, b| {
-        a.name
-            .is_none()
-            .cmp(&b.name.is_none())
-            .then_with(|| {
-                a.name
-                    .as_deref()
-                    .map(str::to_ascii_lowercase)
-                    .cmp(&b.name.as_deref().map(str::to_ascii_lowercase))
-            })
-            .then_with(|| a.path.cmp(&b.path))
-    });
-    Ok(workspaces)
-}
-
-/// Lists all workspaces declared in `~/.config/archon/workspaces.toml`.
-pub fn list_configured_workspaces() -> Result<Vec<ConfiguredWorkspace>> {
-    list_configured_workspaces_from(&workspaces_config_path())
-}
-
-/// Resolves a workspace target (named entry in `workspaces_path` or a
-/// filesystem path with tilde expansion / relative resolution against
-/// `current_workspace`) into a canonicalized existing directory.
-pub fn resolve_workspace_target_from(
-    workspaces_path: &Path,
-    target: &str,
-    current_workspace: &Path,
-) -> Result<PathBuf> {
+/// Resolves a `/cd` directory target (with tilde expansion or relative
+/// resolution against `current_dir`) into a canonicalized existing directory.
+pub fn resolve_cd_target(target: &str, current_dir: &Path) -> Result<PathBuf> {
     let trimmed = strip_matching_quotes(target.trim()).trim();
     if trimmed.is_empty() {
-        bail!("Workspace target cannot be empty.");
+        bail!("Target directory cannot be empty.");
     }
-
-    let mut parse_err: Option<anyhow::Error> = None;
-    match list_configured_workspaces_from(workspaces_path) {
-        Ok(entries) => {
-            let matched = entries
-                .iter()
-                .find(|e| e.name.as_deref() == Some(trimmed))
-                .or_else(|| {
-                    entries.iter().find(|e| {
-                        e.name
-                            .as_deref()
-                            .is_some_and(|n| n.eq_ignore_ascii_case(trimmed))
-                    })
-                });
-            if let Some(entry) = matched {
-                let canon = dunce::canonicalize(&entry.path).with_context(|| {
-                    format!(
-                        "Configured workspace '{trimmed}' does not exist: '{}'",
-                        entry.path.display()
-                    )
-                })?;
-                if !canon.is_dir() {
-                    bail!(
-                        "Configured workspace '{trimmed}' is not a directory: '{}'",
-                        canon.display()
-                    );
-                }
-                return Ok(canon);
-            }
-        }
-        Err(e) => {
-            parse_err = Some(e);
-        }
-    }
-
     let expanded = expand_tilde(trimmed);
     let candidate = if expanded.is_absolute() {
         expanded
     } else {
-        current_workspace.join(expanded)
+        current_dir.join(expanded)
     };
-
-    let canon = dunce::canonicalize(&candidate).with_context(|| {
-        if let Some(err) = parse_err {
-            format!(
-                "Workspace directory does not exist: '{trimmed}' (also failed to read {}: {err})",
-                workspaces_path.display()
-            )
-        } else {
-            format!("Workspace directory does not exist: '{trimmed}'")
-        }
-    })?;
+    let canon = dunce::canonicalize(&candidate)
+        .with_context(|| format!("Directory does not exist: '{trimmed}'"))?;
     if !canon.is_dir() {
-        bail!("Workspace path is not a directory: '{}'", canon.display());
+        bail!("Path is not a directory: '{}'", canon.display());
     }
     Ok(canon)
-}
-
-/// Resolves a workspace name or path against `~/.config/archon/workspaces.toml`
-/// and `current_workspace`.
-pub fn resolve_workspace_target(target: &str, current_workspace: &Path) -> Result<PathBuf> {
-    resolve_workspace_target_from(&workspaces_config_path(), target, current_workspace)
-}
-
-#[derive(Debug, Clone)]
-struct WorkspaceEntry {
-    name: Option<String>,
-    path: PathBuf,
-    table: toml::Table,
-}
-
-fn looks_like_path(s: &str) -> bool {
-    let t = s.trim();
-    t.starts_with('/')
-        || t.starts_with('~')
-        || t.starts_with("./")
-        || t.starts_with("../")
-        || t == "."
-}
-
-fn canonicalize_workspace_path(raw: &str) -> PathBuf {
-    let expanded = expand_tilde(raw.trim());
-    dunce::canonicalize(&expanded).unwrap_or(expanded)
-}
-
-fn build_workspace_entry(key_name: Option<&str>, mut tbl: toml::Table) -> Result<WorkspaceEntry> {
-    let explicit_name = tbl
-        .remove("name")
-        .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
-        .filter(|s| !s.is_empty());
-
-    let raw_ws = tbl
-        .get("workspace")
-        .and_then(toml::Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .or_else(|| {
-            tbl.remove("path")
-                .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
-                .filter(|s| !s.is_empty())
-        })
-        .or_else(|| {
-            key_name
-                .filter(|k| looks_like_path(k))
-                .map(|k| k.trim().to_string())
-        })
-        .with_context(|| match key_name {
-            Some(k) => {
-                format!(
-                    "Workspace entry '[{k}]' in workspaces.toml is missing `workspace = \"...\"`"
-                )
-            }
-            None => "A `[[workspaces]]` entry in workspaces.toml is missing `workspace = \"...\"`"
-                .to_string(),
-        })?;
-
-    tbl.insert("workspace".to_string(), toml::Value::String(raw_ws.clone()));
-
-    let name = explicit_name.or_else(|| {
-        key_name
-            .map(str::trim)
-            .filter(|k| !k.is_empty() && !looks_like_path(k))
-            .map(String::from)
-    });
-
-    Ok(WorkspaceEntry {
-        name,
-        path: canonicalize_workspace_path(&raw_ws),
-        table: tbl,
-    })
-}
-
-fn parse_workspaces_toml(raw: &str) -> Result<Vec<WorkspaceEntry>> {
-    let root: toml::Table = toml::from_str(raw).context("Failed to parse workspaces.toml")?;
-    let mut entries = Vec::new();
-
-    for (key, val) in root {
-        if key == "workspaces" {
-            match val {
-                toml::Value::Array(arr) => {
-                    for item in arr {
-                        let toml::Value::Table(tbl) = item else {
-                            bail!("Each `[[workspaces]]` item in workspaces.toml must be a table");
-                        };
-                        entries.push(build_workspace_entry(None, tbl)?);
-                    }
-                }
-                toml::Value::Table(tbl) => {
-                    if tbl.get("workspace").and_then(toml::Value::as_str).is_some()
-                        || tbl.get("path").and_then(toml::Value::as_str).is_some()
-                    {
-                        entries.push(build_workspace_entry(Some(&key), tbl)?);
-                    } else {
-                        for (sub_key, sub_val) in tbl {
-                            let toml::Value::Table(sub_tbl) = sub_val else {
-                                bail!(
-                                    "Entry 'workspaces.{sub_key}' in workspaces.toml must be a table"
-                                );
-                            };
-                            entries.push(build_workspace_entry(Some(&sub_key), sub_tbl)?);
-                        }
-                    }
-                }
-                _ => {
-                    bail!(
-                        "`workspaces` in workspaces.toml must be an array of tables (`[[workspaces]]`) or a table of project configs"
-                    );
-                }
-            }
-        } else {
-            let toml::Value::Table(tbl) = val else {
-                bail!("Top-level entry '{key}' in workspaces.toml must be a table (e.g. [{key}])");
-            };
-            entries.push(build_workspace_entry(Some(&key), tbl)?);
-        }
-    }
-
-    Ok(entries)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WorkspaceEnsureOutcome {
-    Configured,
-    Declined,
-    NoInteractiveTerminal,
-}
-
-fn format_toml_key(key: &str) -> String {
-    if !key.is_empty()
-        && key
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    {
-        key.to_string()
-    } else {
-        toml::Value::String(key.to_string()).to_string()
-    }
-}
-
-fn next_workspace_entry_key(canon: &Path, raw_toml: &str, entries: &[WorkspaceEntry]) -> String {
-    let root_keys: BTreeSet<String> = toml::from_str::<toml::Table>(raw_toml)
-        .map_or_default(|t| t.into_iter().map(|(k, _)| k).collect());
-
-    let is_available = |candidate: &str| {
-        !candidate.is_empty()
-            && candidate != "workspaces"
-            && !looks_like_path(candidate)
-            && !root_keys.contains(candidate)
-            && !entries.iter().any(|e| e.name.as_deref() == Some(candidate))
-    };
-
-    let base = canon
-        .file_name()
-        .and_then(|n| n.to_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("workspace");
-    let parent = canon
-        .parent()
-        .and_then(|p| p.file_name())
-        .and_then(|n| n.to_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-
-    let mut candidates = Vec::new();
-    candidates.push(base.to_string());
-    if let Some(p) = parent {
-        candidates.push(format!("{p}-{base}"));
-    }
-    for idx in 2..1000 {
-        candidates.push(format!("{base}-{idx}"));
-    }
-
-    for candidate in candidates {
-        if is_available(&candidate) {
-            return candidate;
-        }
-    }
-
-    format!(
-        "workspace-{}",
-        canon.to_string_lossy().bytes().fold(0u64, |acc, b| acc
-            .wrapping_mul(31)
-            .wrapping_add(u64::from(b)))
-    )
-}
-
-fn ensure_workspaces_file_exists(workspaces_path: &Path) -> Result<()> {
-    if !workspaces_path.exists() {
-        if let Some(parent) = workspaces_path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("Failed to create directory {}", parent.display()))?;
-        }
-        fs::write(workspaces_path, DEFAULT_WORKSPACES_TOML).with_context(|| {
-            format!(
-                "Failed to write default workspaces config to {}",
-                workspaces_path.display()
-            )
-        })?;
-    }
-    Ok(())
-}
-
-/// Generates a unique key, formats the TOML entry, appends it to the file, and writes it.
-/// Returns the generated key name.
-fn append_workspace_entry(
-    workspaces_path: &Path,
-    canon: &Path,
-    raw: &str,
-    entries: &[WorkspaceEntry],
-) -> Result<String> {
-    use std::fmt::Write as _;
-    let key = next_workspace_entry_key(canon, raw, entries);
-    let header_key = format_toml_key(&key);
-    let ws_value = toml::Value::String(canon.to_string_lossy().into_owned()).to_string();
-
-    let mut updated = raw.to_string();
-    if !updated.is_empty() {
-        if !updated.ends_with('\n') {
-            updated.push_str("\n\n");
-        } else if !updated.ends_with("\n\n") {
-            updated.push('\n');
-        }
-    }
-    let _ = writeln!(updated, "[{header_key}]");
-    let _ = writeln!(updated, "workspace = {ws_value}");
-
-    fs::write(workspaces_path, updated).with_context(|| {
-        format!(
-            "Failed to write workspace entry to {}",
-            workspaces_path.display()
-        )
-    })?;
-
-    Ok(key)
-}
-
-pub fn ensure_workspace_config_with_io<R: BufRead, W: Write>(
-    workspaces_path: &Path,
-    workspace: &Path,
-    reader: Option<&mut R>,
-    writer: &mut W,
-) -> Result<WorkspaceEnsureOutcome> {
-    let canon = dunce::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
-    ensure_workspaces_file_exists(workspaces_path)?;
-
-    let raw = fs::read_to_string(workspaces_path)
-        .with_context(|| format!("Failed to read {}", workspaces_path.display()))?;
-    let entries = parse_workspaces_toml(&raw).with_context(|| {
-        format!(
-            "Cannot verify workspace configuration in {} due to a parse error",
-            workspaces_path.display()
-        )
-    })?;
-
-    if entries.iter().any(|e| e.path == canon) {
-        return Ok(WorkspaceEnsureOutcome::Configured);
-    }
-
-    let Some(reader) = reader else {
-        writeln!(
-            writer,
-            "No Archon workspace configuration found for '{}' in {}.",
-            canon.display(),
-            workspaces_path.display()
-        )?;
-        writeln!(
-            writer,
-            "No interactive terminal is available to confirm adding a workspace entry."
-        )?;
-        return Ok(WorkspaceEnsureOutcome::NoInteractiveTerminal);
-    };
-
-    writeln!(
-        writer,
-        "No Archon workspace configuration found for '{}'.",
-        canon.display()
-    )?;
-    writeln!(writer, "Config file: {}", workspaces_path.display())?;
-    write!(
-        writer,
-        "Would you like to add a default workspace entry here? [y/N]: "
-    )?;
-    writer.flush()?;
-
-    let mut input = String::new();
-    reader.read_line(&mut input)?;
-    let answer = input.trim().to_ascii_lowercase();
-    if answer != "y" && answer != "yes" {
-        return Ok(WorkspaceEnsureOutcome::Declined);
-    }
-
-    let key = append_workspace_entry(workspaces_path, &canon, &raw, &entries)?;
-
-    writeln!(
-        writer,
-        "Added workspace '{}' to {}.",
-        key,
-        workspaces_path.display()
-    )?;
-
-    Ok(WorkspaceEnsureOutcome::Configured)
-}
-
-pub fn ensure_workspace_config(
-    workspaces_path: &Path,
-    workspace: &Path,
-) -> Result<WorkspaceEnsureOutcome> {
-    let mut stderr = io::stderr();
-    if io::stdin().is_terminal() {
-        let stdin = io::stdin();
-        let mut lock = stdin.lock();
-        ensure_workspace_config_with_io(workspaces_path, workspace, Some(&mut lock), &mut stderr)
-    } else if let Ok(tty) = fs::File::open("/dev/tty") {
-        let mut reader = io::BufReader::new(tty);
-        ensure_workspace_config_with_io(workspaces_path, workspace, Some(&mut reader), &mut stderr)
-    } else {
-        ensure_workspace_config_with_io::<io::BufReader<fs::File>, _>(
-            workspaces_path,
-            workspace,
-            None,
-            &mut stderr,
-        )
-    }
-}
-
-/// Checks whether `workspace` is already registered in `workspaces_path`.
-/// If not, appends a default entry and returns the generated key name.
-/// Returns `Ok(None)` if the workspace was already configured.
-pub fn register_workspace_if_missing(
-    workspaces_path: &Path,
-    workspace: &Path,
-) -> Result<Option<String>> {
-    let canon = dunce::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
-    ensure_workspaces_file_exists(workspaces_path)?;
-
-    let raw = fs::read_to_string(workspaces_path)
-        .with_context(|| format!("Failed to read {}", workspaces_path.display()))?;
-    let entries = parse_workspaces_toml(&raw).with_context(|| {
-        format!(
-            "Cannot verify workspace configuration in {} due to a parse error",
-            workspaces_path.display()
-        )
-    })?;
-
-    if entries.iter().any(|e| e.path == canon) {
-        return Ok(None);
-    }
-
-    let key = append_workspace_entry(workspaces_path, &canon, &raw, &entries)?;
-
-    Ok(Some(key))
 }
 
 /// Returns true if `tool_name` is present in `list`, honoring `"*"` and `@group` entries.
@@ -1981,58 +1507,19 @@ impl Config {
         }
     }
 
-    pub fn scoped_memory(&self, scope: MemoryScope) -> &Memory {
-        match scope {
-            MemoryScope::Global => &self.global_memory,
-            MemoryScope::Workspace => &self.workspace_memory,
-        }
-    }
-
-    pub fn set_scoped_memory(&mut self, scope: MemoryScope, memory: Memory) {
-        match scope {
-            MemoryScope::Global => self.global_memory = memory,
-            MemoryScope::Workspace => self.workspace_memory = memory,
-        }
-    }
-
     pub fn effective_memory(&self) -> Memory {
-        let mut combined_items = Vec::new();
-        if self.global_memory.enabled {
-            combined_items.extend(self.global_memory.items.iter().cloned());
-        }
-        if self.workspace_memory.enabled {
-            combined_items.extend(self.workspace_memory.items.iter().cloned());
-        }
-        let enabled = self.global_memory.enabled
-            || (self.workspace_memory.enabled && self.workspace_memory.count() > 0);
-        Memory::new(combined_items, enabled)
-    }
-
-    pub fn workspace_key(&self) -> String {
-        self.workspace
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(expand_tilde)
-            .or_else(|| std::env::current_dir().ok())
-            .map_or_default(|p| {
-                dunce::canonicalize(&p)
-                    .unwrap_or(p)
-                    .to_string_lossy()
-                    .into_owned()
-            })
+        self.memory.clone()
     }
 
     pub fn reload_knowledge_collections(&mut self) {
-        let ws_key = self.workspace_key();
         if self.knowledge.prompt_collections {
             self.knowledge_collections =
-                crate::tools::knowledge::load_collection_catalog(&self.knowledge, &ws_key);
+                crate::tools::knowledge::load_collection_catalog(&self.knowledge);
         } else {
             self.knowledge_collections.clear();
         }
         self.tool_playbooks =
-            crate::tools::knowledge::load_tool_playbooks_snapshot(&self.knowledge, &ws_key);
+            crate::tools::knowledge::load_tool_playbooks_snapshot(&self.knowledge);
     }
 
     pub fn find_model(&self, model: &str) -> Option<&ModelPreset> {
@@ -2093,30 +1580,19 @@ impl Config {
             .unwrap_or_else(|| Provider::from_model(model))
     }
 
-    pub fn load(
-        base_path: impl AsRef<Path>,
-        workspaces_path: impl AsRef<Path>,
-        workspace_dir: impl AsRef<Path>,
-    ) -> (Self, Option<String>) {
-        Self::load_with_profile(base_path, workspaces_path, workspace_dir, None)
+    pub fn load(base_path: impl AsRef<Path>, cwd: impl AsRef<Path>) -> (Self, Option<String>) {
+        Self::load_with_profile(base_path, cwd, None)
     }
 
     /// Like [`Self::load`], but when `profile_path` is `Some`, that profile config
-    /// file is layered on top of the base `config.toml` and under any per-workspace
-    /// overrides. This lets a named profile override only the settings it cares
-    /// about while reusing the shared base defaults.
+    /// file is layered between the base `config.toml` and `ARCHON_*` env vars:
+    /// `defaults -> config.toml -> profile -> ARCHON_* env`.
     ///
-    /// Merge semantics follow Figment (consistent with `workspaces.toml`): tables
-    /// (e.g. `[app]`, `[ollama]`, `[tool_groups]`) merge key-by-key, whereas arrays
-    /// (e.g. `[[models]]`, `app.enabled_tools`, `app.exclude`)
-    /// replace the base array completely. If the profile file is missing, is a
-    /// directory, or fails to parse, its overrides are ignored without discarding
-    /// the base `config.toml` or `workspaces.toml`, `profile_name` remains `None`,
+    /// If `profile_path` fails to parse or does not exist, it is ignored
     /// and a warning is returned.
     pub fn load_with_profile(
         base_path: impl AsRef<Path>,
-        workspaces_path: impl AsRef<Path>,
-        workspace_dir: impl AsRef<Path>,
+        cwd: impl AsRef<Path>,
         profile_path: Option<&Path>,
     ) -> (Self, Option<String>) {
         let base_path = base_path.as_ref();
@@ -2129,57 +1605,14 @@ impl Config {
             }
         }
 
-        let workspaces_path = workspaces_path.as_ref();
-        if !workspaces_path.exists() {
-            if let Some(parent) = workspaces_path.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            let _ = fs::write(workspaces_path, DEFAULT_WORKSPACES_TOML);
-        }
-
         let mem_path = global_memory_path();
         if !mem_path.exists() {
             let _ = save_memory_file(&mem_path, &Memory::default());
         }
 
-        let canon_ws = dunce::canonicalize(workspace_dir.as_ref())
-            .unwrap_or_else(|_| workspace_dir.as_ref().to_path_buf());
-        let canon_ws_str = canon_ws.to_string_lossy().into_owned();
-
-        let mut ws_parse_err: Option<String> = None;
-        let matched_ws = match fs::read_to_string(workspaces_path) {
-            Ok(raw) => match parse_workspaces_toml(&raw) {
-                Ok(entries) => entries.into_iter().find(|e| e.path == canon_ws),
-                Err(e) => {
-                    ws_parse_err = Some(format!(
-                        "workspaces.toml error (ignoring workspace overrides): {e}"
-                    ));
-                    None
-                }
-            },
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => {
-                ws_parse_err = Some(format!("Failed to read workspaces.toml: {e}"));
-                None
-            }
-        };
-
-        let (ws_name, ws_table, ws_toml_str) = match matched_ws {
-            Some(entry) => {
-                let serialized = match toml::to_string(&entry.table) {
-                    Ok(s) => Some(s),
-                    Err(e) => {
-                        ws_parse_err = Some(format!(
-                            "Failed to serialize workspace entry for '{}': {e}",
-                            canon_ws.display()
-                        ));
-                        None
-                    }
-                };
-                (entry.name, Some(entry.table), serialized)
-            }
-            None => (None, None, None),
-        };
+        let canon_cwd = dunce::canonicalize(cwd.as_ref())
+            .unwrap_or_else(|_| cwd.as_ref().to_path_buf());
+        let canon_cwd_str = canon_cwd.to_string_lossy().into_owned();
 
         let mut profile_err: Option<String> = None;
         let mut active_profile_name: Option<String> = None;
@@ -2210,9 +1643,6 @@ impl Config {
                             .map(str::to_string);
                     }
                     Err(e) => {
-                        // Only isolate the error to the profile if the base config
-                        // itself extracts cleanly; otherwise let the final extract
-                        // report the base config error.
                         if base_figment.clone().extract::<Self>().is_ok() {
                             profile_err = Some(format!(
                                 "Profile '{}' error (ignoring profile overrides): {e}",
@@ -2234,58 +1664,31 @@ impl Config {
             }
         }
 
-        let ws_comfyui_meta = ws_table
-            .as_ref()
-            .and_then(ComfyUiLayerMeta::from_root_table);
-        let mut merged_figment = base_figment;
-        if let Some(ref s) = ws_toml_str {
-            merged_figment = merged_figment.merge(Toml::string(s));
-        }
-
-        let (mut cfg, figment_err) = match merged_figment
+        let (mut cfg, figment_err) = match base_figment
             .merge(Env::prefixed("ARCHON_"))
             .extract::<Self>()
         {
             Ok(mut cfg) => {
-                // Prevent cross-origin credential inheritance when a profile or
-                // workspace overrides `comfyui.server_url` without explicitly
-                // specifying replacement credentials for the new origin.
+                // Prevent cross-origin credential inheritance when a profile
+                // overrides `comfyui.server_url` without explicitly specifying
+                // replacement credentials for the new origin.
                 let profile_changed_origin = matches!(
                     (&base_comfyui_url, &after_profile_comfyui_url, &profile_comfyui_meta),
                     (Some(base_url), Some(prof_url), Some(meta))
                         if meta.has_server_url && !comfyui_urls_same_origin(base_url, prof_url)
                 );
                 if profile_changed_origin && let Some(ref prof_meta) = profile_comfyui_meta {
-                    let ws_has_api_key = ws_comfyui_meta.as_ref().is_some_and(|m| m.has_api_key);
-                    if !prof_meta.has_api_key && !ws_has_api_key {
-                        cfg.comfyui.api_key.clear();
-                    }
-                    cfg.comfyui.headers.retain(|k, _| {
-                        prof_meta.header_keys.contains(k)
-                            || ws_comfyui_meta
-                                .as_ref()
-                                .is_some_and(|m| m.header_keys.contains(k))
-                    });
-                }
-                let ws_changed_origin = matches!(
-                    (&after_profile_comfyui_url, &ws_comfyui_meta),
-                    (Some(prev_url), Some(meta))
-                        if meta.has_server_url
-                            && !comfyui_urls_same_origin(prev_url, cfg.comfyui.resolved_server_url())
-                );
-                if ws_changed_origin && let Some(ref ws_meta) = ws_comfyui_meta {
-                    if !ws_meta.has_api_key {
+                    if !prof_meta.has_api_key {
                         cfg.comfyui.api_key.clear();
                     }
                     cfg.comfyui
                         .headers
-                        .retain(|k, _| ws_meta.header_keys.contains(k));
+                        .retain(|k, _| prof_meta.header_keys.contains(k));
                 }
 
-                cfg.workspace_name = ws_name;
                 cfg.profile_name = active_profile_name;
                 if cfg.workspace.as_deref().is_none_or(|s| s.trim().is_empty()) {
-                    cfg.workspace = Some(canon_ws_str);
+                    cfg.workspace = Some(canon_cwd_str);
                 } else if let Some(ref ws) = cfg.workspace {
                     let expanded = expand_tilde(ws);
                     cfg.workspace = Some(
@@ -2299,36 +1702,22 @@ impl Config {
             }
             Err(e) => (
                 Self {
-                    workspace: Some(canon_ws_str),
-                    workspace_name: ws_name,
+                    workspace: Some(canon_cwd_str),
                     ..Self::default()
                 },
                 Some(format!("Config error (using defaults): {e}")),
             ),
         };
 
-        let err_parts: Vec<String> = [figment_err, ws_parse_err, profile_err]
-            .into_iter()
-            .flatten()
-            .collect();
+        let err_parts: Vec<String> = [figment_err, profile_err].into_iter().flatten().collect();
         let err = (!err_parts.is_empty()).then(|| err_parts.join("; "));
 
-        let ws_key = cfg.workspace_key();
-        let (global_memory, workspace_memory) = load_memories(&cfg.app.history_dir, &ws_key);
-        cfg.global_memory = global_memory;
-        cfg.workspace_memory = workspace_memory;
+        cfg.memory = load_memory();
         if cfg.knowledge.prompt_collections {
             cfg.knowledge_collections =
-                crate::tools::knowledge::load_collection_catalog(&cfg.knowledge, &ws_key);
+                crate::tools::knowledge::load_collection_catalog(&cfg.knowledge);
         }
-        cfg.tool_playbooks =
-            crate::tools::knowledge::load_tool_playbooks_snapshot(&cfg.knowledge, &ws_key);
-        cfg.has_workspace_config = ws_table.is_some();
-        cfg.default_model_from_workspace = ws_table
-            .as_ref()
-            .and_then(|t| t.get("app"))
-            .and_then(|a| a.get("default_model"))
-            .is_some();
+        cfg.tool_playbooks = crate::tools::knowledge::load_tool_playbooks_snapshot(&cfg.knowledge);
         cfg.skills =
             crate::skills::discover_skills_with_groups(&cfg.app.skills_dir, &cfg.tool_groups);
         (cfg, err)
@@ -2502,12 +1891,12 @@ collections = ["meta"]
     }
 
     #[test]
-    fn knowledge_tool_bindings_merge_with_workspace_overrides() {
+    fn knowledge_tool_bindings_merge_with_profile_overrides() {
         let tmp = tempfile::tempdir().unwrap();
-        let ws_dir = tmp.path().join("myproj");
-        std::fs::create_dir_all(&ws_dir).unwrap();
+        let cwd = tmp.path().join("myproj");
+        std::fs::create_dir_all(&cwd).unwrap();
         let base_path = tmp.path().join("config.toml");
-        let ws_path = tmp.path().join("workspaces.toml");
+        let profile_path = tmp.path().join("dev.toml");
 
         std::fs::write(
             &base_path,
@@ -2522,25 +1911,19 @@ collections = ["browser"]
         )
         .unwrap();
 
-        let ws_str = ws_dir.to_string_lossy().replace('\\', "\\\\");
         std::fs::write(
-            &ws_path,
-            format!(
-                r#"
-[workspaces.myproj]
-workspace = "{ws_str}"
-
-[workspaces.myproj.knowledge.tools.browser]
+            &profile_path,
+            r#"
+[knowledge.tools.browser]
 enabled = false
 
-[workspaces.myproj.knowledge.tools.sqlite]
+[knowledge.tools.sqlite]
 collections = ["db-notes"]
-"#
-            ),
+"#,
         )
         .unwrap();
 
-        let (cfg, err) = Config::load(&base_path, &ws_path, &ws_dir);
+        let (cfg, err) = Config::load_with_profile(&base_path, &cwd, Some(&profile_path));
         assert!(err.is_none(), "unexpected config error: {err:?}");
         assert!(cfg.knowledge.tool_config("cargo").is_some());
         assert!(cfg.knowledge.tool_config("browser").is_none());
@@ -2549,9 +1932,6 @@ collections = ["db-notes"]
             vec!["db-notes"]
         );
 
-        // Mixed-case TOML key resolves to canonical lowercase tool name in
-        // `tools_bound_to_collection`, and a lowercase `enabled = false` entry
-        // overrides a mixed-case base entry cleanly.
         let mixed: KnowledgeSettings = toml::from_str(
             r#"
 [tools.Image_Gen]
@@ -2572,7 +1952,6 @@ collections = ["coder"]
         );
         assert!(mixed.tools_bound_to_collection("coder").is_empty());
 
-        // `unresolved_knowledge_tools` flags unknown/typoed keys and self-binding meta tools.
         let mut cfg = Config::default();
         cfg.knowledge
             .tools
@@ -2959,246 +2338,33 @@ default_timeout_secs = 30
     }
 
     #[test]
-    fn parse_workspaces_toml_supports_named_array_nested_and_path_keyed_entries() {
-        let dir_a = tempfile::tempdir().unwrap();
-        let dir_b = tempfile::tempdir().unwrap();
-        let dir_c = tempfile::tempdir().unwrap();
-        let dir_d = tempfile::tempdir().unwrap();
-
-        let a = dunce::canonicalize(dir_a.path()).unwrap();
-        let b = dunce::canonicalize(dir_b.path()).unwrap();
-        let c = dunce::canonicalize(dir_c.path()).unwrap();
-        let d = dunce::canonicalize(dir_d.path()).unwrap();
-
-        // 1. Top-level named project table + path-keyed table.
-        let toml_named = format!(
-            r#"
-            [proj-a]
-            workspace = "{}"
-            [proj-a.app]
-            allow_hidden = true
-
-            ["{}"]
-            [ "{}" .ui ]
-            chat_padding_left = 6
-            "#,
-            a.display(),
-            d.display(),
-            d.display(),
-        );
-        let entries = parse_workspaces_toml(&toml_named).unwrap();
-        assert_eq!(entries.len(), 2);
-        let ea = entries.iter().find(|e| e.path == a).unwrap();
-        assert_eq!(ea.name.as_deref(), Some("proj-a"));
-        assert_eq!(ea.table["app"]["allow_hidden"], toml::Value::Boolean(true));
-        let ed = entries.iter().find(|e| e.path == d).unwrap();
-        assert_eq!(ed.name, None);
-        assert_eq!(ed.table["ui"]["chat_padding_left"], toml::Value::Integer(6));
-
-        // 2. `[[workspaces]]` array of tables.
-        let toml_array = format!(
-            r#"
-            [[workspaces]]
-            name = "custom-b"
-            workspace = "{}"
-
-            [[workspaces]]
-            workspace = "{}"
-            "#,
-            b.display(),
-            c.display(),
-        );
-        let entries_arr = parse_workspaces_toml(&toml_array).unwrap();
-        assert_eq!(entries_arr.len(), 2);
-        assert_eq!(entries_arr[0].name.as_deref(), Some("custom-b"));
-        assert_eq!(entries_arr[0].path, b);
-        assert!(!entries_arr[0].table.contains_key("name"));
-        assert_eq!(entries_arr[1].name, None);
-        assert_eq!(entries_arr[1].path, c);
-
-        // 3. `[workspaces.<name>]` nested tables.
-        let toml_nested = format!(
-            r#"
-            [workspaces.proj-b]
-            workspace = "{}"
-            "#,
-            b.display(),
-        );
-        let entries_nested = parse_workspaces_toml(&toml_nested).unwrap();
-        assert_eq!(entries_nested.len(), 1);
-        assert_eq!(entries_nested[0].name.as_deref(), Some("proj-b"));
-        assert_eq!(entries_nested[0].path, b);
-    }
-
-    #[test]
-    fn parse_workspaces_toml_rejects_missing_workspace_path() {
-        let err =
-            parse_workspaces_toml("[broken]\n[broken.app]\nallow_hidden = true\n").unwrap_err();
-        assert!(err.to_string().contains("missing `workspace"), "{err}");
-    }
-
-    #[test]
-    fn list_and_resolve_configured_workspaces() {
+    fn resolve_cd_target_handles_relative_absolute_quoted_and_errors() {
         let root = tempfile::tempdir().unwrap();
-        let ws_a = root.path().join("alpha");
-        let ws_b = root.path().join("beta");
-        let sub_b = ws_b.join("sub");
-        let file_in_a = ws_a.join("file.txt");
-        fs::create_dir_all(&ws_a).unwrap();
+        let dir_a = root.path().join("alpha");
+        let dir_b = root.path().join("beta");
+        let sub_b = dir_b.join("sub");
+        let file_in_a = dir_a.join("file.txt");
+        fs::create_dir_all(&dir_a).unwrap();
         fs::create_dir_all(&sub_b).unwrap();
         fs::write(&file_in_a, "hi").unwrap();
 
-        let canon_a = dunce::canonicalize(&ws_a).unwrap();
-        let canon_b = dunce::canonicalize(&ws_b).unwrap();
+        let canon_a = dunce::canonicalize(&dir_a).unwrap();
+        let canon_b = dunce::canonicalize(&dir_b).unwrap();
         let canon_sub_b = dunce::canonicalize(&sub_b).unwrap();
 
-        let ws_toml_path = root.path().join("workspaces.toml");
-        // Missing file lists empty.
-        assert!(
-            list_configured_workspaces_from(&ws_toml_path)
-                .unwrap()
-                .is_empty()
-        );
-
-        fs::write(
-            &ws_toml_path,
-            format!(
-                r#"
-                [insight]
-                workspace = "{}"
-
-                [fractals]
-                workspace = "{}"
-                "#,
-                canon_a.display(),
-                canon_b.display(),
-            ),
-        )
-        .unwrap();
-
-        let list = list_configured_workspaces_from(&ws_toml_path).unwrap();
-        assert_eq!(list.len(), 2);
-        // Sorted alphabetically by name.
-        assert_eq!(list[0].name.as_deref(), Some("fractals"));
-        assert_eq!(list[0].path, canon_b);
-        assert_eq!(list[1].name.as_deref(), Some("insight"));
-        assert_eq!(list[1].path, canon_a);
-
-        // Named match (exact & case-insensitive & quoted).
+        assert_eq!(resolve_cd_target("sub", &canon_b).unwrap(), canon_sub_b);
+        assert_eq!(resolve_cd_target("..", &canon_sub_b).unwrap(), canon_b);
         assert_eq!(
-            resolve_workspace_target_from(&ws_toml_path, "insight", &canon_b).unwrap(),
-            canon_a
-        );
-        assert_eq!(
-            resolve_workspace_target_from(&ws_toml_path, "FRACTALS", &canon_a).unwrap(),
-            canon_b
-        );
-        assert_eq!(
-            resolve_workspace_target_from(&ws_toml_path, "\"insight\"", &canon_b).unwrap(),
-            canon_a
-        );
-
-        // Relative path resolution against current workspace.
-        assert_eq!(
-            resolve_workspace_target_from(&ws_toml_path, "sub", &canon_b).unwrap(),
-            canon_sub_b
-        );
-        assert_eq!(
-            resolve_workspace_target_from(&ws_toml_path, "..", &canon_sub_b).unwrap(),
-            canon_b
-        );
-
-        // Absolute path fallback.
-        assert_eq!(
-            resolve_workspace_target_from(&ws_toml_path, &canon_sub_b.to_string_lossy(), &canon_a)
-                .unwrap(),
+            resolve_cd_target(&format!("\"{}\"", canon_sub_b.display()), &canon_a).unwrap(),
             canon_sub_b
         );
 
-        // Rejects non-existent path, file path, and empty target.
-        assert!(resolve_workspace_target_from(&ws_toml_path, "   ", &canon_a).is_err());
-        assert!(resolve_workspace_target_from(&ws_toml_path, "missing", &canon_a).is_err());
-        let file_err = resolve_workspace_target_from(&ws_toml_path, "file.txt", &canon_a)
+        assert!(resolve_cd_target("   ", &canon_a).is_err());
+        assert!(resolve_cd_target("missing", &canon_a).is_err());
+        let file_err = resolve_cd_target("file.txt", &canon_a)
             .unwrap_err()
             .to_string();
         assert!(file_err.contains("not a directory"), "{file_err}");
-    }
-
-    #[test]
-    fn register_workspace_if_missing_appends_and_returns_key() {
-        let tmp = tempfile::tempdir().unwrap();
-        let ws_toml = tmp.path().join("workspaces.toml");
-        let new_dir = tmp.path().join("my-project");
-        fs::create_dir_all(&new_dir).unwrap();
-
-        // Seed with one existing entry.
-        let existing = tmp.path().join("existing");
-        fs::create_dir_all(&existing).unwrap();
-        let canon_existing = dunce::canonicalize(&existing).unwrap();
-        fs::write(
-            &ws_toml,
-            format!(
-                "[existing]\nworkspace = \"{}\"\n",
-                canon_existing.to_string_lossy()
-            ),
-        )
-        .unwrap();
-
-        let key = register_workspace_if_missing(&ws_toml, &new_dir)
-            .unwrap()
-            .expect("should be newly registered");
-        assert!(!key.is_empty());
-
-        // Verify the entry was appended.
-        let raw = fs::read_to_string(&ws_toml).unwrap();
-        assert!(
-            raw.contains(&format!("[{key}]")),
-            "missing key section: {raw}"
-        );
-        assert!(
-            raw.contains(new_dir.to_string_lossy().as_ref()),
-            "missing path: {raw}"
-        );
-    }
-
-    #[test]
-    fn register_workspace_if_missing_returns_none_when_already_registered() {
-        let tmp = tempfile::tempdir().unwrap();
-        let ws_toml = tmp.path().join("workspaces.toml");
-        let dir = tmp.path().join("proj");
-        fs::create_dir_all(&dir).unwrap();
-        let canon = dunce::canonicalize(&dir).unwrap();
-
-        fs::write(
-            &ws_toml,
-            format!("[proj]\nworkspace = \"{}\"\n", canon.to_string_lossy()),
-        )
-        .unwrap();
-
-        let result = register_workspace_if_missing(&ws_toml, &dir).unwrap();
-        assert!(result.is_none(), "should not re-register: {result:?}");
-    }
-
-    #[test]
-    fn register_workspace_if_missing_is_idempotent() {
-        let tmp = tempfile::tempdir().unwrap();
-        let ws_toml = tmp.path().join("workspaces.toml");
-        let dir = tmp.path().join("proj");
-        fs::create_dir_all(&dir).unwrap();
-
-        // First call registers.
-        let key1 = register_workspace_if_missing(&ws_toml, &dir).unwrap();
-        assert!(key1.is_some());
-
-        // Second call is a no-op.
-        let key2 = register_workspace_if_missing(&ws_toml, &dir).unwrap();
-        assert!(key2.is_none());
-
-        // Only one entry for this path in the file.
-        let raw = fs::read_to_string(&ws_toml).unwrap();
-        let canon = dunce::canonicalize(&dir).unwrap();
-        let count = raw.matches(canon.to_string_lossy().as_ref()).count();
-        assert_eq!(count, 1, "expected exactly one entry, got {count}: {raw}");
     }
 
     // ── provider_for tests ────────────────────────────────────────────────

@@ -5,10 +5,7 @@
 //! server that bridges to the engine's command/event channels.
 
 use anyhow::{Context, Result, bail};
-use archon::config::{
-    Config, WorkspaceEnsureOutcome, archon_config_root, ensure_workspace_config, load_dotenv,
-    workspaces_config_path,
-};
+use archon::config::{Config, archon_config_root, load_dotenv};
 use archon::engine::CoreEngine;
 use archon::processes::ProcessRegistry;
 use archon::tools::{canonicalize_workspace_dir, workspace_root_from_config};
@@ -129,7 +126,6 @@ async fn main() -> Result<()> {
     // ── Load config ────────────────────────────────────────────────────────
     let config_root = archon_config_root();
     let base_config_path = config_root.join("config.toml");
-    let workspaces_path = workspaces_config_path();
 
     load_dotenv(".env");
     load_dotenv(config_root.join(".env"));
@@ -166,25 +162,8 @@ async fn main() -> Result<()> {
         None => None,
     };
 
-    if !args.scratch {
-        match ensure_workspace_config(&workspaces_path, &cwd)? {
-            WorkspaceEnsureOutcome::Configured => {}
-            WorkspaceEnsureOutcome::Declined => {
-                eprintln!("Exiting Archon Web.");
-                std::process::exit(0);
-            }
-            WorkspaceEnsureOutcome::NoInteractiveTerminal => {
-                std::process::exit(1);
-            }
-        }
-    }
-
-    let (mut config, config_err) = Config::load_with_profile(
-        &base_config_path,
-        &workspaces_path,
-        &cwd,
-        profile_path.as_deref(),
-    );
+    let (mut config, config_err) =
+        Config::load_with_profile(&base_config_path, &cwd, profile_path.as_deref());
     if profile_path.is_some() && config.profile_name.is_none() {
         bail!(
             "{}",
@@ -279,7 +258,6 @@ async fn main() -> Result<()> {
     let (ev_tx, ev_rx) = mpsc::unbounded_channel();
 
     let mut engine = CoreEngine::new(target_model.clone(), config.clone(), ev_tx)?;
-    engine.set_profile_path(profile_path.clone());
     if args.no_save {
         engine.set_save_session(false);
     }

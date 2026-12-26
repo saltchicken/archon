@@ -1,9 +1,6 @@
 use anyhow::{Context, Result, bail};
 use archon::cli::{CliApp, CliArgs, resolve_scratch_dir};
-use archon::config::{
-    Config, WorkspaceEnsureOutcome, archon_config_root, ensure_workspace_config, load_dotenv,
-    workspaces_config_path,
-};
+use archon::config::{Config, archon_config_root, load_dotenv};
 use archon::engine::{CoreEngine, PlanSource};
 use archon::processes::ProcessRegistry;
 use archon::tools::{canonicalize_workspace_dir, workspace_root_from_config};
@@ -56,7 +53,6 @@ async fn main() -> Result<()> {
     };
     let config_root = archon_config_root();
     let base_config_path = config_root.join("config.toml");
-    let workspaces_path = workspaces_config_path();
 
     // Load .env from the working directory or ~/.config/archon before resolving
     // the active profile or reading config.
@@ -99,12 +95,8 @@ async fn main() -> Result<()> {
     };
 
     if let Some(command) = cli_args.command.clone() {
-        let (config, config_err) = Config::load_with_profile(
-            &base_config_path,
-            &workspaces_path,
-            &cwd,
-            profile_path.as_deref(),
-        );
+        let (config, config_err) =
+            Config::load_with_profile(&base_config_path, &cwd, profile_path.as_deref());
         if let Some(cfg_err) = config_err {
             eprintln!("{cfg_err}");
             std::process::exit(1);
@@ -140,21 +132,6 @@ async fn main() -> Result<()> {
         std::process::exit(0);
     }
 
-    // A scratch workspace is disposable and should never be registered in
-    // workspaces.toml, so skip the interactive "add workspace" prompt for it.
-    if !cli_args.scratch {
-        match ensure_workspace_config(&workspaces_path, &cwd)? {
-            WorkspaceEnsureOutcome::Configured => {}
-            WorkspaceEnsureOutcome::Declined => {
-                eprintln!("Exiting Archon.");
-                std::process::exit(0);
-            }
-            WorkspaceEnsureOutcome::NoInteractiveTerminal => {
-                std::process::exit(1);
-            }
-        }
-    }
-
     if !cli_args.headless {
         let original_hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |panic_info| {
@@ -163,12 +140,8 @@ async fn main() -> Result<()> {
         }));
     }
 
-    let (mut config, config_err) = Config::load_with_profile(
-        &base_config_path,
-        &workspaces_path,
-        &cwd,
-        profile_path.as_deref(),
-    );
+    let (mut config, config_err) =
+        Config::load_with_profile(&base_config_path, &cwd, profile_path.as_deref());
     if profile_path.is_some() && config.profile_name.is_none() {
         bail!(
             "{}",
@@ -260,7 +233,7 @@ async fn main() -> Result<()> {
             unresolved_kb_tools.join(", "),
         );
         warn!(
-            "Check tool names in config.toml / workspaces.toml (note: `knowledge` and `load_tools` cannot self-bind)."
+            "Check tool names in config.toml (note: `knowledge` and `load_tools` cannot self-bind)."
         );
     }
 
@@ -289,7 +262,6 @@ async fn main() -> Result<()> {
     let (ev_tx, ev_rx) = mpsc::unbounded_channel();
 
     let mut engine = CoreEngine::new(target_model.clone(), config.clone(), ev_tx)?;
-    engine.set_profile_path(profile_path.clone());
     if cli_args.no_save {
         engine.set_save_session(false);
     }

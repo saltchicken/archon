@@ -170,14 +170,13 @@ impl CoreEngine {
                     .into_iter()
                     .map(PlanTaskItem::from)
                     .collect();
-            let ws_key = cfg.workspace_key();
             let knowledge_collections = if cfg.knowledge.prompt_collections {
-                crate::tools::knowledge::load_collection_catalog(&cfg.knowledge, &ws_key)
+                crate::tools::knowledge::load_collection_catalog(&cfg.knowledge)
             } else {
                 Vec::new()
             };
             let tool_playbooks =
-                crate::tools::knowledge::load_tool_playbooks_snapshot(&cfg.knowledge, &ws_key);
+                crate::tools::knowledge::load_tool_playbooks_snapshot(&cfg.knowledge);
             Ok((
                 data,
                 pinned_pages,
@@ -415,16 +414,14 @@ impl CoreEngine {
 
     pub(super) async fn refresh_knowledge_collections(&mut self) {
         let settings = self.config.knowledge.clone();
-        let ws_key = self.config.workspace_key();
         let prompt_collections = settings.prompt_collections;
         if let Ok((collections, playbooks)) = tokio::task::spawn_blocking(move || {
             let collections = if prompt_collections {
-                crate::tools::knowledge::load_collection_catalog(&settings, &ws_key)
+                crate::tools::knowledge::load_collection_catalog(&settings)
             } else {
                 Vec::new()
             };
-            let playbooks =
-                crate::tools::knowledge::load_tool_playbooks_snapshot(&settings, &ws_key);
+            let playbooks = crate::tools::knowledge::load_tool_playbooks_snapshot(&settings);
             (collections, playbooks)
         })
         .await
@@ -492,7 +489,6 @@ mod tests {
             knowledge::KnowledgeArgs {
                 action: knowledge::KnowledgeAction::Add,
                 collection: Some("image_gen".into()),
-                scope: Some(knowledge::KnowledgeScope::Global),
                 content: Some("Krea2 Turbo defaults.".into()),
                 title: Some("Defaults".into()),
                 ..Default::default()
@@ -511,8 +507,6 @@ mod tests {
             engine.config.knowledge_collections,
             vec![knowledge::KnowledgeCollectionEntry {
                 name: "image_gen".into(),
-                has_global: true,
-                has_workspace: false,
             }]
         );
     }

@@ -741,17 +741,11 @@ impl TuiApp {
     fn handle_memory_key(&mut self, key: KeyEvent, ctrl: bool, shift: bool) {
         match key.code {
             KeyCode::Esc => self.modal = ActiveModal::None,
-            KeyCode::Tab | KeyCode::BackTab => {
-                self.toggle_memory_scope();
-            }
-            KeyCode::Char('s' | 't') if ctrl => {
-                self.toggle_memory_scope();
-            }
             KeyCode::Char('e') if ctrl => {
                 self.memory_enabled_draft = !self.memory_enabled_draft;
             }
             KeyCode::Char('x') if ctrl => {
-                self.memory_area = super::create_memory_area(self.memory_scope, "");
+                self.memory_area = super::create_memory_area("");
             }
             KeyCode::Enter if shift => {
                 self.memory_area.insert_newline();

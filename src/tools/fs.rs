@@ -3,11 +3,11 @@ use super::{
     executor::approval,
     executor::utils::{
         fs::{format_size, render_directory_listing},
-        path::{ensure_parent_dir, has_git_dir_component},
+        path::{ensure_parent_dir, ensure_within_root, has_git_dir_component},
     },
     parse_args,
 };
-use crate::config::Config;
+use crate::config::{Config, format_tilde_path};
 use anyhow::{Context, Result, bail};
 use pathdiff::diff_paths;
 use schemars::JsonSchema;
@@ -23,13 +23,13 @@ pub struct Tool;
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum FsAction {
-    /// List files and directories at `path` (defaults to workspace root) with sizes and entry counts.
+    /// List files and directories at `path` (defaults to current working directory; also accepts paths under `read_roots` or `write_roots`) with sizes and entry counts.
     List,
-    /// Move or rename a file or directory from `path` to `destination` within the workspace.
+    /// Move or rename a file or directory from `path` to `destination` (within CWD or `app.write_roots`).
     Rename,
-    /// Copy a file or directory from `path` to `destination` within the workspace.
+    /// Copy a file or directory from `path` (CWD, `read_roots`, or `write_roots`) to `destination` (CWD or `write_roots`).
     Copy,
-    /// Remove a file or directory at `path` within the workspace. Non-empty directories require `recursive: true`.
+    /// Remove a file or directory at `path` (within CWD or `app.write_roots`). Non-empty directories require `recursive: true`.
     Remove,
 }
 
@@ -37,10 +37,10 @@ pub enum FsAction {
 pub struct FsArgs {
     /// The filesystem operation to perform.
     action: FsAction,
-    /// Relative source path in the workspace (defaults to "." when `action` is `list`; required for `rename`, `copy`, and `remove`).
+    /// Source path (relative to CWD, or absolute/`~/` under allowed roots; defaults to "." for `list`, required for `rename`, `copy`, and `remove`).
     #[serde(default)]
     path: String,
-    /// Relative destination path in the workspace (required when `action` is `rename` or `copy`).
+    /// Destination path (relative to CWD, or absolute/`~/` under `app.write_roots`; required for `rename` and `copy`).
     #[serde(default)]
     destination: String,
     /// When `action` is `list`, maximum directory traversal depth (default: 1, max: 5).
@@ -51,17 +51,32 @@ pub struct FsArgs {
     recursive: bool,
 }
 
-fn ensure_not_git_metadata(path: &Path, cwd: &Path) -> Result<()> {
-    let rel = diff_paths(path, cwd).unwrap_or_else(|| path.to_path_buf());
+fn ensure_not_git_metadata(path: &Path, base_root: &Path) -> Result<()> {
+    let rel = diff_paths(path, base_root).unwrap_or_else(|| path.to_path_buf());
     if has_git_dir_component(&rel) {
         bail!("Security violation: cannot modify or delete '.git' repository metadata");
     }
     Ok(())
 }
 
+fn check_allowed_for_root(
+    rel: &Path,
+    base_root: &Path,
+    ctx: &ToolContext,
+    exclude_set: &globset::GlobSet,
+    neg_exclude_set: &globset::GlobSet,
+) -> Result<()> {
+    if base_root == ctx.root {
+        ctx.check_rel_path_allowed(rel, exclude_set, neg_exclude_set)
+    } else {
+        ctx.check_rel_path_allowed_read_root(rel, exclude_set, neg_exclude_set)
+    }
+}
+
 fn ensure_dir_children_allowed(
     src_dir: &Path,
-    dst_dir: Option<&Path>,
+    src_root: &Path,
+    dst_dir: Option<(&Path, &Path)>,
     check_symlinks: bool,
     ctx: &ToolContext,
 ) -> Result<()> {
@@ -69,7 +84,8 @@ fn ensure_dir_children_allowed(
 
     fn walk(
         src: &Path,
-        dst: Option<&Path>,
+        src_root: &Path,
+        dst: Option<(&Path, &Path)>,
         check_symlinks: bool,
         ctx: &ToolContext,
         exclude_set: &globset::GlobSet,
@@ -87,24 +103,25 @@ fn ensure_dir_children_allowed(
                     src_path.display()
                 );
             }
-            let src_rel = diff_paths(&src_path, &ctx.root).unwrap_or_else(|| src_path.clone());
-            ctx.check_rel_path_allowed(&src_rel, exclude_set, neg_exclude_set)?;
+            let src_rel = diff_paths(&src_path, src_root).unwrap_or_else(|| src_path.clone());
+            check_allowed_for_root(&src_rel, src_root, ctx, exclude_set, neg_exclude_set)?;
 
-            let dst_child = dst.map(|d| d.join(entry.file_name()));
-            if let Some(ref dp) = dst_child {
-                let dst_rel = diff_paths(dp, &ctx.root).unwrap_or_else(|| dp.clone());
-                ctx.check_rel_path_allowed(&dst_rel, exclude_set, neg_exclude_set)?;
+            let dst_child = dst.map(|(d, d_root)| (d.join(entry.file_name()), d_root));
+            if let Some((ref dp, d_root)) = dst_child {
+                let dst_rel = diff_paths(dp, d_root).unwrap_or_else(|| dp.clone());
+                check_allowed_for_root(&dst_rel, d_root, ctx, exclude_set, neg_exclude_set)?;
             }
 
             if ft.is_dir() {
                 let canon_src = dunce::canonicalize(&src_path).unwrap_or_else(|_| src_path.clone());
-                ctx.ensure_within_workspace(&canon_src, "directory entry")?;
+                ensure_within_root(&canon_src, src_root, "directory entry")?;
                 let canon_rel =
-                    diff_paths(&canon_src, &ctx.root).unwrap_or_else(|| canon_src.clone());
-                ctx.check_rel_path_allowed(&canon_rel, exclude_set, neg_exclude_set)?;
+                    diff_paths(&canon_src, src_root).unwrap_or_else(|| canon_src.clone());
+                check_allowed_for_root(&canon_rel, src_root, ctx, exclude_set, neg_exclude_set)?;
                 walk(
                     &src_path,
-                    dst_child.as_deref(),
+                    src_root,
+                    dst_child.as_ref().map(|(p, r)| (p.as_path(), *r)),
                     check_symlinks,
                     ctx,
                     exclude_set,
@@ -117,6 +134,7 @@ fn ensure_dir_children_allowed(
 
     walk(
         src_dir,
+        src_root,
         dst_dir,
         check_symlinks,
         ctx,
@@ -125,33 +143,58 @@ fn ensure_dir_children_allowed(
     )
 }
 
+struct TransferPaths {
+    src: PathBuf,
+    src_root: PathBuf,
+    dst: PathBuf,
+    dst_root: PathBuf,
+}
+
 fn validate_transfer_paths(
     args: &FsArgs,
     ctx: &ToolContext,
     verb: &str,
-) -> Result<(PathBuf, PathBuf)> {
-    let src = ctx.resolve_existing_path(&args.path)?;
-    if src == ctx.root {
-        bail!("Cannot {verb} workspace root");
+) -> Result<TransferPaths> {
+    let is_copy = matches!(args.action, FsAction::Copy);
+    let (src_root, src) = if is_copy {
+        ctx.resolve_readable_path_with_root(&args.path)?
+    } else {
+        ctx.resolve_existing_writable_path_with_root(&args.path)?
+    };
+    if !is_copy && ctx.is_protected_root(&src) {
+        bail!("Cannot {verb} protected root directory");
     }
-    ensure_not_git_metadata(&src, &ctx.root)?;
+    ensure_not_git_metadata(&src, &src_root)?;
 
-    let dst = ctx.resolve_new_path(&args.destination)?;
-    ensure_not_git_metadata(&dst, &ctx.root)?;
+    let (dst_root, dst, _) = ctx.resolve_writable_path_with_root(&args.destination, false)?;
+    ensure_not_git_metadata(&dst, &dst_root)?;
     if dst.starts_with(&src) {
         bail!("Cannot {verb} a directory into a subdirectory of itself");
     }
     if src.is_dir() {
-        let is_copy = matches!(args.action, FsAction::Copy);
-        ensure_dir_children_allowed(&src, Some(&dst), is_copy, ctx)?;
+        ensure_dir_children_allowed(&src, &src_root, Some((&dst, &dst_root)), is_copy, ctx)?;
     }
-    Ok((src, dst))
+    Ok(TransferPaths {
+        src,
+        src_root,
+        dst,
+        dst_root,
+    })
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path, ctx: &ToolContext) -> Result<usize> {
+fn copy_dir_recursive(
+    src: &Path,
+    src_root: &Path,
+    dst: &Path,
+    dst_root: &Path,
+    ctx: &ToolContext,
+) -> Result<usize> {
     fs::create_dir_all(dst)
         .with_context(|| format!("Failed to create directory {}", dst.display()))?;
-    ctx.ensure_within_workspace(dst, "copied directory")?;
+    ensure_within_root(dst, dst_root, "copied directory")?;
+
+    let src_skip_hidden = src_root != ctx.root;
+    let dst_skip_hidden = dst_root != ctx.root;
 
     let mut copied_files = 0usize;
     for entry in fs::read_dir(src)? {
@@ -164,11 +207,11 @@ fn copy_dir_recursive(src: &Path, dst: &Path, ctx: &ToolContext) -> Result<usize
             );
         }
         let src_path = entry.path();
-        ctx.ensure_not_excluded(&src_path)?;
+        ctx.ensure_not_excluded_under_opts(&src_path, src_root, src_skip_hidden)?;
         let dst_path = dst.join(entry.file_name());
-        ctx.ensure_not_excluded(&dst_path)?;
+        ctx.ensure_not_excluded_under_opts(&dst_path, dst_root, dst_skip_hidden)?;
         if file_type.is_dir() {
-            copied_files += copy_dir_recursive(&src_path, &dst_path, ctx)?;
+            copied_files += copy_dir_recursive(&src_path, src_root, &dst_path, dst_root, ctx)?;
         } else {
             fs::copy(&src_path, &dst_path)?;
             copied_files += 1;
@@ -196,13 +239,13 @@ fn count_dir_items(dir: &Path) -> (usize, usize, u64) {
 }
 
 fn resolve_remove_target(raw: &str, ctx: &ToolContext) -> Result<PathBuf> {
-    let target = ctx.resolve_existing_path(raw)?;
-    if target == ctx.root {
-        bail!("Cannot remove workspace root");
+    let (root, target) = ctx.resolve_existing_writable_path_with_root(raw)?;
+    if ctx.is_protected_root(&target) {
+        bail!("Cannot remove protected root directory");
     }
-    ensure_not_git_metadata(&target, &ctx.root)?;
+    ensure_not_git_metadata(&target, &root)?;
     if target.is_dir() {
-        ensure_dir_children_allowed(&target, None, false, ctx)?;
+        ensure_dir_children_allowed(&target, &root, None, false, ctx)?;
     }
     Ok(target)
 }
@@ -210,14 +253,18 @@ fn resolve_remove_target(raw: &str, ctx: &ToolContext) -> Result<PathBuf> {
 fn preview_action(args: &FsArgs, ctx: &ToolContext) -> Result<(String, Option<(String, String)>)> {
     match args.action {
         FsAction::List => {
-            let target = ctx.resolve_existing_under_root(&args.path, "path escapes workspace")?;
+            let (_, target) = ctx.resolve_readable_dir_with_root(&args.path)?;
             Ok((format!("List directory: {}", target.display()), None))
         }
         FsAction::Rename | FsAction::Copy => {
             let is_rename = matches!(args.action, FsAction::Rename);
-            let (src, _) =
+            let transfer =
                 validate_transfer_paths(args, ctx, if is_rename { "move" } else { "copy" })?;
-            let kind = if src.is_dir() { "directory" } else { "file" };
+            let kind = if transfer.src.is_dir() {
+                "directory"
+            } else {
+                "file"
+            };
             let title = if is_rename { "Move" } else { "Copy" };
             Ok((
                 format!(
@@ -266,12 +313,12 @@ fn preview_action(args: &FsArgs, ctx: &ToolContext) -> Result<(String, Option<(S
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "fs";
-    const DESCRIPTION: &'static str = "Performs workspace filesystem operations: list directory contents, rename/move paths, copy files/directories, or remove files/directories.";
+    const DESCRIPTION: &'static str = "Performs filesystem operations: list directory contents (CWD, read_roots, or write_roots), rename/move paths, copy files/directories, or remove files/directories (within CWD or write_roots).";
     const SUBACTIONS: &'static [&'static str] = &["list", "rename", "copy", "remove"];
     const DEFAULT_ACTION: Option<&'static str> = Some("list");
     const PARAM_HINT: &'static str = "<list|rename|copy|remove> [path] [destination]";
     const SHORT_SUMMARY: &'static str =
-        "List directory contents or rename, copy, and remove files/directories in the workspace.";
+        "List directory contents or rename, copy, and remove files/directories.";
     type Args = FsArgs;
 
     fn positional_keys(
@@ -314,46 +361,62 @@ impl BlockingTool for Tool {
 
         match args.action {
             FsAction::List => {
-                let target = ctx.resolve_existing_under_root(src_str, "path escapes workspace")?;
-                let rel_display = diff_paths(&target, &ctx.root)
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .map_or_else(|| ".".into(), |p| p.to_string_lossy().into_owned());
+                let (base_root, target) = ctx.resolve_readable_dir_with_root(src_str)?;
+                let display_label = if base_root == ctx.root {
+                    diff_paths(&target, &ctx.root)
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .map_or_else(|| ".".into(), |p| p.to_string_lossy().into_owned())
+                } else {
+                    format_tilde_path(&target)
+                };
                 let max_depth = args.max_depth.unwrap_or(1).clamp(1, 5);
                 let (exclude_set, neg_exclude_set) = ctx.build_exclude_globsets(&[], true)?;
                 let neg_exclude_ancestors = ctx.build_neg_exclude_ancestor_globset()?;
                 render_directory_listing(
                     &target,
-                    &ctx.root,
-                    &rel_display,
+                    &base_root,
+                    &display_label,
                     max_depth,
                     ctx.max_output_size,
                     |path| {
-                        let rel = diff_paths(path, &ctx.root).unwrap_or_else(|| path.to_path_buf());
+                        let rel = diff_paths(path, &base_root).unwrap_or_else(|| path.to_path_buf());
                         if path.is_dir() && neg_exclude_ancestors.is_match(&rel) {
                             return true;
                         }
-                        ctx.check_rel_path_allowed(&rel, &exclude_set, &neg_exclude_set)
-                            .is_ok()
+                        check_allowed_for_root(
+                            &rel,
+                            &base_root,
+                            ctx,
+                            &exclude_set,
+                            &neg_exclude_set,
+                        )
+                        .is_ok()
                     },
                 )
             }
             FsAction::Rename => {
-                let (src, dst) = validate_transfer_paths(&args, ctx, "move")?;
-                ensure_parent_dir(&dst, &ctx.root, "destination parent")?;
-                fs::rename(&src, &dst)
+                let transfer = validate_transfer_paths(&args, ctx, "move")?;
+                ensure_parent_dir(&transfer.dst, &transfer.dst_root, "destination parent")?;
+                fs::rename(&transfer.src, &transfer.dst)
                     .with_context(|| format!("Failed to rename '{src_str}' to '{dst_str}'"))?;
                 Ok(format!("Successfully moved '{src_str}' to '{dst_str}'"))
             }
             FsAction::Copy => {
-                let (src, dst) = validate_transfer_paths(&args, ctx, "copy")?;
-                ensure_parent_dir(&dst, &ctx.root, "destination parent")?;
-                if src.is_dir() {
-                    let count = copy_dir_recursive(&src, &dst, ctx)?;
+                let transfer = validate_transfer_paths(&args, ctx, "copy")?;
+                ensure_parent_dir(&transfer.dst, &transfer.dst_root, "destination parent")?;
+                if transfer.src.is_dir() {
+                    let count = copy_dir_recursive(
+                        &transfer.src,
+                        &transfer.src_root,
+                        &transfer.dst,
+                        &transfer.dst_root,
+                        ctx,
+                    )?;
                     Ok(format!(
                         "Successfully copied directory '{src_str}' to '{dst_str}' ({count} file(s))"
                     ))
                 } else {
-                    let bytes = fs::copy(&src, &dst)
+                    let bytes = fs::copy(&transfer.src, &transfer.dst)
                         .with_context(|| format!("Failed to copy '{src_str}' to '{dst_str}'"))?;
                     Ok(format!(
                         "Successfully copied '{src_str}' to '{dst_str}' ({})",

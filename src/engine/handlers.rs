@@ -2,7 +2,7 @@ use super::{
     CoreEngine, EngineEvent, PlanSource, PlanTaskItem, PlanUpdateKind, SessionKnowledgeAction,
     SessionToolsAction, TurnConfig, spawn_and_flatten,
 };
-use crate::config::{self, Config, Memory, MemoryScope};
+use crate::config::{self, Config, Memory};
 use crate::session::ChatMessage;
 use crate::tools::{self, ToolMeta};
 use std::fmt::Write as _;
@@ -189,13 +189,11 @@ impl CoreEngine {
                 {
                     self.ensure_prompt_playbooks_recorded();
                     let settings = self.config.knowledge.clone();
-                    let ws_key = self.config.workspace_key();
                     let max_output = self.active_max_tool_output_size;
                     let already_inlined = self.session.injected_knowledge_sources.clone();
                     if let Ok(briefs) = tokio::task::spawn_blocking(move || {
                         tools::knowledge::surface_briefs_for_loaded_tools(
                             &settings,
-                            &ws_key,
                             &newly_enabled,
                             Some(max_output),
                             max_output,
@@ -292,9 +290,8 @@ impl CoreEngine {
 
     async fn format_knowledge_status(&self) -> String {
         let settings = self.config.knowledge.clone();
-        let ws_key = self.config.workspace_key();
         let summaries = tokio::task::spawn_blocking(move || {
-            tools::knowledge::load_collection_summaries(&settings, &ws_key)
+            tools::knowledge::load_collection_summaries(&settings)
         })
         .await
         .unwrap_or_default();
@@ -389,15 +386,7 @@ impl CoreEngine {
         if summaries.is_empty() {
             out.push_str("  (none)");
         } else {
-            let ws_key = self.config.workspace_key();
             for s in &summaries {
-                let scope_label = if s.scope.is_empty() {
-                    "global".to_string()
-                } else if s.scope == ws_key {
-                    "workspace".to_string()
-                } else {
-                    config::format_tilde_path(std::path::Path::new(&s.scope))
-                };
                 let src_w = if s.source_count == 1 {
                     "source"
                 } else {
@@ -410,8 +399,8 @@ impl CoreEngine {
                 };
                 let _ = writeln!(
                     out,
-                    "  - [{} | {}] {} {src_w}, {} {chk_w}",
-                    s.collection, scope_label, s.source_count, s.chunk_count
+                    "  - [{}] {} {src_w}, {} {chk_w}",
+                    s.collection, s.source_count, s.chunk_count
                 );
             }
         }
@@ -583,34 +572,24 @@ impl CoreEngine {
         self.config.app.auto_approve_all = enabled;
     }
 
-    pub(super) async fn handle_set_memory(&mut self, scope: MemoryScope, memory: Memory) {
+    pub(super) async fn handle_set_memory(&mut self, memory: Memory) {
         info!(
-            "Updating {:?} Memory (enabled: {}, items: {})",
-            scope,
+            "Updating Memory (enabled: {}, items: {})",
             memory.enabled,
             memory.items.len()
         );
         let mem_to_save = memory.clone();
-        let history_dir = self.config.app.history_dir.clone();
-        let ws_key = self.config.workspace_key();
-        let save_res = spawn_and_flatten(move || {
-            config::save_scoped_memory(scope, &history_dir, &ws_key, &mem_to_save)
-        })
-        .await;
+        let save_res = spawn_and_flatten(move || config::save_memory(&mem_to_save)).await;
 
         match save_res {
             Ok(()) => {
-                let (global_memory, workspace_memory) = config::reload_memories(&self.config);
-                self.config.global_memory = global_memory.clone();
-                self.config.workspace_memory = workspace_memory.clone();
-                let _ = self.tx.send(EngineEvent::MemoryUpdated {
-                    global_memory,
-                    workspace_memory,
-                });
+                let reloaded = config::load_memory();
+                self.config.memory = reloaded.clone();
+                let _ = self.tx.send(EngineEvent::MemoryUpdated(reloaded));
             }
             Err(e) => {
                 error!("Failed to persist Memory: {e}");
-                self.config.set_scoped_memory(scope, memory);
+                self.config.memory = memory;
             }
         }
         self.emit_estimated_token_usage();
@@ -1128,7 +1107,6 @@ mod tests {
             tools::knowledge::KnowledgeArgs {
                 action: tools::knowledge::KnowledgeAction::Add,
                 collection: Some("git-notes".into()),
-                scope: Some(tools::knowledge::KnowledgeScope::Global),
                 content: Some("Rebase tip.".into()),
                 title: Some("Rebase".into()),
                 ..Default::default()
@@ -1229,7 +1207,6 @@ Restricted."#,
             tools::knowledge::KnowledgeArgs {
                 action: tools::knowledge::KnowledgeAction::Add,
                 collection: Some("shared".into()),
-                scope: Some(tools::knowledge::KnowledgeScope::Global),
                 title: Some("Shared Core Playbook".into()),
                 content: Some("SHARED_PROMPT_BODY_MARKER".into()),
                 pinned: Some(true),
@@ -1243,7 +1220,6 @@ Restricted."#,
             tools::knowledge::KnowledgeArgs {
                 action: tools::knowledge::KnowledgeAction::Add,
                 collection: Some("image_gen".into()),
-                scope: Some(tools::knowledge::KnowledgeScope::Global),
                 title: Some("Image Gen Playbook".into()),
                 content: Some("IMAGE_GEN_BODY_MARKER".into()),
                 pinned: Some(true),
@@ -1262,9 +1238,7 @@ Restricted."#,
 
         // Populate prompt snapshot as `CoreEngine` startup would so `edit_file`'s
         // shared playbook is already in `<tool_playbooks>`.
-        let ws_key = cfg.workspace_key();
-        cfg.tool_playbooks =
-            tools::knowledge::load_tool_playbooks_snapshot(&cfg.knowledge, &ws_key);
+        cfg.tool_playbooks = tools::knowledge::load_tool_playbooks_snapshot(&cfg.knowledge);
 
         let (tx, _rx) = unbounded_channel();
         let mut engine = CoreEngine::new("test-model".to_string(), cfg, tx).unwrap();

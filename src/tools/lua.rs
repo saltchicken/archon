@@ -63,6 +63,9 @@ pub struct LuaArgs {
     /// For `rocks_add`: an optional version constraint (e.g. `2.1`, `>=2.0`).
     #[serde(default)]
     version: String,
+    /// Optional project directory (relative to CWD, or absolute/`~/` under allowed roots). Defaults to CWD.
+    #[serde(default)]
+    dir: Option<String>,
 }
 
 /// Validate a LuaRocks package name. Package names are bare identifiers that may
@@ -163,8 +166,13 @@ impl ToolMeta for Tool {
 
 impl AsyncTool for Tool {
     async fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {
-        let (program, cmd_args, empty_msg, timeout_secs) = build_command(&args, ctx)?;
-        ctx.run_command_with_timeout(&program, &cmd_args, empty_msg, timeout_secs)
+        let require_write = !matches!(
+            args.action,
+            LuaAction::Lint | LuaAction::FmtCheck | LuaAction::RocksList
+        );
+        let work_dir = ctx.resolve_command_dir(args.dir.as_deref(), require_write)?;
+        let (program, cmd_args, empty_msg, timeout_secs) = build_command(&args, &work_dir, ctx)?;
+        ctx.run_command_in_with_timeout(&work_dir, &program, &cmd_args, empty_msg, timeout_secs)
             .await
     }
 }
@@ -173,12 +181,13 @@ impl AsyncTool for Tool {
 /// the message to report when the command produces no output, and the timeout.
 fn build_command(
     args: &LuaArgs,
+    work_dir: &std::path::Path,
     ctx: &ToolContext,
 ) -> Result<(String, Vec<String>, &'static str, u64)> {
     match args.action {
         LuaAction::Lint => {
             let mut cmd_args: Vec<String> = vec!["--no-color".into()];
-            push_scoped_path(&mut cmd_args, &args.path, ctx)?;
+            push_scoped_path(&mut cmd_args, &args.path, work_dir, ctx)?;
             Ok((
                 "luacheck".to_string(),
                 cmd_args,
@@ -188,7 +197,7 @@ fn build_command(
         }
         LuaAction::FmtCheck => {
             let mut cmd_args: Vec<String> = vec!["--check".into()];
-            push_scoped_path(&mut cmd_args, &args.path, ctx)?;
+            push_scoped_path(&mut cmd_args, &args.path, work_dir, ctx)?;
             Ok((
                 "stylua".to_string(),
                 cmd_args,
@@ -198,7 +207,7 @@ fn build_command(
         }
         LuaAction::Format => {
             let mut cmd_args: Vec<String> = Vec::new();
-            push_scoped_path(&mut cmd_args, &args.path, ctx)?;
+            push_scoped_path(&mut cmd_args, &args.path, work_dir, ctx)?;
             Ok((
                 "stylua".to_string(),
                 cmd_args,
@@ -208,7 +217,7 @@ fn build_command(
         }
         LuaAction::Test => {
             let mut cmd_args: Vec<String> = vec!["--output".into(), "plainTerminal".into()];
-            push_scoped_path(&mut cmd_args, &args.path, ctx)?;
+            push_scoped_path(&mut cmd_args, &args.path, work_dir, ctx)?;
             Ok((
                 "busted".to_string(),
                 cmd_args,
@@ -222,7 +231,7 @@ fn build_command(
             // Respect a project-local tree initialized via `luarocks init`
             // (`.luarocks/`), otherwise install into the user's local tree so
             // non-root runs don't fail writing to the system tree.
-            if !ctx.root.join(".luarocks").is_dir() {
+            if !work_dir.join(".luarocks").is_dir() {
                 cmd_args.push("--local".into());
             }
             cmd_args.push(package);
@@ -245,10 +254,14 @@ fn build_command(
     }
 }
 
-/// Append a validated, existing, workspace-scoped path argument. When `raw` is
-/// empty or `"."`, defaults to the workspace root (`.`) so the tool operates on
-/// the whole tree.
-fn push_scoped_path(cmd_args: &mut Vec<String>, raw: &str, ctx: &ToolContext) -> Result<()> {
+/// Append a validated, existing path argument scoped to `work_dir`. When `raw` is
+/// empty or `"."`, defaults to `.` so the tool operates on the whole tree.
+fn push_scoped_path(
+    cmd_args: &mut Vec<String>,
+    raw: &str,
+    work_dir: &std::path::Path,
+    ctx: &ToolContext,
+) -> Result<()> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed == "." {
         cmd_args.push(".".into());
@@ -257,8 +270,16 @@ fn push_scoped_path(cmd_args: &mut Vec<String>, raw: &str, ctx: &ToolContext) ->
     if trimmed.starts_with('-') {
         bail!("Security violation: 'path' cannot start with '-': '{trimmed}'");
     }
-    let canon = ctx.resolve_existing_path(trimmed)?;
-    let rel = pathdiff::diff_paths(&canon, &ctx.root)
+    let target = work_dir.join(super::executor::utils::path::validate_relative_path(
+        trimmed,
+    )?);
+    if !target.exists() {
+        bail!("Target path does not exist: '{trimmed}'");
+    }
+    let canon = super::executor::utils::path::ensure_within_root(&target, work_dir, trimmed)?;
+    let skip_hidden = work_dir != ctx.root;
+    ctx.ensure_not_excluded_under_opts(&canon, work_dir, skip_hidden)?;
+    let rel = pathdiff::diff_paths(&canon, work_dir)
         .unwrap_or(canon)
         .to_string_lossy()
         .into_owned();
@@ -286,6 +307,7 @@ mod tests {
             path: String::new(),
             package: String::new(),
             version: String::new(),
+            dir: None,
         }
     }
 
@@ -316,17 +338,24 @@ mod tests {
         );
         assert!(
             msg.contains(
-                "unknown field `crate_name`, expected one of `action`, `path`, `package`, `version`"
+                "unknown field `crate_name`, expected one of `action`, `path`, `package`, `version`, `dir`"
             ),
             "unexpected error: {msg}"
         );
+    }
+
+    fn build_cmd(
+        args: &LuaArgs,
+        ctx: &ToolContext,
+    ) -> anyhow::Result<(String, Vec<String>, &'static str, u64)> {
+        build_command(args, &ctx.root, ctx)
     }
 
     #[test]
     fn lint_uses_no_color_and_scopes_path() {
         let (_dir, ctx) = test_ctx();
         let a = lua_args("lint");
-        let (program, cmd_args, _, _) = build_command(&a, &ctx).unwrap();
+        let (program, cmd_args, _, _) = build_cmd(&a, &ctx).unwrap();
         assert_eq!(program, "luacheck");
         assert_eq!(cmd_args, vec!["--no-color", "."]);
 
@@ -334,7 +363,7 @@ mod tests {
         std::fs::write(ctx.root.join("src/app.lua"), "return {}\n").unwrap();
         let mut scoped = lua_args("lint");
         scoped.path = "src/app.lua".into();
-        let (_, scoped_args, _, _) = build_command(&scoped, &ctx).unwrap();
+        let (_, scoped_args, _, _) = build_cmd(&scoped, &ctx).unwrap();
         assert_eq!(scoped_args, vec!["--no-color", "src/app.lua"]);
     }
 
@@ -342,12 +371,12 @@ mod tests {
     fn fmt_check_and_format_use_stylua() {
         let (_dir, ctx) = test_ctx();
         let check = lua_args("fmt_check");
-        let (p1, c1, _, _) = build_command(&check, &ctx).unwrap();
+        let (p1, c1, _, _) = build_cmd(&check, &ctx).unwrap();
         assert_eq!(p1, "stylua");
         assert_eq!(c1, vec!["--check", "."]);
 
         let fmt = lua_args("format");
-        let (p2, c2, _, _) = build_command(&fmt, &ctx).unwrap();
+        let (p2, c2, _, _) = build_cmd(&fmt, &ctx).unwrap();
         assert_eq!(p2, "stylua");
         assert_eq!(c2, vec!["."]);
     }
@@ -356,7 +385,7 @@ mod tests {
     fn test_uses_busted_plain_terminal() {
         let (_dir, ctx) = test_ctx();
         let a = lua_args("test");
-        let (program, cmd_args, _, timeout) = build_command(&a, &ctx).unwrap();
+        let (program, cmd_args, _, timeout) = build_cmd(&a, &ctx).unwrap();
         assert_eq!(program, "busted");
         assert_eq!(cmd_args, vec!["--output", "plainTerminal", "."]);
         assert_eq!(timeout, super::LUA_TEST_TIMEOUT_SECS);
@@ -387,7 +416,7 @@ mod tests {
                 let mut a = lua_args(action);
                 a.path = bad_path.into();
                 assert!(
-                    build_command(&a, &ctx).is_err(),
+                    build_cmd(&a, &ctx).is_err(),
                     "expected action={action} path={bad_path:?} to be rejected"
                 );
             }
@@ -396,14 +425,14 @@ mod tests {
             for root_path in [".", "./"] {
                 let mut a = lua_args(action);
                 a.path = root_path.into();
-                let (_, cmd_args, _, _) = build_command(&a, &ctx).unwrap();
+                let (_, cmd_args, _, _) = build_cmd(&a, &ctx).unwrap();
                 assert_eq!(cmd_args.last().map(String::as_str), Some("."));
             }
 
             // Existing leading-dash file via `./-weird.lua` stays prefixed with `./`.
             let mut dash = lua_args(action);
             dash.path = "./-weird.lua".into();
-            let (_, cmd_args, _, _) = build_command(&dash, &ctx).unwrap();
+            let (_, cmd_args, _, _) = build_cmd(&dash, &ctx).unwrap();
             assert_eq!(cmd_args.last().map(String::as_str), Some("./-weird.lua"));
         }
     }
@@ -414,7 +443,7 @@ mod tests {
         let mut a = lua_args("rocks_add");
         a.package = "lua-cjson".into();
         a.version = "2.1".into();
-        let (program, cmd_args, _, timeout) = build_command(&a, &ctx).unwrap();
+        let (program, cmd_args, _, timeout) = build_cmd(&a, &ctx).unwrap();
         assert_eq!(program, "luarocks");
         assert_eq!(cmd_args, vec!["install", "--local", "lua-cjson", "2.1"]);
         assert_eq!(timeout, super::LUA_NETWORK_TIMEOUT_SECS);
@@ -422,29 +451,29 @@ mod tests {
         // When `.luarocks/` exists in the workspace (e.g. via `luarocks init`),
         // omit `--local` so LuaRocks installs into the project-local tree.
         std::fs::create_dir(ctx.root.join(".luarocks")).unwrap();
-        let (_, proj_args, _, _) = build_command(&a, &ctx).unwrap();
+        let (_, proj_args, _, _) = build_cmd(&a, &ctx).unwrap();
         assert_eq!(proj_args, vec!["install", "lua-cjson", "2.1"]);
 
         // Missing package fails.
         let no_pkg = lua_args("rocks_add");
-        assert!(build_command(&no_pkg, &ctx).is_err());
+        assert!(build_cmd(&no_pkg, &ctx).is_err());
 
         // Flag injection in package or version is rejected.
         let mut evil_pkg = lua_args("rocks_add");
         evil_pkg.package = "--config=evil".into();
-        assert!(build_command(&evil_pkg, &ctx).is_err());
+        assert!(build_cmd(&evil_pkg, &ctx).is_err());
 
         let mut evil_ver = lua_args("rocks_add");
         evil_ver.package = "lua-cjson".into();
         evil_ver.version = "--tree=/tmp/evil".into();
-        assert!(build_command(&evil_ver, &ctx).is_err());
+        assert!(build_cmd(&evil_ver, &ctx).is_err());
     }
 
     #[test]
     fn rocks_list_builds_argv() {
         let (_dir, ctx) = test_ctx();
         let a = lua_args("rocks_list");
-        let (program, cmd_args, _, _) = build_command(&a, &ctx).unwrap();
+        let (program, cmd_args, _, _) = build_cmd(&a, &ctx).unwrap();
         assert_eq!(program, "luarocks");
         assert_eq!(cmd_args, vec!["list"]);
     }

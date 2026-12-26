@@ -13,7 +13,7 @@ use super::{
         approval,
         utils::{
             http::SsrfPolicy,
-            path::{ensure_within_root, validate_relative_path},
+            path::validate_relative_path,
         },
     },
     parse_args, workspace_root_from_config,
@@ -68,7 +68,7 @@ pub struct ProcessRunnerArgs {
     /// Arguments passed directly to the executable (no shell splitting or expansion).
     #[serde(default)]
     args: Vec<String>,
-    /// Optional working directory relative to (or within) the workspace root. Defaults to the workspace root.
+    /// Optional working directory (relative to CWD, or absolute/`~/` under `app.write_roots`). Defaults to CWD.
     #[serde(default)]
     cwd: Option<String>,
     /// Timeout in seconds. For `run`: foreground execution budget (default from `[process_runner].default_timeout_secs`, capped by `max_timeout_secs`). For `spawn` with `port`: port-readiness wait budget.
@@ -209,7 +209,11 @@ fn check_command_policy(
     Ok(())
 }
 
-fn resolve_workdir(raw_cwd: Option<&str>, root: &Path) -> Result<(PathBuf, Option<String>)> {
+fn resolve_workdir(
+    raw_cwd: Option<&str>,
+    root: &Path,
+    extra_write_roots: &[PathBuf],
+) -> Result<(PathBuf, Option<String>)> {
     let canon_root = dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     match raw_cwd.map(str::trim).filter(|s| !s.is_empty()) {
         None => Ok((canon_root, None)),
@@ -223,11 +227,19 @@ fn resolve_workdir(raw_cwd: Option<&str>, root: &Path) -> Result<(PathBuf, Optio
             if !candidate.exists() {
                 bail!("'cwd' does not exist: '{raw}'");
             }
-            let canon = ensure_within_root(&candidate, &canon_root, "cwd")?;
+            let canon = dunce::canonicalize(&candidate)?;
+            let allowed = canon.starts_with(&canon_root)
+                || extra_write_roots.iter().any(|r| canon.starts_with(r));
+            if !allowed {
+                bail!(
+                    "Security violation: 'cwd' escapes current directory and configured write_roots"
+                );
+            }
             if !canon.is_dir() {
                 bail!("'cwd' is not a directory: '{raw}'");
             }
             let rel = pathdiff::diff_paths(&canon, &canon_root)
+                .filter(|p| !p.components().any(|c| matches!(c, std::path::Component::ParentDir)))
                 .map(|p| p.to_string_lossy().into_owned())
                 .filter(|s| !s.is_empty() && s != ".");
             Ok((canon, rel))
@@ -268,9 +280,10 @@ fn resolve_timeout_secs(
     Ok(requested.unwrap_or(default_timeout).min(max_timeout))
 }
 
-fn build_plan(
+fn build_plan_with_roots(
     args: &ProcessRunnerArgs,
     root: &Path,
+    extra_write_roots: &[PathBuf],
     settings: &ProcessRunnerSettings,
 ) -> Result<ExecutionPlan> {
     let command = args.command.trim();
@@ -289,7 +302,7 @@ fn build_plan(
     let port = validate_port(args.action, args.port)?;
     let timeout_secs =
         resolve_timeout_secs(args.action, args.timeout_secs, port.is_some(), settings)?;
-    let (workdir, relative_cwd) = resolve_workdir(args.cwd.as_deref(), root)?;
+    let (workdir, relative_cwd) = resolve_workdir(args.cwd.as_deref(), root, extra_write_roots)?;
     check_command_policy(command, &workdir, root, settings)?;
 
     Ok(ExecutionPlan {
@@ -301,6 +314,15 @@ fn build_plan(
         timeout_secs,
         port,
     })
+}
+
+#[cfg(test)]
+fn build_plan(
+    args: &ProcessRunnerArgs,
+    root: &Path,
+    settings: &ProcessRunnerSettings,
+) -> Result<ExecutionPlan> {
+    build_plan_with_roots(args, root, &[], settings)
 }
 
 /// Format a single argv token safely for human inspection in approval prompts.
@@ -582,7 +604,15 @@ impl ToolMeta for Tool {
 
         let root = workspace_root_from_config(config)
             .unwrap_or_else(|_| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-        let plan_res = build_plan(&parsed, &root, &config.process_runner);
+        let extra_write_roots: Vec<PathBuf> = config
+            .app
+            .write_roots
+            .iter()
+            .filter_map(|s| dunce::canonicalize(expand_tilde(s)).ok())
+            .filter(|p| p.is_dir())
+            .collect();
+        let plan_res =
+            build_plan_with_roots(&parsed, &root, &extra_write_roots, &config.process_runner);
 
         let mode = match (parsed.action, parsed.port) {
             (ProcessRunnerAction::Run, _) => {
@@ -642,7 +672,9 @@ impl ToolMeta for Tool {
 
 impl AsyncTool for Tool {
     async fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {
-        let plan = build_plan(&args, &ctx.root, &ctx.config.process_runner)?;
+        let extra_write_roots = ctx.extra_write_roots();
+        let plan =
+            build_plan_with_roots(&args, &ctx.root, &extra_write_roots, &ctx.config.process_runner)?;
         match plan.action {
             ProcessRunnerAction::Run => execute_run(&plan, ctx).await,
             ProcessRunnerAction::Spawn => {

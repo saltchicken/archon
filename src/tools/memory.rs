@@ -1,9 +1,7 @@
-use super::{
-    BlockingTool, SessionToolState, ToolContext, ToolMeta, executor::approval, parse_args,
-};
+use super::{BlockingTool, ToolContext, ToolMeta, executor::approval, parse_args};
 use crate::config::{
-    Config, Memory, MemoryScope, clean_memory_item, format_tilde_path, global_memory_path,
-    load_scoped_memory_file, load_workspace_memory_db, save_scoped_memory,
+    Config, Memory, clean_memory_item, format_tilde_path, global_memory_path, load_memory_file,
+    save_memory_file,
 };
 use anyhow::{Result, bail};
 use schemars::JsonSchema;
@@ -25,9 +23,9 @@ pub enum MemoryAction {
     /// Remove a persistent fact by 1-based index or substring match.
     #[serde(alias = "delete", alias = "rm")]
     Remove,
-    /// Replace all persistent memory items in the target scope.
+    /// Replace all persistent memory items.
     Set,
-    /// Clear all persistent memory items in the target scope.
+    /// Clear all persistent memory items.
     Clear,
     /// Enable persistent memory injection into the system prompt.
     Enable,
@@ -39,57 +37,12 @@ pub enum MemoryAction {
 pub struct MemoryArgs {
     /// The memory operation to perform.
     pub action: MemoryAction,
-    /// Target scope (`global` or `workspace`). Defaults to `global`.
-    #[serde(default)]
-    pub scope: MemoryScope,
     /// Fact text to add (for `add`), or query/1-based index to remove (for `remove`), or newline-separated facts (for `set`).
     #[serde(default, alias = "fact", alias = "text", alias = "content")]
     pub item: String,
     /// Optional list of facts for `add` or `set`.
     #[serde(default, alias = "facts", alias = "entries")]
     pub items: Vec<String>,
-}
-
-fn resolve_workspace_key(ctx: &ToolContext) -> String {
-    if ctx
-        .config
-        .workspace
-        .as_deref()
-        .is_some_and(|s| !s.trim().is_empty())
-    {
-        ctx.config.workspace_key()
-    } else {
-        dunce::canonicalize(&ctx.root)
-            .unwrap_or_else(|_| ctx.root.clone())
-            .to_string_lossy()
-            .into_owned()
-    }
-}
-
-fn scope_display(scope: MemoryScope, ctx: &ToolContext, ws_key: &str) -> String {
-    match scope {
-        MemoryScope::Global => format_tilde_path(&global_memory_path()),
-        MemoryScope::Workspace => format!(
-            "{} [workspace: {}]",
-            format_tilde_path(&crate::db::archon_db_path(&ctx.config.app.history_dir)),
-            format_tilde_path(Path::new(ws_key)),
-        ),
-    }
-}
-
-fn load_scope_for_tool(
-    scope: MemoryScope,
-    ctx: &ToolContext,
-    ws_key: &str,
-) -> Result<(String, Memory)> {
-    match scope {
-        MemoryScope::Global => load_scoped_memory_file(&global_memory_path(), true),
-        MemoryScope::Workspace => {
-            let mem = load_workspace_memory_db(&ctx.config.app.history_dir, ws_key)?;
-            let original = mem.to_markdown_file();
-            Ok((original, mem))
-        }
-    }
 }
 
 fn collect_input_items(args: &MemoryArgs) -> Vec<String> {
@@ -101,13 +54,9 @@ fn collect_input_items(args: &MemoryArgs) -> Vec<String> {
     Memory::new(raw, true).items
 }
 
-fn preview_mutation(
-    args: &MemoryArgs,
-    ctx: &ToolContext,
-) -> Result<(String, String, String, String, Memory)> {
-    let ws_key = resolve_workspace_key(ctx);
-    let display = scope_display(args.scope, ctx, &ws_key);
-    let (original, mut mem) = load_scope_for_tool(args.scope, ctx, &ws_key)?;
+fn preview_mutation_at(args: &MemoryArgs, mem_path: &Path) -> Result<(String, String, String, Memory)> {
+    let display = format_tilde_path(mem_path);
+    let (original, mut mem) = load_memory_file(mem_path)?;
 
     match args.action {
         MemoryAction::List | MemoryAction::Read => {
@@ -158,29 +107,56 @@ fn preview_mutation(
     }
 
     let updated = mem.to_markdown_file();
-    Ok((ws_key, display, original, updated, mem))
+    Ok((display, original, updated, mem))
+}
+
+fn execute_at(args: &MemoryArgs, mem_path: &Path) -> Result<String> {
+    match args.action {
+        MemoryAction::List | MemoryAction::Read => {
+            let display = format_tilde_path(mem_path);
+            let (_, mem) = load_memory_file(mem_path)?;
+            let status_str = if mem.enabled { "ENABLED" } else { "DISABLED" };
+
+            let mut out = format!("Memory ({display}) [{status_str}]:\n");
+            if mem.items.is_empty() {
+                out.push_str("  (empty)\n");
+            } else {
+                for (i, item) in mem.items.iter().enumerate() {
+                    out.push_str(&format!("  {}. {item}\n", i + 1));
+                }
+            }
+            Ok(out.trim_end().to_string())
+        }
+        _ => {
+            let (display, _, _, mem) = preview_mutation_at(args, mem_path)?;
+            save_memory_file(mem_path, &mem)?;
+            Ok(format!(
+                "Updated {display} (enabled: {}, items: {}).",
+                mem.enabled,
+                mem.items.len()
+            ))
+        }
+    }
 }
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "memory";
-    const DESCRIPTION: &'static str = "Reads or updates persistent user & workspace memory (global `MEMORY.md` and workspace memory in `archon.db`) that is automatically injected into the system prompt across sessions.";
+    const DESCRIPTION: &'static str = "Reads or updates persistent user memory (`MEMORY.md`) that is automatically injected into the system prompt across sessions.";
     const SUBACTIONS: &'static [&'static str] = &[
         "list", "read", "add", "remove", "set", "clear", "enable", "disable",
     ];
     const DEFAULT_ACTION: Option<&'static str> = Some("list");
     const PARAM_HINT: &'static str =
-        "<list|read|add|remove|set|clear|enable|disable> [global|workspace] [item]";
-    const SHORT_SUMMARY: &'static str = "Read or update persistent global and workspace memory.";
+        "<list|read|add|remove|set|clear|enable|disable> [item]";
+    const SHORT_SUMMARY: &'static str = "Read or update persistent user memory.";
     type Args = MemoryArgs;
 
     fn positional_keys(
-        token: &str,
+        _token: &str,
         map: &serde_json::Map<String, serde_json::Value>,
     ) -> &'static [&'static str] {
         if !map.contains_key("action") {
             &["action"]
-        } else if matches!(token, "global" | "workspace") {
-            &["scope", "item"]
         } else {
             &["item"]
         }
@@ -190,68 +166,27 @@ impl ToolMeta for Tool {
         out: &mut String,
         args: &serde_json::Value,
         obj: &serde_json::Map<String, serde_json::Value>,
-        config: &Config,
-        active_skill: Option<&str>,
+        _config: &Config,
+        _active_skill: Option<&str>,
     ) {
         approval::append_filtered_kvs(out, obj, &[]);
 
         if let Ok(parsed) = parse_args::<MemoryArgs>(args, Self::NAME)
-            && let Ok(ctx) =
-                ToolContext::new(config, active_skill, None, &SessionToolState::default(), 0)
             && !matches!(parsed.action, MemoryAction::List | MemoryAction::Read)
         {
+            let mem_path = global_memory_path();
             approval::append_diff_result(
                 out,
-                preview_mutation(&parsed, &ctx).map(|(_, d, o, u, _)| (d, o, u, None)),
+                preview_mutation_at(&parsed, &mem_path).map(|(d, o, u, _)| (d, o, u, None)),
             );
         }
     }
 }
 
 impl BlockingTool for Tool {
-    fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {
-        match args.action {
-            MemoryAction::List | MemoryAction::Read => {
-                let ws_key = resolve_workspace_key(ctx);
-                let global_display = scope_display(MemoryScope::Global, ctx, &ws_key);
-                let ws_display = scope_display(MemoryScope::Workspace, ctx, &ws_key);
-                let (_, global_mem) = load_scope_for_tool(MemoryScope::Global, ctx, &ws_key)?;
-                let (_, ws_mem) = load_scope_for_tool(MemoryScope::Workspace, ctx, &ws_key)?;
-
-                let status_str = |enabled: bool| if enabled { "ENABLED" } else { "DISABLED" };
-                let effective_enabled =
-                    global_mem.enabled || (ws_mem.enabled && !ws_mem.items.is_empty());
-
-                let mut out = format!("Memory Status: {}\n", status_str(effective_enabled));
-                for (label, location, mem) in [
-                    ("Global", &global_display, &global_mem),
-                    ("Workspace", &ws_display, &ws_mem),
-                ] {
-                    out.push_str(&format!(
-                        "\n{label} ({location}) [{}]:\n",
-                        status_str(mem.enabled)
-                    ));
-                    if mem.items.is_empty() {
-                        out.push_str("  (empty)\n");
-                    } else {
-                        for (i, item) in mem.items.iter().enumerate() {
-                            out.push_str(&format!("  {}. {item}\n", i + 1));
-                        }
-                    }
-                }
-
-                Ok(out.trim_end().to_string())
-            }
-            _ => {
-                let (ws_key, display, _, _, mem) = preview_mutation(&args, ctx)?;
-                save_scoped_memory(args.scope, &ctx.config.app.history_dir, &ws_key, &mem)?;
-                Ok(format!(
-                    "Updated {display} (enabled: {}, items: {}).",
-                    mem.enabled,
-                    mem.items.len()
-                ))
-            }
-        }
+    fn execute(args: Self::Args, _ctx: &ToolContext) -> Result<String> {
+        let mem_path = global_memory_path();
+        execute_at(&args, &mem_path)
     }
 }
 
@@ -260,73 +195,50 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
 
-    fn test_ctx(tmp: &tempfile::TempDir) -> ToolContext {
-        let mut cfg = Config::default();
-        cfg.app.history_dir = tmp.path().to_string_lossy().into_owned();
-        cfg.workspace = Some(tmp.path().to_string_lossy().into_owned());
-        ToolContext {
-            root: tmp.path().to_path_buf(),
-            max_output_size: 32_768,
-            active_skill: None,
-            session_id: None,
-            session_tools: SessionToolState::default(),
-            config: cfg,
-            attachments: None,
-            bg_tasks: None,
-        }
-    }
-
-    fn run(
-        action: MemoryAction,
-        item: &str,
-        items: Vec<&str>,
-        ctx: &ToolContext,
-    ) -> Result<String> {
-        Tool::execute(
-            MemoryArgs {
+    fn run(action: MemoryAction, item: &str, items: Vec<&str>, mem_path: &Path) -> Result<String> {
+        execute_at(
+            &MemoryArgs {
                 action,
-                scope: MemoryScope::Workspace,
                 item: item.into(),
                 items: items.into_iter().map(String::from).collect(),
             },
-            ctx,
+            mem_path,
         )
     }
 
     #[test]
-    fn workspace_memory_tool_crud_persists_in_archon_db() {
+    fn memory_tool_crud_persists_in_memory_md() {
         let tmp = tempfile::tempdir().unwrap();
-        let ctx = test_ctx(&tmp);
+        let mem_path = tmp.path().join("MEMORY.md");
 
         run(
             MemoryAction::Add,
             "Uses Cargo workspace",
             vec!["Runs on Linux"],
-            &ctx,
+            &mem_path,
         )
         .unwrap();
-        let ws_key = resolve_workspace_key(&ctx);
-        let mem = load_workspace_memory_db(&ctx.config.app.history_dir, &ws_key).unwrap();
+        let (_, mem) = load_memory_file(&mem_path).unwrap();
         assert!(mem.enabled);
         assert_eq!(mem.items, vec!["Uses Cargo workspace", "Runs on Linux"]);
 
-        run(MemoryAction::Remove, "1", vec![], &ctx).unwrap();
-        let mem = load_workspace_memory_db(&ctx.config.app.history_dir, &ws_key).unwrap();
+        run(MemoryAction::Remove, "1", vec![], &mem_path).unwrap();
+        let (_, mem) = load_memory_file(&mem_path).unwrap();
         assert_eq!(mem.items, vec!["Runs on Linux"]);
 
-        run(MemoryAction::Disable, "", vec![], &ctx).unwrap();
-        let mem = load_workspace_memory_db(&ctx.config.app.history_dir, &ws_key).unwrap();
+        run(MemoryAction::Disable, "", vec![], &mem_path).unwrap();
+        let (_, mem) = load_memory_file(&mem_path).unwrap();
         assert!(!mem.enabled);
         assert_eq!(mem.items, vec!["Runs on Linux"]);
 
-        run(MemoryAction::Set, "Single fact", vec![], &ctx).unwrap();
-        let mem = load_workspace_memory_db(&ctx.config.app.history_dir, &ws_key).unwrap();
+        run(MemoryAction::Set, "Single fact", vec![], &mem_path).unwrap();
+        let (_, mem) = load_memory_file(&mem_path).unwrap();
         assert!(!mem.enabled);
         assert_eq!(mem.items, vec!["Single fact"]);
 
-        run(MemoryAction::Enable, "", vec![], &ctx).unwrap();
-        run(MemoryAction::Clear, "", vec![], &ctx).unwrap();
-        let mem = load_workspace_memory_db(&ctx.config.app.history_dir, &ws_key).unwrap();
+        run(MemoryAction::Enable, "", vec![], &mem_path).unwrap();
+        run(MemoryAction::Clear, "", vec![], &mem_path).unwrap();
+        let (_, mem) = load_memory_file(&mem_path).unwrap();
         assert!(mem.enabled);
         assert!(mem.items.is_empty());
     }

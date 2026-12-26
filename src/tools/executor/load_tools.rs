@@ -316,12 +316,10 @@ pub(crate) fn execute_with_briefs(
             &ctx.session_tools,
             ctx.active_skill.as_deref(),
         ) {
-        let ws_key = ctx.config.workspace_key();
         let remaining_output = ctx.max_output_size.saturating_sub(summary.len() + 64);
         let empty = HashSet::new();
         crate::tools::knowledge::surface_briefs_for_loaded_tools(
             &ctx.config.knowledge,
-            &ws_key,
             &res.newly_loaded,
             Some(ctx.max_output_size),
             remaining_output,

@@ -2,7 +2,7 @@ use super::{
     ActiveModal, SessionView, StatusView, TuiApp, chat_block, create_memory_area,
     render::sanitize_line, theme, titled_block,
 };
-use crate::config::{Memory, MemoryScope, load_scoped_memory};
+use crate::config::{Memory, load_memory};
 use crate::engine::{EngineCommand, TruncatedToolAction};
 use crate::session::{SessionSummary, truncate_str};
 use ratatui::{
@@ -220,71 +220,21 @@ impl TuiApp {
             .unwrap_or(0);
     }
 
-    fn memory_draft(&self, scope: MemoryScope) -> &Memory {
-        match scope {
-            MemoryScope::Global => &self.global_memory_draft,
-            MemoryScope::Workspace => &self.workspace_memory_draft,
-        }
-    }
-
-    pub(super) fn commit_active_memory_scope_draft(&mut self) {
-        let raw_text = self.memory_area.lines().join("\n");
-        let mem = Memory::from_editor_text(&raw_text, self.memory_enabled_draft);
-        match self.memory_scope {
-            MemoryScope::Global => self.global_memory_draft = mem,
-            MemoryScope::Workspace => self.workspace_memory_draft = mem,
-        }
-    }
-
-    pub(super) fn load_active_memory_scope_draft(&mut self) {
-        let draft = self.memory_draft(self.memory_scope);
-        let text = draft.to_editor_text();
-        self.memory_enabled_draft = draft.enabled;
-        self.memory_area = create_memory_area(self.memory_scope, &text);
-    }
-
-    pub(super) fn toggle_memory_scope(&mut self) {
-        self.commit_active_memory_scope_draft();
-        self.memory_scope = self.memory_scope.toggle();
-        self.load_active_memory_scope_draft();
-    }
-
     pub(super) fn save_memory_modal(&mut self) {
-        self.commit_active_memory_scope_draft();
+        let raw_text = self.memory_area.lines().join("\n");
+        let draft = Memory::from_editor_text(&raw_text, self.memory_enabled_draft);
+        self.memory_draft = draft.clone();
         self.modal = ActiveModal::None;
-
-        let active_scope = self.memory_scope;
-        let inactive_scope = active_scope.toggle();
-
-        for (scope, force_save) in [(inactive_scope, false), (active_scope, true)] {
-            let draft = self.memory_draft(scope).clone();
-            if force_save || &draft != self.config.scoped_memory(scope) {
-                self.config.set_scoped_memory(scope, draft.clone());
-                let _ = self.cmd_tx.send(EngineCommand::SetMemory {
-                    scope,
-                    memory: draft,
-                });
-            }
-        }
+        self.config.memory = draft.clone();
+        let _ = self.cmd_tx.send(EngineCommand::SetMemory(draft));
     }
 
     pub(super) fn open_memory_modal(&mut self) {
-        let ws_key = self.config.workspace_key();
-        let global_mem =
-            load_scoped_memory(MemoryScope::Global, &self.config.app.history_dir, &ws_key)
-                .unwrap_or_else(|_| self.config.global_memory.clone());
-        let ws_mem = load_scoped_memory(
-            MemoryScope::Workspace,
-            &self.config.app.history_dir,
-            &ws_key,
-        )
-        .unwrap_or_else(|_| self.config.workspace_memory.clone());
-
-        self.config.global_memory = global_mem.clone();
-        self.config.workspace_memory = ws_mem.clone();
-        self.global_memory_draft = global_mem;
-        self.workspace_memory_draft = ws_mem;
-        self.load_active_memory_scope_draft();
+        let mem = load_memory();
+        self.config.memory = mem.clone();
+        self.memory_draft = mem.clone();
+        self.memory_enabled_draft = mem.enabled;
+        self.memory_area = create_memory_area(&mem.to_editor_text());
         self.modal = ActiveModal::Memory;
     }
 
@@ -682,22 +632,12 @@ impl TuiApp {
         } else {
             ("DISABLED", theme::STATUS_DISABLED)
         };
-        let (global_style, ws_style) = tab_styles(
-            self.memory_scope == MemoryScope::Global,
-            theme::TAB_GLOBAL_ACTIVE,
-            theme::TAB_WORKSPACE_ACTIVE,
-        );
-        let header_title = match self.memory_scope {
-            MemoryScope::Global => "Persistent Memory (MEMORY.md) ",
-            MemoryScope::Workspace => "Persistent Memory (archon.db) ",
-        };
         let header = Line::from(vec![
-            Span::styled(header_title, Style::default().fg(theme::MODAL_TITLE_ACCENT)),
-            Span::raw("│ Scope: ["),
-            Span::styled("Global", global_style),
-            Span::raw(" / "),
-            Span::styled("Workspace", ws_style),
-            Span::raw("] │ "),
+            Span::styled(
+                "Persistent Memory (MEMORY.md) ",
+                Style::default().fg(theme::MODAL_TITLE_ACCENT),
+            ),
+            Span::raw("│ "),
             Span::styled(
                 format!("Status: {status_label}"),
                 Style::default()
@@ -710,7 +650,7 @@ impl TuiApp {
             " Memory (^P) ",
             header,
             &self.memory_area,
-            " [Tab/^S] Toggle Scope (Global/Workspace)\n [^E] Toggle ON/OFF\n [^X] Clear\n [⇧⏎] Newline\n [⏎] Save & Persist\n [Esc] Cancel",
+            " [^E] Toggle ON/OFF\n [^X] Clear\n [⇧⏎] Newline\n [⏎] Save & Persist\n [Esc] Cancel",
         );
     }
 

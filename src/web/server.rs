@@ -56,8 +56,7 @@ impl WebStateSnapshot {
         let num_ctx = config.context_for_model(&model);
         let max_tool_output_size = config.max_tool_output_for_model(&model);
         let memory = WireEvent::MemoryUpdated {
-            global_memory: WireMemory::from(&config.global_memory),
-            workspace_memory: WireMemory::from(&config.workspace_memory),
+            memory: WireMemory::from(&config.memory),
         };
         let skills = WireEvent::SkillsUpdated {
             skills: config
@@ -102,7 +101,7 @@ impl WebStateSnapshot {
                 self.pending_approval = None;
                 self.pending_truncated = None;
             }
-            EngineEvent::MemoryUpdated { .. } => {
+            EngineEvent::MemoryUpdated(_) => {
                 self.memory = wire.clone();
             }
             EngineEvent::SkillsUpdated(_) => {
@@ -117,29 +116,8 @@ impl WebStateSnapshot {
                 self.num_ctx = *num_ctx;
                 self.max_tool_output_size = *max_tool_output_size;
             }
-            EngineEvent::WorkspaceSwitched {
-                config,
-                model,
-                num_ctx,
-                max_tool_output_size,
-            } => {
-                self.config = (**config).clone();
-                self.model.clone_from(model);
-                self.num_ctx = *num_ctx;
-                self.max_tool_output_size = *max_tool_output_size;
-                self.memory = WireEvent::MemoryUpdated {
-                    global_memory: WireMemory::from(&config.global_memory),
-                    workspace_memory: WireMemory::from(&config.workspace_memory),
-                };
-                self.skills = WireEvent::SkillsUpdated {
-                    skills: config
-                        .skills
-                        .iter()
-                        .map(WireSkillDefinition::from)
-                        .collect(),
-                };
-                self.pending_approval = None;
-                self.pending_truncated = None;
+            EngineEvent::CwdChanged(path) => {
+                self.config.workspace = Some(path.clone());
             }
             EngineEvent::SessionToolsUpdated(_) => {
                 self.session_tools = wire.clone();
@@ -909,7 +887,7 @@ mod tests {
     #[tokio::test]
     async fn ws_replays_snapshot_relays_commands_and_cleans_up_on_disconnect() {
         let mut config = Config {
-            global_memory: Memory {
+            memory: Memory {
                 enabled: true,
                 items: vec!["Prefers Rust".into()],
             },
@@ -957,7 +935,7 @@ mod tests {
             if ty == "model_config_updated" {
                 saw_model_ctx = val["num_ctx"].as_u64().unwrap();
             } else if ty == "memory_updated" {
-                saw_memory_item = val["global_memory"]["items"]
+                saw_memory_item = val["memory"]["items"]
                     .as_array()
                     .unwrap()
                     .iter()

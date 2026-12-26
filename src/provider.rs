@@ -1445,8 +1445,6 @@ mod tests {
             .into_owned();
         fx.cfg.knowledge_collections = vec![tools::knowledge::KnowledgeCollectionEntry {
             name: "image_gen".into(),
-            has_global: true,
-            has_workspace: false,
         }];
         fx.cfg.knowledge.tools.insert(
             "image_gen".into(),
@@ -1468,14 +1466,14 @@ mod tests {
             o_base["messages"][0]["content"]
                 .as_str()
                 .unwrap()
-                .contains("- image_gen (global; tools: image_gen)"),
+                .contains("- image_gen (tools: image_gen)"),
             "expected <knowledge> block with bound-tool tag in Ollama system prompt"
         );
         assert!(
             g_base["systemInstruction"]["parts"][0]["text"]
                 .as_str()
                 .unwrap()
-                .contains("- image_gen (global; tools: image_gen)"),
+                .contains("- image_gen (tools: image_gen)"),
             "expected <knowledge> block with bound-tool tag in Gemini system prompt"
         );
 
@@ -1494,7 +1492,6 @@ mod tests {
             tools::knowledge::KnowledgeArgs {
                 action: tools::knowledge::KnowledgeAction::Add,
                 collection: Some("brand-new-topic".into()),
-                scope: Some(tools::knowledge::KnowledgeScope::Global),
                 content: Some("Fresh note added mid-session.".into()),
                 title: Some("Mid-session".into()),
                 ..Default::default()
@@ -1535,7 +1532,7 @@ mod tests {
 
         // Add a memory fact; the `<memory>` block lives in the system prompt.
         fx.cfg
-            .global_memory
+            .memory
             .items
             .push("User prefers concise answers".to_string());
 
