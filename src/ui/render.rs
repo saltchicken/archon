@@ -499,6 +499,11 @@ impl TuiApp {
                     if cmd.eq_ignore_ascii_case("cd") {
                         return Some(" Prompt — /cd <path> ".into());
                     }
+                    if cmd.eq_ignore_ascii_case("state") {
+                        return Some(
+                            " Prompt — /state [config | tools [@skill] | pinned | images] ".into(),
+                        );
+                    }
                 }
                 let base_name = cmd.split_once(':').map_or(cmd, |(n, _)| n);
                 return tools::canonical_tool_name(base_name).map(|canonical| {
@@ -868,16 +873,9 @@ impl TuiApp {
         }
     }
 
-    fn effective_status_skill(&self) -> Option<&SkillDefinition> {
-        let first_trimmed = self
-            .text_area
-            .lines()
-            .first()
-            .map_or("", |l| l.trim_start());
-        if let Some((cmd_token, _)) = skills::parse_at_command(first_trimmed)
-            && let Some(skill) = skills::find_skill(&self.config, cmd_token)
-        {
-            return Some(skill);
+    fn effective_state_skill(&self) -> Option<&SkillDefinition> {
+        if let Some(ref name) = self.state_tools_skill {
+            return skills::find_skill(&self.config, name);
         }
         if (self.is_streaming
             || self.active_tool_status.is_some()
@@ -890,8 +888,8 @@ impl TuiApp {
         None
     }
 
-    pub(super) fn build_state_config_lines(&self) -> (String, Vec<Line<'static>>) {
-        let config_title = " Config ".to_string();
+    pub(super) fn build_state_config_lines(&self, max_width: usize) -> (String, Vec<Line<'static>>) {
+        let config_title = " Config (^B) ".to_string();
 
         let pct = (self.used_tokens as f64 / f64::from(self.num_ctx.max(1))) * 100.0;
         let auto_compact_pct = self.config.app.effective_auto_compact_threshold() * 100.0;
@@ -980,19 +978,23 @@ impl TuiApp {
             ("OFF (blocked)".to_string(), theme::STATUS_DISABLED)
         };
 
+        let dir_max = max_width.saturating_sub(10).max(22);
+        let model_max = max_width.saturating_sub(20).max(18);
+        let bg_label_max = max_width.saturating_sub(30).max(28);
+
         let mut lines = vec![
             Line::from(vec![
                 Span::raw("Dir:     "),
                 Span::styled(
-                    truncate_str(&dir, 22),
-                    Style::default().fg(theme::STATUS_DIR),
+                    truncate_str(&dir, dir_max),
+                    Style::default().fg(theme::STATE_DIR),
                 ),
             ]),
             Line::from(vec![
                 Span::raw("Model:   "),
                 Span::styled(
-                    truncate_str(&self.model, 14),
-                    Style::default().fg(theme::STATUS_MODEL),
+                    truncate_str(&self.model, model_max),
+                    Style::default().fg(theme::STATE_MODEL),
                 ),
                 model_src_span,
                 Span::raw(" (^N)"),
@@ -1067,7 +1069,7 @@ impl TuiApp {
                 ),
             ]));
             for task in &self.background_tasks {
-                let label = truncate_str(&sanitize_line(&task.label), 28);
+                let label = truncate_str(&sanitize_line(&task.label), bg_label_max);
                 let status = sanitize_line(task.status.trim());
                 let detail = if status.is_empty() || status == "running" {
                     format!("{}s", task.elapsed_secs)
@@ -1089,7 +1091,7 @@ impl TuiApp {
     }
 
     pub(super) fn build_state_tool_lines(&self) -> (String, Vec<Line<'static>>) {
-        let active_skill = self.effective_status_skill();
+        let active_skill = self.effective_state_skill();
         let active_skill_name = active_skill.map(|s| s.name.as_str());
         let total_tools = tools::ALL_TOOL_NAMES.len();
 
@@ -1113,7 +1115,7 @@ impl TuiApp {
         } else if let Some(sk) = active_skill {
             if deferred_count > 0 {
                 format!(
-                    " Tools: @{} ({loaded_count}+{deferred_count}/{total_tools}, {kb}KB) ",
+                    " Tools: @{} ({loaded_count}+{deferred_count}/{total_tools}, {kb}KB) (^T) ",
                     sk.trigger()
                 )
             } else {
@@ -1625,12 +1627,12 @@ mod tests {
     }
 
     #[test]
-    fn status_config_lines_include_active_background_tasks_when_present() {
+    fn state_config_lines_include_active_background_tasks_when_present() {
         let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
         let mut app = TuiApp::new("test-model".into(), Config::default(), cmd_tx);
 
         // No background tasks → no BgJobs row.
-        let (_, empty_lines) = app.build_state_config_lines();
+        let (_, empty_lines) = app.build_state_config_lines(80);
         let empty_text: String = empty_lines
             .iter()
             .map(|l| {
@@ -1651,7 +1653,7 @@ mod tests {
             status: "sampling... 5s elapsed".into(),
             elapsed_secs: 5,
         });
-        let (_, active_lines) = app.build_state_config_lines();
+        let (_, active_lines) = app.build_state_config_lines(80);
         let active_text: String = active_lines
             .iter()
             .map(|l| {
@@ -1979,5 +1981,159 @@ mod tests {
         assert!(load_expanded.contains("Activated tool schema(s) for next turn: image_gen."));
         assert!(load_expanded.contains("▸ Working knowledge +"));
         assert!(!load_expanded.contains("Brief body line"));
+    }
+
+    #[test]
+    fn state_prompt_hint_skill_preview_and_wide_config_truncation() {
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let mut cfg = Config {
+            workspace: Some("/tmp/a-much-longer-workspace-directory-name".into()),
+            ..Default::default()
+        };
+        cfg.skills.push(SkillDefinition {
+            name: "coder".into(),
+            command: "code".into(),
+            description: "Coding skill".into(),
+            prompt: "Write code.".into(),
+            tools: vec!["read_file".into()],
+            ..Default::default()
+        });
+        let mut app = TuiApp::new("claude-sonnet-4-5-20250929".into(), cfg, cmd_tx);
+
+        // Prompt hint shows `/state` usage once a space follows `/state`.
+        app.text_area = super::super::create_text_area_with("/state ");
+        let hint = app
+            .prompt_hint_title()
+            .expect("expected prompt hint for `/state `");
+        assert!(hint.contains("/state [config | tools [@skill] | pinned | images]"), "{hint}");
+
+        // Wide modal width preserves long workspace paths and model names (no 22/14-char clipping).
+        let (cfg_title, cfg_lines) = app.build_state_config_lines(80);
+        assert!(cfg_title.contains("Config (^B)"), "{cfg_title}");
+        let cfg_text: String = cfg_lines
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            cfg_text.contains("/tmp/a-much-longer-workspace-directory-name"),
+            "{cfg_text}"
+        );
+        assert!(cfg_text.contains("claude-sonnet-4-5-20250929"), "{cfg_text}");
+
+        // `/state tools @code` preview sets the active skill in the Tools panel title with (^T).
+        app.state_tools_skill = Some("coder".into());
+        let (tools_title, tool_lines) = app.build_state_tool_lines();
+        assert!(tools_title.contains("@code"), "{tools_title}");
+        assert!(tools_title.contains("(^T)"), "{tools_title}");
+        let tools_text: String = tool_lines
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(tools_text.contains("[-@sk]"), "{tools_text}");
+    }
+
+    #[test]
+    fn state_modal_scrolls_all_panels_and_honors_shortcuts() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let mut cfg = Config::default();
+        cfg.models.push(crate::config::ModelPreset {
+            name: "test-model".into(),
+            context: 32_768,
+            max_tool_output_size: 16_384,
+            base_url: None,
+            api_model: None,
+            num_predict: None,
+            temperature: None,
+            repeat_penalty: None,
+            num_batch: None,
+            think: None,
+            cost_per_million_input: None,
+            cost_per_million_output: None,
+            provider: None,
+        });
+        let mut app = TuiApp::new("test-model".into(), cfg, cmd_tx);
+
+        // Populate Pinned Pages with enough items to overflow a small terminal.
+        for i in 1..=20 {
+            app.pinned_pages.push(crate::session::PinnedPage {
+                id: i.to_string(),
+                title: format!("Pinned Page Number {i} With A Fairly Long Title"),
+                url: format!("https://example.com/{i}"),
+                captured_kind: "article".into(),
+                content: "hello world".into(),
+                pinned_at: "2026-12-26T00:00:00Z".into(),
+            });
+        }
+        app.modal = ActiveModal::State;
+        app.state_panel = super::super::StatePanel::Pinned;
+        app.state_scroll = 999;
+
+        let backend = ratatui::backend::TestBackend::new(80, 20);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| app.draw_state_modal(f)).unwrap();
+
+        // Scroll is clamped to the valid range for Pinned (not left unclamped at 999),
+        // and the footer displays the scroll hint when overflowing.
+        assert!(app.state_scroll > 0 && app.state_scroll < 20, "scroll={}", app.state_scroll);
+        let buf_text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(buf_text.contains("Pinned Pages (20)"), "{buf_text}");
+        assert!(buf_text.contains("[↑/↓] Scroll"), "{buf_text}");
+        assert!(!buf_text.contains("State (^B)"), "empty header box should be gone");
+
+        // `^T` toggles tools live without closing the modal.
+        let before_tools = app.enable_tools;
+        app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+        assert_eq!(app.enable_tools, !before_tools);
+        assert_eq!(app.modal, ActiveModal::State);
+
+        // `^N` opens ModelSelect from inside State modal.
+        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL));
+        assert_eq!(app.modal, ActiveModal::ModelSelect);
+
+        // `^B` from reading mode opens Config and resets scroll + preview skill.
+        app.modal = ActiveModal::None;
+        app.state_scroll = 7;
+        app.state_tools_skill = Some("coder".into());
+        app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
+        assert_eq!(app.modal, ActiveModal::State);
+        assert_eq!(app.state_panel, super::super::StatePanel::Config);
+        assert_eq!(app.state_scroll, 0);
+        assert_eq!(app.state_tools_skill, None);
+
+        // `^B` while State modal is open toggles it closed.
+        app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
+        assert_eq!(app.modal, ActiveModal::None);
+
+        // `q` also closes State modal and clears preview skill.
+        app.modal = ActiveModal::State;
+        app.state_tools_skill = Some("coder".into());
+        app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+        assert_eq!(app.modal, ActiveModal::None);
+        assert_eq!(app.state_tools_skill, None);
+
+        // `^P` switches from State modal to Memory modal.
+        app.modal = ActiveModal::State;
+        app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        assert_eq!(app.modal, ActiveModal::Memory);
     }
 }

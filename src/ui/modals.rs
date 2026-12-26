@@ -95,7 +95,6 @@ fn tab_styles(
     }
 }
 
-
 fn selection_style(selected: bool, active: bool) -> (&'static str, Style) {
     let prefix = if selected { ">> " } else { "   " };
     let style = if selected {
@@ -645,108 +644,89 @@ impl TuiApp {
     }
 
     /// Renders the floating state panel — a single view selected by `/state <panel>`
-    /// (Config / Tools / Pinned / Images). No tab switching; each panel is its own command.
+    /// (Config / Tools / Pinned / Images). All panels share scrolling and clamping.
     pub(super) fn draw_state_modal(&mut self, f: &mut Frame) {
         let area = centered_rect(72, 62, f.area());
         f.render_widget(Clear, area);
 
-        let footer_lines = vec![hint_line(
-            " [Esc] Close   /state config · tools · pinned · images",
-        )];
-
         let chunks = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(3),
-                Constraint::Fill(1),
-                Constraint::Length(1),
-            ])
+            .constraints([Constraint::Fill(1), Constraint::Length(1)])
             .split(area);
 
-        f.render_widget(
-            Paragraph::new("").block(titled_block(" State (^B) ")),
-            chunks[0],
-        );
-
         let accent = Style::default().fg(theme::BORDER_MODAL_ACCENT);
+        let inner_w = usize::from(chunks[0].width.saturating_sub(2)).max(1);
 
-        match self.state_panel {
-            StatePanel::Config => {
-                let (title, lines) = self.build_state_config_lines();
-                f.render_widget(
-                    Paragraph::new(lines).block(chat_block(title).border_style(accent)),
-                    chunks[1],
-                );
-            }
-            StatePanel::Tools => {
-                let (title, tool_lines) = self.build_state_tool_lines();
-                let block = chat_block(title).border_style(accent);
-                let inner_h = usize::from(block.inner(chunks[1]).height).max(1);
-                let max_scroll = tool_lines.len().saturating_sub(inner_h);
-                self.state_scroll = self.state_scroll.min(max_scroll);
-                let visible: Vec<Line<'static>> = tool_lines
-                    .into_iter()
-                    .skip(self.state_scroll)
-                    .take(inner_h)
-                    .collect();
-                f.render_widget(Paragraph::new(visible).block(block), chunks[1]);
-            }
+        let (title, lines): (String, Vec<Line<'static>>) = match self.state_panel {
+            StatePanel::Config => self.build_state_config_lines(inner_w),
+            StatePanel::Tools => self.build_state_tool_lines(),
             StatePanel::Pinned => {
-                let items: Vec<ListItem> = if self.pinned_pages.is_empty() {
-                    vec![
-                        ListItem::new("No pinned pages yet — run /pin <url>.")
-                            .style(Style::default().fg(theme::MODAL_MUTED)),
-                    ]
+                let title_max = inner_w.saturating_sub(18).max(20);
+                let lines = if self.pinned_pages.is_empty() {
+                    vec![Line::from(Span::styled(
+                        "No pinned pages yet — run /pin <url>.",
+                        Style::default().fg(theme::MODAL_MUTED),
+                    ))]
                 } else {
                     self.pinned_pages
                         .iter()
                         .map(|p| {
                             let tok = p.content.len().div_ceil(4);
-                            ListItem::new(format!(
+                            Line::from(format!(
                                 "[{}] {} (~{}t)",
                                 p.id,
-                                truncate_str(&p.title, 20),
+                                truncate_str(&p.title, title_max),
                                 tok
                             ))
                         })
                         .collect()
                 };
-                f.render_widget(
-                    List::new(items).block(
-                        chat_block(format!(" Pinned Pages ({}) ", self.pinned_pages.len()))
-                            .border_style(accent),
-                    ),
-                    chunks[1],
-                );
+                (
+                    format!(" Pinned Pages ({}) ", self.pinned_pages.len()),
+                    lines,
+                )
             }
             StatePanel::Images => {
-                let items: Vec<ListItem> = if self.attachments.is_empty() {
-                    vec![
-                        ListItem::new("No images attached")
-                            .style(Style::default().fg(theme::STATUS_EMPTY_IMAGES)),
-                    ]
+                let lines = if self.attachments.is_empty() {
+                    vec![Line::from(Span::styled(
+                        "No images attached",
+                        Style::default().fg(theme::STATE_EMPTY_IMAGES),
+                    ))]
                 } else {
                     self.attachments
                         .iter()
                         .map(|a| {
-                            ListItem::new(format!(
+                            Line::from(format!(
                                 "• {} ({}x{}, {}KB)",
                                 a.name, a.dimensions.0, a.dimensions.1, a.size_kb
                             ))
                         })
                         .collect()
                 };
-                f.render_widget(
-                    List::new(items).block(
-                        chat_block(format!(" Images ({}) ", self.attachments.len()))
-                            .border_style(accent),
-                    ),
-                    chunks[1],
-                );
+                (format!(" Images ({}) ", self.attachments.len()), lines)
             }
-        }
+        };
 
-        f.render_widget(Paragraph::new(footer_lines), chunks[2]);
+        let block = chat_block(title).border_style(accent);
+        let inner_h = usize::from(block.inner(chunks[0]).height).max(1);
+        let max_scroll = lines.len().saturating_sub(inner_h);
+        self.state_scroll = self.state_scroll.min(max_scroll);
+        let visible: Vec<Line<'static>> = lines
+            .into_iter()
+            .skip(self.state_scroll)
+            .take(inner_h)
+            .collect();
+        f.render_widget(Paragraph::new(visible).block(block), chunks[0]);
+
+        let scroll_hint = if max_scroll > 0 {
+            "   [↑/↓] Scroll"
+        } else {
+            ""
+        };
+        let footer_lines = vec![hint_line(format!(
+            " [Esc/^B] Close{scroll_hint}   /state config · tools · pinned · images"
+        ))];
+        f.render_widget(Paragraph::new(footer_lines), chunks[1]);
     }
 
     pub(super) fn draw_context_menu(&self, f: &mut Frame, menu: &super::ContextMenu) {

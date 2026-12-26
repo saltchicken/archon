@@ -387,16 +387,14 @@ impl TuiApp {
             // don't fall through to the chat-area hit-testing beneath it.
             ActiveModal::Prompt => return,
             ActiveModal::State => {
-                if self.state_panel == StatePanel::Tools {
-                    match mouse.kind {
-                        MouseEventKind::ScrollUp => {
-                            self.state_scroll = self.state_scroll.saturating_sub(1);
-                        }
-                        MouseEventKind::ScrollDown => {
-                            self.state_scroll = self.state_scroll.saturating_add(1);
-                        }
-                        _ => {}
+                match mouse.kind {
+                    MouseEventKind::ScrollUp => {
+                        self.state_scroll = self.state_scroll.saturating_sub(1);
                     }
+                    MouseEventKind::ScrollDown => {
+                        self.state_scroll = self.state_scroll.saturating_add(1);
+                    }
+                    _ => {}
                 }
                 return;
             }
@@ -523,7 +521,7 @@ impl TuiApp {
             ActiveModal::TruncatedTool => self.handle_truncated_tool_key(key.code, ctrl, shift),
             ActiveModal::ModelSelect => self.handle_model_select_key(key.code),
             ActiveModal::Memory => self.handle_memory_key(key, ctrl, shift),
-            ActiveModal::State => self.handle_state_key(key.code),
+            ActiveModal::State => self.handle_state_key(key.code, ctrl),
             ActiveModal::None => return self.handle_reading_mode_key(key, ctrl),
         }
         false
@@ -759,22 +757,51 @@ impl TuiApp {
         }
     }
 
-    /// State modal: close on Esc, scroll the list panel (Tools).
-    fn handle_state_key(&mut self, code: KeyCode) {
+    /// State modal: close on Esc / `q` / `^B`, scroll any panel, and honor the
+    /// advertised `^N` / `^P` / `^T` shortcuts while open.
+    fn handle_state_key(&mut self, code: KeyCode, ctrl: bool) {
         match code {
-            KeyCode::Esc => self.modal = ActiveModal::None,
-            KeyCode::Up | KeyCode::Char('k') => {
+            KeyCode::Esc => {
+                self.modal = ActiveModal::None;
+                self.state_tools_skill = None;
+            }
+            KeyCode::Char('q') if !ctrl => {
+                self.modal = ActiveModal::None;
+                self.state_tools_skill = None;
+            }
+            KeyCode::Char('b') if ctrl => {
+                self.modal = ActiveModal::None;
+                self.state_tools_skill = None;
+            }
+            KeyCode::Char('t') if ctrl => {
+                self.enable_tools = !self.enable_tools;
+            }
+            KeyCode::Char('n') if ctrl => {
+                self.state_tools_skill = None;
+                if self.config.models.is_empty() {
+                    self.modal = ActiveModal::None;
+                    self.scroll_to_bottom();
+                }
+                self.handle_global_shortcut(KeyCode::Char('n'));
+            }
+            KeyCode::Char('p') if ctrl => {
+                self.state_tools_skill = None;
+                self.open_memory_modal();
+            }
+            KeyCode::Up => {
                 self.state_scroll = self.state_scroll.saturating_sub(1);
             }
-            KeyCode::Down | KeyCode::Char('j') => {
+            KeyCode::Char('k') if !ctrl => {
+                self.state_scroll = self.state_scroll.saturating_sub(1);
+            }
+            KeyCode::Down => {
                 self.state_scroll = self.state_scroll.saturating_add(1);
             }
-            KeyCode::PageUp => {
-                self.state_scroll = self.state_scroll.saturating_sub(10)
+            KeyCode::Char('j') if !ctrl => {
+                self.state_scroll = self.state_scroll.saturating_add(1);
             }
-            KeyCode::PageDown => {
-                self.state_scroll = self.state_scroll.saturating_add(10)
-            }
+            KeyCode::PageUp => self.state_scroll = self.state_scroll.saturating_sub(10),
+            KeyCode::PageDown => self.state_scroll = self.state_scroll.saturating_add(10),
             _ => {}
         }
     }
@@ -826,6 +853,8 @@ impl TuiApp {
             }
             KeyCode::Char('b') => {
                 self.state_panel = StatePanel::Config;
+                self.state_tools_skill = None;
+                self.state_scroll = 0;
                 self.modal = ActiveModal::State;
                 true
             }

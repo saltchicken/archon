@@ -172,7 +172,7 @@ impl TuiApp {
             EngineEvent::WorkflowStep { skill, .. } => {
                 // Step banners are persisted in session messages by CoreEngine
                 // (as non-context `local` messages) so `ChatUpdated` never
-                // overwrites them. Update the status modal's active skill here.
+                // overwrites them. Update the state modal's active skill here.
                 self.active_turn_skill = Some(skill);
             }
             EngineEvent::WorkflowCompleted { .. } => {
@@ -412,7 +412,7 @@ mod tests {
         let mut app = TuiApp::new("qwen3.8:27b".into(), Config::default(), cmd_tx);
 
         // WorkflowStep updates active_turn_skill to the step's skill (so the
-        // status modal displays it) and does not push ephemeral local messages that
+        // state modal displays it) and does not push ephemeral local messages that
         // ChatUpdated would overwrite.
         app.handle_engine_event(EngineEvent::WorkflowStep {
             name: "ship".into(),

@@ -443,22 +443,56 @@ impl TuiApp {
     }
 
     /// Opens the floating state panel for a specific `/state <panel>` view.
-    /// Bare `/state` defaults to the Config overview.
+    /// Bare `/state` defaults to the Config overview; `/state tools @<skill>`
+    /// previews the effective tool set for a specific skill.
     fn handle_state_slash_command(&mut self, raw_prompt: &str, args: &str) {
+        const USAGE: &str = "Usage: /state [config | tools [@skill] | pinned | images]";
         self.record_prompt_and_clear(raw_prompt);
-        let panel = match args.trim().to_ascii_lowercase().as_str() {
-            "" | "config" | "cfg" => StatePanel::Config,
-            "tools" => StatePanel::Tools,
-            "pinned" | "pins" => StatePanel::Pinned,
-            "images" | "img" => StatePanel::Images,
+        let trimmed = args.trim();
+        let (first, rest) = match trimmed.split_once(char::is_whitespace) {
+            Some((head, tail)) => (head, tail.trim()),
+            None => (trimmed, ""),
+        };
+
+        let (panel, preview_skill) = match first.to_ascii_lowercase().as_str() {
+            "" | "config" | "cfg" if rest.is_empty() => (StatePanel::Config, None),
+            "pinned" | "pins" if rest.is_empty() => (StatePanel::Pinned, None),
+            "images" | "img" if rest.is_empty() => (StatePanel::Images, None),
+            "tools" => {
+                if rest.is_empty() {
+                    (StatePanel::Tools, None)
+                } else if let Some((skill_tok, trailing)) = skills::parse_at_command(rest)
+                    && trailing.is_empty()
+                {
+                    if let Some(sk) = skills::find_skill(&self.config, skill_tok) {
+                        (StatePanel::Tools, Some(sk.name.clone()))
+                    } else {
+                        self.scroll_to_bottom();
+                        self.push_error_message(format!("Unknown skill '@{skill_tok}'. {USAGE}"));
+                        return;
+                    }
+                } else {
+                    self.scroll_to_bottom();
+                    self.push_error_message(format!(
+                        "Invalid /state tools argument '{rest}'. {USAGE}"
+                    ));
+                    return;
+                }
+            }
             other => {
-                self.push_error_message(format!(
-                    "Unknown state panel '{other}'. Usage: /state [config|tools|pinned|images]"
-                ));
+                self.scroll_to_bottom();
+                if rest.is_empty() {
+                    self.push_error_message(format!("Unknown state panel '{other}'. {USAGE}"));
+                } else {
+                    self.push_error_message(format!(
+                        "Unexpected arguments for '/state {other}'. {USAGE}"
+                    ));
+                }
                 return;
             }
         };
         self.state_panel = panel;
+        self.state_tools_skill = preview_skill;
         self.state_scroll = 0;
         self.modal = ActiveModal::State;
     }
@@ -1269,39 +1303,76 @@ mod tests {
     #[test]
     fn state_slash_command_opens_panel_and_rejects_unknown() {
         let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut app = TuiApp::new(
-            "test-model".into(),
-            crate::config::Config::default(),
-            cmd_tx,
-        );
+        let mut cfg = crate::config::Config::default();
+        cfg.skills.push(crate::skills::SkillDefinition {
+            name: "coder".into(),
+            command: "code".into(),
+            description: "Coding skill".into(),
+            prompt: "Write code.".into(),
+            ..Default::default()
+        });
+        let mut app = TuiApp::new("test-model".into(), cfg, cmd_tx);
 
-        // Bare /state defaults to the Config overview.
-        app.handle_state_slash_command("/state", "");
+        // Bare /state routed through submit_prompt() defaults to Config and transitions Prompt -> State.
+        app.modal = ActiveModal::Prompt;
+        app.state_scroll = 5;
+        app.text_area = create_text_area_with("/state");
+        assert!(!app.submit_prompt());
         assert_eq!(app.modal, ActiveModal::State);
         assert_eq!(app.state_panel, StatePanel::Config);
+        assert_eq!(app.state_scroll, 0);
+        assert_eq!(app.state_tools_skill, None);
 
-        // Each panel is selectable by name (with aliases).
-        for (arg, panel) in [
-            ("config", StatePanel::Config),
-            ("tools", StatePanel::Tools),
-            ("pinned", StatePanel::Pinned),
-            ("images", StatePanel::Images),
-            ("img", StatePanel::Images),
+        // Each panel is selectable by name, alias, and case-insensitively, resetting scroll.
+        for (input, panel) in [
+            ("/state config", StatePanel::Config),
+            ("/state cfg", StatePanel::Config),
+            ("/state TOOLS", StatePanel::Tools),
+            ("/state pinned", StatePanel::Pinned),
+            ("/state pins", StatePanel::Pinned),
+            ("/state images", StatePanel::Images),
+            ("/state img", StatePanel::Images),
         ] {
-            app.handle_state_slash_command(&format!("/state {arg}"), arg);
-            assert_eq!(app.modal, ActiveModal::State);
-            assert_eq!(app.state_panel, panel, "wrong panel for `{arg}`");
+            app.modal = ActiveModal::Prompt;
+            app.state_scroll = 4;
+            app.text_area = create_text_area_with(input);
+            assert!(!app.submit_prompt());
+            assert_eq!(app.modal, ActiveModal::State, "modal not opened for `{input}`");
+            assert_eq!(app.state_panel, panel, "wrong panel for `{input}`");
+            assert_eq!(app.state_scroll, 0, "scroll not reset for `{input}`");
+            assert_eq!(app.state_tools_skill, None);
         }
 
-        // Unknown panels emit a usage error and do not open the modal.
-        app.modal = ActiveModal::None;
-        app.handle_state_slash_command("/state bogus", "bogus");
-        assert_eq!(app.modal, ActiveModal::None);
-        assert!(
-            app.messages
-                .last()
-                .is_some_and(|m| m.role == "error" && m.content.contains("Usage: /state"))
-        );
+        // `/state tools @<skill>` (by name or command alias) previews that skill's tools.
+        app.modal = ActiveModal::Prompt;
+        app.text_area = create_text_area_with("/state tools @code");
+        assert!(!app.submit_prompt());
+        assert_eq!(app.modal, ActiveModal::State);
+        assert_eq!(app.state_panel, StatePanel::Tools);
+        assert_eq!(app.state_tools_skill.as_deref(), Some("coder"));
+
+        // Re-running bare `/state tools` clears the skill preview.
+        app.text_area = create_text_area_with("/state tools");
+        assert!(!app.submit_prompt());
+        assert_eq!(app.state_panel, StatePanel::Tools);
+        assert_eq!(app.state_tools_skill, None);
+
+        // Unknown panels, unknown skills, and unexpected extra args emit a usage error,
+        // scroll to bottom so the error is visible, and do not open the modal.
+        for bad in ["/state bogus", "/state config extra", "/state tools bogus", "/state tools @nope"] {
+            app.modal = ActiveModal::None;
+            app.follow_tail = false;
+            app.text_area = create_text_area_with(bad);
+            assert!(!app.submit_prompt());
+            assert_eq!(app.modal, ActiveModal::None, "modal opened for `{bad}`");
+            assert!(app.follow_tail, "expected scroll_to_bottom on error for `{bad}`");
+            assert!(
+                app.messages
+                    .last()
+                    .is_some_and(|m| m.role == "error" && m.content.contains("Usage: /state")),
+                "expected usage error for `{bad}`"
+            );
+        }
     }
 
     #[test]

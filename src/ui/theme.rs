@@ -26,7 +26,7 @@ pub const BADGE_PRESERVE: Color = Color::Cyan;
 pub const BADGE_PRESERVE_ACTIVE: Color = Color::Green;
 pub const BADGE_CODE_COPY: Color = Color::Yellow;
 pub const BADGE_FLASH_SUCCESS: Color = Color::Green;
-/// Active engine-managed background task indicator in the chat title bar & status modal.
+/// Active engine-managed background task indicator in the chat title bar & state modal.
 pub const BADGE_BG_TASK: Color = Color::Yellow;
 /// Clickable URL rendered inline in message content (opens in the browser).
 pub const HYPERLINK: Color = Color::LightCyan;
@@ -34,11 +34,11 @@ pub const HYPERLINK: Color = Color::LightCyan;
 /// before any visible text streams in.
 pub const STREAMING_THINKING: Color = Color::LightCyan;
 
-// ─── Status Modal ─────────────────────────────────────────────────────────────
-pub const STATUS_DIR: Color = Color::Cyan;
+// ─── State Modal ──────────────────────────────────────────────────────────────
+pub const STATE_DIR: Color = Color::Cyan;
 pub const TOOL_PATH_LABEL: Color = Color::LightBlue;
-pub const STATUS_MODEL: Color = Color::Green;
-pub const STATUS_EMPTY_IMAGES: Color = Color::LightGreen;
+pub const STATE_MODEL: Color = Color::Green;
+pub const STATE_EMPTY_IMAGES: Color = Color::LightGreen;
 
 pub const CTX_USAGE_OK: Color = Color::Cyan;
 pub const CTX_USAGE_WARN: Color = Color::Yellow;
