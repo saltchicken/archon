@@ -1,8 +1,9 @@
 //! Opens clickable TUI link targets: HTTP/HTTPS URLs open in the browser via the
-//! OS default handler (`xdg-open` on Linux, `open` on macOS), and local video
-//! files open in mpv with a unique window title ("Archon Viewer") so window
-//! managers (e.g. Hyprland) can float Archon-spawned players without over-matching
-//! the user's own mpv windows (mpv's class is always "mpv", default title = filename).
+//! OS default handler (`xdg-open` on Linux, `open` on macOS), and local media
+//! (video and audio) files open in mpv with a unique window title ("Archon Viewer")
+//! and `--force-window=yes` so window managers (e.g. Hyprland) can float
+//! Archon-spawned players—even for audio-only files—without over-matching the
+//! user's own mpv windows (mpv's class is always "mpv", default title = filename).
 //! Local raster images are instead embedded directly into the conversation window
 //! (see `ui/images.rs`).
 
@@ -68,17 +69,23 @@ fn resolve_launch_command(target: &LinkTarget) -> Option<(&'static str, Vec<Stri
             if p.is_empty() {
                 return None;
             }
-            // Open local video in mpv with a unique window title so window managers
+            // Open local media in mpv with a unique window title so window managers
             // (e.g. Hyprland) can float Archon-spawned players without over-matching
             // the user's own mpv windows (mpv's class is always "mpv" and its default
-            // title is just the filename). macOS falls back to the OS default handler,
-            // where no such WM rule applies.
+            // title is just the filename). `--force-window=yes` ensures audio-only
+            // files still open a controllable window instead of running headless with
+            // detached stdio. macOS falls back to the OS default handler, where no
+            // such WM rule applies.
             if cfg!(target_os = "macos") {
                 Some((browser_opener(), vec![p.to_string()]))
             } else {
                 Some((
                     "mpv",
-                    vec!["--title=Archon Viewer".to_string(), p.to_string()],
+                    vec![
+                        "--title=Archon Viewer".to_string(),
+                        "--force-window=yes".to_string(),
+                        p.to_string(),
+                    ],
                 ))
             }
         }
@@ -90,8 +97,8 @@ pub(super) fn open_link(target: &LinkTarget) -> Result<()> {
     let Some((program, args)) = resolve_launch_command(target) else {
         return Ok(());
     };
-    if let LinkTarget::LocalFile(_) = target {
-        tracing::info!(program, path = %args[0], "Opening local file link");
+    if let LinkTarget::LocalFile(path) = target {
+        tracing::info!(program, path = %path.trim(), "Opening local file link");
     }
     spawn_app(program, &args)
 }
@@ -153,7 +160,10 @@ mod tests {
             assert_eq!(args, vec![path]);
         } else {
             assert_eq!(prog, "mpv");
-            assert_eq!(args, vec!["--title=Archon Viewer", path]);
+            assert_eq!(
+                args,
+                vec!["--title=Archon Viewer", "--force-window=yes", path]
+            );
         }
 
         // Surrounding whitespace is trimmed.
@@ -163,7 +173,29 @@ mod tests {
             assert_eq!(args, vec!["/tmp/clip.mov"]);
         } else {
             assert_eq!(prog, "mpv");
-            assert_eq!(args, vec!["--title=Archon Viewer", "/tmp/clip.mov"]);
+            assert_eq!(
+                args,
+                vec![
+                    "--title=Archon Viewer",
+                    "--force-window=yes",
+                    "/tmp/clip.mov"
+                ]
+            );
+        }
+
+        // Audio-only files also open in mpv with a forced window.
+        let audio_path = "/home/u/audio/track.flac";
+        let (prog, args) =
+            resolve_launch_command(&LinkTarget::LocalFile(audio_path.into())).unwrap();
+        if cfg!(target_os = "macos") {
+            assert_eq!(prog, browser_opener());
+            assert_eq!(args, vec![audio_path]);
+        } else {
+            assert_eq!(prog, "mpv");
+            assert_eq!(
+                args,
+                vec!["--title=Archon Viewer", "--force-window=yes", audio_path]
+            );
         }
 
         // Blank paths are rejected (nothing to open).
