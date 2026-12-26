@@ -33,8 +33,8 @@ const MAX_DIR_FILES: usize = 200;
 const MAX_AUTO_TITLE_CHARS: usize = 80;
 /// Default combined byte budget for pinned playbooks inlined in briefs/prompts.
 pub const DEFAULT_MAX_PINNED_BRIEF_BYTES: usize = 32_768;
-/// Maximum number of recent source titles shown in a working-knowledge brief.
-const MAX_TOOL_BRIEF_SOURCES: usize = 50;
+/// Default maximum number of source titles shown in a working-knowledge brief.
+pub const DEFAULT_MAX_TOOL_BRIEF_SOURCES: usize = 50;
 /// Maximum number of pinned playbook sources whose bodies are inlined in a brief.
 const MAX_TOOL_BRIEF_PINNED_SOURCES: usize = 8;
 /// Maximum bytes spent on a single outline fallback when a pinned playbook
@@ -1748,7 +1748,8 @@ fn format_tool_brief_inner(
         return None;
     }
     let conn = open_readonly_knowledge_db(settings)?;
-    let (total, rows) = match load_tool_brief_sources(&conn, &collections, MAX_TOOL_BRIEF_SOURCES) {
+    let max_sources = settings.max_tool_brief_sources.max(1);
+    let (total, rows) = match load_tool_brief_sources(&conn, &collections, max_sources) {
         Ok(res) => res,
         Err(err) => {
             tracing::debug!("Skipping tool brief for '{tool_name}': {err}");
@@ -1862,7 +1863,8 @@ pub fn load_tool_playbooks_snapshot(
         if collections.is_empty() || !collections.iter().any(|c| pinned_collections.contains(c)) {
             continue;
         }
-        let Ok((_, rows)) = load_tool_brief_sources(&conn, &collections, MAX_TOOL_BRIEF_SOURCES)
+        let Ok((_, rows)) =
+            load_tool_brief_sources(&conn, &collections, MAX_TOOL_BRIEF_PINNED_SOURCES)
         else {
             continue;
         };
@@ -5136,7 +5138,7 @@ SSRF checks run before requests.
         .await
         .unwrap();
 
-        // 2. Ingest 10 newer reference docs into the same collection (> MAX_TOOL_BRIEF_SOURCES = 8).
+        // 2. Ingest 10 newer reference docs into the same collection (fits within DEFAULT_MAX_TOOL_BRIEF_SOURCES = 50).
         let docs_dir = ctx.root.join("refdocs");
         std::fs::create_dir_all(&docs_dir).unwrap();
         for i in 0..10 {
@@ -5214,8 +5216,37 @@ SSRF checks run before requests.
             pinned_pos < lesson_pos,
             "pinned playbook must sort before unpinned lesson:\n{brief}"
         );
-        // All 12 sources (1 pinned + 1 lesson + 10 docs) fit within the cap, so no truncation.
-        assert!(!brief.contains("... and"), "all sources should be listed:\n{brief}");
+        // All 12 sources (1 pinned + 1 lesson + 10 docs) fit within the default cap, so no truncation.
+        assert!(
+            !brief.contains("... and"),
+            "all sources should be listed:\n{brief}"
+        );
+
+        // Lowering `max_tool_brief_sources` truncates the brief while preserving priority order.
+        let mut capped_settings = ctx.config.knowledge.clone();
+        capped_settings.max_tool_brief_sources = 4;
+        let capped_brief = format_tool_load_brief(&capped_settings, "cargo").unwrap();
+        assert!(
+            capped_brief.contains("[rust | pinned] \"Pinned Verification Playbook\"")
+                && capped_brief.contains("[rust | lesson] \"Lesson: draw_text E0308\"")
+                && capped_brief.contains("... and 8 more"),
+            "capped brief should keep pinned+lesson and report 8 omitted:\n{capped_brief}"
+        );
+
+        // `0` clamps to 1 for briefs and does not suppress `<tool_playbooks>` snapshots.
+        capped_settings.max_tool_brief_sources = 0;
+        let min_brief = format_tool_load_brief(&capped_settings, "cargo").unwrap();
+        assert!(
+            min_brief.contains("[rust | pinned] \"Pinned Verification Playbook\"")
+                && min_brief.contains("... and 11 more"),
+            "zero cap should clamp to 1 source:\n{min_brief}"
+        );
+        let playbooks = load_tool_playbooks_snapshot(&capped_settings);
+        assert_eq!(
+            playbooks.get("cargo").map(Vec::len),
+            Some(1),
+            "playbook snapshot must be decoupled from max_tool_brief_sources"
+        );
 
         // Error hint lookup ranks the `lesson` above bulk `doc` entries matching the same tokens.
         let hint = format_tool_error_hints(

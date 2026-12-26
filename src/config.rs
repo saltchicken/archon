@@ -627,6 +627,10 @@ pub struct KnowledgeSettings {
     /// scaled down to at most `max_tool_output_size / 2` on smaller-context
     /// models. Default: `32768` (32 KiB).
     pub max_pinned_brief_bytes: usize,
+    /// Maximum number of source titles listed in a `load_tools` / first-use
+    /// working-knowledge brief. Clamped to at least `1` when rendering.
+    /// Default: `50`.
+    pub max_tool_brief_sources: usize,
     /// Optional per-tool working knowledge overrides keyed by tool name
     /// (e.g. `[knowledge.tools.image_gen]`). Unconfigured built-in tools
     /// automatically use [`ToolKnowledgeConfig::default()`].
@@ -642,6 +646,7 @@ impl Default for KnowledgeSettings {
             prompt_collections: true,
             tool_knowledge: true,
             max_pinned_brief_bytes: crate::tools::knowledge::DEFAULT_MAX_PINNED_BRIEF_BYTES,
+            max_tool_brief_sources: crate::tools::knowledge::DEFAULT_MAX_TOOL_BRIEF_SOURCES,
             tools: BTreeMap::new(),
         }
     }
@@ -1821,14 +1826,18 @@ mod tests {
         assert!(settings.prompt_collections);
         assert!(settings.tool_knowledge);
         assert_eq!(settings.max_pinned_brief_bytes, 32_768);
+        assert_eq!(settings.max_tool_brief_sources, 50);
         assert!(settings.tools.is_empty());
 
-        let from_partial: KnowledgeSettings =
-            toml::from_str("chunk_chars = 1000\nmax_pinned_brief_bytes = 16384\n").unwrap();
+        let from_partial: KnowledgeSettings = toml::from_str(
+            "chunk_chars = 1000\nmax_pinned_brief_bytes = 16384\nmax_tool_brief_sources = 12\n",
+        )
+        .unwrap();
         assert!(from_partial.prompt_collections);
         assert!(from_partial.tool_knowledge);
         assert_eq!(from_partial.chunk_chars, 1000);
         assert_eq!(from_partial.max_pinned_brief_bytes, 16_384);
+        assert_eq!(from_partial.max_tool_brief_sources, 12);
 
         let disabled: KnowledgeSettings = toml::from_str("prompt_collections = false\n").unwrap();
         assert!(!disabled.prompt_collections);
