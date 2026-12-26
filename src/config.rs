@@ -463,7 +463,7 @@ pub const DEFAULT_KNOWLEDGE_DB_PATH: &str = "~/.local/share/archon/knowledge.db"
 pub struct ToolKnowledgeConfig {
     /// Whether working knowledge is enabled for this tool. Defaults to `true`
     /// when a `[knowledge.tools.<tool>]` table is present so declaring a table
-    /// opts the tool in, and setting `enabled = false` (e.g. in a workspace
+    /// opts the tool in, and setting `enabled = false` (e.g. in a profile
     /// override) disables it cleanly.
     pub enabled: bool,
     /// Knowledge collections bound to this tool. When empty, defaults to

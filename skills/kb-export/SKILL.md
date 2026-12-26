@@ -48,7 +48,7 @@ This keeps every `edit_file` call small enough to avoid stream timeouts and make
 ### 1. Inventory
 
 Call `knowledge(action: "list")` (no collection filter unless `{{collection}}` is set) to get the full source inventory. Record for each source:
-- `id`, `collection`, `title`, `kind` (note/lesson/doc), `pinned`, `locator`, `scope`
+- `id`, `collection`, `title`, `kind` (note/lesson/doc), `pinned`, `locator`
 
 Group sources by collection. Determine the total count and chunk count for the header.
 
@@ -66,7 +66,7 @@ Use `create_file` to write the initial skeleton:
 # Archon Knowledge Base
 
 > Consolidated export of all local knowledge — **{N} sources, {M} chunks** across {K} collections.
-> Generated: {YYYY-MM-DD}. All sources are {scope-description} used by the {tool-list} tools and archon tooling.
+> Generated: {YYYY-MM-DD}. All sources are lessons, notes, and docs used by the {tool-list} tools and archon tooling.
 
 ## Table of Contents
 
@@ -82,7 +82,6 @@ Use `create_file` to write the initial skeleton:
 Fill in:
 - **N** = total source count, **M** = total chunk count (from inventory), **K** = collection count.
 - **TOC** entries: one per collection, with source count. Use GitHub-style anchor links (lowercase, spaces → dashes, strip special chars).
-- **Scope description**: e.g. "global-scope lessons, notes, and docs" if all are global.
 - **Tool list**: the collections that have tool associations (e.g. `image_gen`, `video_gen`, `browser`).
 
 ### 4. Append Content by Collection
@@ -93,7 +92,7 @@ For each collection (alphabetical or logical order), append a section:
 ## {Collection Display Name}
 
 ### {Source Title}
-*Type: {kind} · scope: {scope}{ · pinned: yes if pinned}{ · locator: {locator} if present}*
+*Type: {kind}{ · pinned: yes if pinned}{ · locator: {locator} if present}*
 
 {full verbatim content from knowledge get}
 
@@ -103,7 +102,7 @@ For each collection (alphabetical or logical order), append a section:
 **Formatting rules:**
 - Collection heading: `##` level. Convert collection name to a readable title (e.g. `image_gen` → "Image Generation", `rust_serde` → "Rust / Serde", `browser` → "Browser").
 - Source heading: `###` level, using the source's `title` field verbatim.
-- Metadata line: italic, one line. Include `kind`, `scope`, and conditionally `pinned: yes` and `locator`. Omit fields that are absent/default.
+- Metadata line: italic, one line. Include `kind`, and conditionally `pinned: yes` and `locator`. Omit fields that are absent/default.
 - Content: paste the full verbatim content from `knowledge get`. Do **not** summarize, reformat, or truncate. Preserve all code blocks, tables, lists, and formatting exactly as stored.
 - Separator: a `---` horizontal rule between sources (and after the last source in a collection, before the next collection heading).
 

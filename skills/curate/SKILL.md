@@ -17,7 +17,7 @@ args = { action = "list" }
 # Knowledge Curation
 
 You are reviewing the project's knowledge base. The hook above returned a
-compact summary of collections, scopes, and counts. Use that overview as your
+compact summary of collections and counts. Use that overview as your
 starting point.
 
 ## Workflow
@@ -54,4 +54,3 @@ starting point.
   Bad: `"notes"`, `"auth stuff"`, `"misc"`
 - Aim for the `coder` collection to stay under ~30 sources so pre-turn
   retrieval stays fast and relevant.
-- Always use `scope = "workspace"` when re-adding workspace-scoped content.

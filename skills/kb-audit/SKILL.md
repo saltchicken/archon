@@ -24,7 +24,7 @@ description = "Optional: restrict the audit to one collection (e.g. coder)"
 [[hooks]]
 trigger = "on_activate"
 tool = "sqlite"
-args = { action = "query", path = "{{db_path}}", sql = "SELECT s.id, s.collection, CASE WHEN s.scope='' THEN 'global' ELSE s.scope END AS scope, s.title, s.locator, s.updated_at, COUNT(c.id) AS chunks FROM knowledge_sources s LEFT JOIN knowledge_chunks c ON c.source_id=s.id GROUP BY s.id ORDER BY s.collection ASC, s.updated_at DESC;" }
+args = { action = "query", path = "{{db_path}}", sql = "SELECT s.id, s.collection, s.title, s.locator, s.updated_at, COUNT(c.id) AS chunks FROM knowledge_sources s LEFT JOIN knowledge_chunks c ON c.source_id=s.id GROUP BY s.id ORDER BY s.collection ASC, s.updated_at DESC;" }
 +++
 
 # Knowledge Base Audit
@@ -36,7 +36,7 @@ You are auditing the Archon knowledge base **read-only** — do not add, remove,
 **Focus collection:** {{collection}}
 {{/if}}
 
-The activation hook already listed every source (id, collection, scope, title, locator, updated_at, chunk count). Use that as your inventory and build on it.
+The activation hook already listed every source (id, collection, title, locator, updated_at, chunk count). Use that as your inventory and build on it.
 
 ## Gotcha: the sqlite tool truncates cells
 
@@ -66,14 +66,13 @@ FROM w CROSS JOIN doc WHERE substr(doc.body,(w.n-1)*185+1,185) <> '' ORDER BY w.
 
 1. **Inventory** — Start from the hook's source list. Confirm totals:
    - `SELECT COUNT(*) FROM knowledge_sources;` and `SELECT COUNT(*) FROM knowledge_chunks;`
-   - Scope split: `SELECT SUM(scope='') AS global, SUM(scope<>'') AS workspace FROM knowledge_sources;`
 
-2. **Collection breakdown** — group by collection + scope with chunk counts and content bytes:
+2. **Collection breakdown** — group by collection with chunk counts and content bytes:
    ```sql
-   SELECT s.collection, CASE WHEN s.scope='' THEN 'global' ELSE 'workspace' END AS scope,
+   SELECT s.collection,
           COUNT(DISTINCT s.id) AS sources, COUNT(c.id) AS chunks, SUM(LENGTH(c.content)) AS bytes
    FROM knowledge_sources s LEFT JOIN knowledge_chunks c ON c.source_id=s.id
-   GROUP BY s.collection, s.scope ORDER BY s.collection;
+   GROUP BY s.collection ORDER BY s.collection;
    ```
 
 3. **Classify each source** into two kinds:
@@ -81,12 +80,12 @@ FROM w CROSS JOIN doc WHERE substr(doc.body,(w.n-1)*185+1,185) <> '' ORDER BY w.
    - **Ingested files/URLs** — a file path or URL in `locator`, usually raw source/docs, size-chunked with empty `heading`. Summarize by title + chunk count + a one-line sample of the first chunk; do not dump all of it.
 
 4. **Flag issues** (the point of an audit):
-   - **Orphaned workspace scopes** — a `scope` that is an absolute path to a directory that no longer exists or looks transient (e.g. `delete_me_test`, `test_sandbox`). Such notes are invisible outside that exact workspace; suggest promoting genuinely reusable ones to `global`.
-   - **Duplicates / near-duplicates** — the same idea stored under different titles or scopes.
+   - **Duplicates / near-duplicates** — the same idea stored under different titles or collections.
    - **Stale entries** — notes referencing code/APIs that no longer exist; verify with `search`/`repo_map` before claiming staleness.
+   - **Legacy non-empty `scope` rows (optional note)** — `knowledge.db` no longer filters by `scope`, so legacy rows remain visible everywhere; mention them only if any still exist and look transient/stale.
 
 ## Response Format
 
-- **Totals** — source count, chunk count, content bytes, global vs workspace split.
-- **Per collection** — a table of sources (title, scope, chunks); full text for hand-written notes; a one-line description for each ingested file.
-- **Findings** — a short list of orphans, duplicates, and stale entries with a concrete suggestion each (promote to global / merge / remove). Do not mutate anything unless the user explicitly asks.
+- **Totals** — source count, chunk count, content bytes.
+- **Per collection** — a table of sources (title, chunks); full text for hand-written notes; a one-line description for each ingested file.
+- **Findings** — a short list of duplicates, stale entries, and any transient/orphan notes with a concrete suggestion each (merge / update / remove). Do not mutate anything unless the user explicitly asks.

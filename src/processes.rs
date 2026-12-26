@@ -220,11 +220,11 @@ impl ProcessRegistry {
         Ok(canon)
     }
 
-    /// Set the workspace root used for default job working directories.
+    /// Set the working directory root used for default job working directories.
     /// Canonicalizes and verifies that `root` is an existing directory before
     /// storing it. Only the first successful call takes effect; subsequent
-    /// calls are ignored. Use [`set_root`](Self::set_root) when switching
-    /// workspaces mid-session.
+    /// calls are ignored. Use [`set_root`](Self::set_root) when changing
+    /// directories mid-session (e.g. `/cd`).
     pub fn init_root(&self, root: PathBuf) -> Result<()> {
         let canon = Self::canonicalize_root(&root)?;
         let mut guard = self
@@ -237,8 +237,8 @@ impl ProcessRegistry {
         Ok(())
     }
 
-    /// Replace the workspace root used for default job working directories
-    /// (for example, after a mid-session workspace switch).
+    /// Replace the working directory root used for default job working directories
+    /// (for example, after a mid-session `/cd`).
     pub fn set_root(&self, root: PathBuf) -> Result<()> {
         let canon = Self::canonicalize_root(&root)?;
         let mut guard = self

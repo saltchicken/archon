@@ -28,10 +28,6 @@ Call `knowledge:add` when you discover something genuinely reusable for future s
 - Code that is already in the repo (use `read_file` / `repo_map` instead).
 
 ### How to Store
-- **Scope by reusability** (this decides where the note lives):
-  - `scope = "global"` for anything that would hold in *any* Rust project: external crate APIs and their gotchas (e.g. macroquad, ratatui, tokio), general tooling lessons, error→fix patterns. **Default reusable lessons here** so they survive the sandbox.
-  - `scope = "workspace"` only for facts tied to *this* codebase: its architecture decisions, internal conventions, project-specific build quirks.
-  - Test: *"Would this still be true and useful in a completely different Rust project?"* Yes → global. No → workspace.
 - **Put the trigger in the title.** The title is what retrieval matches against, so lead with the concrete signal — crate name, function/symbol, and error code where applicable. E.g. `"macroquad draw_text: font_size must be f32 (E0308)"`, not `"notes"`.
 - **Structure gotchas as Symptom → Cause → Fix.** For error/footgun lessons, write the body so it's scannable and complete:
   - **Symptom** — the exact error message or broken behavior.
