@@ -35,6 +35,10 @@ def parse_multipart_image(content_type: str, body: bytes):
 
 
 class Handler(BaseHTTPRequestHandler):
+    def _norm_path(self) -> str:
+        path = urllib.parse.urlparse(self.path).path.rstrip("/")
+        return path[4:] if path.startswith("/api/") else path
+
     def _json(self, code: int, obj: dict):
         data = json.dumps(obj).encode()
         self.send_response(code)
@@ -44,7 +48,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_POST(self):
-        path = urllib.parse.urlparse(self.path).path.rstrip("/")
+        path = self._norm_path()
         length = int(self.headers.get("Content-Length", "0"))
         body = self.rfile.read(length)
 
@@ -69,7 +73,7 @@ class Handler(BaseHTTPRequestHandler):
         self._json(404, {"error": f"unsupported endpoint: {path}"})
 
     def do_GET(self):
-        path = urllib.parse.urlparse(self.path).path.rstrip("/")
+        path = self._norm_path()
         if path.startswith("/history/"):
             pid = path.split("/history/", 1)[1]
             # Stop Archon's poller immediately without saving a fake output image.
@@ -86,9 +90,6 @@ class Handler(BaseHTTPRequestHandler):
                 }
             })
         self._json(404, {"error": f"unsupported endpoint: {path}"})
-
-    def log_message(self, fmt, *args):
-        pass
 
 
 def upload_to_comfy(target: str, file_path: Path) -> str:
