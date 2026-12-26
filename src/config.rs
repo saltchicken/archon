@@ -455,16 +455,17 @@ pub const DEFAULT_KNOWLEDGE_DB_PATH: &str = "~/.local/share/archon/knowledge.db"
 /// Per-tool working knowledge configuration declared under
 /// `[knowledge.tools.<tool_name>]`.
 ///
-/// Tool working knowledge is opt-in per tool: only tools declared in
-/// `KnowledgeSettings::tools` with `enabled = true` participate in load/use
-/// briefs, error/argument lookups, and recovery/use lesson nudges.
+/// Tool working knowledge is first-class (opt-out) for all registered built-in
+/// tools (except meta tools `knowledge` and `load_tools`): unconfigured tools
+/// inherit [`ToolKnowledgeConfig::default()`] (defaulting to `[<tool_name>]`
+/// collection), while declaring `[knowledge.tools.<tool>]` customizes its
+/// bindings/flags or disables it cleanly with `enabled = false`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ToolKnowledgeConfig {
     /// Whether working knowledge is enabled for this tool. Defaults to `true`
-    /// when a `[knowledge.tools.<tool>]` table is present so declaring a table
-    /// opts the tool in, and setting `enabled = false` (e.g. in a profile
-    /// override) disables it cleanly.
+    /// for all built-in tools; set `enabled = false` (e.g. in a profile
+    /// override or `/knowledge -<tool>`) to opt a tool out cleanly.
     pub enabled: bool,
     /// Knowledge collections bound to this tool. When empty, defaults to
     /// `[<tool_name>]`.
@@ -504,6 +505,22 @@ pub struct ToolKnowledgeConfig {
     /// `0` are clamped to `1`. Default: `1`.
     pub nudge_on_use_after: u32,
 }
+
+/// Static default configuration returned for registered built-in tools that do
+/// not have an explicit `[knowledge.tools.<name>]` override.
+static DEFAULT_TOOL_KNOWLEDGE_CONFIG: ToolKnowledgeConfig = ToolKnowledgeConfig {
+    enabled: true,
+    collections: Vec::new(),
+    write_collection: None,
+    brief_on_load: true,
+    brief_on_use: true,
+    inline_pinned: true,
+    lookup_on_error: true,
+    lookup_on_use: false,
+    nudge_on_recovery: true,
+    nudge_on_use: false,
+    nudge_on_use_after: 1,
+};
 
 impl Default for ToolKnowledgeConfig {
     fn default() -> Self {
@@ -583,16 +600,18 @@ pub struct KnowledgeSettings {
     /// Master switch for per-tool working knowledge hooks (`brief_on_load`,
     /// `brief_on_use`, `inline_pinned`, `lookup_on_error`, `lookup_on_use`,
     /// `nudge_on_recovery`, `nudge_on_use`, and catalog tool tags).
-    /// Individual tools remain opt-in via `[knowledge.tools.<name>]`.
-    /// Default: `true`.
+    /// When `true`, all registered built-in tools participate with default
+    /// settings unless explicitly disabled or overridden under
+    /// `[knowledge.tools.<name>]`. Default: `true`.
     pub tool_knowledge: bool,
     /// Maximum combined byte budget for pinned playbooks inlined into
     /// `<tool_playbooks>` or a `load_tools` / first-use brief. Dynamically
     /// scaled down to at most `max_tool_output_size / 2` on smaller-context
     /// models. Default: `32768` (32 KiB).
     pub max_pinned_brief_bytes: usize,
-    /// Opt-in per-tool working knowledge bindings keyed by tool name
-    /// (e.g. `[knowledge.tools.image_gen]`).
+    /// Optional per-tool working knowledge overrides keyed by tool name
+    /// (e.g. `[knowledge.tools.image_gen]`). Unconfigured built-in tools
+    /// automatically use [`ToolKnowledgeConfig::default()`].
     pub tools: BTreeMap<String, ToolKnowledgeConfig>,
 }
 
@@ -648,15 +667,32 @@ impl KnowledgeSettings {
 
     /// Returns the active per-tool working knowledge configuration for
     /// `tool_name`, or `None` if tool knowledge is globally disabled, the tool
-    /// is not opted in / explicitly disabled, or the tool is a meta/knowledge
+    /// is explicitly disabled (`enabled = false`), unknown, or a meta/knowledge
     /// tool (`knowledge`, `load_tools`) that must not self-bind.
+    ///
+    /// Registered built-in tools without an explicit `[knowledge.tools.<name>]`
+    /// entry inherit [`ToolKnowledgeConfig::default()`] (opt-out by default).
     #[must_use]
     pub fn tool_config(&self, tool_name: &str) -> Option<&ToolKnowledgeConfig> {
         if !self.tool_knowledge {
             return None;
         }
-        let cfg = self.configured_tool_entry(tool_name)?;
-        cfg.enabled.then_some(cfg)
+        let trimmed = tool_name.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case(
+                <crate::tools::knowledge::Tool as crate::tools::ToolMeta>::NAME,
+            )
+            || trimmed.eq_ignore_ascii_case(crate::tools::LOAD_TOOLS_NAME)
+        {
+            return None;
+        }
+        if let Some(cfg) = self.configured_tool_entry(trimmed) {
+            return cfg.enabled.then_some(cfg);
+        }
+        crate::tools::ALL_TOOL_NAMES
+            .iter()
+            .any(|&name| name.eq_ignore_ascii_case(trimmed))
+            .then_some(&DEFAULT_TOOL_KNOWLEDGE_CONFIG)
     }
 
     /// Resolves the ordered, deduplicated list of knowledge collections bound
@@ -1801,12 +1837,31 @@ collections = ["meta"]
 "#;
         let settings: KnowledgeSettings = toml::from_str(raw).unwrap();
 
-        // Unconfigured tools are opt-in (inactive).
-        assert!(settings.tool_config("read_file").is_none());
-        assert!(settings.resolved_tool_collections("read_file").is_empty());
-        assert!(
+        // Unconfigured registered built-in tools inherit default opt-out config.
+        let rf = settings.tool_config("read_file").unwrap();
+        assert_eq!(rf, &ToolKnowledgeConfig::default());
+        assert!(settings.configured_tool_entry("read_file").is_none());
+        assert_eq!(
+            settings.resolved_tool_collections("read_file"),
+            vec!["read_file"]
+        );
+        assert_eq!(
             settings
                 .resolved_tool_write_collection("read_file")
+                .as_deref(),
+            Some("read_file")
+        );
+
+        // Unknown / unregistered tool names return None.
+        assert!(settings.tool_config("not_a_real_tool").is_none());
+        assert!(
+            settings
+                .resolved_tool_collections("not_a_real_tool")
+                .is_empty()
+        );
+        assert!(
+            settings
+                .resolved_tool_write_collection("not_a_real_tool")
                 .is_none()
         );
 

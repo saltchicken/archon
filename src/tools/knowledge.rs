@@ -1831,19 +1831,32 @@ pub fn load_tool_playbooks_snapshot(
     settings: &KnowledgeSettings,
 ) -> BTreeMap<String, Vec<PinnedPlaybookDoc>> {
     let mut out = BTreeMap::new();
-    if !settings.tool_knowledge || settings.tools.is_empty() {
+    if !settings.tool_knowledge {
         return out;
     }
     let Some(conn) = open_readonly_knowledge_db(settings) else {
         return out;
     };
 
-    for (tool_name, cfg) in &settings.tools {
-        if !cfg.enabled || !cfg.inline_pinned || (!cfg.brief_on_load && !cfg.brief_on_use) {
+    let pinned_collections: HashSet<String> = match conn
+        .prepare("SELECT DISTINCT collection FROM knowledge_sources WHERE pinned != 0")
+        .and_then(|mut stmt| {
+            stmt.query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<HashSet<String>>>()
+        }) {
+        Ok(cols) if !cols.is_empty() => cols,
+        _ => return out,
+    };
+
+    for &tool_name in crate::tools::ALL_TOOL_NAMES {
+        let Some(cfg) = settings.tool_config(tool_name) else {
+            continue;
+        };
+        if !cfg.inline_pinned || (!cfg.brief_on_load && !cfg.brief_on_use) {
             continue;
         }
         let collections = cfg.resolved_collections(tool_name);
-        if collections.is_empty() {
+        if collections.is_empty() || !collections.iter().any(|c| pinned_collections.contains(c)) {
             continue;
         }
         let Ok((_, rows)) = load_tool_brief_sources(&conn, &collections, MAX_TOOL_BRIEF_SOURCES)
@@ -1870,7 +1883,7 @@ pub fn load_tool_playbooks_snapshot(
             }
         }
         if !docs.is_empty() {
-            out.insert(tool_name.clone(), docs);
+            out.insert(tool_name.to_string(), docs);
         }
     }
     out
@@ -2289,8 +2302,31 @@ pub fn format_tool_error_hints_with_extra_collections(
     Some(out)
 }
 
+/// Returns `true` if `collection` currently has at least one indexed source in
+/// `knowledge.db` (read-only; returns `false` if the DB does not exist).
+fn collection_has_sources(settings: &KnowledgeSettings, collection: &str) -> bool {
+    let Some(conn) = open_readonly_knowledge_db(settings) else {
+        return false;
+    };
+    conn.query_row(
+        "SELECT 1 FROM knowledge_sources WHERE collection = ?1 LIMIT 1",
+        params![collection],
+        |_| Ok(()),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .is_some()
+}
+
 /// Formats a compact one-line reminder to save a reusable lesson after
 /// `tool_name` recovers from an earlier failure in the same session.
+///
+/// For implicit (unconfigured) built-in tools, only emits a reminder when the
+/// target `write_collection` already has at least one entry in `knowledge.db`,
+/// avoiding recovery-nudge spam on routine file/search tools. Explicitly
+/// configured `[knowledge.tools.<name>]` entries always honor
+/// `nudge_on_recovery` even before their collection has entries.
 #[must_use]
 pub fn format_tool_recovery_nudge(settings: &KnowledgeSettings, tool_name: &str) -> Option<String> {
     let cfg = settings.tool_config(tool_name)?;
@@ -2298,6 +2334,11 @@ pub fn format_tool_recovery_nudge(settings: &KnowledgeSettings, tool_name: &str)
         return None;
     }
     let write_col = settings.resolved_tool_write_collection(tool_name)?;
+    if settings.configured_tool_entry(tool_name).is_none()
+        && !collection_has_sources(settings, &write_col)
+    {
+        return None;
+    }
     Some(format!(
         "[Working knowledge: `{tool_name}` recovered after an earlier error. If the fix is reusable, record a concise lesson via `knowledge(action: \"add\", collection: \"{write_col}\", kind: \"lesson\", ...)`]"
     ))
@@ -6591,5 +6632,111 @@ Fix line C.";
             err.to_string().contains("No knowledge source found"),
             "{err}"
         );
+    }
+
+    #[tokio::test]
+    async fn first_class_opt_out_tool_knowledge_works_without_explicit_config() {
+        use crate::config::ToolKnowledgeConfig;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut ctx = test_ctx(&tmp);
+        assert!(ctx.config.knowledge.tools.is_empty());
+
+        // 1. Before any entries exist: briefs, playbooks, error hints, and
+        //    implicit recovery nudges are all silent no-ops.
+        assert!(load_tool_playbooks_snapshot(&ctx.config.knowledge).is_empty());
+        assert!(format_tool_load_brief(&ctx.config.knowledge, "cargo").is_none());
+        assert!(
+            format_tool_error_hints(&ctx.config.knowledge, "cargo", "E0308 mismatch").is_none()
+        );
+        assert!(format_tool_recovery_nudge(&ctx.config.knowledge, "read_file").is_none());
+        assert!(format_tool_recovery_nudge(&ctx.config.knowledge, "cargo").is_none());
+
+        // 2. Store a pinned playbook and a troubleshooting lesson in `cargo`
+        //    without declaring `[knowledge.tools.cargo]`.
+        Tool::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Add,
+                collection: Some("cargo".into()),
+                title: Some("Cargo Playbook".into()),
+                content: Some("Always run clippy with all targets.".into()),
+                kind: Some(KnowledgeKind::Note),
+                pinned: Some(true),
+                ..Default::default()
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+        Tool::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Add,
+                collection: Some("cargo".into()),
+                title: Some("E0308 borrow_checker fix".into()),
+                content: Some("Symptom: E0308 borrow_checker mismatch. Fix: coerce slice.".into()),
+                kind: Some(KnowledgeKind::Lesson),
+                pinned: Some(false),
+                ..Default::default()
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+        // 3. Playbook snapshot, load brief, error hints, and recovery nudge all
+        //    activate automatically for `cargo`, while `read_file` stays silent.
+        let playbooks = load_tool_playbooks_snapshot(&ctx.config.knowledge);
+        assert_eq!(playbooks.len(), 1);
+        assert!(playbooks.contains_key("cargo"));
+        assert!(playbooks["cargo"][0].body.contains("clippy"));
+
+        let brief = format_tool_load_brief(&ctx.config.knowledge, "cargo").unwrap();
+        assert!(brief.contains("Cargo Playbook"), "{brief}");
+        assert!(brief.contains("Always run clippy"), "{brief}");
+
+        let err_hint = format_tool_error_hints(
+            &ctx.config.knowledge,
+            "cargo",
+            "error[E0308]: borrow_checker",
+        )
+        .unwrap();
+        assert!(err_hint.contains("E0308 borrow_checker fix"), "{err_hint}");
+
+        let cargo_nudge = format_tool_recovery_nudge(&ctx.config.knowledge, "cargo").unwrap();
+        assert!(
+            cargo_nudge.contains("collection: \"cargo\""),
+            "{cargo_nudge}"
+        );
+        assert!(format_tool_recovery_nudge(&ctx.config.knowledge, "read_file").is_none());
+
+        // 4. Explicit opt-in `[knowledge.tools.git]` fires recovery nudge even
+        //    before `git` has any entries in knowledge.db.
+        ctx.config
+            .knowledge
+            .tools
+            .insert("git".into(), ToolKnowledgeConfig::default());
+        let git_nudge = format_tool_recovery_nudge(&ctx.config.knowledge, "git").unwrap();
+        assert!(git_nudge.contains("collection: \"git\""), "{git_nudge}");
+
+        // 5. Explicit opt-out (`enabled = false`) disables all hooks for `cargo`
+        //    even though `cargo` has entries in knowledge.db.
+        ctx.config.knowledge.tools.insert(
+            "cargo".into(),
+            ToolKnowledgeConfig {
+                enabled: false,
+                ..ToolKnowledgeConfig::default()
+            },
+        );
+        assert!(load_tool_playbooks_snapshot(&ctx.config.knowledge).is_empty());
+        assert!(format_tool_load_brief(&ctx.config.knowledge, "cargo").is_none());
+        assert!(
+            format_tool_error_hints(
+                &ctx.config.knowledge,
+                "cargo",
+                "error[E0308]: borrow_checker"
+            )
+            .is_none()
+        );
+        assert!(format_tool_recovery_nudge(&ctx.config.knowledge, "cargo").is_none());
     }
 }

@@ -601,12 +601,16 @@ impl CoreEngine {
             *count = count.saturating_add(1);
         }
 
-        if cfg.nudge_on_recovery && self.session.errored_knowledge_tools.remove(tool_name) {
+        if cfg.nudge_on_recovery
+            && self.session.errored_knowledge_tools.remove(tool_name)
+            && let Some(nudge) =
+                tools::knowledge::format_tool_recovery_nudge(&self.config.knowledge, tool_name)
+        {
             // Avoid stacking a general-use nudge on top of a recovery nudge in this session.
             self.session
                 .nudged_knowledge_tools
                 .insert(tool_name.to_string());
-            return tools::knowledge::format_tool_recovery_nudge(&self.config.knowledge, tool_name);
+            return Some(nudge);
         }
 
         if cfg.nudge_on_use && !self.session.nudged_knowledge_tools.contains(tool_name) {

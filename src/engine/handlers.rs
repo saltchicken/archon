@@ -297,7 +297,7 @@ impl CoreEngine {
         .unwrap_or_default();
 
         let master = if self.config.knowledge.tool_knowledge {
-            "ENABLED"
+            "ENABLED (all tools by default)"
         } else {
             "DISABLED"
         };
@@ -317,9 +317,16 @@ impl CoreEngine {
             );
         }
 
+        let indexed_collections: std::collections::HashSet<&str> =
+            summaries.iter().map(|s| s.collection.as_str()).collect();
         let mut active_bindings = Vec::new();
         let mut disabled_bindings = Vec::new();
         for &tool_name in tools::ALL_TOOL_NAMES {
+            if tool_name.eq_ignore_ascii_case(<tools::knowledge::Tool as tools::ToolMeta>::NAME)
+                || tool_name.eq_ignore_ascii_case(tools::LOAD_TOOLS_NAME)
+            {
+                continue;
+            }
             if let Some(cfg) = self.config.knowledge.configured_tool_entry(tool_name) {
                 if cfg.enabled {
                     let cols = cfg.resolved_collections(tool_name);
@@ -363,6 +370,10 @@ impl CoreEngine {
                 } else {
                     disabled_bindings.push(tool_name);
                 }
+            } else if indexed_collections.contains(tool_name) {
+                active_bindings.push(format!(
+                    "- {tool_name} -> {tool_name} (default; hooks: brief-load, brief-use, inline-pinned, error, nudge-recovery)"
+                ));
             }
         }
 
@@ -372,7 +383,7 @@ impl CoreEngine {
             out.push_str("\nBound tools:\n");
         }
         if active_bindings.is_empty() {
-            out.push_str("  (none — enable with `/knowledge +<tool>[=col1,col2]`)\n");
+            out.push_str("  (all built-in tools bind automatically once a matching collection exists; customize with `/knowledge +<tool>[=col1,col2]` or opt out with `/knowledge -<tool>`)\n");
         } else {
             for line in &active_bindings {
                 let _ = writeln!(out, "  {line}");
@@ -1126,9 +1137,36 @@ mod tests {
             .handle_manage_knowledge(SessionKnowledgeAction::Reset)
             .await;
         assert!(engine.config.knowledge.tool_knowledge);
+        assert!(
+            engine
+                .config
+                .knowledge
+                .configured_tool_entry("browser")
+                .is_some()
+        );
         assert!(engine.config.knowledge.tool_config("browser").is_some());
-        assert!(engine.config.knowledge.tool_config("cargo").is_none());
-        assert!(engine.config.knowledge.tool_config("git").is_none());
+        assert!(
+            engine
+                .config
+                .knowledge
+                .configured_tool_entry("cargo")
+                .is_none()
+        );
+        assert!(
+            engine
+                .config
+                .knowledge
+                .configured_tool_entry("git")
+                .is_none()
+        );
+        assert_eq!(
+            engine.config.knowledge.resolved_tool_collections("cargo"),
+            vec!["cargo"]
+        );
+        assert_eq!(
+            engine.config.knowledge.resolved_tool_collections("git"),
+            vec!["git"]
+        );
         assert!(engine.session.briefed_knowledge_tools.is_empty());
         assert!(engine.session.injected_knowledge_sources.is_empty());
         assert!(engine.session.nudged_knowledge_tools.is_empty());
