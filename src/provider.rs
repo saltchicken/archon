@@ -1443,13 +1443,18 @@ mod tests {
             .join("knowledge.db")
             .to_string_lossy()
             .into_owned();
-        fx.cfg.knowledge_collections = vec![tools::knowledge::KnowledgeCollectionEntry {
-            name: "image_gen".into(),
-        }];
+        fx.cfg.knowledge_collections = vec![
+            tools::knowledge::KnowledgeCollectionEntry {
+                name: "image_gen".into(),
+            },
+            tools::knowledge::KnowledgeCollectionEntry {
+                name: "media-notes".into(),
+            },
+        ];
         fx.cfg.knowledge.tools.insert(
             "image_gen".into(),
             crate::config::ToolKnowledgeConfig {
-                collections: vec!["image_gen".into()],
+                collections: vec!["image_gen".into(), "media-notes".into()],
                 ..crate::config::ToolKnowledgeConfig::default()
             },
         );
@@ -1462,19 +1467,27 @@ mod tests {
             Some(&fx.session_id),
             &st_base,
         );
+        let o_sys = o_base["messages"][0]["content"].as_str().unwrap();
+        let g_sys = g_base["systemInstruction"]["parts"][0]["text"]
+            .as_str()
+            .unwrap();
+        let o_kb = o_sys
+            .split("<knowledge>")
+            .nth(1)
+            .and_then(|s| s.split("</knowledge>").next())
+            .unwrap();
+        let g_kb = g_sys
+            .split("<knowledge>")
+            .nth(1)
+            .and_then(|s| s.split("</knowledge>").next())
+            .unwrap();
         assert!(
-            o_base["messages"][0]["content"]
-                .as_str()
-                .unwrap()
-                .contains("- image_gen (tools: image_gen)"),
-            "expected <knowledge> block with bound-tool tag in Ollama system prompt"
+            o_kb.contains("- media-notes (tools: image_gen)") && !o_kb.contains("- image_gen"),
+            "expected <knowledge> block to list only non-per-tool collection in Ollama system prompt:\n{o_kb}"
         );
         assert!(
-            g_base["systemInstruction"]["parts"][0]["text"]
-                .as_str()
-                .unwrap()
-                .contains("- image_gen (tools: image_gen)"),
-            "expected <knowledge> block with bound-tool tag in Gemini system prompt"
+            g_kb.contains("- media-notes (tools: image_gen)") && !g_kb.contains("- image_gen"),
+            "expected <knowledge> block to list only non-per-tool collection in Gemini system prompt:\n{g_kb}"
         );
 
         // Mutate the SQLite knowledge DB mid-session (new note + brand-new collection).

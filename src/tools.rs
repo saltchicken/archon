@@ -2714,7 +2714,8 @@ mod tests {
         let mut st = SessionToolState::default();
         let empty = std::collections::BTreeMap::new();
 
-        // Empty collections -> no `<knowledge>` block.
+        // Empty collections with `tool_knowledge = true` still emit the
+        // first-class `<knowledge>` block (no `Other collections:` section).
         let sys_empty = crate::skills::compose_system_prompt_for_turn(
             "Base.",
             None,
@@ -2726,7 +2727,25 @@ mod tests {
             &st,
             &[],
         );
-        assert!(!sys_empty.contains("<knowledge>"));
+        assert!(sys_empty.contains("<knowledge>"));
+        assert!(sys_empty.contains("Each tool (except `knowledge` and `load_tools`)"));
+        assert!(!sys_empty.contains("Other collections:"));
+
+        // Empty collections with `tool_knowledge = false` -> no `<knowledge>` block.
+        let mut cfg_no_tk = cfg.clone();
+        cfg_no_tk.knowledge.tool_knowledge = false;
+        let sys_empty_no_tk = crate::skills::compose_system_prompt_for_turn(
+            "Base.",
+            None,
+            None,
+            None,
+            &empty,
+            &cfg_no_tk,
+            true,
+            &st,
+            &[],
+        );
+        assert!(!sys_empty_no_tk.contains("<knowledge>"));
 
         cfg.knowledge_collections = vec![
             KnowledgeCollectionEntry {
@@ -2740,7 +2759,9 @@ mod tests {
             },
         ];
 
-        // Enabled (even when deferred) -> `<knowledge>` catalog is injected.
+        // Enabled (even when deferred) -> `<knowledge>` block lists only
+        // non-per-tool collections; pure tool collections like `image_gen` are
+        // covered by the per-tool note instead of enumerated by name.
         let sys_enabled = crate::skills::compose_system_prompt_for_turn(
             "Base.",
             None,
@@ -2753,9 +2774,30 @@ mod tests {
             &[],
         );
         assert!(sys_enabled.contains("<knowledge>"));
+        assert!(sys_enabled.contains("Other collections:"));
         assert!(sys_enabled.contains("- archon-implementation"));
         assert!(sys_enabled.contains("- coder"));
-        assert!(sys_enabled.contains("- image_gen"));
+        assert!(!sys_enabled.contains("- image_gen"));
+
+        // With `tool_knowledge = false`, all collections (including `image_gen`)
+        // are listed without the per-tool or `load_tools` auto-brief notes.
+        let mut cfg_no_tk_with_cols = cfg.clone();
+        cfg_no_tk_with_cols.knowledge.tool_knowledge = false;
+        let sys_no_tk = crate::skills::compose_system_prompt_for_turn(
+            "Base.",
+            None,
+            None,
+            None,
+            &empty,
+            &cfg_no_tk_with_cols,
+            true,
+            &st,
+            &[],
+        );
+        assert!(sys_no_tk.contains("Available knowledge collections:"));
+        assert!(sys_no_tk.contains("- image_gen"));
+        assert!(!sys_no_tk.contains("Each tool"));
+        assert!(!sys_no_tk.contains("alongside `load_tools`"));
 
         // Loading `knowledge` via `load_tools` keeps the system prompt byte-identical.
         st.apply_loaded(&["knowledge".into()], 1, cfg.app.max_loaded_tools);
@@ -2845,18 +2887,26 @@ mod tests {
         );
         assert!(!sys_disabled.contains("<knowledge>"));
 
-        // Large catalogs cap at `MAX_PROMPT_KNOWLEDGE_COLLECTIONS` with an overflow hint.
-        let many: Vec<KnowledgeCollectionEntry> = (0
-            ..crate::skills::MAX_PROMPT_KNOWLEDGE_COLLECTIONS + 3)
-            .map(|i| KnowledgeCollectionEntry {
-                name: format!("topic-{i:02}"),
-            })
-            .collect();
-        let capped =
-            crate::skills::format_knowledge_collections_for_prompt_with_tools(&many, |_| {
-                Vec::new()
-            })
-            .unwrap();
+        // Large catalogs cap at `MAX_PROMPT_KNOWLEDGE_COLLECTIONS` with an
+        // overflow hint, and pure per-tool collections do not consume cap slots.
+        let mut many: Vec<KnowledgeCollectionEntry> = vec![KnowledgeCollectionEntry {
+            name: "image_gen".into(),
+        }];
+        many.extend(
+            (0..crate::skills::MAX_PROMPT_KNOWLEDGE_COLLECTIONS + 3).map(|i| {
+                KnowledgeCollectionEntry {
+                    name: format!("topic-{i:02}"),
+                }
+            }),
+        );
+        let default_kb = crate::config::KnowledgeSettings::default();
+        let capped = crate::skills::format_knowledge_collections_for_prompt_with_tools(
+            &many,
+            &default_kb,
+            |_| true,
+        )
+        .unwrap();
+        assert!(!capped.contains("- image_gen"));
         assert!(capped.contains("- topic-00"));
         assert!(capped.contains(&format!(
             "- topic-{:02}",
@@ -2894,6 +2944,7 @@ mod tests {
             &[],
         );
         assert!(sys_tagged.contains("- coder (tools: git)"));
+        assert!(sys_tagged.contains("Collections tagged `tools: ...`"));
         assert!(!sys_tagged.contains("browser"));
     }
 
@@ -3663,8 +3714,9 @@ mod tests {
             res_pre.truncated_output
         );
 
-        // 3. `<knowledge>` prompt block includes the `load_tools` auto-brief note when
-        //    bound tools exist, and omits it when none are bound.
+        // 3. `<knowledge>` prompt block includes the `load_tools` auto-brief note
+        //    whenever `tool_knowledge` is enabled, flags custom bound collections,
+        //    and omits the auto-brief note when `tool_knowledge` is disabled.
         cfg.reload_knowledge_collections();
         let empty = std::collections::BTreeMap::new();
         let st = SessionToolState::default();
@@ -3680,11 +3732,40 @@ mod tests {
             &[],
         );
         assert!(
+            sys_bound.contains("- shared (tools: cargo, git)"),
+            "expected shared bound collection listing:\n{sys_bound}"
+        );
+        assert!(
             sys_bound.contains("wait for the brief instead of calling `knowledge(action: \"query\")` alongside `load_tools`"),
-            "expected auto-brief guidance when bound tools exist:\n{sys_bound}"
+            "expected auto-brief guidance when tool_knowledge is enabled:\n{sys_bound}"
+        );
+        assert!(
+            sys_bound.contains("Collections tagged `tools: ...`"),
+            "expected extra bound-tool note when non-per-tool bound collections exist:\n{sys_bound}"
         );
 
         cfg.knowledge.tools.clear();
+        let sys_default_bound = crate::skills::compose_system_prompt_for_turn(
+            "Base.",
+            None,
+            None,
+            None,
+            &empty,
+            &cfg,
+            true,
+            &st,
+            &[],
+        );
+        assert!(
+            sys_default_bound.contains("alongside `load_tools`"),
+            "auto-brief note should remain while tool_knowledge is enabled:\n{sys_default_bound}"
+        );
+        assert!(
+            !sys_default_bound.contains("Collections tagged `tools: ...`"),
+            "extra bound-tool note should be omitted when no non-per-tool bindings exist:\n{sys_default_bound}"
+        );
+
+        cfg.knowledge.tool_knowledge = false;
         let sys_unbound = crate::skills::compose_system_prompt_for_turn(
             "Base.",
             None,
@@ -3698,7 +3779,7 @@ mod tests {
         );
         assert!(
             !sys_unbound.contains("alongside `load_tools`"),
-            "note should be omitted when no collections have bound tools:\n{sys_unbound}"
+            "note should be omitted when tool_knowledge is disabled:\n{sys_unbound}"
         );
     }
 }

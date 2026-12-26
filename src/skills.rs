@@ -36,7 +36,7 @@ pub use types::{
 };
 
 use crate::{
-    config::Config,
+    config::{Config, KnowledgeSettings},
     session::PinnedPage,
     tools::{SessionToolState, ToolMeta as _, knowledge::KnowledgeCollectionEntry},
 };
@@ -107,38 +107,70 @@ pub fn format_pinned_pages_for_prompt(pages: &[PinnedPage]) -> Option<String> {
 /// system-prompt catalog before summarizing the remainder.
 pub const MAX_PROMPT_KNOWLEDGE_COLLECTIONS: usize = 30;
 
-/// Formats the indexed knowledge collection names as a compact `<knowledge>`
-/// system-prompt catalog, additionally annotating collections that have active
-/// per-tool working knowledge bindings (e.g. `- image_gen (tools: image_gen)`).
+/// Formats the `<knowledge>` system-prompt block.
+///
+/// When `knowledge.tool_knowledge` is enabled (the default first-class opt-out
+/// mode), pure per-tool collections (those named after and bound exclusively to
+/// a single tool) are summarized with a single note rather than enumerated by
+/// name, and only collections outside that default mapping (standalone topic
+/// collections, custom-named tool collections, and shared multi-tool
+/// collections) are listed under `Other collections:`.
+///
 /// Intentionally omits source/chunk counts so routine writes to existing
 /// collections do not invalidate the KV-cache prefix.
 pub fn format_knowledge_collections_for_prompt_with_tools<F>(
     collections: &[KnowledgeCollectionEntry],
-    mut bound_tools: F,
+    knowledge: &KnowledgeSettings,
+    mut is_tool_enabled: F,
 ) -> Option<String>
 where
-    F: FnMut(&str) -> Vec<String>,
+    F: FnMut(&str) -> bool,
 {
-    if collections.is_empty() {
+    if !knowledge.tool_knowledge && collections.is_empty() {
         return None;
     }
 
-    let mut has_bound_tools = false;
-    let mut body = String::new();
-    for entry in collections.iter().take(MAX_PROMPT_KNOWLEDGE_COLLECTIONS) {
-        let tools = bound_tools(&entry.name);
-        if tools.is_empty() {
-            let _ = writeln!(body, "- {}", entry.name);
+    let mut listed: Vec<(String, bool)> = Vec::new();
+    for entry in collections {
+        let all_bound = knowledge.tools_bound_to_collection(&entry.name);
+        let is_pure_tool_collection = knowledge.tool_knowledge
+            && all_bound.len() == 1
+            && all_bound[0].eq_ignore_ascii_case(&entry.name);
+        if is_pure_tool_collection {
+            continue;
+        }
+        let enabled_tools: Vec<String> = all_bound
+            .into_iter()
+            .filter(|tool| is_tool_enabled(tool))
+            .collect();
+        if enabled_tools.is_empty() {
+            listed.push((format!("- {}", entry.name), false));
         } else {
-            has_bound_tools = true;
-            let _ = writeln!(body, "- {} (tools: {})", entry.name, tools.join(", "));
+            listed.push((
+                format!("- {} (tools: {})", entry.name, enabled_tools.join(", ")),
+                true,
+            ));
         }
     }
-    let mut out = String::from(
-        "<knowledge>\nAvailable knowledge collections (search with `knowledge(action: \"query\", collection: \"...\")`; omit `collection` to search all):\n",
-    );
-    out.push_str(&body);
-    let omitted = collections
+
+    let mut out = String::from("<knowledge>\n");
+    if knowledge.tool_knowledge {
+        out.push_str(
+            "Each tool (except `knowledge` and `load_tools`) has its own collection named after the tool; it is only created once something has been learned for that tool.\n",
+        );
+        if !listed.is_empty() {
+            out.push_str("\nOther collections:\n");
+        }
+    } else {
+        out.push_str("Available knowledge collections:\n");
+    }
+
+    let mut has_extra_bound_tools = false;
+    for (line, has_tools) in listed.iter().take(MAX_PROMPT_KNOWLEDGE_COLLECTIONS) {
+        has_extra_bound_tools |= *has_tools;
+        let _ = writeln!(out, "{line}");
+    }
+    let omitted = listed
         .len()
         .saturating_sub(MAX_PROMPT_KNOWLEDGE_COLLECTIONS);
     if omitted > 0 {
@@ -147,10 +179,18 @@ where
             "... and {omitted} more (use `knowledge(action: \"list\")` to view all)"
         );
     }
-    if has_bound_tools {
+
+    out.push_str(
+        "\nSearch with `knowledge(action: \"query\", collection: \"...\")` (omit `collection` to search all), and record reusable gotchas or fixes with `knowledge(action: \"add\", collection: \"...\", kind: \"lesson\", ...)`.\n",
+    );
+    if knowledge.tool_knowledge {
         out.push_str(
-            "Note: collections tagged `tools: ...` automatically surface their working-knowledge briefs/playbooks when you activate those tools via `load_tools` — wait for the brief instead of calling `knowledge(action: \"query\")` alongside `load_tools`.\n",
+            "Working-knowledge briefs/playbooks surface automatically when you activate a tool via `load_tools` — wait for the brief instead of calling `knowledge(action: \"query\")` alongside `load_tools`.",
         );
+        if has_extra_bound_tools {
+            out.push_str(" Collections tagged `tools: ...` are additionally bound to those tools.");
+        }
+        out.push('\n');
     }
     out.push_str("</knowledge>");
     Some(out)
@@ -284,20 +324,14 @@ pub fn compose_system_prompt_for_turn(
             if config.knowledge.prompt_collections
                 && let Some(knowledge_block) = format_knowledge_collections_for_prompt_with_tools(
                     &config.knowledge_collections,
-                    |collection| {
-                        config
-                            .knowledge
-                            .tools_bound_to_collection(collection)
-                            .into_iter()
-                            .filter(|tool| {
-                                crate::tools::is_tool_enabled_for_turn(
-                                    tool,
-                                    config,
-                                    session_tools,
-                                    active_skill,
-                                )
-                            })
-                            .collect()
+                    &config.knowledge,
+                    |tool| {
+                        crate::tools::is_tool_enabled_for_turn(
+                            tool,
+                            config,
+                            session_tools,
+                            active_skill,
+                        )
                     },
                 )
             {
