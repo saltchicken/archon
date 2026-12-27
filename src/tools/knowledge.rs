@@ -39,6 +39,9 @@ pub const DEFAULT_MAX_TOOL_BRIEF_SOURCES: usize = 50;
 pub const DEFAULT_MAX_ARCHON_BRIEF_SOURCES: usize = 30;
 /// Maximum number of pinned playbook sources whose bodies are inlined in a brief.
 const MAX_TOOL_BRIEF_PINNED_SOURCES: usize = 8;
+/// Minimum remaining byte budget required to attempt rendering another pinned
+/// playbook body or outline fallback.
+const MIN_PINNED_ENTRY_BUDGET_BYTES: usize = 40;
 /// Maximum bytes spent on a single outline fallback when a pinned playbook
 /// exceeds the available brief budget.
 const MAX_OUTLINE_FALLBACK_BYTES: usize = 2048;
@@ -1756,6 +1759,159 @@ pub fn effective_pinned_brief_budget(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MeasuredPinnedBody {
+    bytes: usize,
+    is_full: bool,
+}
+
+enum PinnedBudgetAttempt<T> {
+    /// Source ID was already seen earlier in this budget/prompt pass.
+    AlreadySeen,
+    /// Doc count or byte budget is exhausted; stop iterating further pinned docs.
+    Exhausted,
+    /// Document body was empty after trimming (or missing); skip without debiting.
+    Empty,
+    /// Document fit (verbatim or outline) and budget was debited.
+    Accepted(T),
+}
+
+/// Shared pinned-playbook budget and deduplication tracker used by per-tool
+/// briefs, `<archon_knowledge>`, `<tool_playbooks>`, and their coverage mirrors.
+struct PinnedBriefBudget<'a> {
+    max_bytes: usize,
+    used_bytes: usize,
+    rendered_count: usize,
+    seen_source_ids: HashSet<&'a str>,
+}
+
+impl<'a> PinnedBriefBudget<'a> {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            used_bytes: 0,
+            rendered_count: 0,
+            seen_source_ids: HashSet::new(),
+        }
+    }
+
+    fn with_excluded(max_bytes: usize, already_rendered: &'a HashSet<String>) -> Self {
+        Self {
+            max_bytes,
+            used_bytes: 0,
+            rendered_count: 0,
+            seen_source_ids: already_rendered.iter().map(String::as_str).collect(),
+        }
+    }
+
+    fn remaining_bytes(&self) -> Option<usize> {
+        if self.rendered_count >= MAX_TOOL_BRIEF_PINNED_SOURCES || self.used_bytes >= self.max_bytes
+        {
+            return None;
+        }
+        let remaining = self.max_bytes - self.used_bytes;
+        (remaining >= MIN_PINNED_ENTRY_BUDGET_BYTES).then_some(remaining)
+    }
+
+    fn used_bytes(&self) -> usize {
+        self.used_bytes
+    }
+
+    fn rendered_count(&self) -> usize {
+        self.rendered_count
+    }
+
+    fn commit(&mut self, id: &'a str, bytes: usize) {
+        self.seen_source_ids.insert(id);
+        self.used_bytes = self.used_bytes.saturating_add(bytes);
+        self.rendered_count += 1;
+    }
+
+    fn try_render_doc(
+        &mut self,
+        doc: &'a PinnedPlaybookDoc,
+    ) -> PinnedBudgetAttempt<RenderedPinnedBody> {
+        if self.seen_source_ids.contains(doc.id.as_str()) {
+            return PinnedBudgetAttempt::AlreadySeen;
+        }
+        let Some(remaining) = self.remaining_bytes() else {
+            return PinnedBudgetAttempt::Exhausted;
+        };
+        let Some(rendered) =
+            render_pinned_body_or_outline(&doc.collection, &doc.title, &doc.body, remaining)
+        else {
+            return PinnedBudgetAttempt::Empty;
+        };
+        self.commit(doc.id.as_str(), rendered.as_str().len());
+        PinnedBudgetAttempt::Accepted(rendered)
+    }
+
+    /// Computes budget consumption and full-vs-outline status for `doc` without
+    /// allocating a full copy when the trimmed body fits verbatim.
+    fn try_measure_doc(
+        &mut self,
+        doc: &'a PinnedPlaybookDoc,
+    ) -> PinnedBudgetAttempt<MeasuredPinnedBody> {
+        if self.seen_source_ids.contains(doc.id.as_str()) {
+            return PinnedBudgetAttempt::AlreadySeen;
+        }
+        let Some(remaining) = self.remaining_bytes() else {
+            return PinnedBudgetAttempt::Exhausted;
+        };
+        let trimmed_len = doc.body.trim().len();
+        if trimmed_len == 0 {
+            return PinnedBudgetAttempt::Empty;
+        }
+        let measured = if trimmed_len <= remaining {
+            MeasuredPinnedBody {
+                bytes: trimmed_len,
+                is_full: true,
+            }
+        } else {
+            let Some(rendered) =
+                render_pinned_body_or_outline(&doc.collection, &doc.title, &doc.body, remaining)
+            else {
+                return PinnedBudgetAttempt::Empty;
+            };
+            MeasuredPinnedBody {
+                bytes: rendered.as_str().len(),
+                is_full: rendered.is_full(),
+            }
+        };
+        self.commit(doc.id.as_str(), measured.bytes);
+        PinnedBudgetAttempt::Accepted(measured)
+    }
+
+    /// Lazy variant for callers that only load the source body from SQLite when
+    /// budget remains.
+    fn try_render_lazy<F>(
+        &mut self,
+        id: &'a str,
+        collection: &str,
+        title: &str,
+        load_body: F,
+    ) -> PinnedBudgetAttempt<RenderedPinnedBody>
+    where
+        F: FnOnce() -> Option<String>,
+    {
+        if self.seen_source_ids.contains(id) {
+            return PinnedBudgetAttempt::AlreadySeen;
+        }
+        let Some(remaining) = self.remaining_bytes() else {
+            return PinnedBudgetAttempt::Exhausted;
+        };
+        let Some(body) = load_body() else {
+            return PinnedBudgetAttempt::Empty;
+        };
+        let Some(rendered) = render_pinned_body_or_outline(collection, title, &body, remaining)
+        else {
+            return PinnedBudgetAttempt::Empty;
+        };
+        self.commit(id, rendered.as_str().len());
+        PinnedBudgetAttempt::Accepted(rendered)
+    }
+}
+
 /// Header prefix emitted at the start of every per-tool working-knowledge brief.
 const TOOL_BRIEF_HEADER_PREFIX: &str = "Working knowledge for `";
 
@@ -1816,8 +1972,7 @@ fn format_tool_brief_inner(
     };
 
     let mut out = format!("{TOOL_BRIEF_HEADER_PREFIX}{tool_name}` ({col_desc}):\n");
-    let mut inlined_count = 0usize;
-    let mut inlined_bytes = 0usize;
+    let mut budget = PinnedBriefBudget::new(max_pinned_bytes);
     let mut inlined_source_ids = Vec::new();
 
     let single_collection = collections.len() == 1;
@@ -1842,21 +1997,14 @@ fn format_tool_brief_inner(
                     format_json_str(&row.collection),
                     format_json_str(&row.title),
                 );
-            } else if inlined_count < MAX_TOOL_BRIEF_PINNED_SOURCES
-                && inlined_bytes < max_pinned_bytes
+            } else if let PinnedBudgetAttempt::Accepted(rendered) =
+                budget.try_render_lazy(row.id.as_str(), &row.collection, &row.title, || {
+                    load_source_body(&conn, &row.id).ok().flatten()
+                })
             {
-                let remaining = max_pinned_bytes - inlined_bytes;
-                if remaining >= 40
-                    && let Ok(Some(body)) = load_source_body(&conn, &row.id)
-                    && let Some(rendered) =
-                        render_pinned_body_or_outline(&row.collection, &row.title, &body, remaining)
-                {
-                    append_indented_excerpt(&mut out, rendered.as_str());
-                    inlined_bytes = inlined_bytes.saturating_add(rendered.as_str().len());
-                    inlined_count += 1;
-                    if rendered.is_full() {
-                        inlined_source_ids.push(row.id.clone());
-                    }
+                append_indented_excerpt(&mut out, rendered.as_str());
+                if rendered.is_full() {
+                    inlined_source_ids.push(row.id.clone());
                 }
             }
         }
@@ -1879,7 +2027,7 @@ fn format_tool_brief_inner(
     Some(ToolBriefOutput {
         text: out,
         inlined_source_ids,
-        inlined_bytes,
+        inlined_bytes: budget.used_bytes(),
     })
 }
 
@@ -2078,6 +2226,52 @@ pub fn load_archon_knowledge_snapshot(
     })
 }
 
+/// Walks snapshotted Archon pinned playbooks under `max_pinned_bytes`, either
+/// measuring coverage without allocating full bodies (`out: None`) or rendering
+/// each accepted playbook into `out: Some(&mut String)`.
+fn collect_archon_pinned_coverage(
+    pinned: &[PinnedPlaybookDoc],
+    max_pinned_bytes: usize,
+    mut out: Option<&mut String>,
+) -> ArchonPromptCoverage {
+    let mut cov = ArchonPromptCoverage::default();
+    if max_pinned_bytes == 0 || pinned.is_empty() {
+        return cov;
+    }
+
+    let mut budget = PinnedBriefBudget::new(max_pinned_bytes);
+    for doc in pinned {
+        let is_full = if let Some(buf) = out.as_deref_mut() {
+            match budget.try_render_doc(doc) {
+                PinnedBudgetAttempt::AlreadySeen | PinnedBudgetAttempt::Empty => continue,
+                PinnedBudgetAttempt::Exhausted => break,
+                PinnedBudgetAttempt::Accepted(rendered) => {
+                    let meta_tag = format_source_meta_tag(doc.kind, true);
+                    let _ = writeln!(
+                        buf,
+                        "\n### [{}{meta_tag}] \"{}\"",
+                        doc.collection, doc.title
+                    );
+                    append_indented_excerpt(buf, rendered.as_str());
+                    rendered.is_full()
+                }
+            }
+        } else {
+            match budget.try_measure_doc(doc) {
+                PinnedBudgetAttempt::AlreadySeen | PinnedBudgetAttempt::Empty => continue,
+                PinnedBudgetAttempt::Exhausted => break,
+                PinnedBudgetAttempt::Accepted(measured) => measured.is_full,
+            }
+        };
+        cov.rendered_source_ids.push(doc.id.clone());
+        if is_full {
+            cov.inlined_source_ids.push(doc.id.clone());
+        }
+    }
+    cov.used_bytes = budget.used_bytes();
+    cov
+}
+
 /// Computes which pinned source IDs from `snapshot` are rendered / fully inlined
 /// in `<archon_knowledge>` within `max_pinned_bytes`, without building the XML
 /// string.
@@ -2093,49 +2287,10 @@ pub fn prompt_archon_knowledge_coverage(
     let Some(snap) = snapshot else {
         return ArchonPromptCoverage::default();
     };
-    if !cfg.inline_pinned || max_pinned_bytes == 0 || snap.pinned.is_empty() {
+    if !cfg.inline_pinned {
         return ArchonPromptCoverage::default();
     }
-
-    let mut cov = ArchonPromptCoverage::default();
-    let mut seen_source_ids = HashSet::new();
-    let mut total_docs = 0usize;
-
-    for doc in &snap.pinned {
-        if seen_source_ids.contains(doc.id.as_str()) {
-            continue;
-        }
-        if total_docs >= MAX_TOOL_BRIEF_PINNED_SOURCES || cov.used_bytes >= max_pinned_bytes {
-            break;
-        }
-        let remaining = max_pinned_bytes - cov.used_bytes;
-        if remaining < 40 {
-            break;
-        }
-        let trimmed_len = doc.body.trim().len();
-        if trimmed_len == 0 {
-            continue;
-        }
-        if trimmed_len <= remaining {
-            seen_source_ids.insert(doc.id.as_str());
-            cov.used_bytes = cov.used_bytes.saturating_add(trimmed_len);
-            total_docs += 1;
-            cov.rendered_source_ids.push(doc.id.clone());
-            cov.inlined_source_ids.push(doc.id.clone());
-        } else if let Some(rendered) =
-            render_pinned_body_or_outline(&doc.collection, &doc.title, &doc.body, remaining)
-        {
-            seen_source_ids.insert(doc.id.as_str());
-            cov.used_bytes = cov.used_bytes.saturating_add(rendered.as_str().len());
-            total_docs += 1;
-            cov.rendered_source_ids.push(doc.id.clone());
-            if rendered.is_full() {
-                cov.inlined_source_ids.push(doc.id.clone());
-            }
-        }
-    }
-
-    cov
+    collect_archon_pinned_coverage(&snap.pinned, max_pinned_bytes, None)
 }
 
 /// Renders an `<archon_knowledge>` system-prompt block for Archon's own general
@@ -2169,45 +2324,12 @@ pub fn format_archon_knowledge_for_prompt(
         "<archon_knowledge>\nGeneral working knowledge for Archon itself (collection `{write_col}`; use `knowledge(action: \"get\", collection: \"...\", title: \"...\")` to read full entries or {query_hint} to search):\n"
     );
 
-    let mut cov = ArchonPromptCoverage::default();
-    let mut seen_source_ids = HashSet::new();
-    let mut rendered_pinned = 0usize;
-
-    if cfg.inline_pinned && max_pinned_bytes > 0 {
-        for doc in &snap.pinned {
-            if seen_source_ids.contains(doc.id.as_str()) {
-                continue;
-            }
-            if rendered_pinned >= MAX_TOOL_BRIEF_PINNED_SOURCES
-                || cov.used_bytes >= max_pinned_bytes
-            {
-                break;
-            }
-            let remaining = max_pinned_bytes - cov.used_bytes;
-            if remaining < 40 {
-                break;
-            }
-            let Some(rendered) =
-                render_pinned_body_or_outline(&doc.collection, &doc.title, &doc.body, remaining)
-            else {
-                continue;
-            };
-            seen_source_ids.insert(doc.id.as_str());
-            let meta_tag = format_source_meta_tag(doc.kind, true);
-            let _ = writeln!(
-                out,
-                "\n### [{}{meta_tag}] \"{}\"",
-                doc.collection, doc.title
-            );
-            append_indented_excerpt(&mut out, rendered.as_str());
-            cov.used_bytes = cov.used_bytes.saturating_add(rendered.as_str().len());
-            cov.rendered_source_ids.push(doc.id.clone());
-            if rendered.is_full() {
-                cov.inlined_source_ids.push(doc.id.clone());
-            }
-            rendered_pinned += 1;
-        }
-    }
+    let cov = if cfg.inline_pinned {
+        collect_archon_pinned_coverage(&snap.pinned, max_pinned_bytes, Some(&mut out))
+    } else {
+        ArchonPromptCoverage::default()
+    };
+    let rendered_pinned = cov.rendered_source_ids.len();
 
     let mut rendered_titles = 0usize;
     if cfg.include_title_index && !snap.titles.is_empty() {
@@ -2246,6 +2368,100 @@ pub fn format_archon_knowledge_for_prompt(
     Some((out, cov))
 }
 
+struct ToolPlaybookPromptCoverage {
+    covered_tools: Vec<String>,
+    inlined_source_ids: Vec<String>,
+    rendered_count: usize,
+}
+
+/// Walks snapshotted per-tool pinned playbooks for `core_tools` under
+/// `max_pinned_bytes`, either measuring coverage without allocating full bodies
+/// (`out: None`) or rendering each accepted playbook into `out: Some(&mut String)`.
+fn collect_tool_playbooks_coverage(
+    settings: &KnowledgeSettings,
+    playbooks: &BTreeMap<String, Vec<PinnedPlaybookDoc>>,
+    core_tools: &[String],
+    max_pinned_bytes: usize,
+    already_rendered: &HashSet<String>,
+    mut out: Option<&mut String>,
+) -> ToolPlaybookPromptCoverage {
+    let mut cov = ToolPlaybookPromptCoverage {
+        covered_tools: Vec::new(),
+        inlined_source_ids: Vec::new(),
+        rendered_count: 0,
+    };
+    if !settings.tool_knowledge
+        || playbooks.is_empty()
+        || core_tools.is_empty()
+        || max_pinned_bytes == 0
+    {
+        return cov;
+    }
+
+    let mut budget = PinnedBriefBudget::with_excluded(max_pinned_bytes, already_rendered);
+
+    for tool_name in core_tools {
+        let Some(cfg) = settings.tool_config(tool_name) else {
+            continue;
+        };
+        if !cfg.inline_pinned || (!cfg.brief_on_load && !cfg.brief_on_use) {
+            continue;
+        }
+        let Some(docs) = playbooks.get(tool_name).or_else(|| {
+            playbooks
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(tool_name))
+                .map(|(_, v)| v)
+        }) else {
+            continue;
+        };
+
+        let mut tool_emitted = false;
+        for doc in docs {
+            let is_full = if let Some(buf) = out.as_deref_mut() {
+                match budget.try_render_doc(doc) {
+                    PinnedBudgetAttempt::AlreadySeen => {
+                        tool_emitted = true;
+                        continue;
+                    }
+                    PinnedBudgetAttempt::Empty => continue,
+                    PinnedBudgetAttempt::Exhausted => break,
+                    PinnedBudgetAttempt::Accepted(rendered) => {
+                        let meta_tag = format_source_meta_tag(doc.kind, true);
+                        let _ = writeln!(
+                            buf,
+                            "\n### `{tool_name}` — [{}{meta_tag}] \"{}\"",
+                            doc.collection, doc.title
+                        );
+                        append_indented_excerpt(buf, rendered.as_str());
+                        rendered.is_full()
+                    }
+                }
+            } else {
+                match budget.try_measure_doc(doc) {
+                    PinnedBudgetAttempt::AlreadySeen => {
+                        tool_emitted = true;
+                        continue;
+                    }
+                    PinnedBudgetAttempt::Empty => continue,
+                    PinnedBudgetAttempt::Exhausted => break,
+                    PinnedBudgetAttempt::Accepted(measured) => measured.is_full,
+                }
+            };
+            tool_emitted = true;
+            if is_full {
+                cov.inlined_source_ids.push(doc.id.clone());
+            }
+        }
+        if tool_emitted {
+            cov.covered_tools.push(tool_name.clone());
+        }
+    }
+
+    cov.rendered_count = budget.rendered_count();
+    cov
+}
+
 /// Computes which core/skill tools are covered by `<tool_playbooks>` and which
 /// pinned source IDs have their full bodies inlined within `max_pinned_bytes`,
 /// without allocating or formatting the `<tool_playbooks>` XML string.
@@ -2275,76 +2491,15 @@ pub fn prompt_tool_playbook_coverage_excluding(
     max_pinned_bytes: usize,
     already_rendered: &HashSet<String>,
 ) -> (Vec<String>, Vec<String>) {
-    if !settings.tool_knowledge
-        || playbooks.is_empty()
-        || core_tools.is_empty()
-        || max_pinned_bytes == 0
-    {
-        return (Vec::new(), Vec::new());
-    }
-
-    let mut covered_tools = Vec::new();
-    let mut inlined_source_ids = Vec::new();
-    let mut seen_source_ids: HashSet<&str> = already_rendered.iter().map(String::as_str).collect();
-    let mut used_bytes = 0usize;
-    let mut total_docs = 0usize;
-
-    for tool_name in core_tools {
-        let Some(cfg) = settings.tool_config(tool_name) else {
-            continue;
-        };
-        if !cfg.inline_pinned || (!cfg.brief_on_load && !cfg.brief_on_use) {
-            continue;
-        }
-        let Some(docs) = playbooks.get(tool_name).or_else(|| {
-            playbooks
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(tool_name))
-                .map(|(_, v)| v)
-        }) else {
-            continue;
-        };
-        let mut tool_emitted = false;
-        for doc in docs {
-            if seen_source_ids.contains(doc.id.as_str()) {
-                tool_emitted = true;
-                continue;
-            }
-            if total_docs >= MAX_TOOL_BRIEF_PINNED_SOURCES || used_bytes >= max_pinned_bytes {
-                break;
-            }
-            let remaining = max_pinned_bytes - used_bytes;
-            if remaining < 40 {
-                break;
-            }
-            let trimmed_len = doc.body.trim().len();
-            if trimmed_len == 0 {
-                continue;
-            }
-            if trimmed_len <= remaining {
-                seen_source_ids.insert(doc.id.as_str());
-                used_bytes = used_bytes.saturating_add(trimmed_len);
-                total_docs += 1;
-                tool_emitted = true;
-                inlined_source_ids.push(doc.id.clone());
-            } else if let Some(rendered) =
-                render_pinned_body_or_outline(&doc.collection, &doc.title, &doc.body, remaining)
-            {
-                seen_source_ids.insert(doc.id.as_str());
-                used_bytes = used_bytes.saturating_add(rendered.as_str().len());
-                total_docs += 1;
-                tool_emitted = true;
-                if rendered.is_full() {
-                    inlined_source_ids.push(doc.id.clone());
-                }
-            }
-        }
-        if tool_emitted {
-            covered_tools.push(tool_name.clone());
-        }
-    }
-
-    (covered_tools, inlined_source_ids)
+    let cov = collect_tool_playbooks_coverage(
+        settings,
+        playbooks,
+        core_tools,
+        max_pinned_bytes,
+        already_rendered,
+        None,
+    );
+    (cov.covered_tools, cov.inlined_source_ids)
 }
 
 /// Renders a `<tool_playbooks>` system-prompt block for the active core/skill
@@ -2375,65 +2530,26 @@ pub fn format_tool_playbooks_for_prompt_excluding(
     max_pinned_bytes: usize,
     already_rendered: &HashSet<String>,
 ) -> Option<String> {
-    if !settings.tool_knowledge || playbooks.is_empty() || core_tools.is_empty() {
-        return None;
-    }
-    if max_pinned_bytes == 0 {
+    if !settings.tool_knowledge
+        || playbooks.is_empty()
+        || core_tools.is_empty()
+        || max_pinned_bytes == 0
+    {
         return None;
     }
 
     let mut out = String::from(
         "<tool_playbooks>\nPinned working-knowledge playbooks for active tools (read before invoking; use `knowledge(action: \"get\", collection: \"...\", title: \"...\")` to read full sections or `knowledge(action: \"query\", ...)` for additional lessons):\n",
     );
-    let mut seen_source_ids: HashSet<&str> = already_rendered.iter().map(String::as_str).collect();
-    let mut used_bytes = 0usize;
-    let mut total_docs = 0usize;
-
-    for tool_name in core_tools {
-        let Some(cfg) = settings.tool_config(tool_name) else {
-            continue;
-        };
-        if !cfg.inline_pinned || (!cfg.brief_on_load && !cfg.brief_on_use) {
-            continue;
-        }
-        let Some(docs) = playbooks.get(tool_name).or_else(|| {
-            playbooks
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(tool_name))
-                .map(|(_, v)| v)
-        }) else {
-            continue;
-        };
-        for doc in docs {
-            if seen_source_ids.contains(doc.id.as_str()) {
-                continue;
-            }
-            if total_docs >= MAX_TOOL_BRIEF_PINNED_SOURCES || used_bytes >= max_pinned_bytes {
-                break;
-            }
-            let remaining = max_pinned_bytes - used_bytes;
-            if remaining < 40 {
-                break;
-            }
-            let Some(rendered) =
-                render_pinned_body_or_outline(&doc.collection, &doc.title, &doc.body, remaining)
-            else {
-                continue;
-            };
-            seen_source_ids.insert(doc.id.as_str());
-            let meta_tag = format_source_meta_tag(doc.kind, true);
-            let _ = writeln!(
-                out,
-                "\n### `{tool_name}` — [{}{meta_tag}] \"{}\"",
-                doc.collection, doc.title
-            );
-            append_indented_excerpt(&mut out, rendered.as_str());
-            used_bytes = used_bytes.saturating_add(rendered.as_str().len());
-            total_docs += 1;
-        }
-    }
-
-    if total_docs == 0 {
+    let cov = collect_tool_playbooks_coverage(
+        settings,
+        playbooks,
+        core_tools,
+        max_pinned_bytes,
+        already_rendered,
+        Some(&mut out),
+    );
+    if cov.rendered_count == 0 {
         return None;
     }
     out.push_str("</tool_playbooks>");
@@ -7503,5 +7619,143 @@ Body line here.
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn pinned_brief_budget_and_coverage_helpers_stay_in_lockstep() {
+        let make_doc = |id: &str, collection: &str, title: &str, body: &str| PinnedPlaybookDoc {
+            id: id.into(),
+            collection: collection.into(),
+            title: title.into(),
+            kind: KnowledgeKind::Note,
+            body: body.into(),
+        };
+
+        // 1. PinnedBriefBudget enforces dedup, empty skip, 40-byte floor, and doc cap.
+        let doc_small = make_doc("s1", "archon", "Small", "Short body text.");
+        let doc_empty = make_doc("s_empty", "archon", "Empty", "   \n  ");
+        let doc_large = make_doc(
+            "s2",
+            "archon",
+            "Large",
+            &format!("# Heading\n{}", "x".repeat(400)),
+        );
+        let doc_tail = make_doc("s3", "archon", "Tail", "Should not fit after floor.");
+
+        let mut render_budget = PinnedBriefBudget::new(180);
+        let mut measure_budget = PinnedBriefBudget::new(180);
+
+        // First doc fits verbatim.
+        let r1 = match render_budget.try_render_doc(&doc_small) {
+            PinnedBudgetAttempt::Accepted(r) => r,
+            _ => panic!("expected s1 accepted"),
+        };
+        let m1 = match measure_budget.try_measure_doc(&doc_small) {
+            PinnedBudgetAttempt::Accepted(m) => m,
+            _ => panic!("expected s1 measured"),
+        };
+        assert!(r1.is_full() && m1.is_full);
+        assert_eq!(r1.as_str().len(), m1.bytes);
+        assert_eq!(render_budget.used_bytes(), measure_budget.used_bytes());
+
+        // Duplicate source is skipped without consuming budget.
+        assert!(matches!(
+            render_budget.try_render_doc(&doc_small),
+            PinnedBudgetAttempt::AlreadySeen
+        ));
+        assert!(matches!(
+            measure_budget.try_measure_doc(&doc_small),
+            PinnedBudgetAttempt::AlreadySeen
+        ));
+
+        // Blank body is skipped without consuming budget.
+        assert!(matches!(
+            render_budget.try_render_doc(&doc_empty),
+            PinnedBudgetAttempt::Empty
+        ));
+        assert!(matches!(
+            measure_budget.try_measure_doc(&doc_empty),
+            PinnedBudgetAttempt::Empty
+        ));
+
+        // Oversized doc degrades identically to outline in both paths.
+        let r2 = match render_budget.try_render_doc(&doc_large) {
+            PinnedBudgetAttempt::Accepted(r) => r,
+            _ => panic!("expected s2 outline accepted"),
+        };
+        let m2 = match measure_budget.try_measure_doc(&doc_large) {
+            PinnedBudgetAttempt::Accepted(m) => m,
+            _ => panic!("expected s2 outline measured"),
+        };
+        assert!(!r2.is_full() && !m2.is_full);
+        assert_eq!(r2.as_str().len(), m2.bytes);
+        assert_eq!(render_budget.used_bytes(), measure_budget.used_bytes());
+
+        // Remaining bytes below MIN_PINNED_ENTRY_BUDGET_BYTES triggers Exhausted.
+        assert!(matches!(
+            render_budget.try_render_doc(&doc_tail),
+            PinnedBudgetAttempt::Exhausted
+        ));
+        assert!(matches!(
+            measure_budget.try_measure_doc(&doc_tail),
+            PinnedBudgetAttempt::Exhausted
+        ));
+
+        // 2. Archon coverage matches format across full + outline + duplicate + >8 cap.
+        let settings = KnowledgeSettings {
+            tool_knowledge: true,
+            ..Default::default()
+        };
+        let mut pinned = vec![doc_small.clone(), doc_small.clone(), doc_empty.clone()];
+        for i in 0..10 {
+            pinned.push(make_doc(
+                &format!("extra_{i}"),
+                "archon",
+                &format!("Extra {i}"),
+                "Body content.",
+            ));
+        }
+        let snap = ArchonKnowledgeSnapshot {
+            collections: vec!["archon".into()],
+            pinned,
+            titles: Vec::new(),
+            total_titles: 0,
+        };
+        let (_block, rendered_cov) =
+            format_archon_knowledge_for_prompt(&settings, Some(&snap), 4096).unwrap();
+        let measured_cov = prompt_archon_knowledge_coverage(&settings, Some(&snap), 4096);
+        assert_eq!(measured_cov, rendered_cov);
+        assert_eq!(
+            rendered_cov.rendered_source_ids.len(),
+            MAX_TOOL_BRIEF_PINNED_SOURCES
+        );
+
+        // 3. Tool playbook coverage preserves `covered_tools` even when already_rendered
+        //    suppresses emitting a `<tool_playbooks>` block.
+        let shared = make_doc("shared_id", "archon", "Shared", "Shared playbook.");
+        let mut playbooks = BTreeMap::new();
+        playbooks.insert("git".to_string(), vec![shared]);
+        let core_tools = vec!["git".to_string()];
+        let already: HashSet<String> = ["shared_id".to_string()].into_iter().collect();
+
+        assert!(
+            format_tool_playbooks_for_prompt_excluding(
+                &settings,
+                &playbooks,
+                &core_tools,
+                4096,
+                &already,
+            )
+            .is_none()
+        );
+        let (covered, inlined) = prompt_tool_playbook_coverage_excluding(
+            &settings,
+            &playbooks,
+            &core_tools,
+            4096,
+            &already,
+        );
+        assert_eq!(covered, vec!["git".to_string()]);
+        assert!(inlined.is_empty());
     }
 }
