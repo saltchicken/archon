@@ -292,12 +292,12 @@ impl CoreEngine {
     }
 
     /// Pre-marks tools and full-inlined source IDs already surfaced before
-    /// turn 1 via `<tool_playbooks>` in the system prompt so `load_tools`,
-    /// `brief_on_use`, `lookup_on_use`, and `knowledge:query` never duplicate
-    /// them (metadata-only, no XML build).
+    /// turn 1 via `<archon_knowledge>` and `<tool_playbooks>` in the system
+    /// prompt so `load_tools`, `brief_on_use`, `lookup_on_use`, and
+    /// `knowledge:query` never duplicate them (metadata-only, no XML build).
     pub(super) fn ensure_prompt_playbooks_recorded(&mut self) {
         if !self.turn.enable_tools
-            || self.config.tool_playbooks.is_empty()
+            || (self.config.tool_playbooks.is_empty() && self.config.archon_knowledge.is_none())
             || !tools::is_tool_enabled_for_turn(
                 <tools::knowledge::Tool as tools::ToolMeta>::NAME,
                 &self.config,
@@ -307,26 +307,42 @@ impl CoreEngine {
         {
             return;
         }
-        let core_tools = tools::TurnToolSet::new(
-            &self.config,
-            &self.session.tools,
-            self.turn.skill.name.as_deref(),
-        )
-        .core();
         let prompt_budget = self
             .config
             .active_tool_playbook_budget
             .unwrap_or(self.config.knowledge.max_pinned_brief_bytes);
-        let (covered_tools, prompt_inlined_ids) = tools::knowledge::prompt_tool_playbook_coverage(
+        let archon_cov = tools::knowledge::prompt_archon_knowledge_coverage(
             &self.config.knowledge,
-            &self.config.tool_playbooks,
-            &core_tools,
+            self.config.archon_knowledge.as_ref(),
             prompt_budget,
         );
-        self.session.briefed_knowledge_tools.extend(covered_tools);
+        let archon_rendered: std::collections::HashSet<String> =
+            archon_cov.rendered_source_ids.into_iter().collect();
         self.session
             .injected_knowledge_sources
-            .extend(prompt_inlined_ids);
+            .extend(archon_cov.inlined_source_ids);
+
+        if !self.config.tool_playbooks.is_empty() {
+            let core_tools = tools::TurnToolSet::new(
+                &self.config,
+                &self.session.tools,
+                self.turn.skill.name.as_deref(),
+            )
+            .core();
+            let remaining_budget = prompt_budget.saturating_sub(archon_cov.used_bytes);
+            let (covered_tools, prompt_inlined_ids) =
+                tools::knowledge::prompt_tool_playbook_coverage_excluding(
+                    &self.config.knowledge,
+                    &self.config.tool_playbooks,
+                    &core_tools,
+                    remaining_budget,
+                    &archon_rendered,
+                );
+            self.session.briefed_knowledge_tools.extend(covered_tools);
+            self.session
+                .injected_knowledge_sources
+                .extend(prompt_inlined_ids);
+        }
     }
 
     /// Records briefed tool names and fully-inlined pinned source IDs into
@@ -2973,6 +2989,115 @@ Coder."#,
         assert!(
             ig_new.contains("Krea2 example"),
             "unseen sibling chunk from same source should still surface:\n{ig_new}"
+        );
+    }
+
+    #[tokio::test]
+    async fn archon_knowledge_prompt_renders_dedups_query_and_avoids_duplicate_tool_playbook() {
+        use crate::tools::{AsyncTool, SessionToolState, ToolContext, knowledge};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config {
+            workspace: Some(tmp.path().to_string_lossy().into_owned()),
+            ..crate::config::Config::default()
+        };
+        cfg.app.history_dir = tmp.path().join("sessions").to_string_lossy().into_owned();
+        cfg.knowledge.db_path = tmp
+            .path()
+            .join("knowledge.db")
+            .to_string_lossy()
+            .into_owned();
+        // Bind `archon` collection to core tool `edit_file` as well to verify cross-block dedup.
+        cfg.knowledge.tools.insert(
+            "edit_file".into(),
+            crate::config::ToolKnowledgeConfig {
+                collections: vec!["archon".into(), "edit_file".into()],
+                ..crate::config::ToolKnowledgeConfig::default()
+            },
+        );
+
+        let kb_ctx = ToolContext {
+            root: tmp.path().to_path_buf(),
+            max_output_size: 4096,
+            config: cfg.clone(),
+            session_id: Some("archon-kb-test".into()),
+            session_tools: SessionToolState::default(),
+            active_skill: None,
+            attachments: None,
+            bg_tasks: None,
+        };
+        let add_out = <knowledge::Tool as AsyncTool>::execute(
+            knowledge::KnowledgeArgs {
+                action: knowledge::KnowledgeAction::Add,
+                collection: Some("archon".into()),
+                title: Some("Archon Core Discipline".into()),
+                content: Some("ARCHON_UNIQUE_BODY_MARKER: always verify diffs.".into()),
+                kind: Some(knowledge::KnowledgeKind::Note),
+                pinned: Some(true),
+                ..Default::default()
+            },
+            &kb_ctx,
+        )
+        .await
+        .unwrap();
+        let archon_id = add_out
+            .split("note '")
+            .nth(1)
+            .and_then(|s| s.split('\'').next())
+            .unwrap()
+            .to_string();
+
+        cfg.reload_knowledge_collections();
+        let (tx, _rx) = unbounded_channel();
+        let mut engine = CoreEngine::new("test-model".to_string(), cfg, tx).unwrap();
+        engine.set_save_session(false);
+
+        // 1. System prompt renders `<archon_knowledge>` and omits the same source from `<tool_playbooks>`.
+        let sys_prompt = crate::skills::compose_system_prompt_for_turn(
+            "Base",
+            None,
+            None,
+            None,
+            &std::collections::BTreeMap::new(),
+            &engine.config,
+            true,
+            &engine.session.tools,
+            &[],
+        );
+        assert!(
+            sys_prompt.contains("<archon_knowledge>"),
+            "expected <archon_knowledge> block:\n{sys_prompt}"
+        );
+        assert_eq!(
+            sys_prompt.matches("ARCHON_UNIQUE_BODY_MARKER").count(),
+            1,
+            "shared pinned playbook must only be rendered once across <archon_knowledge> and <tool_playbooks>:\n{sys_prompt}"
+        );
+
+        // 2. `ensure_prompt_playbooks_recorded` records the inlined `archon` source ID
+        //    so `knowledge:query` deduplicates it automatically.
+        engine.ensure_prompt_playbooks_recorded();
+        assert!(
+            engine
+                .session
+                .injected_knowledge_sources
+                .contains(&archon_id)
+        );
+        let query_out = knowledge::execute_with_injected_sources(
+            knowledge::KnowledgeArgs {
+                action: knowledge::KnowledgeAction::Query,
+                collection: Some("archon".into()),
+                query: Some("ARCHON_UNIQUE_BODY_MARKER".into()),
+                ..Default::default()
+            },
+            &kb_ctx,
+            Some(&engine.session.injected_knowledge_sources),
+        )
+        .await
+        .unwrap();
+        assert!(
+            query_out.contains("already inlined earlier in this session"),
+            "expected dedup pointer for inlined archon playbook:\n{query_out}"
         );
     }
 }

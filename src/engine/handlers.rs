@@ -8,6 +8,11 @@ use crate::tools::{self, ToolMeta};
 use std::fmt::Write as _;
 use tracing::{error, info};
 
+enum KnowledgeTarget {
+    Archon,
+    Tool(String),
+}
+
 /// Reads the Markdown plan text from the chosen source (a file on disk or the
 /// system clipboard), returning the text plus a human-readable label for status
 /// messages. For files, `~` is expanded and relative paths are resolved against
@@ -264,10 +269,13 @@ impl CoreEngine {
         self.emit_estimated_token_usage();
     }
 
-    fn resolve_knowledge_tool_name(raw: &str) -> Result<String, String> {
+    fn resolve_knowledge_target(raw: &str) -> Result<KnowledgeTarget, String> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Err("Tool name cannot be empty.".to_string());
+        }
+        if trimmed.eq_ignore_ascii_case(config::ARCHON_KNOWLEDGE_COLLECTION) {
+            return Ok(KnowledgeTarget::Archon);
         }
         if trimmed.eq_ignore_ascii_case(<tools::knowledge::Tool as tools::ToolMeta>::NAME)
             || trimmed.eq_ignore_ascii_case(tools::LOAD_TOOLS_NAME)
@@ -279,10 +287,11 @@ impl CoreEngine {
         tools::ALL_TOOL_NAMES
             .iter()
             .find(|&&name| name.eq_ignore_ascii_case(trimmed))
-            .map(|&canonical| canonical.to_string())
+            .map(|&canonical| KnowledgeTarget::Tool(canonical.to_string()))
             .ok_or_else(|| {
                 format!(
-                    "Unknown tool '{trimmed}'. Available tools: {}.",
+                    "Unknown tool '{trimmed}'. Available targets: {}, {}.",
+                    config::ARCHON_KNOWLEDGE_COLLECTION,
                     tools::ALL_TOOL_NAMES.join(", ")
                 )
             })
@@ -302,6 +311,48 @@ impl CoreEngine {
             "DISABLED"
         };
         let mut out = format!("Tool working knowledge: {master}\n");
+
+        let archon_cfg = &self.config.knowledge.archon;
+        if archon_cfg.enabled {
+            let cols = archon_cfg.resolved_collections();
+            let write_col = archon_cfg.resolved_write_collection();
+            let mut hooks = Vec::new();
+            if archon_cfg.inline_pinned {
+                hooks.push("inline-pinned");
+            }
+            if archon_cfg.include_title_index {
+                hooks.push("title-index");
+            }
+            if archon_cfg.lookup_on_error {
+                hooks.push("error");
+            }
+            let hooks_str = if hooks.is_empty() {
+                "none".to_string()
+            } else {
+                hooks.join(", ")
+            };
+            let state_note = if self.config.knowledge.tool_knowledge {
+                match self.config.archon_knowledge.as_ref() {
+                    Some(snap) => format!(
+                        "; loaded: {} pinned, {} indexed",
+                        snap.pinned.len(),
+                        snap.total_titles
+                    ),
+                    None => "; no entries yet".to_string(),
+                }
+            } else {
+                " [paused — run `/knowledge on` to activate]".to_string()
+            };
+            let _ = writeln!(
+                out,
+                "Archon general knowledge: {} (write: {write_col}; hooks: {hooks_str}{state_note})",
+                cols.join(", ")
+            );
+        } else {
+            out.push_str(
+                "Archon general knowledge: DISABLED (run `/knowledge +archon` to enable)\n",
+            );
+        }
 
         let active_skill_cols = crate::skills::active_skill_knowledge_collections(
             &self.config,
@@ -442,15 +493,15 @@ impl CoreEngine {
             }
             SessionKnowledgeAction::UpdateTools { enable, disable } => {
                 let mut resolved_enable = Vec::new();
-                for (raw_tool, cols) in enable {
-                    match Self::resolve_knowledge_tool_name(&raw_tool) {
-                        Ok(canonical) => {
+                for (raw_target, cols) in enable {
+                    match Self::resolve_knowledge_target(&raw_target) {
+                        Ok(target) => {
                             let clean_cols: Vec<String> = cols
                                 .into_iter()
                                 .map(|c| c.trim().to_string())
                                 .filter(|c| !c.is_empty())
                                 .collect();
-                            resolved_enable.push((canonical, clean_cols));
+                            resolved_enable.push((target, clean_cols));
                         }
                         Err(e) => {
                             self.emit_error(e).await;
@@ -459,9 +510,9 @@ impl CoreEngine {
                     }
                 }
                 let mut resolved_disable = Vec::new();
-                for raw_tool in disable {
-                    match Self::resolve_knowledge_tool_name(&raw_tool) {
-                        Ok(canonical) => resolved_disable.push(canonical),
+                for raw_target in disable {
+                    match Self::resolve_knowledge_target(&raw_target) {
+                        Ok(target) => resolved_disable.push(target),
                         Err(e) => {
                             self.emit_error(e).await;
                             return;
@@ -470,62 +521,94 @@ impl CoreEngine {
                 }
 
                 let mut notes = Vec::new();
-                for (tool_name, cols) in resolved_enable {
-                    // Remove any non-canonical mixed-case duplicate so the canonical key wins.
-                    let existing_case = self
-                        .config
-                        .knowledge
-                        .tools
-                        .iter()
-                        .find(|(k, _)| {
-                            k.eq_ignore_ascii_case(&tool_name) && k.as_str() != tool_name
-                        })
-                        .map(|(k, v)| (k.clone(), v.clone()));
-                    if let Some((old_key, old_cfg)) = existing_case {
-                        self.config.knowledge.tools.remove(&old_key);
-                        self.config
-                            .knowledge
-                            .tools
-                            .entry(tool_name.clone())
-                            .or_insert(old_cfg);
+                for (target, cols) in resolved_enable {
+                    match target {
+                        KnowledgeTarget::Archon => {
+                            self.config.knowledge.archon.enabled = true;
+                            if !cols.is_empty() {
+                                self.config.knowledge.archon.collections = cols;
+                                self.config.knowledge.archon.write_collection = None;
+                            }
+                            let effective = self.config.knowledge.archon.resolved_collections();
+                            self.session.injected_knowledge_sources.clear();
+                            let pause_note = if self.config.knowledge.tool_knowledge {
+                                ""
+                            } else {
+                                " (paused — run `/knowledge on` to activate)"
+                            };
+                            notes.push(format!(
+                                "Enabled general working knowledge for `archon` -> {}{pause_note}",
+                                effective.join(", ")
+                            ));
+                        }
+                        KnowledgeTarget::Tool(tool_name) => {
+                            // Remove any non-canonical mixed-case duplicate so the canonical key wins.
+                            let existing_case = self
+                                .config
+                                .knowledge
+                                .tools
+                                .iter()
+                                .find(|(k, _)| {
+                                    k.eq_ignore_ascii_case(&tool_name) && k.as_str() != tool_name
+                                })
+                                .map(|(k, v)| (k.clone(), v.clone()));
+                            if let Some((old_key, old_cfg)) = existing_case {
+                                self.config.knowledge.tools.remove(&old_key);
+                                self.config
+                                    .knowledge
+                                    .tools
+                                    .entry(tool_name.clone())
+                                    .or_insert(old_cfg);
+                            }
+                            let entry = self
+                                .config
+                                .knowledge
+                                .tools
+                                .entry(tool_name.clone())
+                                .or_default();
+                            entry.enabled = true;
+                            if !cols.is_empty() {
+                                entry.collections = cols;
+                                entry.write_collection = None;
+                            }
+                            let effective = entry.resolved_collections(&tool_name);
+                            self.session.clear_tool_knowledge_state_for(&tool_name);
+                            let pause_note = if self.config.knowledge.tool_knowledge {
+                                ""
+                            } else {
+                                " (paused — run `/knowledge on` to activate)"
+                            };
+                            notes.push(format!(
+                                "Enabled working knowledge for `{tool_name}` -> {}{pause_note}",
+                                effective.join(", ")
+                            ));
+                        }
                     }
-                    let entry = self
-                        .config
-                        .knowledge
-                        .tools
-                        .entry(tool_name.clone())
-                        .or_default();
-                    entry.enabled = true;
-                    if !cols.is_empty() {
-                        entry.collections = cols;
-                        entry.write_collection = None;
-                    }
-                    let effective = entry.resolved_collections(&tool_name);
-                    self.session.clear_tool_knowledge_state_for(&tool_name);
-                    let pause_note = if self.config.knowledge.tool_knowledge {
-                        ""
-                    } else {
-                        " (paused — run `/knowledge on` to activate)"
-                    };
-                    notes.push(format!(
-                        "Enabled working knowledge for `{tool_name}` -> {}{pause_note}",
-                        effective.join(", ")
-                    ));
                 }
-                for tool_name in resolved_disable {
-                    self.config
-                        .knowledge
-                        .tools
-                        .retain(|k, _| !k.eq_ignore_ascii_case(&tool_name) || k == &tool_name);
-                    let entry = self
-                        .config
-                        .knowledge
-                        .tools
-                        .entry(tool_name.clone())
-                        .or_default();
-                    entry.enabled = false;
-                    self.session.clear_tool_knowledge_state_for(&tool_name);
-                    notes.push(format!("Disabled working knowledge for `{tool_name}`"));
+                for target in resolved_disable {
+                    match target {
+                        KnowledgeTarget::Archon => {
+                            self.config.knowledge.archon.enabled = false;
+                            self.session.injected_knowledge_sources.clear();
+                            notes.push(
+                                "Disabled general working knowledge for `archon`".to_string(),
+                            );
+                        }
+                        KnowledgeTarget::Tool(tool_name) => {
+                            self.config.knowledge.tools.retain(|k, _| {
+                                !k.eq_ignore_ascii_case(&tool_name) || k == &tool_name
+                            });
+                            let entry = self
+                                .config
+                                .knowledge
+                                .tools
+                                .entry(tool_name.clone())
+                                .or_default();
+                            entry.enabled = false;
+                            self.session.clear_tool_knowledge_state_for(&tool_name);
+                            notes.push(format!("Disabled working knowledge for `{tool_name}`"));
+                        }
+                    }
                 }
 
                 self.refresh_knowledge_collections().await;
@@ -1339,5 +1422,98 @@ Restricted."#,
         );
         assert!(engine.session.briefed_knowledge_tools.contains("image_gen"));
         assert!(engine.session.injected_knowledge_sources.contains(&ig_id));
+    }
+
+    #[tokio::test]
+    async fn handle_manage_knowledge_toggles_archon_general_knowledge() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = config::Config {
+            workspace: Some(tmp.path().to_string_lossy().into_owned()),
+            ..config::Config::default()
+        };
+        cfg.app.history_dir = tmp.path().join("sessions").to_string_lossy().into_owned();
+        cfg.knowledge.db_path = tmp
+            .path()
+            .join("knowledge.db")
+            .to_string_lossy()
+            .into_owned();
+
+        let kb_ctx = tools::ToolContext {
+            root: tmp.path().to_path_buf(),
+            max_output_size: 4096,
+            config: cfg.clone(),
+            session_id: Some("archon-handler-test".into()),
+            session_tools: tools::SessionToolState::default(),
+            active_skill: None,
+            attachments: None,
+            bg_tasks: None,
+        };
+        <tools::knowledge::Tool as tools::AsyncTool>::execute(
+            tools::knowledge::KnowledgeArgs {
+                action: tools::knowledge::KnowledgeAction::Add,
+                collection: Some("archon".into()),
+                title: Some("General Rule".into()),
+                content: Some("Be concise.".into()),
+                pinned: Some(true),
+                ..Default::default()
+            },
+            &kb_ctx,
+        )
+        .await
+        .unwrap();
+        cfg.reload_knowledge_collections();
+
+        let (tx, _rx) = unbounded_channel();
+        let mut engine = CoreEngine::new("test-model".to_string(), cfg, tx).unwrap();
+        engine.set_save_session(false);
+
+        // 1. `/knowledge status` shows Archon general knowledge with loaded count.
+        engine
+            .handle_manage_knowledge(SessionKnowledgeAction::Status)
+            .await;
+        let status = &engine.session.messages.last().unwrap().content;
+        assert!(
+            status.contains("Archon general knowledge: archon")
+                && status.contains("loaded: 1 pinned, 0 indexed"),
+            "{status}"
+        );
+
+        // 2. `/knowledge -archon` disables general knowledge and clears snapshot.
+        engine
+            .handle_manage_knowledge(SessionKnowledgeAction::UpdateTools {
+                enable: vec![],
+                disable: vec!["archon".into()],
+            })
+            .await;
+        assert!(!engine.config.knowledge.archon.enabled);
+        assert!(engine.config.archon_knowledge.is_none());
+        let disabled = &engine.session.messages.last().unwrap().content;
+        assert!(
+            disabled.contains("Archon general knowledge: DISABLED"),
+            "{disabled}"
+        );
+
+        // 3. `/knowledge +archon=archon,ops` re-enables with custom collections and reloads snapshot.
+        engine
+            .handle_manage_knowledge(SessionKnowledgeAction::UpdateTools {
+                enable: vec![("archon".into(), vec!["archon".into(), "ops".into()])],
+                disable: vec![],
+            })
+            .await;
+        assert!(engine.config.knowledge.archon.enabled);
+        assert_eq!(
+            engine.config.knowledge.resolved_archon_collections(),
+            vec!["archon", "ops"]
+        );
+        assert!(engine.config.archon_knowledge.is_some());
+
+        // 4. `/knowledge reset` restores defaults.
+        engine
+            .handle_manage_knowledge(SessionKnowledgeAction::Reset)
+            .await;
+        assert_eq!(
+            engine.config.knowledge.resolved_archon_collections(),
+            vec!["archon"]
+        );
     }
 }

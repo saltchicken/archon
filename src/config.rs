@@ -116,8 +116,13 @@ pub struct Config {
     /// KV-cache-stable `<tool_playbooks>` system-prompt injection.
     #[serde(skip)]
     pub tool_playbooks: BTreeMap<String, Vec<crate::tools::knowledge::PinnedPlaybookDoc>>,
-    /// Active model-aware byte budget cap for `<tool_playbooks>` prompt
-    /// rendering (`None` falls back to `knowledge.max_pinned_brief_bytes`).
+    /// Session-snapshotted general working knowledge for Archon itself for
+    /// KV-cache-stable `<archon_knowledge>` system-prompt injection.
+    #[serde(skip)]
+    pub archon_knowledge: Option<crate::tools::knowledge::ArchonKnowledgeSnapshot>,
+    /// Active model-aware byte budget cap for `<tool_playbooks>` and
+    /// `<archon_knowledge>` prompt rendering (`None` falls back to
+    /// `knowledge.max_pinned_brief_bytes`).
     #[serde(skip)]
     pub active_tool_playbook_budget: Option<usize>,
     pub process_runner: ProcessRunnerSettings,
@@ -690,6 +695,97 @@ impl ToolKnowledgeConfig {
     }
 }
 
+/// Default collection name for Archon's own general working knowledge.
+pub const ARCHON_KNOWLEDGE_COLLECTION: &str = "archon";
+
+/// General working knowledge configuration for Archon itself, declared under
+/// `[knowledge.archon]`.
+///
+/// Mirrors [`ToolKnowledgeConfig`] for Archon as an always-loaded "virtual core
+/// tool": pinned playbooks and an optional index of non-pinned source titles
+/// are snapshotted at startup/session boundaries and injected into the system
+/// prompt (`<archon_knowledge>`), and bound collections can participate in
+/// cross-tool error fallback lookups.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ArchonKnowledgeConfig {
+    /// Whether Archon's general working knowledge is enabled. Default: `true`.
+    pub enabled: bool,
+    /// Knowledge collections bound to Archon itself. When empty, defaults to
+    /// `["archon"]`.
+    pub collections: Vec<String>,
+    /// Target collection suggested when recording new general Archon lessons.
+    /// Defaults to the first resolved collection when omitted or blank.
+    pub write_collection: Option<String>,
+    /// Inline full `pinned` playbook bodies directly inside `<archon_knowledge>`
+    /// (degrading cleanly to a Markdown heading outline with a
+    /// `knowledge(action: "get")` pointer when exceeding the model-aware byte
+    /// budget). Default: `true`.
+    pub inline_pinned: bool,
+    /// Include a compact index of non-pinned source titles inside
+    /// `<archon_knowledge>` so Archon knows what general lessons/notes exist
+    /// without calling `knowledge(action: "list")`. Default: `true`.
+    pub include_title_index: bool,
+    /// Maximum number of non-pinned source titles listed in `<archon_knowledge>`.
+    /// Clamped to at least `1` when rendering. Default: `30`.
+    pub max_brief_sources: usize,
+    /// Include Archon's general knowledge collections as fallback collections
+    /// when any tool fails and error-hint lookup runs. Default: `true`.
+    pub lookup_on_error: bool,
+}
+
+impl Default for ArchonKnowledgeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            collections: Vec::new(),
+            write_collection: None,
+            inline_pinned: true,
+            include_title_index: true,
+            max_brief_sources: crate::tools::knowledge::DEFAULT_MAX_ARCHON_BRIEF_SOURCES,
+            lookup_on_error: true,
+        }
+    }
+}
+
+impl ArchonKnowledgeConfig {
+    /// Resolves Archon's ordered, deduplicated general knowledge collections,
+    /// falling back to `["archon"]` when `collections` is empty or blank.
+    #[must_use]
+    pub fn resolved_collections(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for col in &self.collections {
+            let trimmed = col.trim();
+            if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+                out.push(trimmed.to_string());
+            }
+        }
+        if out.is_empty() {
+            out.push(ARCHON_KNOWLEDGE_COLLECTION.to_string());
+        }
+        out
+    }
+
+    /// Resolves Archon's target collection for general lessons, preferring an
+    /// explicit non-blank `write_collection` and falling back to the first
+    /// resolved collection.
+    #[must_use]
+    pub fn resolved_write_collection(&self) -> String {
+        if let Some(col) = self
+            .write_collection
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return col.to_string();
+        }
+        self.resolved_collections()
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| ARCHON_KNOWLEDGE_COLLECTION.to_string())
+    }
+}
+
 /// Default directory for local face-detection / recognition ONNX models.
 pub const DEFAULT_FACE_MODEL_DIR: &str = "~/.local/share/archon/models/face";
 /// Default SCRFD ONNX detector filename inside `face.model_dir` (from InsightFace `buffalo_l`).
@@ -874,6 +970,9 @@ pub struct KnowledgeSettings {
     /// (e.g. `[knowledge.tools.image_gen]`). Unconfigured built-in tools
     /// automatically use [`ToolKnowledgeConfig::default()`].
     pub tools: BTreeMap<String, ToolKnowledgeConfig>,
+    /// General working knowledge configuration for Archon itself
+    /// (`[knowledge.archon]`).
+    pub archon: ArchonKnowledgeConfig,
 }
 
 impl Default for KnowledgeSettings {
@@ -887,6 +986,7 @@ impl Default for KnowledgeSettings {
             max_pinned_brief_bytes: crate::tools::knowledge::DEFAULT_MAX_PINNED_BRIEF_BYTES,
             max_tool_brief_sources: crate::tools::knowledge::DEFAULT_MAX_TOOL_BRIEF_SOURCES,
             tools: BTreeMap::new(),
+            archon: ArchonKnowledgeConfig::default(),
         }
     }
 }
@@ -1012,6 +1112,79 @@ impl KnowledgeSettings {
         }
         bound.sort();
         bound
+    }
+
+    /// Returns Archon's active general working-knowledge config, or `None`
+    /// when working knowledge is globally disabled or `[knowledge.archon]`
+    /// is disabled.
+    #[must_use]
+    pub fn archon_config(&self) -> Option<&ArchonKnowledgeConfig> {
+        (self.tool_knowledge && self.archon.enabled).then_some(&self.archon)
+    }
+
+    /// Resolves the ordered, deduplicated general knowledge collections bound
+    /// to Archon itself, or an empty `Vec` when Archon general knowledge is
+    /// inactive.
+    #[must_use]
+    pub fn resolved_archon_collections(&self) -> Vec<String> {
+        let Some(cfg) = self.archon_config() else {
+            return Vec::new();
+        };
+        cfg.resolved_collections()
+    }
+
+    /// Resolves Archon's general knowledge collections eligible for cross-tool
+    /// error-hint fallback lookups.
+    #[must_use]
+    pub fn resolved_archon_error_collections(&self) -> Vec<String> {
+        let Some(cfg) = self.archon_config() else {
+            return Vec::new();
+        };
+        if !cfg.lookup_on_error {
+            return Vec::new();
+        }
+        cfg.resolved_collections()
+    }
+
+    /// Returns `true` when `collection` is bound to Archon's active general
+    /// working knowledge.
+    #[must_use]
+    pub fn is_collection_bound_to_archon(&self, collection: &str) -> bool {
+        let target = collection.trim();
+        !target.is_empty()
+            && self
+                .resolved_archon_collections()
+                .iter()
+                .any(|c| c == target)
+    }
+
+    /// Returns `true` when error-hint lookup is eligible to run for `tool_name`
+    /// (respecting `tool_knowledge`, meta-tool exclusions, and explicit
+    /// per-tool opt-out, while allowing skill or Archon fallback collections).
+    #[must_use]
+    pub fn should_lookup_error_for_tool(
+        &self,
+        tool_name: &str,
+        has_extra_collections: bool,
+    ) -> bool {
+        if !self.tool_knowledge {
+            return false;
+        }
+        let trimmed = tool_name.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case(
+                <crate::tools::knowledge::Tool as crate::tools::ToolMeta>::NAME,
+            )
+            || trimmed.eq_ignore_ascii_case(crate::tools::LOAD_TOOLS_NAME)
+        {
+            return false;
+        }
+        if let Some(entry) = self.configured_tool_entry(trimmed) {
+            return entry.enabled && entry.lookup_on_error;
+        }
+        self.tool_config(trimmed).is_some_and(|c| c.lookup_on_error)
+            || has_extra_collections
+            || !self.resolved_archon_error_collections().is_empty()
     }
 }
 
@@ -1598,6 +1771,7 @@ impl Default for Config {
             knowledge: KnowledgeSettings::default(),
             knowledge_collections: Vec::new(),
             tool_playbooks: BTreeMap::new(),
+            archon_knowledge: None,
             active_tool_playbook_budget: None,
             process_runner: ProcessRunnerSettings::default(),
             ipc: IpcSettings::default(),
@@ -1857,6 +2031,8 @@ impl Config {
         }
         self.tool_playbooks =
             crate::tools::knowledge::load_tool_playbooks_snapshot(&self.knowledge);
+        self.archon_knowledge =
+            crate::tools::knowledge::load_archon_knowledge_snapshot(&self.knowledge);
     }
 
     pub fn find_model(&self, model: &str) -> Option<&ModelPreset> {
@@ -2060,6 +2236,8 @@ impl Config {
                 crate::tools::knowledge::load_collection_catalog(&cfg.knowledge);
         }
         cfg.tool_playbooks = crate::tools::knowledge::load_tool_playbooks_snapshot(&cfg.knowledge);
+        cfg.archon_knowledge =
+            crate::tools::knowledge::load_archon_knowledge_snapshot(&cfg.knowledge);
         cfg.skills =
             crate::skills::discover_skills_with_groups(&cfg.app.skills_dir, &cfg.tool_groups);
         (cfg, err)
@@ -3001,5 +3179,63 @@ default_timeout_secs = 30
         assert!(parsed.video_preview.enabled);
         assert_eq!(parsed.video_preview.effective_grid(), (4, 2));
         assert_eq!(parsed.video_preview.tile_max_width, 360);
+    }
+
+    #[test]
+    fn archon_knowledge_config_defaults_overrides_and_master_switch() {
+        let settings = KnowledgeSettings::default();
+        assert!(settings.archon.enabled);
+        assert!(settings.archon.inline_pinned);
+        assert!(settings.archon.include_title_index);
+        assert!(settings.archon.lookup_on_error);
+        assert_eq!(
+            settings.archon.max_brief_sources,
+            crate::tools::knowledge::DEFAULT_MAX_ARCHON_BRIEF_SOURCES
+        );
+        assert_eq!(settings.resolved_archon_collections(), vec!["archon"]);
+        assert_eq!(settings.resolved_archon_error_collections(), vec!["archon"]);
+        assert!(settings.is_collection_bound_to_archon("archon"));
+        assert!(!settings.is_collection_bound_to_archon("other"));
+        assert!(settings.should_lookup_error_for_tool("cargo", false));
+        assert!(!settings.should_lookup_error_for_tool("knowledge", true));
+        assert!(!settings.should_lookup_error_for_tool("load_tools", true));
+
+        let parsed: KnowledgeSettings = toml::from_str(
+            r#"
+            [archon]
+            collections = [" archon ", "ops", "archon"]
+            write_collection = "ops"
+            max_brief_sources = 12
+            lookup_on_error = false
+            "#,
+        )
+        .unwrap();
+        assert_eq!(parsed.resolved_archon_collections(), vec!["archon", "ops"]);
+        assert_eq!(parsed.archon.resolved_write_collection(), "ops");
+        assert_eq!(parsed.archon.max_brief_sources, 12);
+        assert!(parsed.resolved_archon_error_collections().is_empty());
+
+        // Per-tool opt-out still suppresses error lookup even when Archon fallback is active.
+        let mut opt_out = KnowledgeSettings::default();
+        opt_out.tools.insert(
+            "cargo".into(),
+            ToolKnowledgeConfig {
+                lookup_on_error: false,
+                ..ToolKnowledgeConfig::default()
+            },
+        );
+        assert!(!opt_out.should_lookup_error_for_tool("cargo", true));
+        assert!(opt_out.should_lookup_error_for_tool("git", false));
+
+        // Master switch pauses Archon general knowledge cleanly.
+        let paused = KnowledgeSettings {
+            tool_knowledge: false,
+            ..KnowledgeSettings::default()
+        };
+        assert!(paused.archon_config().is_none());
+        assert!(paused.resolved_archon_collections().is_empty());
+        assert!(paused.resolved_archon_error_collections().is_empty());
+        assert!(!paused.is_collection_bound_to_archon("archon"));
+        assert!(!paused.should_lookup_error_for_tool("git", true));
     }
 }

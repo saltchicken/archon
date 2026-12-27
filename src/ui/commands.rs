@@ -1009,8 +1009,7 @@ fn parse_plan_slash_args(args: &str) -> Result<(PlanSource, bool), String> {
 }
 
 fn parse_knowledge_slash_args(args: &str) -> Result<SessionKnowledgeAction, String> {
-    const USAGE: &str =
-        "Usage: /knowledge [status | on | off | +<tool>[=<col1,col2>] | -<tool> | reload | reset | <query|get|add|update|ingest|list|remove> ...]";
+    const USAGE: &str = "Usage: /knowledge [status | on | off | +<tool|archon>[=<col1,col2>] | -<tool|archon> | reload | reset | <query|get|add|update|ingest|list|remove> ...]";
     let trimmed = args.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("status") {
         return Ok(SessionKnowledgeAction::Status);

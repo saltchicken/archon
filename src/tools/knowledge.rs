@@ -35,6 +35,8 @@ const MAX_AUTO_TITLE_CHARS: usize = 80;
 pub const DEFAULT_MAX_PINNED_BRIEF_BYTES: usize = 32_768;
 /// Default maximum number of source titles shown in a working-knowledge brief.
 pub const DEFAULT_MAX_TOOL_BRIEF_SOURCES: usize = 50;
+/// Default maximum number of unpinned source titles shown in `<archon_knowledge>`.
+pub const DEFAULT_MAX_ARCHON_BRIEF_SOURCES: usize = 30;
 /// Maximum number of pinned playbook sources whose bodies are inlined in a brief.
 const MAX_TOOL_BRIEF_PINNED_SOURCES: usize = 8;
 /// Maximum bytes spent on a single outline fallback when a pinned playbook
@@ -337,6 +339,40 @@ pub struct PinnedPlaybookDoc {
     pub title: String,
     pub kind: KnowledgeKind,
     pub body: String,
+}
+
+/// Compact title-index entry for a source in Archon's general working-knowledge
+/// snapshot (`<archon_knowledge>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchonBriefTitle {
+    pub id: String,
+    pub collection: String,
+    pub title: String,
+    pub kind: KnowledgeKind,
+    pub pinned: bool,
+}
+
+/// Session-snapshotted general working knowledge for Archon itself for
+/// KV-cache-stable `<archon_knowledge>` system-prompt injection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchonKnowledgeSnapshot {
+    pub collections: Vec<String>,
+    pub pinned: Vec<PinnedPlaybookDoc>,
+    pub titles: Vec<ArchonBriefTitle>,
+    pub total_titles: usize,
+}
+
+/// Coverage metadata for `<archon_knowledge>` prompt rendering.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ArchonPromptCoverage {
+    /// All pinned source IDs rendered in `<archon_knowledge>` (full or outline),
+    /// used to avoid rendering the same source again in `<tool_playbooks>`.
+    pub rendered_source_ids: Vec<String>,
+    /// Pinned source IDs whose full bodies were inlined verbatim (for
+    /// `session.injected_knowledge_sources` deduplication).
+    pub inlined_source_ids: Vec<String>,
+    /// Combined pinned-body/outline bytes spent while rendering `<archon_knowledge>`.
+    pub used_bytes: usize,
 }
 
 /// Rendered working-knowledge brief for a tool plus the source IDs whose
@@ -1911,6 +1947,305 @@ pub fn load_tool_playbooks_snapshot(
     out
 }
 
+/// Loads a read-only, KV-cache-stable snapshot of Archon's own general working
+/// knowledge (`[knowledge.archon]`), including pinned playbooks and an optional
+/// capped index of non-pinned source titles.
+#[must_use]
+pub fn load_archon_knowledge_snapshot(
+    settings: &KnowledgeSettings,
+) -> Option<ArchonKnowledgeSnapshot> {
+    let cfg = settings.archon_config()?;
+    if !cfg.inline_pinned && !cfg.include_title_index {
+        return None;
+    }
+    let collections = cfg.resolved_collections();
+    if collections.is_empty() {
+        return None;
+    }
+    let conn = open_readonly_knowledge_db(settings)?;
+
+    let placeholders = (0..collections.len())
+        .map(|i| format!("?{}", i + 1))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let base_params: Vec<SqlValue> = collections
+        .iter()
+        .map(|c| SqlValue::from(c.clone()))
+        .collect();
+
+    let mut pinned = Vec::new();
+    if cfg.inline_pinned {
+        let limit_idx = collections.len() + 1;
+        let pinned_sql = format!(
+            "SELECT id, collection, title, kind
+             FROM knowledge_sources
+             WHERE collection IN ({placeholders}) AND pinned != 0
+             ORDER BY (kind = 'lesson') DESC, updated_at DESC, collection ASC, title ASC
+             LIMIT ?{limit_idx}"
+        );
+        let mut params = base_params.clone();
+        params.push(SqlValue::from(MAX_TOOL_BRIEF_PINNED_SOURCES as i64));
+        if let Ok(mut stmt) = conn.prepare(&pinned_sql)
+            && let Ok(rows) = stmt.query_map(params_from_iter(params), |row| {
+                let kind_raw: String = row.get(3)?;
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    KnowledgeKind::from_db(&kind_raw),
+                ))
+            })
+        {
+            for (id, collection, title, kind) in rows.flatten() {
+                if let Ok(Some(body)) = load_source_body(&conn, &id) {
+                    let trimmed = body.trim();
+                    if !trimmed.is_empty() {
+                        pinned.push(PinnedPlaybookDoc {
+                            id,
+                            collection,
+                            title,
+                            kind,
+                            body: trimmed.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let mut titles = Vec::new();
+    let mut total_titles = 0usize;
+    if cfg.include_title_index {
+        let max_titles = cfg.max_brief_sources.max(1);
+        let pinned_filter = if cfg.inline_pinned {
+            " AND pinned = 0"
+        } else {
+            ""
+        };
+        let count_sql = format!(
+            "SELECT COUNT(*)
+             FROM knowledge_sources
+             WHERE collection IN ({placeholders}){pinned_filter}"
+        );
+        total_titles = conn
+            .query_row(
+                &count_sql,
+                params_from_iter(base_params.iter().cloned()),
+                |r| r.get::<_, i64>(0),
+            )
+            .ok()
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(0);
+
+        if total_titles > 0 {
+            let limit_idx = collections.len() + 1;
+            let list_sql = format!(
+                "SELECT id, collection, title, kind, pinned
+                 FROM knowledge_sources
+                 WHERE collection IN ({placeholders}){pinned_filter}
+                 ORDER BY pinned DESC, (kind = 'lesson') DESC, updated_at DESC, collection ASC, title ASC
+                 LIMIT ?{limit_idx}"
+            );
+            let mut params = base_params;
+            params.push(SqlValue::from(max_titles as i64));
+            if let Ok(mut stmt) = conn.prepare(&list_sql)
+                && let Ok(rows) = stmt.query_map(params_from_iter(params), |row| {
+                    let kind_raw: String = row.get(3)?;
+                    let pinned_int: i64 = row.get(4)?;
+                    Ok(ArchonBriefTitle {
+                        id: row.get(0)?,
+                        collection: row.get(1)?,
+                        title: row.get(2)?,
+                        kind: KnowledgeKind::from_db(&kind_raw),
+                        pinned: pinned_int != 0,
+                    })
+                })
+            {
+                titles.extend(rows.flatten());
+            }
+        }
+    }
+
+    if pinned.is_empty() && titles.is_empty() {
+        return None;
+    }
+
+    Some(ArchonKnowledgeSnapshot {
+        collections,
+        pinned,
+        titles,
+        total_titles,
+    })
+}
+
+/// Computes which pinned source IDs from `snapshot` are rendered / fully inlined
+/// in `<archon_knowledge>` within `max_pinned_bytes`, without building the XML
+/// string.
+#[must_use]
+pub fn prompt_archon_knowledge_coverage(
+    settings: &KnowledgeSettings,
+    snapshot: Option<&ArchonKnowledgeSnapshot>,
+    max_pinned_bytes: usize,
+) -> ArchonPromptCoverage {
+    let Some(cfg) = settings.archon_config() else {
+        return ArchonPromptCoverage::default();
+    };
+    let Some(snap) = snapshot else {
+        return ArchonPromptCoverage::default();
+    };
+    if !cfg.inline_pinned || max_pinned_bytes == 0 || snap.pinned.is_empty() {
+        return ArchonPromptCoverage::default();
+    }
+
+    let mut cov = ArchonPromptCoverage::default();
+    let mut seen_source_ids = HashSet::new();
+    let mut total_docs = 0usize;
+
+    for doc in &snap.pinned {
+        if seen_source_ids.contains(doc.id.as_str()) {
+            continue;
+        }
+        if total_docs >= MAX_TOOL_BRIEF_PINNED_SOURCES || cov.used_bytes >= max_pinned_bytes {
+            break;
+        }
+        let remaining = max_pinned_bytes - cov.used_bytes;
+        if remaining < 40 {
+            break;
+        }
+        let trimmed_len = doc.body.trim().len();
+        if trimmed_len == 0 {
+            continue;
+        }
+        if trimmed_len <= remaining {
+            seen_source_ids.insert(doc.id.as_str());
+            cov.used_bytes = cov.used_bytes.saturating_add(trimmed_len);
+            total_docs += 1;
+            cov.rendered_source_ids.push(doc.id.clone());
+            cov.inlined_source_ids.push(doc.id.clone());
+        } else if let Some(rendered) =
+            render_pinned_body_or_outline(&doc.collection, &doc.title, &doc.body, remaining)
+        {
+            seen_source_ids.insert(doc.id.as_str());
+            cov.used_bytes = cov.used_bytes.saturating_add(rendered.as_str().len());
+            total_docs += 1;
+            cov.rendered_source_ids.push(doc.id.clone());
+            if rendered.is_full() {
+                cov.inlined_source_ids.push(doc.id.clone());
+            }
+        }
+    }
+
+    cov
+}
+
+/// Renders an `<archon_knowledge>` system-prompt block for Archon's own general
+/// working knowledge (pinned playbooks + optional title index), returning both
+/// the rendered XML block and its coverage metadata.
+#[must_use]
+pub fn format_archon_knowledge_for_prompt(
+    settings: &KnowledgeSettings,
+    snapshot: Option<&ArchonKnowledgeSnapshot>,
+    max_pinned_bytes: usize,
+) -> Option<(String, ArchonPromptCoverage)> {
+    let cfg = settings.archon_config()?;
+    let snap = snapshot?;
+    if (!cfg.inline_pinned || snap.pinned.is_empty())
+        && (!cfg.include_title_index || snap.titles.is_empty())
+    {
+        return None;
+    }
+
+    let write_col = cfg.resolved_write_collection();
+    let query_hint = if snap.collections.len() == 1 {
+        format!(
+            "`knowledge(action: \"query\", collection: {}, query: \"...\")`",
+            format_json_str(&snap.collections[0])
+        )
+    } else {
+        "`knowledge(action: \"query\", collection: \"...\", query: \"...\")`".to_string()
+    };
+
+    let mut out = format!(
+        "<archon_knowledge>\nGeneral working knowledge for Archon itself (collection `{write_col}`; use `knowledge(action: \"get\", collection: \"...\", title: \"...\")` to read full entries or {query_hint} to search):\n"
+    );
+
+    let mut cov = ArchonPromptCoverage::default();
+    let mut seen_source_ids = HashSet::new();
+    let mut rendered_pinned = 0usize;
+
+    if cfg.inline_pinned && max_pinned_bytes > 0 {
+        for doc in &snap.pinned {
+            if seen_source_ids.contains(doc.id.as_str()) {
+                continue;
+            }
+            if rendered_pinned >= MAX_TOOL_BRIEF_PINNED_SOURCES
+                || cov.used_bytes >= max_pinned_bytes
+            {
+                break;
+            }
+            let remaining = max_pinned_bytes - cov.used_bytes;
+            if remaining < 40 {
+                break;
+            }
+            let Some(rendered) =
+                render_pinned_body_or_outline(&doc.collection, &doc.title, &doc.body, remaining)
+            else {
+                continue;
+            };
+            seen_source_ids.insert(doc.id.as_str());
+            let meta_tag = format_source_meta_tag(doc.kind, true);
+            let _ = writeln!(
+                out,
+                "\n### [{}{meta_tag}] \"{}\"",
+                doc.collection, doc.title
+            );
+            append_indented_excerpt(&mut out, rendered.as_str());
+            cov.used_bytes = cov.used_bytes.saturating_add(rendered.as_str().len());
+            cov.rendered_source_ids.push(doc.id.clone());
+            if rendered.is_full() {
+                cov.inlined_source_ids.push(doc.id.clone());
+            }
+            rendered_pinned += 1;
+        }
+    }
+
+    let mut rendered_titles = 0usize;
+    if cfg.include_title_index && !snap.titles.is_empty() {
+        let max_titles = cfg.max_brief_sources.max(1);
+        let single_collection = snap.collections.len() == 1;
+        if rendered_pinned > 0 {
+            out.push_str("\nAdditional indexed entries:\n");
+        } else {
+            out.push_str("\nIndexed entries:\n");
+        }
+        for row in snap.titles.iter().take(max_titles) {
+            let meta_tag = format_source_meta_tag(row.kind, row.pinned);
+            if single_collection {
+                let tag = meta_tag.trim_start_matches(" | ");
+                if tag.is_empty() {
+                    let _ = writeln!(out, "- \"{}\"", row.title);
+                } else {
+                    let _ = writeln!(out, "- [{tag}] \"{}\"", row.title);
+                }
+            } else {
+                let _ = writeln!(out, "- [{}{meta_tag}] \"{}\"", row.collection, row.title);
+            }
+            rendered_titles += 1;
+        }
+        let omitted = snap.total_titles.saturating_sub(rendered_titles);
+        if omitted > 0 {
+            let _ = writeln!(out, "... and {omitted} more");
+        }
+    }
+
+    if rendered_pinned == 0 && rendered_titles == 0 {
+        return None;
+    }
+
+    out.push_str("</archon_knowledge>");
+    Some((out, cov))
+}
+
 /// Computes which core/skill tools are covered by `<tool_playbooks>` and which
 /// pinned source IDs have their full bodies inlined within `max_pinned_bytes`,
 /// without allocating or formatting the `<tool_playbooks>` XML string.
@@ -1920,6 +2255,25 @@ pub fn prompt_tool_playbook_coverage(
     playbooks: &BTreeMap<String, Vec<PinnedPlaybookDoc>>,
     core_tools: &[String],
     max_pinned_bytes: usize,
+) -> (Vec<String>, Vec<String>) {
+    prompt_tool_playbook_coverage_excluding(
+        settings,
+        playbooks,
+        core_tools,
+        max_pinned_bytes,
+        &HashSet::new(),
+    )
+}
+
+/// Variant of [`prompt_tool_playbook_coverage`] that skips source IDs already
+/// rendered earlier in the system prompt (e.g. via `<archon_knowledge>`).
+#[must_use]
+pub fn prompt_tool_playbook_coverage_excluding(
+    settings: &KnowledgeSettings,
+    playbooks: &BTreeMap<String, Vec<PinnedPlaybookDoc>>,
+    core_tools: &[String],
+    max_pinned_bytes: usize,
+    already_rendered: &HashSet<String>,
 ) -> (Vec<String>, Vec<String>) {
     if !settings.tool_knowledge
         || playbooks.is_empty()
@@ -1931,7 +2285,7 @@ pub fn prompt_tool_playbook_coverage(
 
     let mut covered_tools = Vec::new();
     let mut inlined_source_ids = Vec::new();
-    let mut seen_source_ids = HashSet::new();
+    let mut seen_source_ids: HashSet<&str> = already_rendered.iter().map(String::as_str).collect();
     let mut used_bytes = 0usize;
     let mut total_docs = 0usize;
 
@@ -2002,6 +2356,25 @@ pub fn format_tool_playbooks_for_prompt(
     core_tools: &[String],
     max_pinned_bytes: usize,
 ) -> Option<String> {
+    format_tool_playbooks_for_prompt_excluding(
+        settings,
+        playbooks,
+        core_tools,
+        max_pinned_bytes,
+        &HashSet::new(),
+    )
+}
+
+/// Variant of [`format_tool_playbooks_for_prompt`] that skips source IDs
+/// already rendered earlier in the system prompt (e.g. via `<archon_knowledge>`).
+#[must_use]
+pub fn format_tool_playbooks_for_prompt_excluding(
+    settings: &KnowledgeSettings,
+    playbooks: &BTreeMap<String, Vec<PinnedPlaybookDoc>>,
+    core_tools: &[String],
+    max_pinned_bytes: usize,
+    already_rendered: &HashSet<String>,
+) -> Option<String> {
     if !settings.tool_knowledge || playbooks.is_empty() || core_tools.is_empty() {
         return None;
     }
@@ -2012,7 +2385,7 @@ pub fn format_tool_playbooks_for_prompt(
     let mut out = String::from(
         "<tool_playbooks>\nPinned working-knowledge playbooks for active tools (read before invoking; use `knowledge(action: \"get\", collection: \"...\", title: \"...\")` to read full sections or `knowledge(action: \"query\", ...)` for additional lessons):\n",
     );
-    let mut seen_source_ids = HashSet::new();
+    let mut seen_source_ids: HashSet<&str> = already_rendered.iter().map(String::as_str).collect();
     let mut used_bytes = 0usize;
     let mut total_docs = 0usize;
 
@@ -2275,6 +2648,11 @@ pub fn format_tool_error_hints_with_extra_collections(
         let trimmed = col.trim();
         if !trimmed.is_empty() && !collections.iter().any(|existing| existing == trimmed) {
             collections.push(trimmed.to_string());
+        }
+    }
+    for col in settings.resolved_archon_error_collections() {
+        if !collections.iter().any(|existing| existing == &col) {
+            collections.push(col);
         }
     }
     if collections.is_empty() {
@@ -6967,5 +7345,163 @@ Body line here.
         );
         let pointers = "No new knowledge chunks found. Matching source(s) already inlined earlier in this session:\n- [image_gen | Playbook] (id: abc | lesson) — refer to the earlier brief/playbook.";
         assert!(extract_query_chunk_keys(&query_args, pointers, false).is_empty());
+    }
+
+    #[tokio::test]
+    async fn archon_knowledge_snapshot_prompt_and_cross_tool_error_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut ctx = test_ctx(&tmp);
+
+        // 1. Cold start: empty DB yields None snapshot and no prompt block.
+        assert!(load_archon_knowledge_snapshot(&ctx.config.knowledge).is_none());
+        assert!(
+            format_archon_knowledge_for_prompt(
+                &ctx.config.knowledge,
+                None,
+                DEFAULT_MAX_PINNED_BRIEF_BYTES,
+            )
+            .is_none()
+        );
+
+        // 2. Add a pinned playbook and several unpinned lessons to `archon`.
+        <Tool as AsyncTool>::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Add,
+                collection: Some("archon".into()),
+                title: Some("Archon Workflow Playbook".into()),
+                content: Some("## Rules\nAlways prefer `repo_map` before raw search.".into()),
+                kind: Some(KnowledgeKind::Note),
+                pinned: Some(true),
+                ..Default::default()
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+        <Tool as AsyncTool>::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Add,
+                collection: Some("archon".into()),
+                title: Some("Wayland xdg_portal_timeout quirk".into()),
+                content: Some(
+                    "When `xdg_portal_timeout` occurs on Hyprland, restart xdg-desktop-portal-hyprland."
+                        .into(),
+                ),
+                kind: Some(KnowledgeKind::Lesson),
+                pinned: Some(false),
+                ..Default::default()
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+        <Tool as AsyncTool>::execute(
+            KnowledgeArgs {
+                action: KnowledgeAction::Add,
+                collection: Some("archon".into()),
+                title: Some("Local mirror convention".into()),
+                content: Some("Use the local CachyOS mirror when syncing packages.".into()),
+                kind: Some(KnowledgeKind::Note),
+                pinned: Some(false),
+                ..Default::default()
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+        // 3. Cap title index at 1 -> snapshot loads 1 pinned doc, 1 title, total_titles = 2.
+        ctx.config.knowledge.archon.max_brief_sources = 1;
+        let snap = load_archon_knowledge_snapshot(&ctx.config.knowledge).unwrap();
+        assert_eq!(snap.pinned.len(), 1);
+        assert_eq!(snap.titles.len(), 1);
+        assert_eq!(snap.total_titles, 2);
+        // Lesson is prioritized ahead of note in the title index.
+        assert_eq!(snap.titles[0].title, "Wayland xdg_portal_timeout quirk");
+
+        let (block, cov) = format_archon_knowledge_for_prompt(
+            &ctx.config.knowledge,
+            Some(&snap),
+            DEFAULT_MAX_PINNED_BRIEF_BYTES,
+        )
+        .unwrap();
+        assert!(block.contains("<archon_knowledge>"));
+        assert!(block.contains("Archon Workflow Playbook"));
+        assert!(block.contains("Always prefer `repo_map`"));
+        assert!(block.contains("Additional indexed entries:"));
+        assert!(block.contains("[lesson] \"Wayland xdg_portal_timeout quirk\""));
+        assert!(block.contains("... and 1 more"));
+        assert_eq!(cov.inlined_source_ids.len(), 1);
+        assert_eq!(cov.rendered_source_ids, cov.inlined_source_ids);
+        assert_eq!(
+            prompt_archon_knowledge_coverage(
+                &ctx.config.knowledge,
+                Some(&snap),
+                DEFAULT_MAX_PINNED_BRIEF_BYTES,
+            ),
+            cov
+        );
+
+        // 4. When `inline_pinned = false`, pinned entries still appear in the title index.
+        ctx.config.knowledge.archon.inline_pinned = false;
+        ctx.config.knowledge.archon.max_brief_sources = 10;
+        let titles_only = load_archon_knowledge_snapshot(&ctx.config.knowledge).unwrap();
+        assert!(titles_only.pinned.is_empty());
+        assert_eq!(titles_only.titles.len(), 3);
+        let (block_titles, cov_titles) = format_archon_knowledge_for_prompt(
+            &ctx.config.knowledge,
+            Some(&titles_only),
+            DEFAULT_MAX_PINNED_BRIEF_BYTES,
+        )
+        .unwrap();
+        assert!(block_titles.contains("Indexed entries:"));
+        assert!(block_titles.contains("[pinned] \"Archon Workflow Playbook\""));
+        assert!(!block_titles.contains("Always prefer `repo_map`"));
+        assert!(cov_titles.inlined_source_ids.is_empty());
+        ctx.config.knowledge.archon.inline_pinned = true;
+
+        // 5. Cross-tool error fallback: unrelated tool (`git`) surfaces the `archon` lesson
+        //    when error tokens match with high precision.
+        let hint = format_tool_error_hints(
+            &ctx.config.knowledge,
+            "git",
+            "fatal: xdg_portal_timeout while invoking Hyprland credential helper",
+        );
+        assert!(
+            hint.as_deref()
+                .is_some_and(|h| h.contains("Wayland xdg_portal_timeout quirk")),
+            "expected archon fallback error hint for git failure, got: {hint:?}"
+        );
+
+        // Disabling `archon.lookup_on_error` stops cross-tool fallback.
+        ctx.config.knowledge.archon.lookup_on_error = false;
+        assert!(
+            format_tool_error_hints(
+                &ctx.config.knowledge,
+                "git",
+                "fatal: xdg_portal_timeout while invoking Hyprland credential helper",
+            )
+            .is_none()
+        );
+        ctx.config.knowledge.archon.lookup_on_error = true;
+
+        // Per-tool explicit opt-out still suppresses error hints even with Archon fallback on.
+        ctx.config.knowledge.tools.insert(
+            "git".into(),
+            crate::config::ToolKnowledgeConfig {
+                lookup_on_error: false,
+                ..crate::config::ToolKnowledgeConfig::default()
+            },
+        );
+        assert!(
+            format_tool_error_hints(
+                &ctx.config.knowledge,
+                "git",
+                "fatal: xdg_portal_timeout while invoking Hyprland credential helper",
+            )
+            .is_none()
+        );
     }
 }

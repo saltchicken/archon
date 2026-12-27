@@ -367,6 +367,8 @@ impl CoreEngine {
             };
             let tool_playbooks =
                 crate::tools::knowledge::load_tool_playbooks_snapshot(&cfg.knowledge);
+            let archon_knowledge =
+                crate::tools::knowledge::load_archon_knowledge_snapshot(&cfg.knowledge);
             Ok((
                 data,
                 pinned_pages,
@@ -375,6 +377,7 @@ impl CoreEngine {
                 plan_tasks,
                 knowledge_collections,
                 tool_playbooks,
+                archon_knowledge,
             ))
         })
         .await;
@@ -388,12 +391,14 @@ impl CoreEngine {
                 plan_tasks,
                 knowledge_collections,
                 tool_playbooks,
+                archon_knowledge,
             )) => {
                 self.abort_active_state();
                 self.session.reset_transient_state();
                 self.session.tools.reset();
                 self.config.knowledge_collections = knowledge_collections;
                 self.config.tool_playbooks = tool_playbooks;
+                self.config.archon_knowledge = archon_knowledge;
                 self.session.pinned_pages = pinned_pages;
                 let _ = self
                     .tx
@@ -638,19 +643,23 @@ impl CoreEngine {
     pub(super) async fn refresh_knowledge_collections(&mut self) {
         let settings = self.config.knowledge.clone();
         let prompt_collections = settings.prompt_collections;
-        if let Ok((collections, playbooks)) = tokio::task::spawn_blocking(move || {
-            let collections = if prompt_collections {
-                crate::tools::knowledge::load_collection_catalog(&settings)
-            } else {
-                Vec::new()
-            };
-            let playbooks = crate::tools::knowledge::load_tool_playbooks_snapshot(&settings);
-            (collections, playbooks)
-        })
-        .await
+        if let Ok((collections, playbooks, archon_knowledge)) =
+            tokio::task::spawn_blocking(move || {
+                let collections = if prompt_collections {
+                    crate::tools::knowledge::load_collection_catalog(&settings)
+                } else {
+                    Vec::new()
+                };
+                let playbooks = crate::tools::knowledge::load_tool_playbooks_snapshot(&settings);
+                let archon_knowledge =
+                    crate::tools::knowledge::load_archon_knowledge_snapshot(&settings);
+                (collections, playbooks, archon_knowledge)
+            })
+            .await
         {
             self.config.knowledge_collections = collections;
             self.config.tool_playbooks = playbooks;
+            self.config.archon_knowledge = archon_knowledge;
         }
     }
 

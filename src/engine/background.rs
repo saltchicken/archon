@@ -588,13 +588,10 @@ impl CoreEngine {
                         &self.config,
                         self.turn.skill.name.as_deref(),
                     );
-                    let should_lookup = self.config.knowledge.tool_knowledge
-                        && (self
-                            .config
-                            .knowledge
-                            .tool_config(base_tool)
-                            .is_some_and(|c| c.lookup_on_error)
-                            || !skill_collections.is_empty())
+                    let should_lookup = self
+                        .config
+                        .knowledge
+                        .should_lookup_error_for_tool(base_tool, !skill_collections.is_empty())
                         && crate::tools::is_tool_enabled_for_turn(
                             <crate::tools::knowledge::Tool as crate::tools::ToolMeta>::NAME,
                             &self.config,

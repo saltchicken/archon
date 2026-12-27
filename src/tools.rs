@@ -1967,13 +1967,10 @@ async fn execute_with_filter(
         Vec::new()
     };
     let should_lookup_error = matches!(filter, ToolFilter::Turn)
-        && env.config.knowledge.tool_knowledge
-        && (env
+        && env
             .config
             .knowledge
-            .tool_config(name)
-            .is_some_and(|c| c.lookup_on_error)
-            || !skill_knowledge_collections.is_empty())
+            .should_lookup_error_for_tool(name, !skill_knowledge_collections.is_empty())
         && is_tool_enabled_for_turn(
             knowledge::Tool::NAME,
             env.config,
@@ -2775,6 +2772,9 @@ mod tests {
 
         cfg.knowledge_collections = vec![
             KnowledgeCollectionEntry {
+                name: "archon".into(),
+            },
+            KnowledgeCollectionEntry {
                 name: "archon-implementation".into(),
             },
             KnowledgeCollectionEntry {
@@ -2786,8 +2786,9 @@ mod tests {
         ];
 
         // Enabled (even when deferred) -> `<knowledge>` block lists only
-        // non-per-tool collections; pure tool collections like `image_gen` are
-        // covered by the per-tool note instead of enumerated by name.
+        // non-per-tool / non-archon collections; pure tool collections like
+        // `image_gen` and pure `archon` are covered by the first-class notes
+        // instead of enumerated by name.
         let sys_enabled = crate::skills::compose_system_prompt_for_turn(
             "Base.",
             None,
@@ -2804,6 +2805,10 @@ mod tests {
         assert!(sys_enabled.contains("- archon-implementation"));
         assert!(sys_enabled.contains("- coder"));
         assert!(!sys_enabled.contains("- image_gen"));
+        assert!(!sys_enabled.contains("- archon\n"));
+        assert!(sys_enabled.contains(
+            "Archon itself also has a general cross-tool working-knowledge collection (`archon`"
+        ));
 
         // With `tool_knowledge = false`, all collections (including `image_gen`)
         // are listed without the per-tool or `load_tools` auto-brief notes.

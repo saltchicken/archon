@@ -133,23 +133,38 @@ where
     let mut listed: Vec<(String, bool)> = Vec::new();
     for entry in collections {
         let all_bound = knowledge.tools_bound_to_collection(&entry.name);
+        let bound_to_archon = knowledge.is_collection_bound_to_archon(&entry.name);
         let is_pure_tool_collection = knowledge.tool_knowledge
+            && !bound_to_archon
             && all_bound.len() == 1
             && all_bound[0].eq_ignore_ascii_case(&entry.name);
-        if is_pure_tool_collection {
+        let is_pure_archon_collection = bound_to_archon
+            && all_bound.is_empty()
+            && entry
+                .name
+                .eq_ignore_ascii_case(crate::config::ARCHON_KNOWLEDGE_COLLECTION);
+        if is_pure_tool_collection || is_pure_archon_collection {
             continue;
         }
         let enabled_tools: Vec<String> = all_bound
             .into_iter()
             .filter(|tool| is_tool_enabled(tool))
             .collect();
-        if enabled_tools.is_empty() {
-            listed.push((format!("- {}", entry.name), false));
-        } else {
-            listed.push((
+        match (bound_to_archon, enabled_tools.is_empty()) {
+            (false, true) => listed.push((format!("- {}", entry.name), false)),
+            (false, false) => listed.push((
                 format!("- {} (tools: {})", entry.name, enabled_tools.join(", ")),
                 true,
-            ));
+            )),
+            (true, true) => listed.push((format!("- {} (archon)", entry.name), false)),
+            (true, false) => listed.push((
+                format!(
+                    "- {} (archon; tools: {})",
+                    entry.name,
+                    enabled_tools.join(", ")
+                ),
+                true,
+            )),
         }
     }
 
@@ -158,6 +173,13 @@ where
         out.push_str(
             "Each tool (except `knowledge` and `load_tools`) has its own collection named after the tool; it is only created once something has been learned for that tool.\n",
         );
+        if let Some(archon_cfg) = knowledge.archon_config() {
+            let write_col = archon_cfg.resolved_write_collection();
+            let _ = writeln!(
+                out,
+                "Archon itself also has a general cross-tool working-knowledge collection (`{write_col}`, created once something is learned; pinned playbooks and a title index surface automatically in `<archon_knowledge>`)."
+            );
+        }
         if !listed.is_empty() {
             out.push_str("\nOther collections:\n");
         }
@@ -343,12 +365,28 @@ pub fn compose_system_prompt_for_turn(
             let playbook_budget = config
                 .active_tool_playbook_budget
                 .unwrap_or(config.knowledge.max_pinned_brief_bytes);
-            if let Some(playbooks_block) = crate::tools::knowledge::format_tool_playbooks_for_prompt(
-                &config.knowledge,
-                &config.tool_playbooks,
-                &core_tools,
-                playbook_budget,
-            ) {
+            let mut archon_rendered_ids = std::collections::HashSet::new();
+            let mut remaining_playbook_budget = playbook_budget;
+            if let Some((archon_block, cov)) =
+                crate::tools::knowledge::format_archon_knowledge_for_prompt(
+                    &config.knowledge,
+                    config.archon_knowledge.as_ref(),
+                    playbook_budget,
+                )
+            {
+                archon_rendered_ids.extend(cov.rendered_source_ids);
+                remaining_playbook_budget = playbook_budget.saturating_sub(cov.used_bytes);
+                sections.push(archon_block);
+            }
+            if let Some(playbooks_block) =
+                crate::tools::knowledge::format_tool_playbooks_for_prompt_excluding(
+                    &config.knowledge,
+                    &config.tool_playbooks,
+                    &core_tools,
+                    remaining_playbook_budget,
+                    &archon_rendered_ids,
+                )
+            {
                 sections.push(playbooks_block);
             }
         }
