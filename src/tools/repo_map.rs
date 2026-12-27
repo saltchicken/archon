@@ -1289,6 +1289,29 @@ fn walk_external_crate_files(
     )
 }
 
+/// Refuses whole-home scans: when Archon is launched from `~` (or the
+/// workspace root resolves to `$HOME`), an unscoped walk would traverse
+/// thousands of unrelated dotfiles, caches, and project trees. Only triggers
+/// when the resolved scan root *is* the home directory itself; scans scoped by
+/// `target_path`, `crate_name`, or `github_repo` are unaffected.
+fn ensure_not_home_scan(scan_root: &Path) -> Result<()> {
+    let Some(home) = dirs::home_dir() else {
+        return Ok(());
+    };
+    ensure_not_home_scan_at(scan_root, &dunce::canonicalize(&home).unwrap_or(home))
+}
+
+fn ensure_not_home_scan_at(scan_root: &Path, home: &Path) -> Result<()> {
+    if scan_root == home {
+        bail!(
+            "Refusing to scan the entire home directory: the workspace root is ~. \
+             Pass `target_path` to scope the scan (e.g. \"Desktop/archon\"), set \
+             `workspace` in config.toml, or /cd into a project directory."
+        );
+    }
+    Ok(())
+}
+
 fn collect_candidate_files(
     args: &RepoMapArgs,
     ctx: &ToolContext,
@@ -1308,6 +1331,7 @@ fn collect_candidate_files(
     } else {
         let (base_root, scan_root) =
             ctx.resolve_scan_roots(&args.target_path, "target_path escapes workspace root")?;
+        ensure_not_home_scan(&scan_root)?;
         ctx.walk_workspace_files(&base_root, &scan_root, &args.include, &args.exclude)?
     };
 
@@ -1502,6 +1526,7 @@ fn execute_tree(args: &RepoMapArgs, ctx: &ToolContext) -> Result<String> {
         } else {
             let (base_root, scan_root) =
                 ctx.resolve_scan_roots(&args.target_path, "target_path escapes workspace root")?;
+            ensure_not_home_scan(&scan_root)?;
             let (entries, truncated) = build_tree_entries(
                 ctx,
                 &base_root,
@@ -2173,6 +2198,21 @@ bootstrap()
                 "some-crate-1.0.0/vendor_noise/generated.rs"
             ]
         );
+    }
+
+    #[test]
+    fn whole_home_scan_is_refused_but_scoped_subdir_allowed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = dunce::canonicalize(tmp.path()).unwrap();
+        let proj = home.join("Desktop").join("archon");
+        fs::create_dir_all(&proj).unwrap();
+
+        // Scan root equal to the home directory is refused...
+        let err = ensure_not_home_scan_at(&home, &home).unwrap_err();
+        assert!(err.to_string().contains("home directory"), "got: {err}");
+
+        // ...but a scoped subdirectory of home is fine.
+        ensure_not_home_scan_at(&proj, &home).unwrap();
     }
 
     fn make_tree_ctx(root: PathBuf) -> ToolContext {
