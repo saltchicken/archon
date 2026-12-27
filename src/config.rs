@@ -694,9 +694,12 @@ impl ToolKnowledgeConfig {
 pub const DEFAULT_FACE_MODEL_DIR: &str = "~/.local/share/archon/models/face";
 /// Default SCRFD ONNX detector filename inside `face.model_dir` (from InsightFace `buffalo_l`).
 pub const DEFAULT_FACE_DETECTOR_MODEL: &str = "det_10g.onnx";
+/// Default ArcFace ONNX recognition filename inside `face.model_dir` (from InsightFace `buffalo_l`).
+pub const DEFAULT_FACE_RECOGNIZER_MODEL: &str = "w600k_r50.onnx";
 pub const DEFAULT_FACE_MIN_CONFIDENCE: f32 = 0.5;
 pub const DEFAULT_FACE_NMS_IOU: f32 = 0.4;
 pub const DEFAULT_FACE_INPUT_SIZE: u32 = 640;
+pub const DEFAULT_FACE_SIMILARITY_THRESHOLD: f32 = 0.40;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -706,15 +709,23 @@ pub struct FaceSettings {
     /// SCRFD ONNX detector filename (relative to `model_dir`) or absolute/tilde path.
     /// Defaults to `"det_10g.onnx"` (from InsightFace `buffalo_l`).
     pub detector_model: String,
+    /// ArcFace ONNX recognizer filename (relative to `model_dir`) or absolute/tilde path.
+    /// Defaults to `"w600k_r50.onnx"` (from InsightFace `buffalo_l`; `"w600k_mbf.onnx"` is also supported).
+    pub recognizer_model: String,
     /// Default confidence threshold in `(0.0, 1.0]` for filtering face detections.
     pub min_confidence: f32,
     /// Default IoU threshold in `(0.0, 1.0]` for Non-Maximum Suppression.
     pub nms_iou: f32,
     /// Square detector input resolution (default `640`, snapped to a multiple of 32).
     pub input_size: u32,
-    /// Automatically download known InsightFace SCRFD models (`det_10g.onnx`,
-    /// `det_2.5g.onnx`, `det_500m.onnx`) on first use when missing. Default is `true`.
+    /// Default cosine similarity threshold in `(0.0, 1.0]` for identity matching (`compare`/`rank`/`cluster`).
+    pub similarity_threshold: f32,
+    /// Automatically download known InsightFace SCRFD/ArcFace models on first use when missing. Default is `true`.
     pub auto_download: bool,
+    /// Enable SQLite caching of computed face detections & ArcFace embeddings for fast repeat scans. Default is `true`.
+    pub cache_enabled: bool,
+    /// Optional explicit SQLite cache path (tilde expanded). When empty, defaults to `<model_dir>/embeddings.db`.
+    pub cache_db_path: String,
     /// Optional intra-op CPU thread count for ONNX Runtime (`None` = default 4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub threads: Option<usize>,
@@ -725,16 +736,30 @@ impl Default for FaceSettings {
         Self {
             model_dir: DEFAULT_FACE_MODEL_DIR.into(),
             detector_model: DEFAULT_FACE_DETECTOR_MODEL.into(),
+            recognizer_model: DEFAULT_FACE_RECOGNIZER_MODEL.into(),
             min_confidence: DEFAULT_FACE_MIN_CONFIDENCE,
             nms_iou: DEFAULT_FACE_NMS_IOU,
             input_size: DEFAULT_FACE_INPUT_SIZE,
+            similarity_threshold: DEFAULT_FACE_SIMILARITY_THRESHOLD,
             auto_download: true,
+            cache_enabled: true,
+            cache_db_path: String::new(),
             threads: None,
         }
     }
 }
 
 impl FaceSettings {
+    /// Resolves `model_dir` (expanding `~`, falling back to `DEFAULT_FACE_MODEL_DIR`).
+    pub fn resolved_model_dir(&self) -> PathBuf {
+        let dir = self.model_dir.trim();
+        if dir.is_empty() {
+            expand_tilde(DEFAULT_FACE_MODEL_DIR)
+        } else {
+            expand_tilde(dir)
+        }
+    }
+
     /// Resolves the detector ONNX path (expanding `~`; relative filenames are
     /// joined under `model_dir`).
     pub fn resolved_detector_path(&self) -> PathBuf {
@@ -748,13 +773,34 @@ impl FaceSettings {
         if expanded.is_absolute() {
             expanded
         } else {
-            let dir = self.model_dir.trim();
-            let base = if dir.is_empty() {
-                expand_tilde(DEFAULT_FACE_MODEL_DIR)
-            } else {
-                expand_tilde(dir)
-            };
-            base.join(expanded)
+            self.resolved_model_dir().join(expanded)
+        }
+    }
+
+    /// Resolves the ArcFace recognizer ONNX path (expanding `~`; relative
+    /// filenames are joined under `model_dir`).
+    pub fn resolved_recognizer_path(&self) -> PathBuf {
+        let model = self.recognizer_model.trim();
+        let raw = if model.is_empty() {
+            DEFAULT_FACE_RECOGNIZER_MODEL
+        } else {
+            model
+        };
+        let expanded = expand_tilde(raw);
+        if expanded.is_absolute() {
+            expanded
+        } else {
+            self.resolved_model_dir().join(expanded)
+        }
+    }
+
+    /// Resolves the SQLite embedding cache path (defaults to `<model_dir>/embeddings.db`).
+    pub fn resolved_cache_db_path(&self) -> PathBuf {
+        let custom = self.cache_db_path.trim();
+        if custom.is_empty() {
+            self.resolved_model_dir().join("embeddings.db")
+        } else {
+            expand_tilde(custom)
         }
     }
 
@@ -771,6 +817,14 @@ impl FaceSettings {
             self.nms_iou.clamp(0.05, 0.99)
         } else {
             DEFAULT_FACE_NMS_IOU
+        }
+    }
+
+    pub fn effective_similarity_threshold(&self) -> f32 {
+        if self.similarity_threshold.is_finite() {
+            self.similarity_threshold.clamp(0.05, 0.99)
+        } else {
+            DEFAULT_FACE_SIMILARITY_THRESHOLD
         }
     }
 

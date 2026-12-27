@@ -23,9 +23,9 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-/// Upper bound on downloaded SCRFD `.onnx` model size (128 MiB).
-const MAX_MODEL_DOWNLOAD_BYTES: usize = 128 * 1024 * 1024;
-const MODEL_DOWNLOAD_TIMEOUT_SECS: u64 = 120;
+/// Upper bound on downloaded ONNX model size (320 MiB; covers `w600k_r50.onnx` at ~166 MiB).
+const MAX_MODEL_DOWNLOAD_BYTES: usize = 320 * 1024 * 1024;
+const MODEL_DOWNLOAD_TIMEOUT_SECS: u64 = 300;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct KnownDetectorModel {
@@ -313,10 +313,31 @@ impl DetectOptions {
     }
 }
 
-// ── Lazy ORT environment & session cache ─────────────────────────────────────
+// ── Shared ORT environment & lazy detector session cache ─────────────────────
+
+static SHARED_ORT_ENV: OnceLock<Mutex<Option<Environment>>> = OnceLock::new();
+
+/// Initialize (once) and borrow the process-wide ONNX Runtime [`Environment`]
+/// shared by both the SCRFD detector and ArcFace recognizer sessions.
+pub(crate) fn with_shared_ort_env<T>(f: impl FnOnce(&Environment) -> Result<T>) -> Result<T> {
+    let lock = SHARED_ORT_ENV.get_or_init(|| Mutex::new(None));
+    let mut guard = lock
+        .lock()
+        .map_err(|_| anyhow!("ONNX Runtime environment lock poisoned"))?;
+    if guard.is_none() {
+        let env = ort::init()
+            .with_name("archon-face")
+            .build()
+            .map_err(|e| anyhow!("Failed to initialize ONNX Runtime environment: {e}"))?;
+        *guard = Some(env);
+    }
+    let env = guard
+        .as_ref()
+        .ok_or_else(|| anyhow!("ONNX Runtime environment not initialized"))?;
+    f(env)
+}
 
 struct DetectorCache {
-    env: Option<Environment>,
     cached: Option<CachedSession>,
 }
 
@@ -330,12 +351,7 @@ struct CachedSession {
 static DETECTOR_CACHE: OnceLock<Mutex<DetectorCache>> = OnceLock::new();
 
 fn cache_mutex() -> &'static Mutex<DetectorCache> {
-    DETECTOR_CACHE.get_or_init(|| {
-        Mutex::new(DetectorCache {
-            env: None,
-            cached: None,
-        })
-    })
+    DETECTOR_CACHE.get_or_init(|| Mutex::new(DetectorCache { cached: None }))
 }
 
 fn ensure_session<'a>(
@@ -357,30 +373,20 @@ fn ensure_session<'a>(
     };
 
     if needs_reload {
-        if cache.env.is_none() {
-            let env = ort::init()
-                .with_name("archon-face")
-                .build()
-                .map_err(|e| anyhow!("Failed to initialize ONNX Runtime environment: {e}"))?;
-            cache.env = Some(env);
-        }
-        let env = cache
-            .env
-            .as_ref()
-            .ok_or_else(|| anyhow!("ONNX Runtime environment not initialized"))?;
+        let session = with_shared_ort_env(|env| {
+            let mut builder = Session::builder(env)
+                .map_err(|e| anyhow!("Failed to create ONNX Runtime session builder: {e}"))?
+                .with_optimization_level(GraphOptimizationLevel::Level3)
+                .map_err(|e| anyhow!("Failed to set ONNX optimization level: {e}"))?
+                .with_intra_threads(threads)
+                .map_err(|e| anyhow!("Failed to set ONNX intra-op threads ({threads}): {e}"))?;
 
-        let mut builder = Session::builder(env)
-            .map_err(|e| anyhow!("Failed to create ONNX Runtime session builder: {e}"))?
-            .with_optimization_level(GraphOptimizationLevel::Level3)
-            .map_err(|e| anyhow!("Failed to set ONNX optimization level: {e}"))?
-            .with_intra_threads(threads)
-            .map_err(|e| anyhow!("Failed to set ONNX intra-op threads ({threads}): {e}"))?;
-
-        let session = builder.commit_from_file(model_path).map_err(|e| {
-            anyhow!(
-                "Failed to load SCRFD ONNX model '{}': {e}",
-                model_path.display()
-            )
+            builder.commit_from_file(model_path).map_err(|e| {
+                anyhow!(
+                    "Failed to load SCRFD ONNX model '{}': {e}",
+                    model_path.display()
+                )
+            })
         })?;
 
         let input_name = session

@@ -4,6 +4,7 @@
 use super::{
     align::{extract_aligned_crop, eye_roll_radians},
     detector::FaceDetection,
+    embedder::{EmbeddedFace, centroid_embedding, cosine_similarity},
 };
 use anyhow::{Result, bail};
 use image::{
@@ -564,4 +565,223 @@ pub fn annotate_faces(img: &DynamicImage, faces: &[FaceDetection]) -> RgbaImage 
     }
 
     canvas
+}
+
+// ── Identity comparison, ranking, and UPGMA clustering (Phase 2) ─────────────
+
+/// Result of comparing a candidate image's faces against a reference embedding.
+#[derive(Debug, Clone)]
+pub struct CandidateMatch {
+    pub label: String,
+    pub face_count: usize,
+    /// `(best_face_index, best_similarity, detection_score)` when at least one face was detected.
+    pub best_match: Option<(usize, f32, f32)>,
+}
+
+/// Score every detected face in a candidate image against `ref_embedding` and
+/// return the best matching face (if any).
+pub fn best_face_match(
+    label: String,
+    faces: &[EmbeddedFace],
+    ref_embedding: &[f32],
+) -> CandidateMatch {
+    let mut best: Option<(usize, f32, f32)> = None;
+    for (idx, f) in faces.iter().enumerate() {
+        let sim = cosine_similarity(ref_embedding, &f.embedding);
+        let replace = match best {
+            None => true,
+            Some((_, best_sim, best_score)) => {
+                sim > best_sim || ((sim - best_sim).abs() < 1e-6 && f.detection.score > best_score)
+            }
+        };
+        if replace {
+            best = Some((idx, sim, f.detection.score));
+        }
+    }
+    CandidateMatch {
+        label,
+        face_count: faces.len(),
+        best_match: best,
+    }
+}
+
+/// A single face entry supplied to [`cluster_face_embeddings`].
+#[derive(Debug, Clone)]
+pub struct ClusterFaceItem {
+    pub label: String,
+    pub face_index: usize,
+    pub face_count_in_image: usize,
+    pub score: f32,
+    pub embedding: Vec<f32>,
+}
+
+/// One member inside a resulting identity cluster.
+#[derive(Debug, Clone)]
+pub struct ClusterMember {
+    pub item_index: usize,
+    pub similarity_to_centroid: f32,
+}
+
+/// A cluster of faces sharing the same identity.
+#[derive(Debug, Clone)]
+pub struct IdentityCluster {
+    pub members: Vec<ClusterMember>,
+    pub mean_pairwise_similarity: f32,
+}
+
+/// Average-linkage agglomerative clustering (UPGMA) over L2-normalized face
+/// embeddings. Merges the most similar pair of clusters while their average
+/// pairwise cosine similarity is `>= threshold`, preventing single-link chaining.
+///
+/// Returned clusters are ordered deterministically by size descending, then
+/// mean intra-cluster similarity descending, then earliest member label.
+pub fn cluster_face_embeddings(
+    items: &[ClusterFaceItem],
+    threshold: f32,
+) -> Vec<IdentityCluster> {
+    let n = items.len();
+    if n == 0 {
+        return Vec::new();
+    }
+
+    // Precompute full pairwise similarity matrix (symmetric, diagonal = 1.0).
+    let mut pair_sim = vec![0.0_f32; n * n];
+    for i in 0..n {
+        pair_sim[i * n + i] = 1.0;
+        for j in (i + 1)..n {
+            let s = cosine_similarity(&items[i].embedding, &items[j].embedding);
+            pair_sim[i * n + j] = s;
+            pair_sim[j * n + i] = s;
+        }
+    }
+
+    // Active clusters stored as lists of original item indices.
+    let mut active: Vec<Option<Vec<usize>>> = (0..n).map(|i| Some(vec![i])).collect();
+    // Working average-linkage cluster similarity matrix (indexed by cluster slot).
+    let mut cl_sim = pair_sim.clone();
+
+    loop {
+        let mut best_pair: Option<(usize, usize, f32)> = None;
+        for i in 0..n {
+            if active[i].is_none() {
+                continue;
+            }
+            for j in (i + 1)..n {
+                if active[j].is_none() {
+                    continue;
+                }
+                let s = cl_sim[i * n + j];
+                if s >= threshold
+                    && best_pair.is_none_or(|(_, _, bs)| s > bs)
+                {
+                    best_pair = Some((i, j, s));
+                }
+            }
+        }
+
+        let Some((a, b, _)) = best_pair else {
+            break;
+        };
+
+        let size_a = active[a].as_ref().map_or(0, Vec::len) as f32;
+        let size_b = active[b].as_ref().map_or(0, Vec::len) as f32;
+        let merged_size = size_a + size_b;
+
+        // Lance-Williams UPGMA update for every other active cluster k.
+        for k in 0..n {
+            if k == a || k == b || active[k].is_none() {
+                continue;
+            }
+            let new_s = (size_a * cl_sim[a * n + k] + size_b * cl_sim[b * n + k]) / merged_size;
+            cl_sim[a * n + k] = new_s;
+            cl_sim[k * n + a] = new_s;
+        }
+
+        if let Some(mut members_b) = active[b].take()
+            && let Some(members_a) = active[a].as_mut()
+        {
+            members_a.append(&mut members_b);
+        }
+    }
+
+    let mut clusters: Vec<IdentityCluster> = Vec::new();
+    for members in active.into_iter().flatten() {
+        let emb_refs: Vec<&[f32]> = members
+            .iter()
+            .map(|&idx| items[idx].embedding.as_slice())
+            .collect();
+        let centroid = centroid_embedding(&emb_refs).ok();
+
+        let mean_pairwise = if members.len() <= 1 {
+            1.0
+        } else {
+            let mut sum = 0.0_f64;
+            let mut pairs = 0u64;
+            for (mi, &i) in members.iter().enumerate() {
+                for &j in &members[(mi + 1)..] {
+                    sum += f64::from(pair_sim[i * n + j]);
+                    pairs += 1;
+                }
+            }
+            if pairs == 0 {
+                1.0
+            } else {
+                (sum / pairs as f64) as f32
+            }
+        };
+
+        let mut scored_members: Vec<ClusterMember> = members
+            .into_iter()
+            .map(|idx| {
+                let sim = centroid
+                    .as_deref()
+                    .map_or(1.0, |c| cosine_similarity(c, &items[idx].embedding));
+                ClusterMember {
+                    item_index: idx,
+                    similarity_to_centroid: sim,
+                }
+            })
+            .collect();
+
+        scored_members.sort_by(|a, b| {
+            b.similarity_to_centroid
+                .total_cmp(&a.similarity_to_centroid)
+                .then_with(|| items[a.item_index].label.cmp(&items[b.item_index].label))
+                .then_with(|| {
+                    items[a.item_index]
+                        .face_index
+                        .cmp(&items[b.item_index].face_index)
+                })
+        });
+
+        clusters.push(IdentityCluster {
+            members: scored_members,
+            mean_pairwise_similarity: mean_pairwise,
+        });
+    }
+
+    clusters.sort_by(|a, b| {
+        b.members
+            .len()
+            .cmp(&a.members.len())
+            .then_with(|| {
+                b.mean_pairwise_similarity
+                    .total_cmp(&a.mean_pairwise_similarity)
+            })
+            .then_with(|| {
+                let la = a
+                    .members
+                    .first()
+                    .map(|m| items[m.item_index].label.as_str())
+                    .unwrap_or("");
+                let lb = b
+                    .members
+                    .first()
+                    .map(|m| items[m.item_index].label.as_str())
+                    .unwrap_or("");
+                la.cmp(lb)
+            })
+    });
+
+    clusters
 }
