@@ -354,6 +354,10 @@ impl TuiApp {
         self.spinner_started_at = None;
         self.stream_cache.clear();
         self.stream_dirty = false;
+        // The turn ended on its own — a pending cancel confirmation is stale.
+        if self.modal == ActiveModal::ConfirmCancel {
+            self.modal = ActiveModal::None;
+        }
     }
 
     pub(super) fn push_error_message(&mut self, err: String) {
@@ -381,7 +385,40 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
     use crate::config::{Config, Memory};
+    use crate::engine::EngineCommand;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use tokio::sync::mpsc;
+
+    #[test]
+    fn esc_during_streaming_opens_confirm_dialog_and_enter_cancels() {
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let mut app = TuiApp::new("qwen3.8:27b".into(), Config::default(), cmd_tx);
+        app.modal = ActiveModal::None;
+        app.is_streaming = true;
+
+        // First Esc opens the confirmation dialog instead of cancelling immediately.
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.modal, ActiveModal::ConfirmCancel);
+        assert!(matches!(cmd_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+
+        // Esc dismisses the dialog without cancelling.
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.modal, ActiveModal::None);
+        assert!(matches!(cmd_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+
+        // Reopen and confirm with Enter — CancelStream is sent.
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.modal, ActiveModal::None);
+        assert!(matches!(cmd_rx.try_recv(), Ok(EngineCommand::CancelStream)));
+
+        // A stream that ends on its own closes a stale dialog.
+        app.is_streaming = true;
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.modal, ActiveModal::ConfirmCancel);
+        app.finish_stream();
+        assert_eq!(app.modal, ActiveModal::None);
+    }
 
     #[test]
     fn cwd_changed_event_updates_config_without_resetting_session_state() {

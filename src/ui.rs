@@ -73,6 +73,8 @@ pub(super) enum ActiveModal {
     Memory,
     /// Floating state panel — one of Config / Tools / Pinned / Images (opened via `/state <panel>`).
     State,
+    /// Confirmation prompt shown when Esc is pressed while generation is in flight.
+    ConfirmCancel,
 }
 
 pub(super) struct PendingTruncatedUi {
@@ -601,7 +603,8 @@ impl TuiApp {
                     ActiveModal::None
                     | ActiveModal::Sessions
                     | ActiveModal::ModelSelect
-                    | ActiveModal::State => {}
+                    | ActiveModal::State
+                    | ActiveModal::ConfirmCancel => {}
                 }
             }
             Event::FocusGained => {

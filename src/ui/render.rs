@@ -853,6 +853,7 @@ impl TuiApp {
             ActiveModal::ModelSelect => self.draw_model_modal(f),
             ActiveModal::Memory => self.draw_memory_modal(f),
             ActiveModal::State => self.draw_state_modal(f),
+            ActiveModal::ConfirmCancel => self.draw_confirm_cancel_modal(f),
             ActiveModal::None => {}
         }
 

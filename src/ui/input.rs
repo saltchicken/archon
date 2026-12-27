@@ -128,6 +128,7 @@ impl TuiApp {
             }
             ActiveModal::Prompt => return self.text_area.lines().join("\n"),
             ActiveModal::State => return String::new(),
+            ActiveModal::ConfirmCancel => return String::new(),
             ActiveModal::None => {}
         }
 
@@ -535,6 +536,7 @@ impl TuiApp {
             ActiveModal::ModelSelect => self.handle_model_select_key(key.code),
             ActiveModal::Memory => self.handle_memory_key(key, ctrl, shift),
             ActiveModal::State => self.handle_state_key(key.code, ctrl),
+            ActiveModal::ConfirmCancel => self.handle_confirm_cancel_key(key.code),
             ActiveModal::None => return self.handle_reading_mode_key(key, ctrl),
         }
         false
@@ -626,6 +628,21 @@ impl TuiApp {
                 if let Some(id) = self.selected_session_id() {
                     let _ = self.cmd_tx.send(EngineCommand::DeleteSession(id));
                 }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_confirm_cancel_key(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Enter | KeyCode::Char('y' | 'Y') => {
+                self.modal = ActiveModal::None;
+                self.active_turn_skill = None;
+                self.follow_tail = true;
+                let _ = self.cmd_tx.send(EngineCommand::CancelStream);
+            }
+            KeyCode::Esc | KeyCode::Char('n' | 'N') => {
+                self.modal = ActiveModal::None;
             }
             _ => {}
         }
@@ -1064,15 +1081,15 @@ impl TuiApp {
         }
 
         match key.code {
-            // Escape cancels an in-flight stream/tool/queue. When idle it is a no-op —
-            // Tab is the key that opens the prompt overlay.
+            // Escape asks for confirmation before cancelling an in-flight
+            // stream/tool/queue. When idle it is a no-op — Tab is the key that
+            // opens the prompt overlay.
             KeyCode::Esc
                 if self.is_streaming
                     || self.active_tool_status.is_some()
                     || !self.queued_messages.is_empty() =>
             {
-                self.active_turn_skill = None;
-                let _ = self.cmd_tx.send(EngineCommand::CancelStream);
+                self.modal = ActiveModal::ConfirmCancel;
             }
             // Tab opens the prompt overlay (works even mid-stream to allow interjections).
             KeyCode::Tab if !ctrl && !shift && !alt => {

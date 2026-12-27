@@ -185,6 +185,7 @@ impl TuiApp {
             ActiveModal::ModelSelect => rects.push(centered_rect(65, 45, screen)),
             ActiveModal::Memory => rects.push(centered_rect(75, 60, screen)),
             ActiveModal::State => rects.push(centered_rect(72, 62, screen)),
+            ActiveModal::ConfirmCancel => rects.push(centered_rect(50, 22, screen)),
         }
         if let Some(ref menu) = self.context_menu {
             rects.push(menu.rect(screen));
@@ -630,6 +631,34 @@ impl TuiApp {
             .border_style(Style::default().fg(theme::BORDER_MODAL_DANGER)),
         );
         render_modal_at(f, area, widget);
+    }
+
+    pub(super) fn draw_confirm_cancel_modal(&self, f: &mut Frame) {
+        let cancelling_generation = self.is_streaming || self.active_tool_status.is_some();
+        let body = if cancelling_generation && !self.queued_messages.is_empty() {
+            "Cancel the in-flight generation and discard queued messages?"
+        } else if cancelling_generation {
+            "Cancel the in-flight generation?"
+        } else {
+            "Discard queued messages?"
+        };
+
+        let lines = vec![
+            Line::from(Span::styled(
+                body.to_string(),
+                Style::default().fg(theme::MODAL_TITLE_ACCENT),
+            )),
+            Line::from(""),
+            hint_line("[⏎/y] Cancel generation   [Esc/n] Keep going"),
+        ];
+
+        let widget = Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(
+                chat_block(" ⚠ Confirm Cancel ")
+                    .border_style(Style::default().fg(theme::BORDER_MODAL_WARN)),
+            );
+        render_modal(f, 50, 22, widget);
     }
 
     pub(super) fn draw_memory_modal(&mut self, f: &mut Frame) {
