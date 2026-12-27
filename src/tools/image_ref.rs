@@ -186,16 +186,7 @@ pub(in crate::tools) fn resolve_session_selector(
                 .as_ref()
                 .and_then(|r| r.attachment_by_index(n))
                 .map(from_entry)
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "Attachment `{trimmed}` not found ({}). {} Use `attachment` for the latest.",
-                        attachment_index_hint(ctx),
-                        match ctx.attachments.as_ref().and_then(|r| r.latest_attachment()) {
-                            Some(_) => format!("Staged user attachments (oldest-first): {}.", list_user_attachments(ctx)),
-                            None => "No images are staged in this session; attach an image in the TUI first.".to_string(),
-                        }
-                    )
-                }),
+                .ok_or_else(|| format_attachment_out_of_range(trimmed, ctx)),
             None => Err(anyhow::anyhow!(
                 "Invalid attachment selector `{trimmed}`. Use `attachment` (latest) or a 1-based index like `attachment:1`, `attachment:2` (oldest-first)."
             )),
@@ -249,53 +240,36 @@ pub(in crate::tools) fn resolve_session_selector(
     None
 }
 
-/// Count of user attachments staged in the session (oldest-first `attachment:N`
-/// index space), for out-of-range selector error messages.
-fn attachment_count(ctx: &ToolContext) -> usize {
-    ctx.attachments
+/// Build a clear out-of-range error message for `attachment:N` from a single
+/// snapshot of staged user attachments.
+fn format_attachment_out_of_range(trimmed: &str, ctx: &ToolContext) -> anyhow::Error {
+    let attachments: Vec<ImageAttachment> = ctx
+        .attachments
         .as_ref()
         .map(|r| {
             r.list_attachments()
-                .iter()
+                .into_iter()
                 .filter(|e| e.kind.is_attachment())
-                .count()
+                .collect()
         })
-        .unwrap_or(0)
-}
+        .unwrap_or_default();
 
-/// Oldest-first list of staged user attachment filenames, for out-of-range
-/// selector error messages.
-fn list_user_attachments(ctx: &ToolContext) -> String {
-    ctx.attachments
-        .as_ref()
-        .map(|r| {
-            r.list_attachments()
-                .iter()
-                .filter(|e| e.kind.is_attachment())
-                .enumerate()
-                .map(|(i, e)| {
-                    format!(
-                        "attachment:{} = {}",
-                        i + 1,
-                        e.path
-                            .file_name()
-                            .map(|f| f.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| e.path.display().to_string())
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(", ")
-        })
-        .unwrap_or_default()
-}
-
-fn attachment_index_hint(ctx: &ToolContext) -> String {
-    let count = attachment_count(ctx);
-    if count == 0 {
-        "no attachments staged".to_string()
-    } else {
-        format!("1-based index out of range; only {count} attachment(s) staged")
+    if attachments.is_empty() {
+        return anyhow::anyhow!(
+            "Attachment `{trimmed}` not found (no user attachments staged). Attach an image in the TUI first, or pass `#N` / `last_generated` / a local path."
+        );
     }
+
+    let list = attachments
+        .iter()
+        .enumerate()
+        .map(|(i, e)| format!("attachment:{} = {}", i + 1, e.name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    anyhow::anyhow!(
+        "Attachment `{trimmed}` not found (1-based index out of range; only {} attachment(s) staged). Staged user attachments (oldest-first): {list}. Use `attachment` for the latest.",
+        attachments.len()
+    )
 }
 
 fn resolve_handle_id(raw: &str, id_str: &str, ctx: &ToolContext) -> Result<ResolvedImage> {
@@ -588,7 +562,13 @@ mod tests {
                 .path,
             p_shot
         );
-        assert!(resolve_local_image("attachment:3", &ctx, EmptyFallback::LatestAttachment).is_err());
+        let err = resolve_local_image("attachment:3", &ctx, EmptyFallback::LatestAttachment)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("only 2 attachment(s) staged"), "{err}");
+        assert!(err.contains("attachment:1 = "), "{err}");
+        assert!(err.contains("attachment:2 = "), "{err}");
+        assert!(err.contains("Use `attachment` for the latest."), "{err}");
 
         // Invalid / missing handles fail fast.
         assert!(resolve_local_image("#0", &ctx, EmptyFallback::LatestAttachment).is_err());
@@ -605,6 +585,14 @@ mod tests {
             .register_external(&src_gen, ImageKind::Generated, None)
             .unwrap();
         let ctx = make_ctx(tmp.path(), reg);
+
+        let err = resolve_local_image("attachment:1", &ctx, EmptyFallback::LatestAttachment)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no user attachments staged"), "{err}");
+        assert!(err.contains("`last_generated`"), "{err}");
+        assert!(!err.contains("Use `attachment` for the latest."), "{err}");
+        assert!(!err.contains("No images are staged"), "{err}");
 
         assert!(resolve_local_image("", &ctx, EmptyFallback::LatestAttachment).is_err());
         assert_eq!(
