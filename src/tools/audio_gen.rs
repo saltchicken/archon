@@ -13,7 +13,13 @@
 //! - `transcribe`: run `SheetSage2AudioToABC` on an `audio` file and save the
 //!   `.abc` score locally without generating audio, for inspection/editing/reuse
 //! - `list_models`: query ComfyUI's live `/object_info` for installed
-//!   checkpoints and audio encoders
+//!   checkpoints, audio encoders, and `YuE2-ComfyUI` availability
+//!
+//! When LoRA parameters (`ar_lora`, `nar_lora`, or `loras`) or
+//! `backend="yue2_comfy"` are supplied, generation routes through
+//! `pytraveler/YuE2-ComfyUI` (`YuE2LoRA` + `YuE2Options` + `YuE2GenerateSong` +
+//! `SaveAudioAdvanced`), which natively loads both ComfyUI-layout and m-a-p-layout
+//! YuE2 LoRAs (including full `vae2llm`/`llm2vae` projection replacements).
 
 use super::{
     AsyncTool, ToolContext, ToolMeta,
@@ -72,6 +78,17 @@ const DEFAULT_SAMPLER: &str = "dpm_2";
 const DEFAULT_SCHEDULER: &str = "sgm_uniform";
 const DEFAULT_DENOISE: f64 = 1.0;
 
+// `pytraveler/YuE2-ComfyUI` limits from `yue2_comfy/constants.py` and `yue2_comfy/lora/node.py`.
+const YUE2_COMFY_MAX_DURATION: f64 = 360.0;
+const YUE2_COMFY_MIN_STEPS: u32 = 8;
+const YUE2_COMFY_MAX_STEPS: u32 = 256;
+const YUE2_COMFY_MAX_TOP_K: u32 = 1000;
+const YUE2_COMFY_MIN_REP_PENALTY: f64 = 0.1;
+const YUE2_COMFY_MAX_REP_PENALTY: f64 = 5.0;
+const YUE2_COMFY_MAX_CFG_SCALE: f64 = 20.0;
+const YUE2_LORA_STRENGTH_LIMIT: f64 = 10.0;
+const YUE2_SEED_MAX: u64 = (1u64 << 63) - 1;
+
 const AUDIO_OUTPUT_KEYS: &[&str] = &["audio"];
 const TEXT_ONLY_OUTPUT_KEYS: &[&str] = &[];
 const MAX_ABC_FILE_BYTES: u64 = 512 * 1024;
@@ -99,6 +116,78 @@ enum AudioGenAction {
     /// (`AudioEncoderLoader`).
     #[serde(rename = "list_models")]
     ListModels,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AudioGenBackend {
+    Stock,
+    YuE2Comfy,
+}
+
+impl AudioGenBackend {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Stock => "stock",
+            Self::YuE2Comfy => "yue2_comfy",
+        }
+    }
+
+    fn resolve(raw: &str, has_loras: bool) -> Result<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+            return Ok(if has_loras {
+                Self::YuE2Comfy
+            } else {
+                Self::Stock
+            });
+        }
+        match trimmed.to_ascii_lowercase().as_str() {
+            "stock" | "comfy" | "core" => {
+                if has_loras {
+                    bail!(
+                        "`backend=\"stock\"` cannot load YuE2 LoRAs because stock ComfyUI lacks YuE2 LoRA mappings. Omit `backend` or pass `backend=\"yue2_comfy\"`."
+                    );
+                }
+                Ok(Self::Stock)
+            }
+            "yue2_comfy" | "yue2-comfyui" | "yue2_comfyui" => Ok(Self::YuE2Comfy),
+            other => bail!(
+                "Invalid `backend`: '{other}'. Expected `auto`, `stock`, or `yue2_comfy`."
+            ),
+        }
+    }
+}
+
+/// A single YuE2 LoRA row passed to `pytraveler/YuE2-ComfyUI`'s `YuE2LoRA` node.
+///
+/// One file can carry an AR half, a NAR half, or both. When `ar`/`nar` are
+/// omitted, `strength` (default `1.0`) applies to both halves — `YuE2LoRA`
+/// automatically zeroes whichever half the file does not touch.
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct YuE2LoraSpec {
+    /// LoRA filename relative to ComfyUI `models/loras`
+    /// (e.g. `"yue2/ar_lora_inst_v3abc.safetensors"`).
+    pub name: String,
+    /// Strength for the AR (score/performance) half (`-10.0..=10.0`).
+    #[serde(default)]
+    pub ar: Option<f64>,
+    /// Strength for the NAR (acoustic) half (`-10.0..=10.0`).
+    #[serde(default)]
+    pub nar: Option<f64>,
+    /// Shared fallback strength for both `ar` and `nar` when omitted (default `1.0`).
+    #[serde(default)]
+    pub strength: Option<f64>,
+    /// Enable/disable this row (default `true`).
+    #[serde(default)]
+    pub on: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct ResolvedYuE2Lora {
+    name: String,
+    ar: f64,
+    nar: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -313,13 +402,42 @@ pub struct AudioGenArgs {
     #[serde(default)]
     quality: String,
     /// YuE2 checkpoint filename for `CheckpointLoaderSimple` (default
-    /// `yue2/yue2_3b_int8_convrot.safetensors`).
+    /// `yue2/yue2_3b_int8_convrot.safetensors`). On `backend="yue2_comfy"`,
+    /// omit to let `YuE2Options` pick `"auto"`, or pass an explicit choice from
+    /// `audio_gen list_models`.
     #[serde(default)]
     checkpoint_name: String,
     /// SheetSage2 audio encoder filename for `AudioEncoderLoader` (default
     /// `sheetsage2_bf16.safetensors`).
     #[serde(default)]
     audio_encoder_name: String,
+    /// Workflow backend: `"auto"` (default — uses `"stock"` normally, or
+    /// `"yue2_comfy"` when any LoRA is specified), `"stock"`, or `"yue2_comfy"`
+    /// (`pytraveler/YuE2-ComfyUI`: `YuE2LoRA` + `YuE2Options` +
+    /// `YuE2GenerateSong`).
+    #[serde(default)]
+    backend: String,
+    /// Optional AR (score/performance) LoRA filename in ComfyUI `models/loras`
+    /// (e.g. `"yue2/ar_lora_inst_v3abc.safetensors"`). Automatically selects
+    /// `backend="yue2_comfy"`.
+    #[serde(default)]
+    ar_lora: String,
+    /// Strength for `ar_lora` (`-10.0..=10.0`, default `1.0`).
+    #[serde(default)]
+    ar_lora_strength: Option<f64>,
+    /// Optional NAR (acoustic) LoRA filename in ComfyUI `models/loras`
+    /// (e.g. `"yue2/nar_lora_joint_v4.safetensors"`). Automatically selects
+    /// `backend="yue2_comfy"`.
+    #[serde(default)]
+    nar_lora: String,
+    /// Strength for `nar_lora` (`-10.0..=10.0`, default `1.0`).
+    #[serde(default)]
+    nar_lora_strength: Option<f64>,
+    /// Multiple YuE2 LoRA rows passed to `pytraveler/YuE2-ComfyUI`'s `YuE2LoRA`
+    /// node. Mutually exclusive with `ar_lora` / `nar_lora`. Automatically
+    /// selects `backend="yue2_comfy"`.
+    #[serde(default)]
+    loras: Vec<YuE2LoraSpec>,
     /// Filename prefix for `SaveAudioAdvanced` (default `"audio/YuE2_cover"`
     /// for `cover`, `"audio/YuE2"` for `txt2music`).
     #[serde(default)]
@@ -373,18 +491,23 @@ enum AbcSource {
 #[derive(Debug, Clone)]
 struct ResolvedMusic {
     action_name: &'static str,
+    backend: AudioGenBackend,
     checkpoint_name: String,
+    explicit_checkpoint: Option<String>,
+    loras: Vec<ResolvedYuE2Lora>,
     style: String,
     lyrics: String,
     abc_source: AbcSource,
     mode: YuE2Mode,
     max_duration: f64,
+    explicit_max_duration: bool,
     seed: u64,
     temperature: f64,
     top_p: f64,
     top_k: u32,
     repetition_penalty: f64,
     cfg_scale: f64,
+    explicit_cfg_scale: bool,
     steps: u32,
     cfg: f64,
     sampler_name: String,
@@ -489,6 +612,135 @@ fn unique_abc_path_in_dir(dir: &Path, raw_stem: &str) -> PathBuf {
     dir.join(format!("{stem}_{micros}.abc"))
 }
 
+fn resolve_yue2_loras(args: &AudioGenArgs) -> Result<Vec<ResolvedYuE2Lora>> {
+    let ar_name = args.ar_lora.trim();
+    let nar_name = args.nar_lora.trim();
+    let has_named = !ar_name.is_empty() || !nar_name.is_empty();
+    let has_list = !args.loras.is_empty();
+
+    if has_named && has_list {
+        bail!(
+            "Specify either `loras` or `ar_lora`/`nar_lora` for `audio_gen`, not both."
+        );
+    }
+
+    if !has_named && !has_list {
+        if args.ar_lora_strength.is_some() {
+            bail!("`ar_lora_strength` requires `ar_lora` to be set.");
+        }
+        if args.nar_lora_strength.is_some() {
+            bail!("`nar_lora_strength` requires `nar_lora` to be set.");
+        }
+        return Ok(Vec::new());
+    }
+
+    let mut out: Vec<ResolvedYuE2Lora> = Vec::new();
+    if has_list {
+        for (idx, spec) in args.loras.iter().enumerate() {
+            let name = spec.name.trim();
+            if name.is_empty() {
+                bail!("Invalid `loras[{idx}].name`: expected a non-empty LoRA filename.");
+            }
+            if !spec.on.unwrap_or(true) {
+                continue;
+            }
+            let fallback = spec.strength.unwrap_or(1.0);
+            let ar = validate_finite_range(
+                &format!("loras[{idx}].ar"),
+                spec.ar.unwrap_or(fallback),
+                -YUE2_LORA_STRENGTH_LIMIT,
+                YUE2_LORA_STRENGTH_LIMIT,
+            )?;
+            let nar = validate_finite_range(
+                &format!("loras[{idx}].nar"),
+                spec.nar.unwrap_or(fallback),
+                -YUE2_LORA_STRENGTH_LIMIT,
+                YUE2_LORA_STRENGTH_LIMIT,
+            )?;
+            if ar == 0.0 && nar == 0.0 {
+                continue;
+            }
+            out.push(ResolvedYuE2Lora {
+                name: name.to_string(),
+                ar,
+                nar,
+            });
+        }
+        return Ok(out);
+    }
+
+    if ar_name.is_empty() && args.ar_lora_strength.is_some() {
+        bail!("`ar_lora_strength` requires `ar_lora` to be set.");
+    }
+    if nar_name.is_empty() && args.nar_lora_strength.is_some() {
+        bail!("`nar_lora_strength` requires `nar_lora` to be set.");
+    }
+
+    if !ar_name.is_empty() {
+        let ar = validate_finite_range(
+            "ar_lora_strength",
+            args.ar_lora_strength.unwrap_or(1.0),
+            -YUE2_LORA_STRENGTH_LIMIT,
+            YUE2_LORA_STRENGTH_LIMIT,
+        )?;
+        if ar != 0.0 {
+            out.push(ResolvedYuE2Lora {
+                name: ar_name.to_string(),
+                ar,
+                nar: 0.0,
+            });
+        }
+    }
+
+    if !nar_name.is_empty() {
+        let nar = validate_finite_range(
+            "nar_lora_strength",
+            args.nar_lora_strength.unwrap_or(1.0),
+            -YUE2_LORA_STRENGTH_LIMIT,
+            YUE2_LORA_STRENGTH_LIMIT,
+        )?;
+        if nar != 0.0 {
+            if let Some(existing) = out
+                .iter_mut()
+                .find(|entry| entry.name.eq_ignore_ascii_case(nar_name))
+            {
+                existing.nar = nar;
+            } else {
+                out.push(ResolvedYuE2Lora {
+                    name: nar_name.to_string(),
+                    ar: 0.0,
+                    nar,
+                });
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+fn format_lora_summary(loras: &[ResolvedYuE2Lora]) -> String {
+    loras
+        .iter()
+        .map(|l| format!("{} (ar={}, nar={})", l.name, l.ar, l.nar))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn encode_yue2_loras_json(loras: &[ResolvedYuE2Lora]) -> String {
+    let rows: Vec<Value> = loras
+        .iter()
+        .map(|l| {
+            json!({
+                "name": l.name,
+                "ar": l.ar,
+                "nar": l.nar,
+                "on": true,
+            })
+        })
+        .collect();
+    Value::Array(rows).to_string()
+}
+
 fn resolve_common_music_params(
     args: &AudioGenArgs,
     action_name: &'static str,
@@ -502,12 +754,22 @@ fn resolve_common_music_params(
         bail!("A non-empty `style` description is required for `audio_gen {action_name}`.");
     }
 
+    let loras = resolve_yue2_loras(args)?;
+    let backend = AudioGenBackend::resolve(&args.backend, !loras.is_empty())?;
+    let is_yue2_comfy = backend == AudioGenBackend::YuE2Comfy;
+
     let mode = YuE2Mode::parse(&args.mode, default_mode)?;
+    let max_duration_limit = if is_yue2_comfy {
+        YUE2_COMFY_MAX_DURATION
+    } else {
+        MAX_DURATION
+    };
+    let explicit_max_duration = args.max_duration.is_some();
     let max_duration = validate_finite_range(
         "max_duration",
         args.max_duration.unwrap_or(DEFAULT_MAX_DURATION),
         MIN_DURATION,
-        MAX_DURATION,
+        max_duration_limit,
     )?;
     let temperature = validate_finite_range(
         "temperature",
@@ -517,30 +779,52 @@ fn resolve_common_music_params(
     )?;
     let top_p = validate_finite_range("top_p", args.top_p.unwrap_or(DEFAULT_TOP_P), 0.01, 1.0)?;
     let top_k = args.top_k.unwrap_or(DEFAULT_TOP_K);
-    if !(1..=32768).contains(&top_k) {
-        bail!("Invalid `top_k`: {top_k}. Expected an integer in [1, 32768].");
+    let max_top_k = if is_yue2_comfy {
+        YUE2_COMFY_MAX_TOP_K
+    } else {
+        32768
+    };
+    if !(1..=max_top_k).contains(&top_k) {
+        bail!("Invalid `top_k`: {top_k}. Expected an integer in [1, {max_top_k}].");
     }
+    let (min_rep, max_rep) = if is_yue2_comfy {
+        (YUE2_COMFY_MIN_REP_PENALTY, YUE2_COMFY_MAX_REP_PENALTY)
+    } else {
+        (0.01, 10.0)
+    };
     let repetition_penalty = validate_finite_range(
         "repetition_penalty",
         args.repetition_penalty
             .unwrap_or(DEFAULT_REPETITION_PENALTY),
-        0.01,
-        10.0,
+        min_rep,
+        max_rep,
     )?;
+    let explicit_cfg_scale = args.cfg_scale.is_some();
     let default_cfg_scale = if matches!(abc_source, AbcSource::OffMode) {
         DEFAULT_OFF_MODE_CFG_SCALE
     } else {
         DEFAULT_CFG_SCALE
     };
+    let max_cfg_scale = if is_yue2_comfy {
+        YUE2_COMFY_MAX_CFG_SCALE
+    } else {
+        100.0
+    };
     let cfg_scale = validate_finite_range(
         "cfg_scale",
         args.cfg_scale.unwrap_or(default_cfg_scale),
         0.0,
-        100.0,
+        max_cfg_scale,
     )?;
 
     let steps = args.steps.unwrap_or(DEFAULT_STEPS);
-    if steps == 0 {
+    if is_yue2_comfy {
+        if !(YUE2_COMFY_MIN_STEPS..=YUE2_COMFY_MAX_STEPS).contains(&steps) {
+            bail!(
+                "Invalid `steps`: {steps}. Expected an integer in [{YUE2_COMFY_MIN_STEPS}, {YUE2_COMFY_MAX_STEPS}] for `backend=\"yue2_comfy\"` (`YuE2Options.ode_steps`)."
+            );
+        }
+    } else if steps == 0 {
         bail!("Invalid `steps`: 0. Expected at least 1 step.");
     }
     let cfg = validate_finite_range("cfg", args.cfg.unwrap_or(DEFAULT_CFG), 0.0, 100.0)?;
@@ -551,21 +835,28 @@ fn resolve_common_music_params(
         1.0,
     )?;
     let format = AudioFormat::parse(&args.format, &args.quality)?;
+    let trimmed_ckpt = args.checkpoint_name.trim();
+    let explicit_checkpoint = (!trimmed_ckpt.is_empty()).then(|| trimmed_ckpt.to_string());
 
     Ok(ResolvedMusic {
         action_name,
+        backend,
         checkpoint_name: str_or_default(&args.checkpoint_name, DEFAULT_CHECKPOINT),
+        explicit_checkpoint,
+        loras,
         style: style.to_string(),
         lyrics: args.lyrics.trim().to_string(),
         abc_source,
         mode,
         max_duration,
+        explicit_max_duration,
         seed: args.seed.unwrap_or_else(random_seed),
         temperature,
         top_p,
         top_k,
         repetition_penalty,
         cfg_scale,
+        explicit_cfg_scale,
         steps,
         cfg,
         sampler_name: str_or_default(&args.sampler_name, DEFAULT_SAMPLER),
@@ -577,7 +868,195 @@ fn resolve_common_music_params(
     })
 }
 
-/// Build a YuE2 music generation ComfyUI node graph.
+/// Build a YuE2 music generation ComfyUI node graph, dispatching between the
+/// stock ComfyUI graph (`CheckpointLoaderSimple` → `YuE2GenerateMusic` →
+/// `KSampler`) and `pytraveler/YuE2-ComfyUI` (`YuE2LoRA` + `YuE2Options` +
+/// `YuE2GenerateSong`) when LoRAs or `backend="yue2_comfy"` are requested.
+fn build_yue2_music_graph(p: &ResolvedMusic) -> BuiltAudioGraph {
+    match p.backend {
+        AudioGenBackend::Stock => build_yue2_stock_graph(p),
+        AudioGenBackend::YuE2Comfy => build_yue2_comfy_graph(p),
+    }
+}
+
+/// Build a `pytraveler/YuE2-ComfyUI` graph:
+/// - Optional SheetSage2 path: `LoadAudio` → `AudioEncoderLoader` →
+///   `SheetSage2AudioToABC` → `PreviewAny` → `YuE2GenerateSong.score_abc`
+/// - `YuE2Options` (`cot`, `max_seconds`, `cfg_scale`, `ode_steps`, sampling, `checkpoint`)
+/// - Optional `YuE2LoRA` (JSON rows for AR/NAR adapters)
+/// - `YuE2GenerateSong` (`[0]=AUDIO`, `[1]=score_abc`, `[2]=generation_info`)
+/// - Optional `PreviewAny` on `[YuE2GenerateSong, 1]` for CoT `txt2music`
+/// - `SaveAudioAdvanced`
+fn build_yue2_comfy_graph(p: &ResolvedMusic) -> BuiltAudioGraph {
+    let mut graph = serde_json::Map::new();
+    let mut next_id = 1usize;
+    let mut new_id = || {
+        let id = next_id.to_string();
+        next_id += 1;
+        id
+    };
+
+    let (score_input, mut preview_abc_node_id) = match &p.abc_source {
+        AbcSource::SheetSageAudio {
+            server_filename,
+            audio_encoder_name,
+            ..
+        } => {
+            let load_audio_id = new_id();
+            graph.insert(
+                load_audio_id.clone(),
+                json!({
+                    "class_type": "LoadAudio",
+                    "inputs": { "audio": server_filename }
+                }),
+            );
+            let encoder_id = new_id();
+            graph.insert(
+                encoder_id.clone(),
+                json!({
+                    "class_type": "AudioEncoderLoader",
+                    "inputs": { "audio_encoder_name": audio_encoder_name }
+                }),
+            );
+            let sheetsage_id = new_id();
+            graph.insert(
+                sheetsage_id.clone(),
+                json!({
+                    "class_type": "SheetSage2AudioToABC",
+                    "inputs": {
+                        "mode": p.mode.as_str(),
+                        "audio_encoder": [encoder_id, 0],
+                        "audio": [load_audio_id, 0]
+                    }
+                }),
+            );
+            let preview_id = new_id();
+            graph.insert(
+                preview_id.clone(),
+                json!({
+                    "class_type": "PreviewAny",
+                    "inputs": { "source": [sheetsage_id, 0] }
+                }),
+            );
+            (Some(json!([preview_id, 0])), Some(preview_id))
+        }
+        AbcSource::ProvidedAbc { content, .. } => (Some(json!(content)), None),
+        AbcSource::GenerateAbc | AbcSource::OffMode => (None, None),
+    };
+
+    let cot = if matches!(p.abc_source, AbcSource::OffMode) {
+        "off"
+    } else {
+        p.mode.as_str()
+    };
+    let max_seconds = if p.explicit_max_duration {
+        p.max_duration
+    } else {
+        0.0
+    };
+    let cfg_scale = if p.explicit_cfg_scale {
+        p.cfg_scale
+    } else {
+        0.0
+    };
+    let checkpoint = p.explicit_checkpoint.as_deref().unwrap_or("auto");
+
+    let options_id = new_id();
+    graph.insert(
+        options_id.clone(),
+        json!({
+            "class_type": "YuE2Options",
+            "inputs": {
+                "cot": cot,
+                "max_seconds": max_seconds,
+                "keep_model_loaded": false,
+                "cfg_scale": cfg_scale,
+                "ode_steps": p.steps,
+                "temperature": p.temperature,
+                "top_p": p.top_p,
+                "top_k": p.top_k,
+                "repetition_penalty": p.repetition_penalty,
+                "checkpoint": checkpoint
+            }
+        }),
+    );
+
+    let lora_id = if !p.loras.is_empty() {
+        let id = new_id();
+        graph.insert(
+            id.clone(),
+            json!({
+                "class_type": "YuE2LoRA",
+                "inputs": {
+                    "loras": encode_yue2_loras_json(&p.loras)
+                }
+            }),
+        );
+        Some(id)
+    } else {
+        None
+    };
+
+    let mut song_inputs = serde_json::Map::new();
+    song_inputs.insert("style".to_string(), json!(p.style));
+    song_inputs.insert("lyrics".to_string(), json!(p.lyrics));
+    song_inputs.insert("seed".to_string(), json!(p.seed & YUE2_SEED_MAX));
+    song_inputs.insert("options".to_string(), json!([options_id, 0]));
+    if let Some(score) = score_input {
+        song_inputs.insert("score_abc".to_string(), score);
+    }
+    if let Some(ref lid) = lora_id {
+        song_inputs.insert("lora".to_string(), json!([lid, 0]));
+    }
+
+    let gen_song_id = new_id();
+    graph.insert(
+        gen_song_id.clone(),
+        json!({
+            "class_type": "YuE2GenerateSong",
+            "inputs": song_inputs
+        }),
+    );
+
+    if matches!(p.abc_source, AbcSource::GenerateAbc) {
+        let preview_id = new_id();
+        graph.insert(
+            preview_id.clone(),
+            json!({
+                "class_type": "PreviewAny",
+                "inputs": { "source": [gen_song_id, 1] }
+            }),
+        );
+        preview_abc_node_id = Some(preview_id);
+    }
+
+    let mut save_inputs = serde_json::Map::new();
+    save_inputs.insert("audio".to_string(), json!([gen_song_id, 0]));
+    save_inputs.insert("filename_prefix".to_string(), json!(p.filename_prefix));
+    save_inputs.insert("format".to_string(), json!(p.format.format_str()));
+    if let Some(q) = p.format.quality_str() {
+        save_inputs.insert("format.quality".to_string(), json!(q));
+    }
+    let save_id = new_id();
+    graph.insert(
+        save_id.clone(),
+        json!({
+            "class_type": "SaveAudioAdvanced",
+            "inputs": save_inputs
+        }),
+    );
+
+    BuiltAudioGraph {
+        graph: Value::Object(graph),
+        nodes: MusicOutputNodes {
+            save_audio_node_id: Some(save_id),
+            preview_abc_node_id,
+            preview_seconds_node_id: None,
+        },
+    }
+}
+
+/// Build a stock ComfyUI YuE2 music generation node graph.
 ///
 /// Covers all four ABC sourcing paths cleanly:
 /// - `SheetSageAudio`: `LoadAudio` → `AudioEncoderLoader` → `SheetSage2AudioToABC` → `PreviewAny` → `YuE2GenerateMusic`
@@ -592,7 +1071,7 @@ fn resolve_common_music_params(
 /// - `KSampler` (`dpm_2` / `sgm_uniform` / 32 steps by default)
 /// - `VAEDecodeAudio`
 /// - `SaveAudioAdvanced` (`flac`, `mp3` + `format.quality`, or `opus` + `format.quality`)
-fn build_yue2_music_graph(p: &ResolvedMusic) -> BuiltAudioGraph {
+fn build_yue2_stock_graph(p: &ResolvedMusic) -> BuiltAudioGraph {
     let mut graph = serde_json::Map::new();
     let mut next_id = 1usize;
     let mut new_id = || {
@@ -987,18 +1466,61 @@ fn describe_abc_source(src: &AbcSource, mode: YuE2Mode) -> String {
 
 fn format_music_queued(p: &ResolvedMusic) -> String {
     let mut out = String::new();
-    let _ = writeln!(out, "  checkpoint: {}", p.checkpoint_name);
+    let _ = writeln!(out, "  backend: {}", p.backend.as_str());
+    match p.backend {
+        AudioGenBackend::Stock => {
+            let _ = writeln!(out, "  checkpoint: {}", p.checkpoint_name);
+        }
+        AudioGenBackend::YuE2Comfy => {
+            let _ = writeln!(
+                out,
+                "  checkpoint: {}",
+                p.explicit_checkpoint.as_deref().unwrap_or("auto")
+            );
+        }
+    }
+    if !p.loras.is_empty() {
+        let _ = writeln!(out, "  loras: {}", format_lora_summary(&p.loras));
+    }
     let _ = writeln!(out, "  abc_source: {}", describe_abc_source(&p.abc_source, p.mode));
-    let _ = writeln!(
-        out,
-        "  sampling: steps={} cfg={} sampler={} scheduler={} denoise={} seed={}",
-        p.steps, p.cfg, p.sampler_name, p.scheduler, p.denoise, p.seed
-    );
-    let _ = writeln!(
-        out,
-        "  yue2: max_duration={:.1}s temp={} top_p={} top_k={} rep_penalty={} cfg_scale={}",
-        p.max_duration, p.temperature, p.top_p, p.top_k, p.repetition_penalty, p.cfg_scale
-    );
+    match p.backend {
+        AudioGenBackend::Stock => {
+            let _ = writeln!(
+                out,
+                "  sampling: steps={} cfg={} sampler={} scheduler={} denoise={} seed={}",
+                p.steps, p.cfg, p.sampler_name, p.scheduler, p.denoise, p.seed
+            );
+            let _ = writeln!(
+                out,
+                "  yue2: max_duration={:.1}s temp={} top_p={} top_k={} rep_penalty={} cfg_scale={}",
+                p.max_duration, p.temperature, p.top_p, p.top_k, p.repetition_penalty, p.cfg_scale
+            );
+        }
+        AudioGenBackend::YuE2Comfy => {
+            let dur_label = if p.explicit_max_duration {
+                format!("{:.1}s", p.max_duration)
+            } else {
+                "auto".to_string()
+            };
+            let cfg_label = if p.explicit_cfg_scale {
+                format!("{}", p.cfg_scale)
+            } else {
+                "auto".to_string()
+            };
+            let _ = writeln!(
+                out,
+                "  yue2: ode_steps={} max_duration={} temp={} top_p={} top_k={} rep_penalty={} cfg_scale={} seed={}",
+                p.steps,
+                dur_label,
+                p.temperature,
+                p.top_p,
+                p.top_k,
+                p.repetition_penalty,
+                cfg_label,
+                p.seed & YUE2_SEED_MAX
+            );
+        }
+    }
     let _ = writeln!(
         out,
         "  format: {}  filename_prefix: {}",
@@ -1031,18 +1553,44 @@ fn format_music_result(
 ) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "YuE2 {} complete:", p.action_name);
-    let _ = writeln!(out, "  checkpoint: {}", p.checkpoint_name);
-    let _ = writeln!(out, "  abc_source: {}", describe_abc_source(&p.abc_source, p.mode));
-    if let Some(secs) = duration_secs {
-        let _ = writeln!(out, "  duration: {secs:.2}s  seed: {}", p.seed);
-    } else {
-        let _ = writeln!(out, "  seed: {}", p.seed);
+    let _ = writeln!(out, "  backend: {}", p.backend.as_str());
+    match p.backend {
+        AudioGenBackend::Stock => {
+            let _ = writeln!(out, "  checkpoint: {}", p.checkpoint_name);
+        }
+        AudioGenBackend::YuE2Comfy => {
+            let _ = writeln!(
+                out,
+                "  checkpoint: {}",
+                p.explicit_checkpoint.as_deref().unwrap_or("auto")
+            );
+        }
     }
-    let _ = writeln!(
-        out,
-        "  sampling: steps={} cfg={} sampler={} scheduler={} denoise={}",
-        p.steps, p.cfg, p.sampler_name, p.scheduler, p.denoise
-    );
+    if !p.loras.is_empty() {
+        let _ = writeln!(out, "  loras: {}", format_lora_summary(&p.loras));
+    }
+    let _ = writeln!(out, "  abc_source: {}", describe_abc_source(&p.abc_source, p.mode));
+    let display_seed = match p.backend {
+        AudioGenBackend::Stock => p.seed,
+        AudioGenBackend::YuE2Comfy => p.seed & YUE2_SEED_MAX,
+    };
+    if let Some(secs) = duration_secs {
+        let _ = writeln!(out, "  duration: {secs:.2}s  seed: {display_seed}");
+    } else {
+        let _ = writeln!(out, "  seed: {display_seed}");
+    }
+    match p.backend {
+        AudioGenBackend::Stock => {
+            let _ = writeln!(
+                out,
+                "  sampling: steps={} cfg={} sampler={} scheduler={} denoise={}",
+                p.steps, p.cfg, p.sampler_name, p.scheduler, p.denoise
+            );
+        }
+        AudioGenBackend::YuE2Comfy => {
+            let _ = writeln!(out, "  sampling: ode_steps={}", p.steps);
+        }
+    }
     let _ = writeln!(
         out,
         "  format: {}  filename_prefix: {}",
@@ -1521,7 +2069,7 @@ async fn run_list_models(args: &AudioGenArgs, ctx: &ToolContext) -> Result<Strin
 }
 
 fn format_audio_object_info(info: &Value) -> Result<String> {
-    const LOADER_NODES: &[&str] = &["CheckpointLoaderSimple", "AudioEncoderLoader"];
+    const LOADER_NODES: &[&str] = &["CheckpointLoaderSimple", "AudioEncoderLoader", "YuE2Options"];
 
     let mut out = String::new();
     writeln!(out, "Available ComfyUI audio models (from /object_info):")?;
@@ -1542,6 +2090,9 @@ fn format_audio_object_info(info: &Value) -> Result<String> {
                 continue;
             };
             for (param, spec) in params {
+                if *node == "YuE2Options" && param != "checkpoint" {
+                    continue;
+                }
                 if let Some(list) = spec.get(0).and_then(Value::as_array)
                     && !list.is_empty()
                     && list.iter().all(Value::is_string)
@@ -1562,13 +2113,16 @@ fn format_audio_object_info(info: &Value) -> Result<String> {
         writeln!(out)?;
     }
 
-    // Report availability of YuE2 / SheetSage2 nodes for quick diagnostics.
+    // Report availability of YuE2 / SheetSage2 / YuE2-ComfyUI nodes for quick diagnostics.
     let yue2_nodes = [
         "YuE2GenerateMusic",
         "YuE2GenerateABC",
         "EmptyYuE2LatentAudio",
         "SheetSage2AudioToABC",
         "SaveAudioAdvanced",
+        "YuE2LoRA",
+        "YuE2Options",
+        "YuE2GenerateSong",
     ];
     let present: Vec<&str> = yue2_nodes
         .iter()
@@ -1588,10 +2142,10 @@ pub struct Tool;
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "audio_gen";
-    const DESCRIPTION: &'static str = "Generate music and covers via a local or remote ComfyUI server using YuE2 and SheetSage2 (configured under `[comfyui]` in config). Actions: `cover` (generate a new cover/arrangement from a reference `audio` file — transcribed via SheetSage2 with the resulting `.abc` score automatically saved alongside the output audio — OR directly from a previously transcribed `.abc` file via `abc_file=` [accepts local paths, bare filenames in `audio_output_dir`, or session selectors `last_abc` / `abc:N`] or inline `abc=`, skipping SheetSage2 completely; requires `style=`, optional `lyrics=` — leave empty for instrumental; default `mode=\"melody\"`, `format=\"flac\"`), `txt2music` (generate original music from `style=` and optional `lyrics=`; uses `YuE2GenerateABC` CoT planning with `mode=\"full\"` by default and saves the generated `.abc` sidecar, or pass `generate_abc=false` for direct off-mode), `transcribe` (run SheetSage2 on a reference `audio=` file and save the `.abc` score locally without generating audio, defaulting to synchronous execution so the `.abc` can be inspected, edited, and reused with `cover abc_file=...`), `list_models` (query ComfyUI `/object_info` for installed checkpoints and audio encoders). In interactive sessions, `cover` and `txt2music` submit immediately and poll/download asynchronously in the background (pass `wait=true` to block until completion). Use `/jobs` to inspect or cancel Archon background tasks, or `comfyui` (`queue`, `history`, `interrupt`) to inspect/control ComfyUI directly.";
+    const DESCRIPTION: &'static str = "Generate music and covers via a local or remote ComfyUI server using YuE2 and SheetSage2 (configured under `[comfyui]` in config). Actions: `cover` (generate a new cover/arrangement from a reference `audio` file — transcribed via SheetSage2 with the resulting `.abc` score automatically saved alongside the output audio — OR directly from a previously transcribed `.abc` file via `abc_file=` [accepts local paths, bare filenames in `audio_output_dir`, or session selectors `last_abc` / `abc:N`] or inline `abc=`, skipping SheetSage2 completely; requires `style=`, optional `lyrics=` — leave empty for instrumental; default `mode=\"melody\"`, `format=\"flac\"`), `txt2music` (generate original music from `style=` and optional `lyrics=`; uses `YuE2GenerateABC` CoT planning with `mode=\"full\"` by default and saves the generated `.abc` sidecar, or pass `generate_abc=false` for direct off-mode), `transcribe` (run SheetSage2 on a reference `audio=` file and save the `.abc` score locally without generating audio, defaulting to synchronous execution so the `.abc` can be inspected, edited, and reused with `cover abc_file=...`), `list_models` (query ComfyUI `/object_info` for installed checkpoints, audio encoders, and `YuE2-ComfyUI` nodes). Pass `ar_lora=`/`ar_lora_strength=` and/or `nar_lora=`/`nar_lora_strength=` (or `loras=[{name, ar?, nar?, strength?}]`) — or `backend=\"yue2_comfy\"` — to route through `pytraveler/YuE2-ComfyUI` (`YuE2LoRA` + `YuE2Options` + `YuE2GenerateSong`), which supports both ComfyUI-layout and m-a-p-layout YuE2 LoRAs including `vae2llm`/`llm2vae` replacements. In interactive sessions, `cover` and `txt2music` submit immediately and poll/download asynchronously in the background (pass `wait=true` to block until completion). Use `/jobs` to inspect or cancel Archon background tasks, or `comfyui` (`queue`, `history`, `interrupt`) to inspect/control ComfyUI directly.";
     const SUBACTIONS: &'static [&'static str] = &["cover", "txt2music", "transcribe", "list_models"];
     const DEFAULT_ACTION: Option<&'static str> = None;
-    const PARAM_HINT: &'static str = "<cover|txt2music|transcribe|list_models> [style=...] [lyrics=...] [audio=...] [abc_file=...|abc=...] [mode=melody|full] [generate_abc=true|false] [format=flac|mp3|opus] [quality=V0|128k|320k] [output=...] [seed=..] [steps=32] [max_duration=360]";
+    const PARAM_HINT: &'static str = "<cover|txt2music|transcribe|list_models> [style=...] [lyrics=...] [audio=...] [abc_file=...|abc=...] [mode=melody|full] [generate_abc=true|false] [backend=auto|stock|yue2_comfy] [ar_lora=...] [nar_lora=...] [ar_lora_strength=1.0] [nar_lora_strength=1.0] [loras=[...]] [format=flac|mp3|opus] [quality=V0|128k|320k] [output=...] [seed=..] [steps=32] [max_duration=360]";
     const SHORT_SUMMARY: &'static str =
         "Generate music and covers via ComfyUI YuE2 + SheetSage2 (cover from audio or .abc, txt2music, transcribe).";
     type Args = AudioGenArgs;
@@ -2079,7 +2633,7 @@ mod tests {
                                                 .and_then(|n| n["class_type"].as_str());
                                             if matches!(
                                                 src_ct,
-                                                Some("SheetSage2AudioToABC" | "YuE2GenerateABC")
+                                                Some("SheetSage2AudioToABC" | "YuE2GenerateABC" | "YuE2GenerateSong")
                                             ) {
                                                 outputs.insert(nid.clone(), json!({ "text": [abc] }));
                                             } else {
@@ -2368,5 +2922,289 @@ mod tests {
         }))
         .unwrap();
         assert!(Tool::execute(bad_transcribe, &ctx).await.is_err());
+    }
+
+    #[test]
+    fn build_yue2_comfy_graph_wires_ar_and_nar_loras_for_txt2music_and_covers() {
+        // 1. txt2music with infinite_radio's two LoRAs auto-selects yue2_comfy backend.
+        let args: AudioGenArgs = serde_json::from_value(json!({
+            "action": "txt2music",
+            "style": "165 BPM, atmospheric jungle, purely instrumental",
+            "ar_lora": "yue2/ar_lora_inst_v3abc.safetensors",
+            "ar_lora_strength": 1.0,
+            "nar_lora": "yue2/nar_lora_joint_v4.safetensors",
+            "nar_lora_strength": 0.85,
+            "seed": 18_446_744_073_709_551_615u64,
+            "format": "opus",
+            "quality": "192k"
+        }))
+        .unwrap();
+
+        let params = resolve_common_music_params(
+            &args,
+            "txt2music",
+            AbcSource::GenerateAbc,
+            YuE2Mode::Full,
+            DEFAULT_TXT2MUSIC_PREFIX,
+            None,
+        )
+        .unwrap();
+        assert_eq!(params.backend, AudioGenBackend::YuE2Comfy);
+        assert_eq!(params.loras.len(), 2);
+
+        let built = build_yue2_music_graph(&params);
+        let obj = built.graph.as_object().unwrap();
+
+        let find_node = |ct: &str| {
+            obj.iter()
+                .find(|(_, v)| v["class_type"].as_str() == Some(ct))
+                .unwrap_or_else(|| panic!("missing node {ct}"))
+        };
+
+        // Must NOT instantiate stock checkpoint/sampler nodes.
+        for forbidden in ["CheckpointLoaderSimple", "YuE2GenerateABC", "YuE2GenerateMusic", "KSampler"] {
+            assert!(
+                !obj.values().any(|v| v["class_type"].as_str() == Some(forbidden)),
+                "unexpected stock node {forbidden} in yue2_comfy graph"
+            );
+        }
+
+        let (opts_id, opts) = find_node("YuE2Options");
+        assert_eq!(opts["inputs"]["cot"], "full");
+        assert_eq!(opts["inputs"]["max_seconds"], 0.0);
+        assert_eq!(opts["inputs"]["cfg_scale"], 0.0);
+        assert_eq!(opts["inputs"]["ode_steps"], 32);
+        assert_eq!(opts["inputs"]["checkpoint"], "auto");
+
+        let (lora_id, lora) = find_node("YuE2LoRA");
+        let rows: Vec<Value> = serde_json::from_str(lora["inputs"]["loras"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                json!({
+                    "name": "yue2/ar_lora_inst_v3abc.safetensors",
+                    "ar": 1.0,
+                    "nar": 0.0,
+                    "on": true
+                }),
+                json!({
+                    "name": "yue2/nar_lora_joint_v4.safetensors",
+                    "ar": 0.0,
+                    "nar": 0.85,
+                    "on": true
+                }),
+            ]
+        );
+
+        let (song_id, song) = find_node("YuE2GenerateSong");
+        assert_eq!(song["inputs"]["options"], json!([opts_id, 0]));
+        assert_eq!(song["inputs"]["lora"], json!([lora_id, 0]));
+        assert_eq!(song["inputs"]["seed"], json!(YUE2_SEED_MAX));
+        assert!(song["inputs"].get("score_abc").is_none());
+
+        let preview_abc_id = built.nodes.preview_abc_node_id.as_ref().unwrap();
+        assert_eq!(obj[preview_abc_id]["class_type"], "PreviewAny");
+        assert_eq!(obj[preview_abc_id]["inputs"]["source"], json!([song_id, 1]));
+
+        let save = &obj[built.nodes.save_audio_node_id.as_ref().unwrap()];
+        assert_eq!(save["class_type"], "SaveAudioAdvanced");
+        assert_eq!(save["inputs"]["audio"], json!([song_id, 0]));
+        assert_eq!(save["inputs"]["format"], "opus");
+        assert_eq!(save["inputs"]["format.quality"], "192k");
+
+        // 2. cover from inline ABC skips SheetSage2 and wires score_abc directly.
+        let abc_body = "X:1\nM:4/4\nK:Cm\nC4 G4|\n";
+        let cover_args: AudioGenArgs = serde_json::from_value(json!({
+            "action": "cover",
+            "style": "synthwave",
+            "ar_lora": "yue2/both.safetensors",
+            "nar_lora": "yue2/both.safetensors",
+            "ar_lora_strength": 0.9,
+            "nar_lora_strength": 0.7,
+            "max_duration": 180.0,
+            "cfg_scale": 1.2,
+            "checkpoint_name": "checkpoints/yue2/yue2_3b_bf16.safetensors",
+            "seed": 9
+        }))
+        .unwrap();
+        let cover_params = resolve_common_music_params(
+            &cover_args,
+            "cover",
+            AbcSource::ProvidedAbc {
+                content: abc_body.into(),
+                source_path: None,
+            },
+            YuE2Mode::Melody,
+            DEFAULT_COVER_PREFIX,
+            None,
+        )
+        .unwrap();
+        // Same LoRA file in ar_lora and nar_lora merges into one row.
+        assert_eq!(
+            cover_params.loras,
+            vec![ResolvedYuE2Lora {
+                name: "yue2/both.safetensors".into(),
+                ar: 0.9,
+                nar: 0.7,
+            }]
+        );
+        let cover_built = build_yue2_music_graph(&cover_params);
+        let cover_obj = cover_built.graph.as_object().unwrap();
+        assert!(cover_built.nodes.preview_abc_node_id.is_none());
+        let cover_opts = cover_obj
+            .values()
+            .find(|v| v["class_type"].as_str() == Some("YuE2Options"))
+            .unwrap();
+        assert_eq!(cover_opts["inputs"]["cot"], "melody");
+        assert_eq!(cover_opts["inputs"]["max_seconds"], 180.0);
+        assert_eq!(cover_opts["inputs"]["cfg_scale"], 1.2);
+        assert_eq!(
+            cover_opts["inputs"]["checkpoint"],
+            "checkpoints/yue2/yue2_3b_bf16.safetensors"
+        );
+        let cover_song = cover_obj
+            .values()
+            .find(|v| v["class_type"].as_str() == Some("YuE2GenerateSong"))
+            .unwrap();
+        assert_eq!(cover_song["inputs"]["score_abc"], abc_body);
+
+        // 3. cover from audio wires SheetSage2 -> PreviewAny -> YuE2GenerateSong.score_abc.
+        let audio_cover_params = resolve_common_music_params(
+            &serde_json::from_value::<AudioGenArgs>(json!({
+                "action": "cover",
+                "style": "jazz",
+                "backend": "yue2_comfy",
+                "loras": [
+                    { "name": "yue2/ar_lora_inst_v3abc.safetensors", "strength": 0.6 },
+                    { "name": "yue2/disabled.safetensors", "on": false }
+                ]
+            }))
+            .unwrap(),
+            "cover",
+            AbcSource::SheetSageAudio {
+                server_filename: "ref.mp3".into(),
+                display_source: "ref.mp3".into(),
+                audio_encoder_name: DEFAULT_AUDIO_ENCODER.into(),
+            },
+            YuE2Mode::Melody,
+            DEFAULT_COVER_PREFIX,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            audio_cover_params.loras,
+            vec![ResolvedYuE2Lora {
+                name: "yue2/ar_lora_inst_v3abc.safetensors".into(),
+                ar: 0.6,
+                nar: 0.6,
+            }]
+        );
+        let audio_cover_built = build_yue2_music_graph(&audio_cover_params);
+        let ac_obj = audio_cover_built.graph.as_object().unwrap();
+        let ac_preview = audio_cover_built.nodes.preview_abc_node_id.as_ref().unwrap();
+        let ac_song = ac_obj
+            .values()
+            .find(|v| v["class_type"].as_str() == Some("YuE2GenerateSong"))
+            .unwrap();
+        assert_eq!(ac_song["inputs"]["score_abc"], json!([ac_preview, 0]));
+    }
+
+    #[test]
+    fn yue2_comfy_validation_rejects_invalid_combinations_and_limits() {
+        let bad_cases = [
+            // stock backend cannot load LoRAs
+            json!({ "action": "txt2music", "style": "jazz", "backend": "stock", "ar_lora": "yue2/a.safetensors" }),
+            // conflicting loras + ar_lora
+            json!({ "action": "txt2music", "style": "jazz", "ar_lora": "yue2/a.safetensors", "loras": [{ "name": "yue2/b.safetensors" }] }),
+            // orphan strength
+            json!({ "action": "txt2music", "style": "jazz", "ar_lora_strength": 0.5 }),
+            json!({ "action": "txt2music", "style": "jazz", "nar_lora_strength": 0.5 }),
+            // strength out of [-10, 10]
+            json!({ "action": "txt2music", "style": "jazz", "ar_lora": "yue2/a.safetensors", "ar_lora_strength": 11.0 }),
+            // YuE2-ComfyUI parameter bounds
+            json!({ "action": "txt2music", "style": "jazz", "backend": "yue2_comfy", "max_duration": 400.0 }),
+            json!({ "action": "txt2music", "style": "jazz", "backend": "yue2_comfy", "steps": 4 }),
+            json!({ "action": "txt2music", "style": "jazz", "backend": "yue2_comfy", "top_k": 2000 }),
+            json!({ "action": "txt2music", "style": "jazz", "backend": "yue2_comfy", "cfg_scale": 25.0 }),
+            json!({ "action": "txt2music", "style": "jazz", "backend": "yue2_comfy", "repetition_penalty": 0.05 }),
+            json!({ "action": "txt2music", "style": "jazz", "backend": "unknown" }),
+        ];
+
+        for case in bad_cases {
+            let args: AudioGenArgs = serde_json::from_value(case.clone()).unwrap();
+            assert!(
+                resolve_common_music_params(
+                    &args,
+                    "txt2music",
+                    AbcSource::GenerateAbc,
+                    YuE2Mode::Full,
+                    DEFAULT_TXT2MUSIC_PREFIX,
+                    None,
+                )
+                .is_err(),
+                "expected error for case: {case}"
+            );
+        }
+    }
+
+    #[test]
+    fn format_audio_object_info_includes_yue2_options_checkpoints_only() {
+        let info = json!({
+            "CheckpointLoaderSimple": {
+                "input": { "required": { "ckpt_name": [["yue2/yue2_3b_int8_convrot.safetensors"]] } }
+            },
+            "YuE2Options": {
+                "input": {
+                    "required": { "cot": [["full", "melody", "off"]] },
+                    "optional": {
+                        "vae": [["standard", "legacy"]],
+                        "checkpoint": [["auto", "checkpoints/yue2/yue2_3b_bf16.safetensors"]]
+                    }
+                }
+            },
+            "YuE2LoRA": {},
+            "YuE2GenerateSong": {}
+        });
+        let out = format_audio_object_info(&info).unwrap();
+        assert!(out.contains("### YuE2Options"), "got:\n{out}");
+        assert!(out.contains("checkpoints/yue2/yue2_3b_bf16.safetensors"), "got:\n{out}");
+        assert!(!out.contains("melody"), "unexpected cot enum in list_models:\n{out}");
+        assert!(!out.contains("legacy"), "unexpected vae enum in list_models:\n{out}");
+        assert!(out.contains("Detected audio nodes: YuE2LoRA, YuE2Options, YuE2GenerateSong"), "got:\n{out}");
+    }
+
+    #[tokio::test]
+    async fn e2e_yue2_comfy_txt2music_with_loras_saves_audio_and_abc() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let audio_out = tmp.path().join("audio_out");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&audio_out).unwrap();
+
+        let sample_abc = "X:1\nM:4/4\nQ:1/4=140\nK:Am\n% intro\nV: Ins\nA4 E4|\n".to_string();
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let uploaded = Arc::new(Mutex::new(Vec::new()));
+        let addr = spawn_mock_comfyui(captured.clone(), uploaded, sample_abc.clone()).await;
+
+        let ctx = test_ctx(&ws, Some(&audio_out), Some("sess-yue2-comfy-e2e"));
+        let args: AudioGenArgs = serde_json::from_value(json!({
+            "action": "txt2music",
+            "style": "140 BPM, acid techno, purely instrumental",
+            "ar_lora": "yue2/ar_lora_inst_v3abc.safetensors",
+            "nar_lora": "yue2/nar_lora_joint_v4.safetensors",
+            "seed": 303303,
+            "wait": true,
+            "server_url": format!("http://{addr}")
+        }))
+        .unwrap();
+
+        let out = Tool::execute(args, &ctx).await.unwrap();
+        assert!(out.contains("backend: yue2_comfy"), "got:\n{out}");
+        assert!(out.contains("yue2/ar_lora_inst_v3abc.safetensors (ar=1, nar=0)"), "got:\n{out}");
+        assert!(out.contains("yue2/nar_lora_joint_v4.safetensors (ar=0, nar=1)"), "got:\n{out}");
+        assert!(out.contains("abc_file=\"last_abc\""), "got:\n{out}");
+
+        let saved_abc = last_generated_abc_file("sess-yue2-comfy-e2e").unwrap();
+        assert_eq!(std::fs::read_to_string(&saved_abc).unwrap(), sample_abc);
     }
 }
