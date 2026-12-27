@@ -2,7 +2,5 @@ target/
 
 __pycache__
 .env
-ctx.md
 
-backup/
 TODO.txt
