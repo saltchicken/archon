@@ -13,14 +13,14 @@ pub(crate) mod detector;
 pub(crate) mod ops;
 
 use self::{
-    detector::{DetectOptions, FaceDetection, detect_faces},
+    detector::{DetectOptions, FaceDetection, detect_faces, ensure_detector_model},
     ops::{
         BlurMode, FaceSelector, PortraitCropParams, annotate_faces, blur_faces, crop_face,
         parse_aspect_ratio,
     },
 };
 use super::{
-    BlockingTool, ToolContext, ToolMeta,
+    AsyncTool, ToolContext, ToolMeta,
     comfyui::canonical_if_under_image_dirs,
     image_gen,
     image_ref::{EmptyFallback, resolve_local_image},
@@ -477,14 +477,26 @@ impl ToolMeta for Tool {
     }
 }
 
-impl BlockingTool for Tool {
-    fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {
+impl AsyncTool for Tool {
+    async fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {
         let resolved = resolve_local_image(&args.image, ctx, EmptyFallback::LatestAttachment)?;
-        let img = open_image(&resolved.path)?;
-        let opts =
-            DetectOptions::from_settings(&ctx.config.face, args.min_confidence, args.nms_iou);
-        let faces = detect_faces(&img, &ctx.config.face, opts)?;
-        execute_with_detections(&args, &resolved.path, &img, &faces, ctx)
+        // Auto-download known SCRFD models on first use if missing (respects `face.auto_download`).
+        ensure_detector_model(&ctx.config.face).await?;
+
+        let ctx_owned = ctx.clone();
+        let input_path = resolved.path;
+        tokio::task::spawn_blocking(move || {
+            let img = open_image(&input_path)?;
+            let opts = DetectOptions::from_settings(
+                &ctx_owned.config.face,
+                args.min_confidence,
+                args.nms_iou,
+            );
+            let faces = detect_faces(&img, &ctx_owned.config.face, opts)?;
+            execute_with_detections(&args, &input_path, &img, &faces, &ctx_owned)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("Face tool worker task panicked: {e}"))?
     }
 }
 
@@ -733,7 +745,82 @@ mod tests {
         let err = detect_faces(&img, &settings, opts).unwrap_err();
         let msg = format!("{err:#}");
         assert!(msg.contains("det_10g.onnx"), "{msg}");
+        assert!(msg.contains("curl -L --fail"), "{msg}");
+        assert!(msg.contains("huggingface.co"), "{msg}");
         assert!(msg.contains("[face]"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn ensure_detector_model_respects_auto_download_false_and_unknown_models() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let disabled = FaceSettings {
+            model_dir: dir.path().to_string_lossy().into_owned(),
+            detector_model: "det_10g.onnx".into(),
+            auto_download: false,
+            ..FaceSettings::default()
+        };
+        let err = ensure_detector_model(&disabled).await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("auto_download"), "{msg}");
+        assert!(msg.contains("curl -L --fail"), "{msg}");
+        assert!(msg.contains("det_10g.onnx"), "{msg}");
+
+        let unknown = FaceSettings {
+            model_dir: dir.path().to_string_lossy().into_owned(),
+            detector_model: "my_custom_scrfd.onnx".into(),
+            auto_download: true,
+            ..FaceSettings::default()
+        };
+        let err2 = ensure_detector_model(&unknown).await.unwrap_err();
+        let msg2 = format!("{err2:#}");
+        assert!(msg2.contains("my_custom_scrfd.onnx"), "{msg2}");
+        assert!(msg2.contains("curl -L --fail"), "{msg2}");
+    }
+
+    #[tokio::test]
+    async fn download_and_verify_model_handles_fallback_and_sha256_check() {
+        use axum::{Router, http::StatusCode, routing::get};
+        use tokio::net::TcpListener;
+
+        let payload = b"synthetic-onnx-model-bytes-for-test".to_vec();
+        let valid_sha = crate::tools::knowledge::sha256_hex(&payload);
+        let payload_clone = payload.clone();
+
+        let app = Router::new()
+            .route("/fail", get(|| async { StatusCode::INTERNAL_SERVER_ERROR }))
+            .route("/ok", get(move || async move { payload_clone.clone() }));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("nested").join("det_10g.onnx");
+        let fail_url = format!("http://{addr}/fail");
+        let ok_url = format!("http://{addr}/ok");
+
+        // 1. Primary fails (500), fallback succeeds and matches SHA-256.
+        detector::download_and_verify_model(&[fail_url.as_str(), ok_url.as_str()], &valid_sha, &dest)
+            .await
+            .unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), payload);
+
+        // 2. Wrong SHA-256 is rejected and does not create the destination file.
+        let bad_dest = dir.path().join("bad.onnx");
+        let err = detector::download_and_verify_model(
+            &[ok_url.as_str()],
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            &bad_dest,
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("SHA-256 mismatch"), "{err:#}");
+        assert!(!bad_dest.exists());
+
+        server.abort();
     }
 
     #[test]

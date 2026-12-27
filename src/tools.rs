@@ -1726,7 +1726,7 @@ register_tools! {
     blocking: create_file,
     blocking: dotfiles,
     blocking: edit_file,
-    blocking: face,
+    async: face,
     async: fetch_url,
     async: curl,
     blocking: fs,

@@ -712,6 +712,9 @@ pub struct FaceSettings {
     pub nms_iou: f32,
     /// Square detector input resolution (default `640`, snapped to a multiple of 32).
     pub input_size: u32,
+    /// Automatically download known InsightFace SCRFD models (`det_10g.onnx`,
+    /// `det_2.5g.onnx`, `det_500m.onnx`) on first use when missing. Default is `true`.
+    pub auto_download: bool,
     /// Optional intra-op CPU thread count for ONNX Runtime (`None` = default 4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub threads: Option<usize>,
@@ -725,6 +728,7 @@ impl Default for FaceSettings {
             min_confidence: DEFAULT_FACE_MIN_CONFIDENCE,
             nms_iou: DEFAULT_FACE_NMS_IOU,
             input_size: DEFAULT_FACE_INPUT_SIZE,
+            auto_download: true,
             threads: None,
         }
     }

@@ -7,6 +7,7 @@
 //! (`left_eye`, `right_eye`, `nose`, `left_mouth`, `right_mouth`).
 
 use crate::config::FaceSettings;
+use crate::tools::knowledge::sha256_hex;
 use anyhow::{Context, Result, anyhow, bail};
 use image::{DynamicImage, GenericImageView, imageops::FilterType};
 use ort::{
@@ -16,9 +17,241 @@ use ort::{
 };
 use std::{
     collections::BTreeMap,
+    fs,
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
+
+/// Upper bound on downloaded SCRFD `.onnx` model size (128 MiB).
+const MAX_MODEL_DOWNLOAD_BYTES: usize = 128 * 1024 * 1024;
+const MODEL_DOWNLOAD_TIMEOUT_SECS: u64 = 120;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct KnownDetectorModel {
+    pub filename: &'static str,
+    pub urls: &'static [&'static str],
+    pub sha256: &'static str,
+}
+
+/// Verified InsightFace SCRFD ONNX models eligible for automatic on-demand download.
+const KNOWN_DETECTOR_MODELS: &[KnownDetectorModel] = &[
+    KnownDetectorModel {
+        filename: "det_10g.onnx",
+        urls: &[
+            "https://huggingface.co/public-data/insightface/resolve/main/models/buffalo_l/det_10g.onnx",
+            "https://huggingface.co/immich-app/buffalo_l/resolve/main/detection/model.onnx",
+        ],
+        sha256: "5838f7fe053675b1c7a08b633df49e7af5495cee0493c7dcf6697200b85b5b91",
+    },
+    KnownDetectorModel {
+        filename: "det_2.5g.onnx",
+        urls: &[
+            "https://huggingface.co/immich-app/buffalo_m/resolve/main/detection/model.onnx",
+        ],
+        sha256: "041f73f47371333d1d17a6fee6c8ab4e6aecabefe398ff32cca4e2d5eaee0af9",
+    },
+    KnownDetectorModel {
+        filename: "det_500m.onnx",
+        urls: &[
+            "https://huggingface.co/immich-app/buffalo_s/resolve/main/detection/model.onnx",
+        ],
+        sha256: "5e4447f50245bbd7966bd6c0fa52938c61474a04ec7def48753668a9d8b4ea3a",
+    },
+];
+
+pub(crate) fn lookup_known_detector(model_path: &Path) -> Option<&'static KnownDetectorModel> {
+    let fname = model_path.file_name()?.to_str()?;
+    KNOWN_DETECTOR_MODELS
+        .iter()
+        .find(|m| m.filename.eq_ignore_ascii_case(fname))
+}
+
+pub(crate) fn manual_install_hint(model_path: &Path) -> String {
+    let parent = model_path
+        .parent()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "~/.local/share/archon/models/face".into());
+    let dest = model_path.display();
+    let url = lookup_known_detector(model_path)
+        .and_then(|spec| spec.urls.first().copied())
+        .unwrap_or(KNOWN_DETECTOR_MODELS[0].urls[0]);
+
+    format!(
+        "To install manually:\n  \
+         mkdir -p \"{parent}\"\n  \
+         curl -L --fail -o \"{dest}\" \"{url}\"\n\
+         Or point `[face]` (`model_dir` / `detector_model`) in ~/.config/archon/config.toml at an existing InsightFace SCRFD `.onnx` file (e.g. `det_10g.onnx`, `det_2.5g.onnx`, or `det_500m.onnx`)."
+    )
+}
+
+static MODEL_DOWNLOAD_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+
+fn download_lock() -> &'static tokio::sync::Mutex<()> {
+    MODEL_DOWNLOAD_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+/// Download an ONNX model from the first succeeding URL in `urls`, verify its
+/// SHA-256 digest, and atomically move it into `dest`.
+pub(crate) async fn download_and_verify_model(
+    urls: &[&str],
+    expected_sha256: &str,
+    dest: &Path,
+) -> Result<()> {
+    if urls.is_empty() {
+        bail!("No download URLs configured for '{}'.", dest.display());
+    }
+    if let Some(parent) = dest.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).with_context(|| {
+            format!("Cannot create face model directory '{}'", parent.display())
+        })?;
+    }
+
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(MODEL_DOWNLOAD_TIMEOUT_SECS))
+        .user_agent("archon-face/1.0")
+        .build()
+        .context("Failed to build HTTP client for face model download")?;
+
+    let mut errors: Vec<String> = Vec::new();
+    for &url in urls {
+        match fetch_and_verify_single(&client, url, expected_sha256, dest).await {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                tracing::warn!(url, error = %e, "Face model download attempt failed");
+                errors.push(format!("{url}: {e}"));
+            }
+        }
+    }
+
+    bail!("All download sources failed:\n  - {}", errors.join("\n  - "))
+}
+
+async fn fetch_and_verify_single(
+    client: &reqwest::Client,
+    url: &str,
+    expected_sha256: &str,
+    dest: &Path,
+) -> Result<()> {
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .with_context(|| format!("HTTP request failed for {url}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        bail!("HTTP {status}");
+    }
+    if let Some(len) = resp.content_length()
+        && len as usize > MAX_MODEL_DOWNLOAD_BYTES
+    {
+        bail!(
+            "Remote file size ({len} bytes) exceeds maximum allowed ({MAX_MODEL_DOWNLOAD_BYTES} bytes)"
+        );
+    }
+
+    let bytes = resp
+        .bytes()
+        .await
+        .with_context(|| format!("Failed reading response body from {url}"))?;
+    if bytes.is_empty() {
+        bail!("Downloaded file was empty");
+    }
+    if bytes.len() > MAX_MODEL_DOWNLOAD_BYTES {
+        bail!(
+            "Downloaded size ({} bytes) exceeds maximum allowed ({MAX_MODEL_DOWNLOAD_BYTES} bytes)",
+            bytes.len()
+        );
+    }
+
+    let actual_sha = sha256_hex(&bytes);
+    if !actual_sha.eq_ignore_ascii_case(expected_sha256) {
+        bail!("SHA-256 mismatch (expected {expected_sha256}, got {actual_sha})");
+    }
+
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_name = format!(
+        ".{}.{}.{ts}.part",
+        dest.file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("model.onnx"),
+        std::process::id()
+    );
+    let tmp_path = dest.with_file_name(tmp_name);
+
+    if let Err(e) = fs::write(&tmp_path, &bytes) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e).with_context(|| {
+            format!("Failed writing temporary model file '{}'", tmp_path.display())
+        });
+    }
+    if let Err(e) = fs::rename(&tmp_path, dest) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e).with_context(|| {
+            format!(
+                "Failed moving downloaded model into place at '{}'",
+                dest.display()
+            )
+        });
+    }
+    Ok(())
+}
+
+/// Ensure the configured SCRFD detector `.onnx` file exists on disk.
+///
+/// If missing and `settings.auto_download` is enabled for a known InsightFace
+/// model (`det_10g.onnx`, `det_2.5g.onnx`, `det_500m.onnx`), downloads and
+/// SHA-256 verifies it automatically on first use. Otherwise returns an error
+/// with exact manual download and `[face]` config instructions.
+pub async fn ensure_detector_model(settings: &FaceSettings) -> Result<PathBuf> {
+    let model_path = settings.resolved_detector_path();
+    if model_path.is_file() {
+        return Ok(model_path);
+    }
+
+    let Some(spec) = lookup_known_detector(&model_path) else {
+        bail!(
+            "SCRFD face detector model not found at '{}'.\n\
+             Automatic download is only available for known InsightFace models (`det_10g.onnx`, `det_2.5g.onnx`, `det_500m.onnx`).\n{}",
+            model_path.display(),
+            manual_install_hint(&model_path)
+        );
+    };
+
+    if !settings.auto_download {
+        bail!(
+            "SCRFD face detector model not found at '{}' (`face.auto_download` is disabled).\n{}",
+            model_path.display(),
+            manual_install_hint(&model_path)
+        );
+    }
+
+    let _guard = download_lock().lock().await;
+    if model_path.is_file() {
+        return Ok(model_path);
+    }
+
+    tracing::info!(
+        model = spec.filename,
+        dest = %model_path.display(),
+        "Auto-downloading SCRFD face detector model"
+    );
+    if let Err(e) = download_and_verify_model(spec.urls, spec.sha256, &model_path).await {
+        bail!(
+            "SCRFD face detector model not found at '{}' and automatic download failed: {e}\n{}",
+            model_path.display(),
+            manual_install_hint(&model_path)
+        );
+    }
+
+    Ok(model_path)
+}
 
 /// A single detected face in original image pixel coordinates.
 #[derive(Debug, Clone, PartialEq)]
@@ -112,10 +345,9 @@ fn ensure_session<'a>(
 ) -> Result<&'a mut CachedSession> {
     if !model_path.is_file() {
         bail!(
-            "SCRFD face detector model not found at '{}'.\n\
-             Download an InsightFace SCRFD ONNX model (e.g. `det_10g.onnx` from `buffalo_l` or `det_2.5g.onnx` from `buffalo_s`) \
-             and place it at that path, or configure `[face]` (`model_dir` / `detector_model`) in config.toml.",
-            model_path.display()
+            "SCRFD face detector model not found at '{}'.\n{}",
+            model_path.display(),
+            manual_install_hint(model_path)
         );
     }
 
