@@ -8,7 +8,6 @@ use super::{
     theme,
 };
 use crate::{
-    engine::BackgroundTaskSnapshot,
     session::{ChatMessage, truncate_str},
     skills::{self, SkillDefinition},
     tools::{self, ToolCall},
@@ -100,22 +99,6 @@ fn image_badge(m: &ChatMessage) -> String {
         .as_ref()
         .filter(|v| !v.is_empty())
         .map_or_else(String::new, |v| format!(" [+{} img]", v.len()))
-}
-
-fn format_bg_tasks_badge(tasks: &[BackgroundTaskSnapshot]) -> Option<String> {
-    let first = tasks.first()?;
-    let label = sanitize_line(&first.label).replace('\n', " ");
-    if tasks.len() == 1 {
-        let status = sanitize_line(first.status.trim()).replace('\n', " ");
-        if status.is_empty() || status == "running" {
-            Some(format!(" [⏳ {label}]"))
-        } else {
-            Some(format!(" [⏳ {label} · {status}]"))
-        }
-    } else {
-        let extra = tasks.len() - 1;
-        Some(format!(" [⏳ {} bg: {label} (+{extra})]", tasks.len()))
-    }
 }
 
 impl TuiApp {
@@ -1338,14 +1321,6 @@ impl TuiApp {
         if !badges.is_empty() {
             title_spans.push(Span::raw(badges));
         }
-        if let Some(bg_badge) = format_bg_tasks_badge(&self.background_tasks) {
-            title_spans.push(Span::styled(
-                bg_badge,
-                Style::default()
-                    .fg(theme::BADGE_BG_TASK)
-                    .add_modifier(Modifier::BOLD),
-            ));
-        }
         let chat_title = Line::from(title_spans);
         f.render_widget(
             Paragraph::new(visible_lines).block(self.chat_area_block(chat_title)),
@@ -1388,6 +1363,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
     use crate::config::Config;
+    use crate::engine::BackgroundTaskSnapshot;
     use tokio::sync::mpsc;
 
     fn header_text(app: &TuiApp, idx: usize) -> String {
@@ -1590,44 +1566,6 @@ mod tests {
             cell.bg,
             Color::Rgb(30, 180, 90),
             "expected embedded green image pixel at ({screen_x}, {screen_y})"
-        );
-    }
-
-    #[test]
-    fn format_bg_tasks_badge_handles_empty_single_and_multiple_tasks() {
-        assert_eq!(format_bg_tasks_badge(&[]), None);
-
-        let t1 = BackgroundTaskSnapshot {
-            id: "bg-1".into(),
-            session_id: "sess-1".into(),
-            tool_name: "image_gen:txt2img".into(),
-            label: "txt2img [a fox]".into(),
-            status: "running".into(),
-            elapsed_secs: 1,
-        };
-        assert_eq!(
-            format_bg_tasks_badge(std::slice::from_ref(&t1)).as_deref(),
-            Some(" [⏳ txt2img [a fox]]")
-        );
-
-        let mut t1_sampling = t1.clone();
-        t1_sampling.status = "sampling... 10s elapsed".into();
-        assert_eq!(
-            format_bg_tasks_badge(std::slice::from_ref(&t1_sampling)).as_deref(),
-            Some(" [⏳ txt2img [a fox] · sampling... 10s elapsed]")
-        );
-
-        let t2 = BackgroundTaskSnapshot {
-            id: "bg-2".into(),
-            session_id: "sess-1".into(),
-            tool_name: "image_gen:txt2img".into(),
-            label: "txt2img [a cabin]".into(),
-            status: "submitted".into(),
-            elapsed_secs: 0,
-        };
-        assert_eq!(
-            format_bg_tasks_badge(&[t1_sampling, t2]).as_deref(),
-            Some(" [⏳ 2 bg: txt2img [a fox] (+1)]")
         );
     }
 
