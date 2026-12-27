@@ -11,6 +11,7 @@ pub mod display;
 mod dotfiles;
 mod edit_file;
 pub(crate) mod executor;
+mod face;
 mod fetch_url;
 pub mod fs;
 mod git;
@@ -1725,6 +1726,7 @@ register_tools! {
     blocking: create_file,
     blocking: dotfiles,
     blocking: edit_file,
+    blocking: face,
     async: fetch_url,
     async: curl,
     blocking: fs,

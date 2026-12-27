@@ -955,7 +955,7 @@ fn hydrate_messages_for_turn(
                 }
             }
             let stub = format!(
-                "[Prior image(s) omitted from inline payload to save context — still available via `image_analyze`, `image_gen`, `image_ops`, or `clipboard`:\n{}\n]",
+                "[Prior image(s) omitted from inline payload to save context — still available via `image_analyze`, `image_gen`, `image_ops`, `face`, or `clipboard`:\n{}\n]",
                 stub_lines.join("\n")
             );
             if msgs[idx].content.trim().is_empty() {

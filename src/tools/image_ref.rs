@@ -1,5 +1,5 @@
 //! Unified session image & local-path resolver shared by `image_gen`,
-//! `image_ops`, `image_analyze`, `video_gen`, and `clipboard`.
+//! `image_ops`, `face`, `image_analyze`, `video_gen`, and `clipboard`.
 //!
 //! Supported session selectors (case-insensitive, optional leading `@`):
 //! - `#N` / `img:N` / `image:N` — 1-based monotonic handle in

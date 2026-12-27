@@ -155,7 +155,7 @@ pub enum ImageKind {
     Screenshot,
     /// Produced by image generation (`image_gen` or `comfyui fetch_output`).
     Generated,
-    /// Produced by local raster editing (`image_ops`).
+    /// Produced by local raster editing (`image_ops`, `face`).
     Edited,
     /// Captured or extracted video frame (`video_gen`).
     VideoFrame,

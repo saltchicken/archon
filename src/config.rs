@@ -108,6 +108,7 @@ pub struct Config {
     pub memory: Memory,
     pub browser: BrowserSettings,
     pub comfyui: ComfyUiSettings,
+    pub face: FaceSettings,
     pub knowledge: KnowledgeSettings,
     #[serde(skip)]
     pub knowledge_collections: Vec<crate::tools::knowledge::KnowledgeCollectionEntry>,
@@ -686,6 +687,102 @@ impl ToolKnowledgeConfig {
             .into_iter()
             .next()
             .unwrap_or_else(|| tool_name.trim().to_string())
+    }
+}
+
+/// Default directory for local face-detection / recognition ONNX models.
+pub const DEFAULT_FACE_MODEL_DIR: &str = "~/.local/share/archon/models/face";
+/// Default SCRFD ONNX detector filename inside `face.model_dir` (from InsightFace `buffalo_l`).
+pub const DEFAULT_FACE_DETECTOR_MODEL: &str = "det_10g.onnx";
+pub const DEFAULT_FACE_MIN_CONFIDENCE: f32 = 0.5;
+pub const DEFAULT_FACE_NMS_IOU: f32 = 0.4;
+pub const DEFAULT_FACE_INPUT_SIZE: u32 = 640;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FaceSettings {
+    /// Directory storing ONNX models for the `face` tool (tilde expanded).
+    pub model_dir: String,
+    /// SCRFD ONNX detector filename (relative to `model_dir`) or absolute/tilde path.
+    /// Defaults to `"det_10g.onnx"` (from InsightFace `buffalo_l`).
+    pub detector_model: String,
+    /// Default confidence threshold in `(0.0, 1.0]` for filtering face detections.
+    pub min_confidence: f32,
+    /// Default IoU threshold in `(0.0, 1.0]` for Non-Maximum Suppression.
+    pub nms_iou: f32,
+    /// Square detector input resolution (default `640`, snapped to a multiple of 32).
+    pub input_size: u32,
+    /// Optional intra-op CPU thread count for ONNX Runtime (`None` = default 4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threads: Option<usize>,
+}
+
+impl Default for FaceSettings {
+    fn default() -> Self {
+        Self {
+            model_dir: DEFAULT_FACE_MODEL_DIR.into(),
+            detector_model: DEFAULT_FACE_DETECTOR_MODEL.into(),
+            min_confidence: DEFAULT_FACE_MIN_CONFIDENCE,
+            nms_iou: DEFAULT_FACE_NMS_IOU,
+            input_size: DEFAULT_FACE_INPUT_SIZE,
+            threads: None,
+        }
+    }
+}
+
+impl FaceSettings {
+    /// Resolves the detector ONNX path (expanding `~`; relative filenames are
+    /// joined under `model_dir`).
+    pub fn resolved_detector_path(&self) -> PathBuf {
+        let model = self.detector_model.trim();
+        let raw = if model.is_empty() {
+            DEFAULT_FACE_DETECTOR_MODEL
+        } else {
+            model
+        };
+        let expanded = expand_tilde(raw);
+        if expanded.is_absolute() {
+            expanded
+        } else {
+            let dir = self.model_dir.trim();
+            let base = if dir.is_empty() {
+                expand_tilde(DEFAULT_FACE_MODEL_DIR)
+            } else {
+                expand_tilde(dir)
+            };
+            base.join(expanded)
+        }
+    }
+
+    pub fn effective_min_confidence(&self) -> f32 {
+        if self.min_confidence.is_finite() {
+            self.min_confidence.clamp(0.01, 0.99)
+        } else {
+            DEFAULT_FACE_MIN_CONFIDENCE
+        }
+    }
+
+    pub fn effective_nms_iou(&self) -> f32 {
+        if self.nms_iou.is_finite() {
+            self.nms_iou.clamp(0.05, 0.99)
+        } else {
+            DEFAULT_FACE_NMS_IOU
+        }
+    }
+
+    /// Returns a positive multiple of 32 in `[128, 2048]` (required by SCRFD strides `[8, 16, 32]`).
+    pub fn effective_input_size(&self) -> u32 {
+        let s = if self.input_size == 0 {
+            DEFAULT_FACE_INPUT_SIZE
+        } else {
+            self.input_size
+        };
+        let clamped = s.clamp(128, 2048);
+        ((clamped + 16) / 32 * 32).max(128)
+    }
+
+    pub fn effective_threads(&self) -> usize {
+        self.threads.unwrap_or(4).clamp(1, 64)
     }
 }
 
@@ -1439,6 +1536,7 @@ impl Default for Config {
             memory: Memory::default(),
             browser: BrowserSettings::default(),
             comfyui: ComfyUiSettings::default(),
+            face: FaceSettings::default(),
             knowledge: KnowledgeSettings::default(),
             knowledge_collections: Vec::new(),
             tool_playbooks: BTreeMap::new(),
