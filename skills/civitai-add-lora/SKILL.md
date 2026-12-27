@@ -1,6 +1,6 @@
 +++
 command = "civitai-add-lora"
-description = "Register a new LoRA in the correct knowledge collection (image_gen or video_gen, chosen by base model): scrape its Civitai model page for usage/strength/tips, confirm trigger word + file path, and store it as a pinned lesson with an example invocation. Supports multiple image models (Krea2, MOSS Image) that share the image_gen collection but must not be mixed."
+description = "Register a new LoRA in the correct knowledge collection (image_gen or video_gen, chosen by base model): scrape its Civitai model page for usage/strength/tips, confirm trigger word + file path, and store it as a lesson with an example invocation. Supports multiple image models (Krea2, MOSS Image) that share the image_gen collection but must not be mixed."
 name = "civitai-add-lora"
 extends = ["base-civitai"]
 +++

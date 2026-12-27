@@ -1,6 +1,6 @@
 +++
 abstract = true
-description = "Abstract base: shared Civitai model-registration workflow — browser scraping, base-model→collection routing, common args (name/file/collection/url), and pinned-lesson storage. Extended by civitai-add-checkpoint and civitai-add-lora."
+description = "Abstract base: shared Civitai model-registration workflow — browser scraping, base-model→collection routing, common args (name/file/collection/url), and lesson storage. Extended by civitai-add-checkpoint and civitai-add-lora."
 name = "base-civitai"
 tools = [
     "browser",
@@ -34,7 +34,7 @@ type = "string"
 +++
 # Civitai Model Registration (Shared Base)
 
-Register a new model from Civitai as a **pinned lesson** in the correct knowledge collection so future generations know when and how to use it. This base defines the shared args, base-model routing, and workflow skeleton (steps 1–5). The concrete skill (`civitai-add-checkpoint` or `civitai-add-lora`) customizes **step 2** (page-extraction eval) and **step 4** (lesson content template), plus its own title format.
+Register a new model from Civitai as a **lesson** in the correct knowledge collection so future generations know when and how to use it. This base defines the shared args, base-model routing, and workflow skeleton (steps 1–5). The concrete skill (`civitai-add-checkpoint` or `civitai-add-lora`) customizes **step 2** (page-extraction eval) and **step 4** (lesson content template), plus its own title format.
 
 ## Base-model routing
 | Base model | Collection | File prefix |
@@ -64,13 +64,13 @@ Register a new model from Civitai as a **pinned lesson** in the correct knowledg
    - **File path:** use `{{file}}` if provided, else default `<base-model-prefix>/{{Name}}.safetensors`. Prefer the int8/convrot variant if available.
    - Confirm collection + file path with the user via `ask_user`, offering sensible defaults. If the user already gave you the file path in conversation, skip this confirmation and proceed.
 
-4. **Save as a pinned lesson** in the determined collection using the content template defined by the concrete skill:
+4. **Save as a lesson** in the determined collection using the content template defined by the concrete skill:
    ```
-   knowledge(action: "add", collection: "<image_gen or video_gen>", kind: "lesson", pinned: true, title: "<per concrete skill>", content: "<structured markdown>")
+   knowledge(action: "add", collection: "<image_gen or video_gen>", kind: "lesson", title: "<per concrete skill>", content: "<structured markdown>")
    ```
 
 5. **Confirm** to the user with the saved title, file path, and a one-line summary of when to use it.
 
 ## Shared notes
-- **Always pin** these lessons (`pinned: true`) — they are always-loaded working knowledge for that generation type (image or video).
+- **Do not pin** these lessons — they are searchable knowledge for that generation type (image or video), not always-loaded working knowledge. Pin only on explicit user request.
 - **Human-readable title:** convert the slug to a readable name (e.g. `dirty_moss_v3` → "Dirty-Moss V3").

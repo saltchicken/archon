@@ -1,6 +1,6 @@
 +++
 command = "civitai-add-checkpoint"
-description = "Register a new checkpoint model in the correct knowledge collection (image_gen or video_gen, chosen by base model): scrape its Civitai model page for description/recommended settings/base model, confirm file path, and store it as a pinned lesson with an example invocation showing unet_name override."
+description = "Register a new checkpoint model in the correct knowledge collection (image_gen or video_gen, chosen by base model): scrape its Civitai model page for description/recommended settings/base model, confirm file path, and store it as a lesson with an example invocation showing unet_name override."
 name = "civitai-add-checkpoint"
 extends = ["base-civitai"]
 +++
