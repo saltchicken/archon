@@ -188,7 +188,12 @@ pub(in crate::tools) fn resolve_session_selector(
                 .map(from_entry)
                 .ok_or_else(|| {
                     anyhow::anyhow!(
-                        "Attachment `{trimmed}` not found (1-based index out of range; attach at least {n} image(s) or use `attachment` for the latest)."
+                        "Attachment `{trimmed}` not found ({}). {} Use `attachment` for the latest.",
+                        attachment_index_hint(ctx),
+                        match ctx.attachments.as_ref().and_then(|r| r.latest_attachment()) {
+                            Some(_) => format!("Staged user attachments (oldest-first): {}.", list_user_attachments(ctx)),
+                            None => "No images are staged in this session; attach an image in the TUI first.".to_string(),
+                        }
                     )
                 }),
             None => Err(anyhow::anyhow!(
@@ -242,6 +247,55 @@ pub(in crate::tools) fn resolve_session_selector(
     }
 
     None
+}
+
+/// Count of user attachments staged in the session (oldest-first `attachment:N`
+/// index space), for out-of-range selector error messages.
+fn attachment_count(ctx: &ToolContext) -> usize {
+    ctx.attachments
+        .as_ref()
+        .map(|r| {
+            r.list_attachments()
+                .iter()
+                .filter(|e| e.kind.is_attachment())
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+/// Oldest-first list of staged user attachment filenames, for out-of-range
+/// selector error messages.
+fn list_user_attachments(ctx: &ToolContext) -> String {
+    ctx.attachments
+        .as_ref()
+        .map(|r| {
+            r.list_attachments()
+                .iter()
+                .filter(|e| e.kind.is_attachment())
+                .enumerate()
+                .map(|(i, e)| {
+                    format!(
+                        "attachment:{} = {}",
+                        i + 1,
+                        e.path
+                            .file_name()
+                            .map(|f| f.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| e.path.display().to_string())
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default()
+}
+
+fn attachment_index_hint(ctx: &ToolContext) -> String {
+    let count = attachment_count(ctx);
+    if count == 0 {
+        "no attachments staged".to_string()
+    } else {
+        format!("1-based index out of range; only {count} attachment(s) staged")
+    }
 }
 
 fn resolve_handle_id(raw: &str, id_str: &str, ctx: &ToolContext) -> Result<ResolvedImage> {
