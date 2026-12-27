@@ -58,7 +58,7 @@ fn top_right_rect(
 
 /// Centered rect for the toggleable prompt overlay.
 fn prompt_modal_rect(r: Rect) -> Rect {
-    centered_rect(65, 30, r)
+    centered_rect(80, 30, r)
 }
 
 fn render_modal_at<W: Widget>(f: &mut Frame, area: Rect, widget: W) {

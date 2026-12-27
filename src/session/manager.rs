@@ -20,9 +20,8 @@ impl SessionManager {
 
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS sessions (
-                 id TEXT PRIMARY KEY,
-                 workspace TEXT NOT NULL DEFAULT '',
-                 title TEXT NOT NULL,
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
                  model TEXT NOT NULL,
                  updated_at TEXT NOT NULL,
                  system_prompt TEXT NOT NULL,
@@ -35,11 +34,7 @@ impl SessionManager {
              CREATE INDEX IF NOT EXISTS idx_sessions_updated_at
                  ON sessions(updated_at DESC);
 
-             CREATE INDEX IF NOT EXISTS idx_sessions_workspace_updated_at
-                 ON sessions(workspace, updated_at DESC);
 
-             CREATE INDEX IF NOT EXISTS idx_sessions_workspace_pinned_updated_at
-                 ON sessions(workspace, pinned, updated_at DESC);
 
              CREATE TABLE IF NOT EXISTS session_images (
                  session_id TEXT NOT NULL,
@@ -121,10 +116,9 @@ impl SessionManager {
         let tx = conn.transaction()?;
 
         tx.execute(
-            "INSERT INTO sessions (id, workspace, title, model, updated_at, system_prompt, num_ctx, pinned, message_count, messages_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            "INSERT INTO sessions (id, title, model, updated_at, system_prompt, num_ctx, pinned, message_count, messages_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(id) DO UPDATE SET
-                 workspace = excluded.workspace,
                  title = excluded.title,
                  model = excluded.model,
                  updated_at = excluded.updated_at,
@@ -135,7 +129,6 @@ impl SessionManager {
                  messages_json = excluded.messages_json",
             params![
                 id,
-                "",
                 title,
                 model,
                 updated_at,
