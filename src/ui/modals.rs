@@ -696,12 +696,19 @@ impl TuiApp {
                     self.attachments
                         .iter()
                         .map(|a| {
+                            let status = if a.queued_for_prompt {
+                                "queued"
+                            } else if a.sent {
+                                "sent"
+                            } else {
+                                "catalog"
+                            };
                             let lineage = a
                                 .parent_id
                                 .map(|p| format!(" ← #{p}"))
                                 .unwrap_or_default();
                             Line::from(format!(
-                                "• #{} [{}] {} ({}x{}, {}KB){lineage}",
+                                "• #{} [{}] [{status}] {} ({}x{}, {}KB){lineage}",
                                 a.id,
                                 a.kind.as_str(),
                                 a.name,

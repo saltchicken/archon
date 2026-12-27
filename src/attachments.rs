@@ -1,10 +1,14 @@
 use crate::tools::knowledge::sha256_hex;
 use anyhow::{Context, Result, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use image::{DynamicImage, ImageBuffer, ImageFormat, Rgba};
+use image::{
+    DynamicImage, ImageBuffer, ImageFormat, Rgba, codecs::jpeg::JpegEncoder,
+    imageops::FilterType,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
+    fmt::Write as _,
     fs,
     io::{Cursor, Read},
     path::{Path, PathBuf},
@@ -21,6 +25,14 @@ use wl_clipboard_rs::{
 
 /// Safety cap when hashing external on-disk images (50 MiB).
 const MAX_HASH_FILE_BYTES: u64 = 50 * 1024 * 1024;
+/// Default max edge length in pixels for LLM vision renditions.
+pub const DEFAULT_VISION_MAX_DIM: u32 = 1280;
+/// Minimum non-zero max edge length when downscaling for vision.
+pub const MIN_VISION_MAX_DIM: u32 = 64;
+/// JPEG quality used when re-encoding opaque resized/non-web images for vision.
+pub const VISION_JPEG_QUALITY: u8 = 85;
+/// Max cached encoded base64 vision renditions per session registry.
+const MAX_VISION_CACHE_ENTRIES: usize = 32;
 
 pub fn copy_text_to_clipboard(text: &str) -> Result<()> {
     let bytes = text.as_bytes().to_vec().into_boxed_slice();
@@ -220,6 +232,82 @@ pub struct ImageAttachment {
     pub is_external: bool,
     /// Hex-encoded SHA-256 content hash.
     pub content_hash: String,
+    /// True when this image is currently in the prompt attachment tray and will
+    /// be sent with the next user prompt.
+    pub queued_for_prompt: bool,
+    /// True once this image has been sent in at least one user message in the
+    /// session.
+    pub sent: bool,
+}
+
+/// Encoded vision-ready image payload (optionally downscaled and compressed for
+/// LLM context efficiency while keeping full-res canonical assets untouched).
+#[derive(Debug, Clone)]
+pub struct VisionRendition {
+    pub b64: String,
+    pub orig_dims: (u32, u32),
+    pub sent_dims: (u32, u32),
+    pub format_label: &'static str,
+    pub bytes_sent: usize,
+}
+
+fn encode_vision_pixels(img: &DynamicImage, has_alpha: bool) -> Result<(Vec<u8>, &'static str)> {
+    let mut out = Vec::new();
+    if has_alpha {
+        img.write_to(&mut Cursor::new(&mut out), ImageFormat::Png)
+            .context("Failed to encode image as PNG")?;
+        Ok((out, "png"))
+    } else {
+        let rgb = img.to_rgb8();
+        let mut enc = JpegEncoder::new_with_quality(&mut out, VISION_JPEG_QUALITY);
+        enc.encode_image(&rgb)
+            .context("Failed to encode image as JPEG")?;
+        Ok((out, "jpeg"))
+    }
+}
+
+/// Decodes raw image bytes, optionally downscales so the longest edge is at
+/// most `max_dim` (`0` keeps original dimensions), preserves original bytes
+/// when already PNG/JPEG/WebP and within `max_dim`, and returns base64 + dims.
+pub fn encode_image_bytes_for_vision(raw_bytes: &[u8], max_dim: u32) -> Result<VisionRendition> {
+    let effective_max = if max_dim == 0 {
+        0
+    } else {
+        max_dim.max(MIN_VISION_MAX_DIM)
+    };
+    let detected_fmt = image::guess_format(raw_bytes).ok();
+    let img = image::load_from_memory(raw_bytes).context("Cannot decode image")?;
+    let orig_dims = (img.width(), img.height());
+
+    let needs_resize =
+        effective_max > 0 && (orig_dims.0 > effective_max || orig_dims.1 > effective_max);
+    let (bytes, sent_dims, format_label) = if needs_resize {
+        let resized = img.resize(effective_max, effective_max, FilterType::Triangle);
+        let dims = (resized.width(), resized.height());
+        let (encoded, label) = encode_vision_pixels(&resized, resized.color().has_alpha())?;
+        (encoded, dims, label)
+    } else if let Some(fmt) = detected_fmt.filter(|&f| web_native_ext_and_mime(f).is_some()) {
+        let label = match fmt {
+            ImageFormat::Png => "png",
+            ImageFormat::Jpeg => "jpeg",
+            ImageFormat::WebP => "webp",
+            _ => "image",
+        };
+        (raw_bytes.to_vec(), orig_dims, label)
+    } else {
+        let (encoded, label) = encode_vision_pixels(&img, img.color().has_alpha())?;
+        (encoded, orig_dims, label)
+    };
+
+    let bytes_sent = bytes.len();
+    let b64 = SessionImageRegistry::encode_bytes(&bytes);
+    Ok(VisionRendition {
+        b64,
+        orig_dims,
+        sent_dims,
+        format_label,
+        bytes_sent,
+    })
 }
 
 /// Serializable registry metadata snapshot persisted into `session_images`.
@@ -267,6 +355,7 @@ pub struct SessionImageRegistry {
     _tmp_dir: TempDir,
     img_dir: PathBuf,
     state: Mutex<RegistryState>,
+    vision_cache: Mutex<HashMap<(String, u32), String>>,
     revision: AtomicU64,
 }
 
@@ -364,6 +453,7 @@ impl SessionImageRegistry {
                 next_id: 1,
                 entries: Vec::new(),
             }),
+            vision_cache: Mutex::new(HashMap::new()),
             revision: AtomicU64::new(0),
         })
     }
@@ -500,6 +590,148 @@ impl SessionImageRegistry {
         STANDARD.encode(bytes)
     }
 
+    /// Encode `raw_bytes` into a vision-optimized base64 payload for `max_dim`,
+    /// reusing a per-session in-memory cache keyed by `(cache_key, max_dim)` so
+    /// repeated turns never resize or re-encode the same image. Falls back to
+    /// raw base64 if `raw_bytes` cannot be decoded as a raster image.
+    pub fn vision_base64_cached(&self, cache_key: &str, raw_bytes: &[u8], max_dim: u32) -> String {
+        let key = (cache_key.to_string(), max_dim);
+        if let Some(hit) = self
+            .vision_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .cloned()
+        {
+            return hit;
+        }
+
+        let b64 = encode_image_bytes_for_vision(raw_bytes, max_dim)
+            .map(|r| r.b64)
+            .unwrap_or_else(|_| Self::encode_bytes(raw_bytes));
+
+        let mut cache = self
+            .vision_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.len() >= MAX_VISION_CACHE_ENTRIES && !cache.contains_key(&key) {
+            cache.clear();
+        }
+        cache.insert(key, b64.clone());
+        b64
+    }
+
+    /// Explicitly queue or unqueue image `#id` in the prompt attachment tray.
+    pub fn set_queued(&self, id: u64, queued: bool) -> Option<ImageAttachment> {
+        let mut state = self.lock_state();
+        let entry = state.entries.iter_mut().find(|e| e.id == id)?;
+        if entry.queued_for_prompt != queued {
+            entry.queued_for_prompt = queued;
+            let updated = entry.clone();
+            drop(state);
+            self.bump_revision();
+            return Some(updated);
+        }
+        Some(entry.clone())
+    }
+
+    /// Toggle whether image `#id` is queued to go out with the next user prompt.
+    pub fn toggle_queued(&self, id: u64) -> Option<ImageAttachment> {
+        let mut state = self.lock_state();
+        let entry = state.entries.iter_mut().find(|e| e.id == id)?;
+        entry.queued_for_prompt = !entry.queued_for_prompt;
+        let updated = entry.clone();
+        drop(state);
+        self.bump_revision();
+        Some(updated)
+    }
+
+    /// Remove a single image `#id` from the session registry (deleting its
+    /// staged file in `img_dir` if non-external; durable external files on disk
+    /// are left untouched).
+    pub fn remove_by_id(&self, id: u64) -> Option<ImageAttachment> {
+        let removed = {
+            let mut state = self.lock_state();
+            let pos = state.entries.iter().position(|e| e.id == id)?;
+            state.entries.remove(pos)
+        };
+        if !removed.is_external {
+            let _ = fs::remove_file(&removed.path);
+        }
+        self.bump_revision();
+        Some(removed)
+    }
+
+    /// Atomically drain all images currently queued for the next prompt,
+    /// flipping them to `queued_for_prompt = false, sent = true`.
+    pub fn take_queued_for_prompt(&self) -> Vec<ImageAttachment> {
+        let mut taken = Vec::new();
+        {
+            let mut state = self.lock_state();
+            for entry in &mut state.entries {
+                if entry.queued_for_prompt {
+                    entry.queued_for_prompt = false;
+                    entry.sent = true;
+                    taken.push(entry.clone());
+                }
+            }
+        }
+        if !taken.is_empty() {
+            self.bump_revision();
+        }
+        taken
+    }
+
+    /// Look up an image by its stored filename (most recent match wins).
+    pub fn find_by_name(&self, name: &str) -> Option<ImageAttachment> {
+        self.lock_state()
+            .entries
+            .iter()
+            .rev()
+            .find(|e| e.name == name)
+            .cloned()
+    }
+
+    /// Snapshot `name -> (width, height)` for dimension-aware pre-flight token
+    /// estimation.
+    pub fn dims_by_name(&self) -> HashMap<String, (u32, u32)> {
+        self.lock_state()
+            .entries
+            .iter()
+            .filter(|e| e.dimensions.0 > 0 && e.dimensions.1 > 0)
+            .map(|e| (e.name.clone(), e.dimensions))
+            .collect()
+    }
+
+    /// Format a compact Markdown catalog stub of all images currently tracked in
+    /// the session, used in compaction checkpoints so the model retains handle
+    /// awareness (`#1`, `#2`, ...) after earlier messages are summarized away.
+    pub fn format_catalog_stub(&self) -> Option<String> {
+        let entries = self.list_attachments();
+        if entries.is_empty() {
+            return None;
+        }
+        let mut out = String::from(
+            "### Session Images Still Available\nReference any of these by handle (`#N`) in `image_analyze`, `image_gen`, `image_ops`, `video_gen`, or `clipboard`:\n",
+        );
+        for e in entries {
+            let lineage = e
+                .parent_id
+                .map(|p| format!(" ← `#{p}`"))
+                .unwrap_or_default();
+            let _ = writeln!(
+                out,
+                "- `#{}` [{}] `{}` ({}x{}){lineage}",
+                e.id,
+                e.kind.as_str(),
+                e.name,
+                e.dimensions.0,
+                e.dimensions.1
+            );
+        }
+        Some(out.trim_end().to_string())
+    }
+
     /// Stage raw image bytes directly into the registry, preserving native
     /// PNG/JPEG/WebP bytes without unnecessary re-encoding.
     pub fn stage_bytes(
@@ -557,6 +789,8 @@ impl SessionImageRegistry {
             parent_id,
             is_external: false,
             content_hash,
+            queued_for_prompt: kind.is_attachment(),
+            sent: false,
         };
 
         self.lock_state().entries.push(entry.clone());
@@ -661,6 +895,8 @@ impl SessionImageRegistry {
             parent_id,
             is_external: true,
             content_hash,
+            queued_for_prompt: false,
+            sent: false,
         };
         state.entries.push(entry.clone());
         drop(state);
@@ -786,6 +1022,8 @@ impl SessionImageRegistry {
                     parent_id: rec.parent_id,
                     is_external: true,
                     content_hash: rec.sha256.clone(),
+                    queued_for_prompt: false,
+                    sent: false,
                 });
                 continue;
             }
@@ -833,6 +1071,8 @@ impl SessionImageRegistry {
                 parent_id: rec.parent_id,
                 is_external: false,
                 content_hash,
+                queued_for_prompt: false,
+                sent: true,
             });
         }
 
@@ -873,6 +1113,10 @@ impl SessionImageRegistry {
             state.entries.clear();
             state.next_id = 1;
         }
+        self.vision_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
         for entry in fs::read_dir(&self.img_dir).into_iter().flatten().flatten() {
             let _ = fs::remove_file(entry.path());
         }
@@ -1102,5 +1346,72 @@ mod tests {
         staging.clear();
         let r4 = staging.revision();
         assert!(r4 > r3);
+    }
+
+    #[test]
+    fn prompt_tray_toggle_remove_and_requeue_external_image() {
+        let staging = SessionImageRegistry::new().unwrap();
+        let src_dir = tempfile::tempdir().unwrap();
+        let src = make_png(src_dir.path());
+        let ext = make_jpeg(src_dir.path());
+
+        let staged_path = staging.import_file(&src).unwrap(); // #1 (queued by default)
+        let gen_entry = staging
+            .register_external(&ext, ImageKind::Generated, Some(1))
+            .unwrap(); // #2 (catalog-only by default)
+
+        assert!(staging.get_by_id(1).unwrap().queued_for_prompt);
+        assert!(!staging.get_by_id(2).unwrap().queued_for_prompt);
+
+        // Toggle #2 into the prompt tray, then drain the tray.
+        assert!(staging.toggle_queued(2).unwrap().queued_for_prompt);
+        let taken = staging.take_queued_for_prompt();
+        assert_eq!(taken.len(), 2);
+        assert!(!staging.get_by_id(1).unwrap().queued_for_prompt);
+        assert!(staging.get_by_id(1).unwrap().sent);
+        assert!(!staging.get_by_id(2).unwrap().queued_for_prompt);
+        assert!(staging.get_by_id(2).unwrap().sent);
+
+        // Re-queuing an already-sent image puts it back in the tray.
+        assert!(staging.set_queued(1, true).unwrap().queued_for_prompt);
+        assert_eq!(staging.take_queued_for_prompt().len(), 1);
+
+        // Removing a staged file deletes it from disk; removing an external entry preserves the file on disk.
+        assert!(staging.remove_by_id(1).is_some());
+        assert!(!staged_path.exists());
+        assert!(staging.remove_by_id(gen_entry.id).is_some());
+        assert!(ext.exists(), "external durable output must not be deleted");
+        assert!(staging.list_attachments().is_empty());
+    }
+
+    #[test]
+    fn vision_rendition_downscales_caches_and_formats_catalog_stub() {
+        let staging = SessionImageRegistry::new().unwrap();
+        let src_dir = tempfile::tempdir().unwrap();
+        let big_jpg = src_dir.path().join("big.jpg");
+        ImageBuffer::from_fn(1600, 800, |x, y| Rgb([(x % 256) as u8, (y % 256) as u8, 64]))
+            .save_with_format(&big_jpg, ImageFormat::Jpeg)
+            .unwrap();
+        let bytes = fs::read(&big_jpg).unwrap();
+
+        let rendition = encode_image_bytes_for_vision(&bytes, 800).unwrap();
+        assert_eq!(rendition.orig_dims, (1600, 800));
+        assert_eq!(rendition.sent_dims, (800, 400));
+        assert_eq!(rendition.format_label, "jpeg");
+        assert!(rendition.b64.starts_with("/9j/"));
+
+        let cached1 = staging.vision_base64_cached("key-big", &bytes, 800);
+        let cached2 = staging.vision_base64_cached("key-big", b"not-even-redecoded", 800);
+        assert_eq!(cached1, rendition.b64);
+        assert_eq!(cached1, cached2, "second call should hit the vision cache");
+
+        staging.import_file(&big_jpg).unwrap();
+        staging
+            .register_external(&big_jpg, ImageKind::Generated, Some(1))
+            .unwrap();
+        let stub = staging.format_catalog_stub().unwrap();
+        assert!(stub.contains("`#1` [import]"), "{stub}");
+        assert!(stub.contains("`#2` [generated]"), "{stub}");
+        assert!(stub.contains("← `#1`"), "{stub}");
     }
 }

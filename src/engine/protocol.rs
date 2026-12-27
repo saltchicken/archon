@@ -128,6 +128,10 @@ pub enum EngineCommand {
         replace: bool,
     },
     ClearImages,
+    /// Toggle whether session image `#id` is queued in the prompt attachment tray.
+    ToggleImageQueued(u64),
+    /// Remove a single image `#id` from the session registry.
+    RemoveImage(u64),
     SendPrompt {
         prompt: String,
         turn: TurnConfig,

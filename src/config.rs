@@ -1016,6 +1016,17 @@ pub struct AppSettings {
     /// `default_model`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vision_model: Option<String>,
+    /// Maximum edge length in pixels when downscaling images before sending
+    /// them to the main LLM on vision turns (default: `1280`; `0` sends
+    /// original dimensions). Full-resolution files are always preserved on
+    /// disk for tools (`image_gen`, `image_ops`, `video_gen`, `clipboard`).
+    pub vision_max_dim: u32,
+    /// Maximum number of recent user turns whose raw inline image bytes are
+    /// hydrated into each LLM request (default: `4`; `0` = unlimited). Older
+    /// image-bearing turns stay intact in chat history/SQLite, while the wire
+    /// payload replaces their raw bytes with a compact `#N` metadata stub so
+    /// the model can still inspect or edit them via tools on demand.
+    pub max_inline_image_turns: usize,
     /// Settings for the `subagent` tool (isolated agent loop).
     #[serde(default)]
     pub subagents: SubAgentSettings,
@@ -1314,6 +1325,8 @@ impl Default for AppSettings {
             plan_show_all: false,
             memory_include_date: true,
             vision_model: None,
+            vision_max_dim: crate::attachments::DEFAULT_VISION_MAX_DIM,
+            max_inline_image_turns: 4,
             subagents: SubAgentSettings::default(),
         }
     }

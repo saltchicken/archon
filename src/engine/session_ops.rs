@@ -68,36 +68,75 @@ impl CoreEngine {
         }
     }
 
+    pub(super) async fn handle_toggle_image_queued(&mut self, id: u64) {
+        let staging = Arc::clone(&self.attachments);
+        if let Ok((observed_rev, list)) = tokio::task::spawn_blocking(move || {
+            let _ = staging.toggle_queued(id);
+            let observed_rev = staging.revision();
+            (observed_rev, staging.list_attachments())
+        })
+        .await
+        {
+            self.last_emitted_attachments_rev = observed_rev;
+            let _ = self.tx.send(EngineEvent::AttachmentsUpdated(list));
+        }
+    }
+
+    pub(super) async fn handle_remove_image(&mut self, id: u64) {
+        let staging = Arc::clone(&self.attachments);
+        if let Ok((removed, observed_rev, list)) = tokio::task::spawn_blocking(move || {
+            let removed = staging.remove_by_id(id);
+            let observed_rev = staging.revision();
+            (removed, observed_rev, staging.list_attachments())
+        })
+        .await
+        {
+            if let Some(entry) = removed {
+                self.session.sent_images.remove(&entry.path);
+            }
+            self.last_emitted_attachments_rev = observed_rev;
+            let _ = self.tx.send(EngineEvent::AttachmentsUpdated(list));
+        }
+    }
+
     pub(super) async fn collect_unsent_images(
         &mut self,
     ) -> (Option<Vec<String>>, Vec<(String, Vec<u8>)>) {
         let staging = Arc::clone(&self.attachments);
-        let already_sent = self.session.sent_images.clone();
 
-        let (names, blobs, newly_sent) = tokio::task::spawn_blocking(move || {
-            let mut names = Vec::new();
-            let mut blobs = Vec::new();
-            let mut sent = Vec::new();
+        let (names, blobs, newly_sent, observed_rev, list) =
+            tokio::task::spawn_blocking(move || {
+                let mut names = Vec::new();
+                let mut blobs = Vec::new();
+                let mut sent = Vec::new();
 
-            for path in staging.attachment_paths() {
-                if already_sent.contains(&path) {
-                    continue;
+                for entry in staging.take_queued_for_prompt() {
+                    if entry.is_external {
+                        // External outputs (`Generated`, `Edited`, `VideoFrame`)
+                        // stay on disk and are hydrated via `external_path` without
+                        // duplicating their bytes into SQLite.
+                        if entry.path.is_file() {
+                            names.push(entry.name);
+                            sent.push(entry.path);
+                        }
+                    } else if let Ok(bytes) = std::fs::read(&entry.path) {
+                        names.push(entry.name.clone());
+                        blobs.push((entry.name, bytes));
+                        sent.push(entry.path);
+                    }
                 }
-                let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
-                    continue;
-                };
-                if let Ok(bytes) = std::fs::read(&path) {
-                    names.push(name.clone());
-                    blobs.push((name, bytes));
-                    sent.push(path);
-                }
-            }
-            (names, blobs, sent)
-        })
-        .await
-        .unwrap_or_default();
+                let observed_rev = staging.revision();
+                let list = (!names.is_empty()).then(|| staging.list_attachments());
+                (names, blobs, sent, observed_rev, list)
+            })
+            .await
+            .unwrap_or_default();
 
         self.session.sent_images.extend(newly_sent);
+        if let Some(updated_list) = list {
+            self.last_emitted_attachments_rev = observed_rev;
+            let _ = self.tx.send(EngineEvent::AttachmentsUpdated(updated_list));
+        }
         ((!names.is_empty()).then_some(names), blobs)
     }
 
@@ -753,5 +792,44 @@ mod tests {
         let (unsent_names, unsent_blobs) = engine.collect_unsent_images().await;
         assert!(unsent_names.is_none());
         assert!(unsent_blobs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn toggle_image_queued_and_remove_image_manage_prompt_tray_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.app.history_dir = tmp.path().join("sessions").to_string_lossy().into_owned();
+        let src_att = write_test_png(tmp.path(), "user.png");
+        let gen_out = write_test_png(tmp.path(), "Krea2_00002_.png");
+
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let mut engine = CoreEngine::new(cfg.startup_model(), cfg, ev_tx).unwrap();
+
+        engine.attachments.import_file(&src_att).unwrap(); // #1 (queued)
+        engine
+            .attachments
+            .register_external(&gen_out, crate::attachments::ImageKind::Generated, None)
+            .unwrap(); // #2 (catalog-only)
+
+        // Unqueue #1, queue #2 (external generated image).
+        engine.handle_toggle_image_queued(1).await;
+        engine.handle_toggle_image_queued(2).await;
+
+        let (names, blobs) = engine.collect_unsent_images().await;
+        assert_eq!(names, Some(vec!["Krea2_00002_.png".to_string()]));
+        assert!(
+            blobs.is_empty(),
+            "external images queued into prompt tray must not duplicate bytes into SQLite blobs"
+        );
+
+        // Drain events and test single-item removal.
+        while ev_rx.try_recv().is_ok() {}
+        engine.handle_remove_image(1).await;
+        assert_eq!(engine.attachments.list_attachments().len(), 1);
+        assert_eq!(engine.attachments.list_attachments()[0].id, 2);
+        let ev = ev_rx
+            .try_recv()
+            .expect("expected AttachmentsUpdated after remove");
+        assert!(matches!(ev, EngineEvent::AttachmentsUpdated(list) if list.len() == 1));
     }
 }

@@ -163,6 +163,18 @@ pub(super) fn should_auto_compact(
     meaningful_msgs >= 2
 }
 
+/// Appends a session image catalog stub to a compaction summary when images are
+/// still available in the session registry so the model retains `#N` handle
+/// awareness after earlier turns are summarized away.
+pub(super) fn append_image_catalog_stub(summary: &str, catalog_stub: Option<&str>) -> String {
+    let trimmed_summary = summary.trim();
+    match catalog_stub.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(stub) if trimmed_summary.is_empty() => stub.to_string(),
+        Some(stub) => format!("{trimmed_summary}\n\n{stub}"),
+        None => trimmed_summary.to_string(),
+    }
+}
+
 /// Builds the replacement message list after a successful compaction.
 ///
 /// When `preserved_data` is non-empty, those messages are re-injected as a
@@ -565,12 +577,15 @@ impl CoreEngine {
                 self.session.surfaced_knowledge_chunks.clear();
                 // Save a snapshot of the full pre-compaction context before it's replaced.
                 self.save_compaction_snapshot().await;
+                let image_stub = self.attachments.format_catalog_stub();
+                let summary_with_images =
+                    append_image_catalog_stub(&summary, image_stub.as_deref());
                 if let Some(pending) = pending_auto {
                     let prev_count = pending.compacted_count;
                     let pre_tokens = pending.pre_tokens;
                     let preserved_data = pending.preserved_data.clone();
                     let compacted = build_compacted_messages(
-                        &summary,
+                        &summary_with_images,
                         prev_count,
                         Some((pre_tokens, pending.preserved_trailing)),
                         &preserved_data,
@@ -591,8 +606,12 @@ impl CoreEngine {
                 } else {
                     let prev_count = self.session.messages.len();
                     let preserved_ref: &[ChatMessage] = manual_preserved.as_deref().unwrap_or(&[]);
-                    self.session.messages =
-                        build_compacted_messages(&summary, prev_count, None, preserved_ref);
+                    self.session.messages = build_compacted_messages(
+                        &summary_with_images,
+                        prev_count,
+                        None,
+                        preserved_ref,
+                    );
                     self.session.workflow.context_start_idx = None;
                     self.save_and_emit_chat(Vec::new()).await;
                     let estimated_tokens = self.emit_estimated_token_usage();
@@ -1406,5 +1425,22 @@ mod tests {
         let result = classify_for_compaction(&msgs, true, 0);
         assert_eq!(result.preserved.len(), 1);
         assert_eq!(result.preserved[0].content, "important decision");
+    }
+
+    #[test]
+    fn append_image_catalog_stub_preserves_session_image_handles_in_checkpoint() {
+        assert_eq!(append_image_catalog_stub("Summary body", None), "Summary body");
+        assert_eq!(
+            append_image_catalog_stub("Summary body", Some("   ")),
+            "Summary body"
+        );
+
+        let stub = "### Session Images Still Available\n- `#1` [paste] `paste_0001.png` (640x480)";
+        let merged = append_image_catalog_stub("Summary body", Some(stub));
+        assert!(merged.starts_with("Summary body\n\n### Session Images Still Available"));
+        assert!(merged.contains("`#1` [paste]"));
+
+        let msgs = build_compacted_messages(&merged, 10, None, &[]);
+        assert!(msgs[1].content.contains("`#1` [paste]"));
     }
 }

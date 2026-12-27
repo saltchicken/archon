@@ -7,6 +7,7 @@
 //! any network request is dispatched.
 
 use crate::{
+    attachments::MIN_VISION_MAX_DIM,
     config::Config,
     engine::protocol::TurnConfig,
     session::{ChatMessage, PinnedPage},
@@ -14,10 +15,47 @@ use crate::{
     tools::{self, SessionToolState},
 };
 use serde_json::Value;
+use std::collections::HashMap;
 
-/// Conservative token allowance per attached image when estimating pre-flight
-/// context usage (vision encoders typically consume ~258–1024 tokens per image).
+/// Conservative token allowance per attached image when dimensions are unknown
+/// (vision encoders typically consume ~258–1024 tokens per image).
 pub const ESTIMATED_TOKENS_PER_IMAGE: u64 = 512;
+
+/// Vision patch tile edge length (in pixels) used for dimension-aware image
+/// token estimation (matches Gemini's 768x768 = 258-token tiling model).
+const VISION_TILE_PX: u32 = 768;
+const TOKENS_PER_VISION_TILE: u64 = 258;
+/// Approximate text token cost of a pruned prior-image metadata stub line.
+const PRUNED_IMAGE_STUB_TOKENS: u64 = 24;
+
+/// Estimates vision tokens for an image of pixel dimensions `(w, h)` after
+/// applying the optional `max_dim` downscale cap (`0` = keep original size).
+pub fn estimate_image_tokens_for_dims(dims: (u32, u32), max_dim: u32) -> u64 {
+    let (w, h) = dims;
+    if w == 0 || h == 0 {
+        return ESTIMATED_TOKENS_PER_IMAGE;
+    }
+    let effective_max = if max_dim == 0 {
+        0
+    } else {
+        max_dim.max(MIN_VISION_MAX_DIM)
+    };
+    let (sent_w, sent_h) = if effective_max > 0 && (w > effective_max || h > effective_max) {
+        let longest = f64::from(w.max(h));
+        let scale = f64::from(effective_max) / longest;
+        (
+            ((f64::from(w) * scale).round() as u32).max(1),
+            ((f64::from(h) * scale).round() as u32).max(1),
+        )
+    } else {
+        (w, h)
+    };
+    let tiles_x = u64::from(sent_w.div_ceil(VISION_TILE_PX).max(1));
+    let tiles_y = u64::from(sent_h.div_ceil(VISION_TILE_PX).max(1));
+    tiles_x
+        .saturating_mul(tiles_y)
+        .saturating_mul(TOKENS_PER_VISION_TILE)
+}
 
 /// Approximate bytes per token used for raw pre-flight estimation before any
 /// provider-specific calibration is observed.
@@ -167,10 +205,40 @@ pub fn estimate_json_bytes(val: &Value) -> usize {
 /// using the same inclusion/exclusion semantics as
 /// `provider::sanitize_messages_for_turn`.
 pub fn estimate_messages_tokens(messages: &[ChatMessage]) -> (u64, u64) {
-    let mut total_bytes: usize = 0;
-    let mut total_images: u64 = 0;
+    estimate_messages_tokens_with_options(messages, None, 0, 0)
+}
 
-    for m in messages {
+fn estimate_messages_tokens_with_options(
+    messages: &[ChatMessage],
+    image_dims: Option<&HashMap<String, (u32, u32)>>,
+    vision_max_dim: u32,
+    max_inline_image_turns: usize,
+) -> (u64, u64) {
+    let mut total_bytes: usize = 0;
+    let mut total_image_tokens: u64 = 0;
+    let mut extra_stub_tokens: u64 = 0;
+
+    let image_msg_indices: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| {
+            !matches!(m.role.as_str(), "assistant" | "local" | "hook" | "error")
+                && m.image_names
+                    .as_ref()
+                    .is_some_and(|names| !names.is_empty())
+        })
+        .map(|(idx, _)| idx)
+        .collect();
+
+    let keep_from_idx = if max_inline_image_turns == 0
+        || image_msg_indices.len() <= max_inline_image_turns
+    {
+        0
+    } else {
+        image_msg_indices[image_msg_indices.len() - max_inline_image_turns]
+    };
+
+    for (idx, m) in messages.iter().enumerate() {
         match m.role.as_str() {
             "assistant" => {
                 let has_content = !m.content.trim().is_empty();
@@ -211,20 +279,33 @@ pub fn estimate_messages_tokens(messages: &[ChatMessage]) -> (u64, u64) {
                 if let Some(name) = m.tool_name.as_deref().filter(|n| !n.is_empty()) {
                     total_bytes += name.len() + 12;
                 }
-                let img_count = m
-                    .image_names
-                    .as_ref()
-                    .map(Vec::len)
-                    .or_else(|| m.images.as_ref().map(Vec::len))
-                    .unwrap_or(0);
-                total_images = total_images.saturating_add(img_count as u64);
+                if let Some(names) = m.image_names.as_ref().filter(|n| !n.is_empty()) {
+                    if idx < keep_from_idx {
+                        extra_stub_tokens = extra_stub_tokens.saturating_add(
+                            (names.len() as u64).saturating_mul(PRUNED_IMAGE_STUB_TOKENS),
+                        );
+                    } else {
+                        for name in names {
+                            let img_tok = image_dims
+                                .and_then(|map| map.get(name).copied())
+                                .map_or(ESTIMATED_TOKENS_PER_IMAGE, |dims| {
+                                    estimate_image_tokens_for_dims(dims, vision_max_dim)
+                                });
+                            total_image_tokens = total_image_tokens.saturating_add(img_tok);
+                        }
+                    }
+                } else if let Some(imgs) = m.images.as_ref().filter(|i| !i.is_empty()) {
+                    total_image_tokens = total_image_tokens.saturating_add(
+                        (imgs.len() as u64).saturating_mul(ESTIMATED_TOKENS_PER_IMAGE),
+                    );
+                }
             }
         }
     }
 
     (
-        bytes_to_tokens(total_bytes),
-        total_images.saturating_mul(ESTIMATED_TOKENS_PER_IMAGE),
+        bytes_to_tokens(total_bytes).saturating_add(extra_stub_tokens),
+        total_image_tokens,
     )
 }
 
@@ -237,6 +318,29 @@ pub fn estimate_turn_tokens(
     session_id: Option<&str>,
     session_tools: &SessionToolState,
     pinned_pages: &[PinnedPage],
+) -> ContextTokenBreakdown {
+    estimate_turn_tokens_with_image_dims(
+        config,
+        messages,
+        turn,
+        session_id,
+        session_tools,
+        pinned_pages,
+        None,
+    )
+}
+
+/// Same as [`estimate_turn_tokens`], additionally incorporating per-image
+/// dimensions from [`SessionImageRegistry`](crate::attachments::SessionImageRegistry)
+/// and `config.app.max_inline_image_turns` / `vision_max_dim`.
+pub fn estimate_turn_tokens_with_image_dims(
+    config: &Config,
+    messages: &[ChatMessage],
+    turn: &TurnConfig,
+    session_id: Option<&str>,
+    session_tools: &SessionToolState,
+    pinned_pages: &[PinnedPage],
+    image_dims: Option<&HashMap<String, (u32, u32)>>,
 ) -> ContextTokenBreakdown {
     let active_skill = turn.skill.name.as_deref();
     let effective_system_prompt = skills::compose_system_prompt_for_turn(
@@ -265,7 +369,12 @@ pub fn estimate_turn_tokens(
         0
     };
 
-    let (mut message_tokens, image_tokens) = estimate_messages_tokens(messages);
+    let (mut message_tokens, image_tokens) = estimate_messages_tokens_with_options(
+        messages,
+        image_dims,
+        config.app.vision_max_dim,
+        config.app.max_inline_image_turns,
+    );
     if let Some(plan_block) =
         crate::provider::active_plan_block_for_turn(config, turn, session_id, session_tools)
     {
@@ -453,5 +562,59 @@ mod tests {
 
         high.reset();
         assert!((high.scale() - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn estimate_turn_tokens_respects_image_dims_and_inline_turn_pruning() {
+        // 512x512 -> 1 tile (258 tokens).
+        assert_eq!(estimate_image_tokens_for_dims((512, 512), 1280), 258);
+        // 4000x3000 capped at 1280 -> 1280x960 -> 2x2 = 4 tiles (1032 tokens).
+        assert_eq!(estimate_image_tokens_for_dims((4000, 3000), 1280), 1032);
+        // Unknown dims fall back to default allowance.
+        assert_eq!(
+            estimate_image_tokens_for_dims((0, 0), 1280),
+            ESTIMATED_TOKENS_PER_IMAGE
+        );
+
+        let mut cfg = Config::default();
+        cfg.app.vision_max_dim = 1280;
+        cfg.app.max_inline_image_turns = 2;
+
+        let mut dims = HashMap::new();
+        dims.insert("small.png".into(), (512, 512));
+        dims.insert("big.png".into(), (4000, 3000));
+
+        let msgs = vec![
+            ChatMessage {
+                image_names: Some(vec!["big.png".into()]),
+                ..ChatMessage::new("user", "old 1")
+            },
+            ChatMessage {
+                image_names: Some(vec!["big.png".into()]),
+                ..ChatMessage::new("user", "old 2")
+            },
+            ChatMessage {
+                image_names: Some(vec!["small.png".into()]),
+                ..ChatMessage::new("user", "recent 1")
+            },
+            ChatMessage {
+                image_names: Some(vec!["big.png".into()]),
+                ..ChatMessage::new("user", "recent 2")
+            },
+        ];
+
+        let turn = sample_turn(false, "");
+        let session_tools = SessionToolState::default();
+        let est = estimate_turn_tokens_with_image_dims(
+            &cfg,
+            &msgs,
+            &turn,
+            None,
+            &session_tools,
+            &[],
+            Some(&dims),
+        );
+        // Only the last 2 image turns ("small.png" = 258, "big.png" = 1032) incur full vision tokens.
+        assert_eq!(est.image_tokens, 258 + 1032);
     }
 }

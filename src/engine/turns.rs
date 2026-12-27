@@ -267,21 +267,23 @@ impl CoreEngine {
 
         let sessions = Arc::clone(&self.sessions);
         let session_id = self.session.id.clone();
+        let registry = Arc::clone(&self.attachments);
+        let vision_max_dim = self.config.app.vision_max_dim;
+        let max_inline_image_turns = self.config.app.max_inline_image_turns;
 
-        // Clone lightweight messages (without Base64 payloads) and hydrate Base64
-        // strings directly from the SQLite database into the transient `hydrated_msgs`.
-        let mut msgs = self.active_context_messages().to_vec();
+        // Clone lightweight messages (without Base64 payloads) and hydrate
+        // vision-optimized Base64 payloads for the recent inline window while
+        // replacing older image payloads with compact `#id` metadata stubs.
+        let msgs = self.active_context_messages().to_vec();
         let hydrated_msgs = tokio::task::spawn_blocking(move || {
-            for msg in &mut msgs {
-                let Some(names) = &msg.image_names else {
-                    continue;
-                };
-                let b64s = sessions.load_images_base64(&session_id, names);
-                if !b64s.is_empty() {
-                    msg.images = Some(b64s);
-                }
-            }
-            msgs
+            hydrate_messages_for_turn(
+                msgs,
+                &sessions,
+                &session_id,
+                &registry,
+                vision_max_dim,
+                max_inline_image_turns,
+            )
         })
         .await
         .unwrap_or_else(|_| self.active_context_messages().to_vec());
@@ -875,6 +877,109 @@ impl CoreEngine {
     }
 }
 
+/// Hydrates a cloned message list for a provider turn:
+/// - Keeps vision-optimized Base64 payloads only for the most recent
+///   `max_inline_image_turns` image-bearing messages (`0` = keep all).
+/// - Encodes hydrated images through `SessionImageRegistry::vision_base64_cached`
+///   at `vision_max_dim` (`0` = original dimensions), loading bytes from the
+///   live file on disk when present or falling back to SQLite `session_images`.
+/// - Replaces pruned older messages' raw image bytes with a compact `#id`
+///   metadata stub so the model can still inspect or edit them via tools.
+fn hydrate_messages_for_turn(
+    mut msgs: Vec<ChatMessage>,
+    sessions: &crate::session::SessionManager,
+    session_id: &str,
+    registry: &crate::attachments::SessionImageRegistry,
+    vision_max_dim: u32,
+    max_inline_image_turns: usize,
+) -> Vec<ChatMessage> {
+    let image_msg_indices: Vec<usize> = msgs
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| {
+            m.image_names
+                .as_ref()
+                .is_some_and(|names| !names.is_empty())
+        })
+        .map(|(idx, _)| idx)
+        .collect();
+
+    if image_msg_indices.is_empty() {
+        return msgs;
+    }
+
+    let keep_from_idx = if max_inline_image_turns == 0
+        || image_msg_indices.len() <= max_inline_image_turns
+    {
+        0
+    } else {
+        image_msg_indices[image_msg_indices.len() - max_inline_image_turns]
+    };
+
+    for idx in image_msg_indices {
+        let Some(names) = msgs[idx].image_names.clone() else {
+            continue;
+        };
+
+        if idx < keep_from_idx {
+            msgs[idx].images = None;
+            let mut stub_lines = Vec::with_capacity(names.len());
+            for name in &names {
+                if let Some(entry) = registry.find_by_name(name) {
+                    stub_lines.push(format!(
+                        "  - #{} [{}] {} ({}x{})",
+                        entry.id,
+                        entry.kind.as_str(),
+                        entry.name,
+                        entry.dimensions.0,
+                        entry.dimensions.1
+                    ));
+                } else {
+                    stub_lines.push(format!("  - {name}"));
+                }
+            }
+            let stub = format!(
+                "[Prior image(s) omitted from inline payload to save context — still available via `image_analyze`, `image_gen`, `image_ops`, or `clipboard`:\n{}\n]",
+                stub_lines.join("\n")
+            );
+            if msgs[idx].content.trim().is_empty() {
+                msgs[idx].content = stub;
+            } else {
+                msgs[idx].content.push_str("\n\n");
+                msgs[idx].content.push_str(&stub);
+            }
+            continue;
+        }
+
+        let mut b64s = Vec::with_capacity(names.len());
+        for name in &names {
+            let entry = registry.find_by_name(name);
+            let raw_bytes = entry
+                .as_ref()
+                .and_then(|e| std::fs::read(&e.path).ok())
+                .or_else(|| {
+                    sessions
+                        .load_images(session_id, std::slice::from_ref(name))
+                        .into_iter()
+                        .next()
+                        .map(|(_, bytes)| bytes)
+                });
+            if let Some(bytes) = raw_bytes {
+                let cache_key = entry
+                    .as_ref()
+                    .filter(|e| !e.content_hash.is_empty())
+                    .map_or(name.as_str(), |e| e.content_hash.as_str());
+                b64s.push(registry.vision_base64_cached(cache_key, &bytes, vision_max_dim));
+            }
+        }
+        if !b64s.is_empty() {
+            msgs[idx].images = Some(b64s);
+        }
+    }
+
+    msgs
+}
+
 fn plan_autoloop_prompt(ask_user_enabled: bool) -> &'static str {
     if ask_user_enabled {
         "Continue working through `<plan>`. Work on the FIRST task (the current one), then remove it with `plan` (`action: \"remove\"`) once finished so the next becomes current. If you need user input before proceeding, call `ask_user`."
@@ -1264,5 +1369,76 @@ mod tests {
         let (names, blobs) = engine.collect_unsent_images().await;
         assert_eq!(names.as_ref().map(Vec::len), Some(1));
         assert_eq!(blobs.len(), 1);
+    }
+
+    #[test]
+    fn hydrate_messages_for_turn_downscales_recent_and_prunes_older_with_stubs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sessions =
+            crate::session::SessionManager::new(&tmp.path().join("sessions").to_string_lossy())
+                .unwrap();
+        let registry = crate::attachments::SessionImageRegistry::new().unwrap();
+
+        let img1_path = tmp.path().join("img1.jpg");
+        let img2_path = tmp.path().join("img2.jpg");
+        let img3_path = tmp.path().join("img3.jpg");
+        for (p, w, h) in [(&img1_path, 320, 240), (&img2_path, 1600, 800), (&img3_path, 400, 300)] {
+            image::ImageBuffer::from_fn(w, h, |x, y| {
+                image::Rgb([(x % 256) as u8, (y % 256) as u8, 100])
+            })
+            .save_with_format(p, image::ImageFormat::Jpeg)
+            .unwrap();
+        }
+
+        let s1 = registry.import_file(&img1_path).unwrap();
+        let s2 = registry.import_file(&img2_path).unwrap();
+        let s3 = registry.import_file(&img3_path).unwrap();
+        let n1 = s1.file_name().unwrap().to_string_lossy().into_owned();
+        let n2 = s2.file_name().unwrap().to_string_lossy().into_owned();
+        let n3 = s3.file_name().unwrap().to_string_lossy().into_owned();
+
+        let msgs = vec![
+            ChatMessage {
+                image_names: Some(vec![n1.clone()]),
+                ..ChatMessage::new("user", "First screenshot")
+            },
+            ChatMessage::new("assistant", "Got first."),
+            ChatMessage {
+                image_names: Some(vec![n2.clone()]),
+                ..ChatMessage::new("user", "Large photo")
+            },
+            ChatMessage::new("assistant", "Got second."),
+            ChatMessage {
+                image_names: Some(vec![n3.clone()]),
+                ..ChatMessage::new("user", "Latest photo")
+            },
+        ];
+
+        // Keep only the latest 2 image turns, downscaling >800px.
+        let hydrated = hydrate_messages_for_turn(msgs.clone(), &sessions, "s1", &registry, 800, 2);
+
+        // Turn 0 is pruned: no raw image bytes, metadata stub appended with `#1` handle.
+        assert!(hydrated[0].images.is_none());
+        assert!(hydrated[0].content.contains("First screenshot"));
+        assert!(hydrated[0].content.contains("#1 [import]"));
+        assert!(hydrated[0].content.contains("320x240"));
+
+        // Turn 2 (1600x800) is hydrated & downscaled to 800x400 JPEG.
+        let b64_2 = &hydrated[2].images.as_ref().unwrap()[0];
+        assert!(b64_2.starts_with("/9j/"));
+        let decoded_2 = image::load_from_memory(
+            &base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64_2).unwrap(),
+        )
+        .unwrap();
+        assert_eq!((decoded_2.width(), decoded_2.height()), (800, 400));
+
+        // Turn 4 (400x300) is hydrated verbatim.
+        assert_eq!(hydrated[4].images.as_ref().map(Vec::len), Some(1));
+
+        // Unlimited (`max_inline_image_turns = 0`) hydrates all 3.
+        let all_hydrated = hydrate_messages_for_turn(msgs, &sessions, "s1", &registry, 800, 0);
+        assert_eq!(all_hydrated[0].images.as_ref().map(Vec::len), Some(1));
+        assert_eq!(all_hydrated[2].images.as_ref().map(Vec::len), Some(1));
+        assert_eq!(all_hydrated[4].images.as_ref().map(Vec::len), Some(1));
     }
 }

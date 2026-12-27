@@ -494,13 +494,15 @@ impl CoreEngine {
     }
 
     fn estimate_context_tokens_for(&self, turn: &TurnConfig) -> (u64, u64) {
-        let breakdown = context_tokens::estimate_turn_tokens(
+        let image_dims = self.attachments.dims_by_name();
+        let breakdown = context_tokens::estimate_turn_tokens_with_image_dims(
             &self.config,
             self.active_context_messages(),
             turn,
             Some(self.session.id.as_str()),
             &self.session.tools,
             &self.session.pinned_pages,
+            Some(&image_dims),
         );
         let raw = breakdown.total();
         let calibrated = self.token_calibration.apply(raw);
@@ -625,6 +627,8 @@ impl CoreEngine {
             EngineCommand::PasteClipboard
             | EngineCommand::ImportFile(_)
             | EngineCommand::ClearImages
+            | EngineCommand::ToggleImageQueued(_)
+            | EngineCommand::RemoveImage(_)
             | EngineCommand::PinPage { .. }
             | EngineCommand::UnpinPage(_)
             | EngineCommand::ListPinnedPages
@@ -768,6 +772,14 @@ impl CoreEngine {
             EngineCommand::ClearImages => {
                 info!("Clearing attached images");
                 self.clear_attachments().await;
+            }
+            EngineCommand::ToggleImageQueued(id) => {
+                info!("Toggling prompt queue for image #{id}");
+                self.handle_toggle_image_queued(id).await;
+            }
+            EngineCommand::RemoveImage(id) => {
+                info!("Removing image #{id}");
+                self.handle_remove_image(id).await;
             }
             EngineCommand::PinPage {
                 url,

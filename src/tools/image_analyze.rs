@@ -13,25 +13,22 @@ use super::{
     executor::progress::TOOL_ACTIVE_MODEL,
     image_ref::{EmptyFallback, resolve_local_image},
 };
-use crate::attachments::ImageStaging;
+use crate::attachments::{
+    DEFAULT_VISION_MAX_DIM, MIN_VISION_MAX_DIM, encode_image_bytes_for_vision,
+};
 use crate::config::Config;
 use crate::provider::Provider;
 use anyhow::{Context, Result, bail};
-use image::codecs::jpeg::JpegEncoder;
-use image::imageops::FilterType;
-use image::{DynamicImage, ImageFormat};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::fmt::Write as _;
 use std::fs;
-use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 const DEFAULT_PROMPT: &str = "Describe this image in clear, objective detail.";
-const DEFAULT_MAX_DIM: u32 = 1280;
-const MIN_MAX_DIM: u32 = 64;
-const JPEG_QUALITY: u8 = 85;
+const DEFAULT_MAX_DIM: u32 = DEFAULT_VISION_MAX_DIM;
+const MIN_MAX_DIM: u32 = MIN_VISION_MAX_DIM;
 const MAX_IMAGES_PER_CALL: usize = 8;
 const MAX_IMAGE_FILE_BYTES: u64 = 25 * 1024 * 1024;
 
@@ -138,28 +135,6 @@ fn collect_selectors(args: &ImageAnalyzeArgs) -> Result<Vec<String>> {
     Ok(selectors)
 }
 
-fn is_web_image_format(fmt: ImageFormat) -> bool {
-    matches!(
-        fmt,
-        ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP
-    )
-}
-
-fn encode_image_bytes(img: &DynamicImage, has_alpha: bool) -> Result<(Vec<u8>, &'static str)> {
-    let mut out = Vec::new();
-    if has_alpha {
-        img.write_to(&mut Cursor::new(&mut out), ImageFormat::Png)
-            .context("Failed to encode image as PNG")?;
-        Ok((out, "png"))
-    } else {
-        let rgb = img.to_rgb8();
-        let mut enc = JpegEncoder::new_with_quality(&mut out, JPEG_QUALITY);
-        enc.encode_image(&rgb)
-            .context("Failed to encode image as JPEG")?;
-        Ok((out, "jpeg"))
-    }
-}
-
 struct EncodedImage {
     path: PathBuf,
     b64: String,
@@ -186,39 +161,15 @@ fn encode_image_for_vision(path: &Path, max_dim: u32) -> Result<EncodedImage> {
 
     let raw_bytes =
         fs::read(path).with_context(|| format!("Cannot read image file: {}", path.display()))?;
-    let detected_fmt = image::guess_format(&raw_bytes).ok();
-    let img = image::load_from_memory(&raw_bytes)
+    let rendition = encode_image_bytes_for_vision(&raw_bytes, max_dim)
         .with_context(|| format!("Cannot decode image file: {}", path.display()))?;
-    let orig_dims = (img.width(), img.height());
-
-    let needs_resize = max_dim > 0 && (orig_dims.0 > max_dim || orig_dims.1 > max_dim);
-    let (bytes, sent_dims, format_label) = if needs_resize {
-        let resized = img.resize(max_dim, max_dim, FilterType::Triangle);
-        let dims = (resized.width(), resized.height());
-        let (encoded, label) = encode_image_bytes(&resized, resized.color().has_alpha())?;
-        (encoded, dims, label)
-    } else if let Some(fmt) = detected_fmt.filter(|&f| is_web_image_format(f)) {
-        let label = match fmt {
-            ImageFormat::Png => "png",
-            ImageFormat::Jpeg => "jpeg",
-            ImageFormat::WebP => "webp",
-            _ => "image",
-        };
-        (raw_bytes, orig_dims, label)
-    } else {
-        let (encoded, label) = encode_image_bytes(&img, img.color().has_alpha())?;
-        (encoded, orig_dims, label)
-    };
-
-    let bytes_sent = bytes.len();
-    let b64 = ImageStaging::encode_bytes(&bytes);
     Ok(EncodedImage {
         path: path.to_path_buf(),
-        b64,
-        orig_dims,
-        sent_dims,
-        format_label,
-        bytes_sent,
+        b64: rendition.b64,
+        orig_dims: rendition.orig_dims,
+        sent_dims: rendition.sent_dims,
+        format_label: rendition.format_label,
+        bytes_sent: rendition.bytes_sent,
     })
 }
 
@@ -488,8 +439,9 @@ impl AsyncTool for Tool {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
+    use crate::attachments::ImageStaging;
     use crate::tools::SessionToolState;
-    use image::{ImageBuffer, Rgb, Rgba};
+    use image::{ImageBuffer, ImageFormat, Rgb, Rgba};
     use serde_json::json;
 
     fn test_ctx(dir: &Path) -> ToolContext {
