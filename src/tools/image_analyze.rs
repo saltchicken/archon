@@ -8,7 +8,11 @@
 //! context window clean when scanning many images (e.g. captioning a LoRA
 //! dataset) and works even when the active session model is text-only.
 
-use super::{AsyncTool, ToolContext, ToolMeta, executor::progress::TOOL_ACTIVE_MODEL, image_ops};
+use super::{
+    AsyncTool, ToolContext, ToolMeta,
+    executor::progress::TOOL_ACTIVE_MODEL,
+    image_ref::{EmptyFallback, resolve_local_image},
+};
 use crate::attachments::ImageStaging;
 use crate::config::Config;
 use crate::provider::Provider;
@@ -427,8 +431,8 @@ impl AsyncTool for Tool {
         let mut encoded = tokio::task::spawn_blocking(move || -> Result<Vec<EncodedImage>> {
             let mut items = Vec::with_capacity(selectors.len());
             for sel in &selectors {
-                let path = image_ops::resolve_input_image(sel, &ctx_clone)?;
-                items.push(encode_image_for_vision(&path, max_dim)?);
+                let resolved = resolve_local_image(sel, &ctx_clone, EmptyFallback::LatestAttachment)?;
+                items.push(encode_image_for_vision(&resolved.path, max_dim)?);
             }
             Ok(items)
         })
@@ -650,8 +654,9 @@ mod tests {
         let path = write_rgb_jpeg(tmp.path(), "face.jpg", 64, 64);
         let ctx = test_ctx(tmp.path());
 
-        let resolved = image_ops::resolve_input_image("face.jpg", &ctx).unwrap();
-        assert_eq!(resolved, dunce::canonicalize(path).unwrap());
+        let resolved =
+            resolve_local_image("face.jpg", &ctx, EmptyFallback::LatestAttachment).unwrap();
+        assert_eq!(resolved.path, dunce::canonicalize(path).unwrap());
     }
 
     #[test]

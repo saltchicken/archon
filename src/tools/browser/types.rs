@@ -1,6 +1,5 @@
 use schemars::JsonSchema;
 use serde::Deserialize;
-use std::path::PathBuf;
 
 // ── Shared constants ────────────────────────────────────────────────────────
 
@@ -209,11 +208,4 @@ pub struct Tool;
 
 fn default_true() -> bool {
     true
-}
-
-pub(crate) fn extract_screenshot_path(output: &str) -> Option<PathBuf> {
-    let first_line = output.lines().next()?.trim();
-    let (_, path_str) = first_line.split_once(" bytes) to ")?;
-    let trimmed = path_str.trim();
-    (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
 }

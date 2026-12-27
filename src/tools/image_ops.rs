@@ -14,7 +14,12 @@
 //! it inline in the conversation window (see [`crate::ui::images`] /
 //! [`crate::ui::markdown::extract_image_refs`]).
 
-use super::{BlockingTool, ToolContext, ToolMeta, image_gen};
+use super::{
+    BlockingTool, ToolContext, ToolMeta,
+    comfyui::canonical_if_under_image_dirs,
+    image_gen,
+    image_ref::{EmptyFallback, resolve_local_image},
+};
 use anyhow::{Context, Result, bail};
 use image::{
     DynamicImage, GenericImageView, ImageFormat, Rgba,
@@ -144,90 +149,12 @@ pub struct ImageArgs {
 
 // ── Input resolution ─────────────────────────────────────────────────────────
 
-/// Staged attachment paths for the active session (empty when none are staged).
-fn attachments(ctx: &ToolContext) -> Vec<PathBuf> {
-    ctx.attachments
-        .as_ref()
-        .map(|s| s.attachment_paths())
-        .unwrap_or_default()
-}
-
-/// Resolve the input image to a readable local path.
-///
-/// Accepts an attachment selector (`"attachment"`, `"attachment:N"`), a local
-/// path under the workspace / `read_roots` / system temp dir, or (when empty)
-/// falls back to the most recent staged attachment.
+/// Resolve the input image to a readable local path via the unified session
+/// image resolver (`#N`, `img:N`, `attachment`, `attachment:N`,
+/// `last_generated`, `last_edited`, `last_screenshot`, `last_video`, or local
+/// path).
 pub(super) fn resolve_input_image(raw: &str, ctx: &ToolContext) -> Result<PathBuf> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return attachments(ctx).into_iter().last().ok_or_else(|| {
-            anyhow::anyhow!(
-                "No input image. Pass `image=<path>` or attach an image in the TUI first."
-            )
-        });
-    }
-
-    let token = trimmed.strip_prefix('@').unwrap_or(trimmed);
-    let lower = token.to_ascii_lowercase();
-
-    if lower == "attachment" || lower == "attachment:last" {
-        return attachments(ctx).into_iter().last().ok_or_else(|| {
-            anyhow::anyhow!(
-                "No attached image found for `{trimmed}`. Attach an image in the TUI first."
-            )
-        });
-    }
-
-    if let Some(idx) = lower.strip_prefix("attachment:") {
-        let n: usize = idx.trim().parse().map_err(|_| {
-            anyhow::anyhow!(
-                "Invalid attachment selector `{trimmed}`. Use `attachment` (latest) or a 1-based index like `attachment:1`."
-            )
-        })?;
-        if n < 1 {
-            bail!("Attachment index must be >= 1, got {n}.");
-        }
-        return attachments(ctx).into_iter().nth(n - 1).ok_or_else(|| {
-            anyhow::anyhow!("Attachment `{trimmed}` not found (attach at least {n} image(s)).")
-        });
-    }
-
-    resolve_local_image(trimmed, ctx)
-}
-
-/// Resolve a local image path, allowing the configured image output directory
-/// (shared with `image_gen`) and the system temp dir (for backward
-/// compatibility) in addition to the workspace and configured `read_roots`.
-fn resolve_local_image(raw: &str, ctx: &ToolContext) -> Result<PathBuf> {
-    let output_dir = image_gen::resolve_image_output_dir(&ctx.config.comfyui, &ctx.root);
-    let expanded = shellexpand::tilde(raw);
-    let candidate = Path::new(expanded.as_ref());
-
-    // Accept files inside the configured image output directory (absolute or
-    // workspace-relative), plus absolute paths inside the system temp dir for
-    // backward compatibility with pre-`output_dir` images. Relative paths never
-    // match the temp-dir fallback so workspace exclusion rules still apply when
-    // `ctx.root` itself lives under `/tmp`.
-    let allowed_image_dir_path = if candidate.is_absolute() {
-        image_gen::canonical_if_under_image_dirs(candidate, &output_dir)
-    } else {
-        image_gen::canonical_if_under_root(&ctx.root.join(candidate), &output_dir)
-    };
-    if let Some(canon) = allowed_image_dir_path {
-        ensure_image_file(&canon)?;
-        return Ok(canon);
-    }
-
-    let p = ctx.resolve_readable_path(expanded.as_ref())?;
-    ensure_image_file(&p)?;
-    Ok(p)
-}
-
-fn ensure_image_file(p: &Path) -> Result<()> {
-    if !p.is_file() {
-        bail!("Input is not a file: {}", p.display());
-    }
-    Ok(())
+    resolve_local_image(raw, ctx, EmptyFallback::LatestAttachment).map(|r| r.path)
 }
 
 // ── Output resolution & saving ───────────────────────────────────────────────
@@ -304,7 +231,7 @@ fn resolve_output(
 ) -> Result<PathBuf> {
     if args.in_place {
         let out_dir = image_gen::resolve_image_output_dir(&ctx.config.comfyui, &ctx.root);
-        let in_media_dir = image_gen::canonical_if_under_image_dirs(input, &out_dir).is_some();
+        let in_media_dir = canonical_if_under_image_dirs(input, &out_dir).is_some();
         let in_write_root = dunce::canonicalize(input)
             .ok()
             .is_some_and(|c| ctx.matching_write_root(&c).is_some());
@@ -611,10 +538,28 @@ fn finish(
     let buf = out.to_rgba8();
     save_buffer(&buf, &out_path, fmt, args.quality)?;
 
+    let registered = ctx.attachments.as_deref().and_then(|reg| {
+        let parent_id = reg.id_for_path(input);
+        reg.register_external_for_session(
+            ctx.session_id.as_deref(),
+            &out_path,
+            crate::attachments::ImageKind::Edited,
+            parent_id,
+        )
+    });
+
     let size = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
     let (w, h) = out.dimensions();
+    let handle_tag = registered
+        .as_ref()
+        .map(|e| format!(" [#{}]", e.id))
+        .unwrap_or_default();
     let mut s = String::new();
-    let _ = writeln!(s, "{verb} image ({detail}) -> {w}x{h} ({} KB)", size / 1024);
+    let _ = writeln!(
+        s,
+        "{verb} image ({detail}) -> {w}x{h} ({} KB){handle_tag}",
+        size / 1024
+    );
     let _ = writeln!(s, "  image: {}", out_path.display());
     Ok(s)
 }
@@ -1014,13 +959,13 @@ mod tests {
 
         // Absolute path under custom output_dir resolves.
         assert_eq!(
-            resolve_local_image(&out_png.to_string_lossy(), &ctx).unwrap(),
+            resolve_input_image(&out_png.to_string_lossy(), &ctx).unwrap(),
             dunce::canonicalize(&out_png).unwrap()
         );
 
         // Absolute path under system temp dir remains accepted for backward compat.
         assert_eq!(
-            resolve_local_image(&tmp_png.to_string_lossy(), &ctx).unwrap(),
+            resolve_input_image(&tmp_png.to_string_lossy(), &ctx).unwrap(),
             dunce::canonicalize(&tmp_png).unwrap()
         );
 
@@ -1031,12 +976,12 @@ mod tests {
         let mut rel_ctx = ctx_for(ws.path());
         rel_ctx.config.comfyui.output_dir = ".generated".into();
         assert_eq!(
-            resolve_local_image(".generated/rel.png", &rel_ctx).unwrap(),
+            resolve_input_image(".generated/rel.png", &rel_ctx).unwrap(),
             dunce::canonicalize(&rel_png).unwrap()
         );
 
         // Relative traversal outside workspace is rejected (does not fall back to temp dir).
-        assert!(resolve_local_image("../outside.png", &rel_ctx).is_err());
+        assert!(resolve_input_image("../outside.png", &rel_ctx).is_err());
 
         let _ = fs::remove_file(&tmp_png);
     }
@@ -1060,5 +1005,47 @@ mod tests {
         assert!(missing_out_dir.is_dir());
         assert_eq!(saved.parent(), Some(missing_out_dir.as_path()));
         assert_eq!(image::image_dimensions(&saved).unwrap(), (8, 8));
+    }
+
+    #[test]
+    fn image_ops_registers_edited_output_with_lineage_and_resolves_handles() {
+        let ws = tempfile::tempdir().unwrap();
+        let out_dir = tempfile::tempdir().unwrap();
+        let src = make_png(ws.path(), "src.png", 32, 16);
+
+        let reg = std::sync::Arc::new(crate::attachments::SessionImageRegistry::new().unwrap());
+        reg.import_file(&src).unwrap(); // #1
+
+        let mut ctx = ctx_for(ws.path());
+        ctx.config.comfyui.output_dir = out_dir.path().to_string_lossy().into_owned();
+        ctx.attachments = Some(std::sync::Arc::clone(&reg));
+
+        // Resize `#1` -> registers `#2` (Edited, parent_id = Some(1)).
+        let resize_args: ImageArgs = serde_json::from_value(serde_json::json!({
+            "action": "resize",
+            "image": "#1",
+            "width": 16,
+            "height": 8
+        }))
+        .unwrap();
+        let out1 = Tool::execute(resize_args, &ctx).unwrap();
+        assert!(out1.contains("[#2]"), "{out1}");
+        let e2 = reg.get_by_id(2).unwrap();
+        assert_eq!(e2.kind, crate::attachments::ImageKind::Edited);
+        assert_eq!(e2.parent_id, Some(1));
+        assert_eq!(e2.dimensions, (16, 8));
+
+        // Flip `last_edited` -> registers `#3` (Edited, parent_id = Some(2)).
+        let flip_args: ImageArgs = serde_json::from_value(serde_json::json!({
+            "action": "flip",
+            "image": "last_edited",
+            "direction": "horizontal"
+        }))
+        .unwrap();
+        let out2 = Tool::execute(flip_args, &ctx).unwrap();
+        assert!(out2.contains("[#3]"), "{out2}");
+        let e3 = reg.get_by_id(3).unwrap();
+        assert_eq!(e3.kind, crate::attachments::ImageKind::Edited);
+        assert_eq!(e3.parent_id, Some(2));
     }
 }

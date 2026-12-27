@@ -689,16 +689,25 @@ impl TuiApp {
             StatePanel::Images => {
                 let lines = if self.attachments.is_empty() {
                     vec![Line::from(Span::styled(
-                        "No images attached",
+                        "No images in session",
                         Style::default().fg(theme::STATE_EMPTY_IMAGES),
                     ))]
                 } else {
                     self.attachments
                         .iter()
                         .map(|a| {
+                            let lineage = a
+                                .parent_id
+                                .map(|p| format!(" ← #{p}"))
+                                .unwrap_or_default();
                             Line::from(format!(
-                                "• {} ({}x{}, {}KB)",
-                                a.name, a.dimensions.0, a.dimensions.1, a.size_kb
+                                "• #{} [{}] {} ({}x{}, {}KB){lineage}",
+                                a.id,
+                                a.kind.as_str(),
+                                a.name,
+                                a.dimensions.0,
+                                a.dimensions.1,
+                                a.size_kb
                             ))
                         })
                         .collect()

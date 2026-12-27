@@ -389,33 +389,6 @@ impl CoreEngine {
         }
     }
 
-    async fn maybe_attach_browser_screenshot(
-        &self,
-        tool_name: &str,
-        arguments: &serde_json::Value,
-        output: &str,
-        is_error: bool,
-    ) {
-        if is_error || tool_name != "browser" {
-            return;
-        }
-        let is_screenshot =
-            arguments.get("action").and_then(serde_json::Value::as_str) == Some("screenshot");
-        if is_screenshot && let Some(path) = tools::browser::extract_screenshot_path(output) {
-            info!("Staging browser screenshot attachment: {}", path.display());
-            self.update_attachments(move |s| {
-                // Screenshots are transient "current view" snapshots — staging a
-                // new one evicts the previous screenshot so they don't pile up.
-                let staged = s.stage_screenshot(&path)?;
-                // The carrier is a throwaway temp file — discard it so nothing
-                // persistent is left behind after the image is staged.
-                let _ = std::fs::remove_file(&path);
-                Ok(staged)
-            })
-            .await;
-        }
-    }
-
     async fn maybe_emit_plan_update(
         &self,
         tool_name: &str,
@@ -472,13 +445,6 @@ impl CoreEngine {
                 self.session.surfaced_knowledge_chunks.extend(chunk_keys);
             }
         }
-        self.maybe_attach_browser_screenshot(
-            effect.tool_name,
-            effect.arguments,
-            effect.output,
-            effect.is_error,
-        )
-        .await;
         self.maybe_emit_plan_update(
             effect.tool_name,
             effect.arguments,
@@ -1345,6 +1311,7 @@ impl CoreEngine {
         res: ToolExecutionOutput,
     ) {
         self.finish_active_task();
+        self.sync_attachments_if_changed().await;
         if let ToolExecSource::ManualTool { ref tool_name, .. } = source {
             self.sync_tool_side_effects(tool_name);
         }

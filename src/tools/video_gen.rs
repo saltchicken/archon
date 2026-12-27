@@ -992,6 +992,7 @@ fn partition_video_outputs<'a>(
 /// reference `"last_video"`.
 fn record_video_outputs(
     session_id: Option<&str>,
+    attachments: Option<&crate::attachments::SessionImageRegistry>,
     params: &ResolvedVideo,
     videos: &[&SavedMedia],
     last_frames: &[&SavedMedia],
@@ -1001,6 +1002,14 @@ fn record_video_outputs(
         .rev()
         .find_map(|img| img.local_path.as_ref())
         .cloned();
+    if let (Some(reg), Some(frame_path)) = (attachments, last_frame_path.as_ref()) {
+        let _ = reg.register_external_for_session(
+            session_id,
+            frame_path,
+            crate::attachments::ImageKind::VideoFrame,
+            None,
+        );
+    }
     let primary_video = videos.last().copied();
     let video_path = primary_video.and_then(|v| v.local_path.clone());
     if video_path.is_none() && last_frame_path.is_none() {
@@ -1703,11 +1712,23 @@ async fn run_extract_frame(args: &VideoGenArgs, ctx: &ToolContext) -> Result<Str
 
     let dims = image::image_dimensions(&out_path).ok();
     record_generated_image_path(ctx.session_id.as_deref(), out_path.clone());
+    let handle = ctx.attachments.as_deref().and_then(|reg| {
+        reg.register_external_for_session(
+            ctx.session_id.as_deref(),
+            &out_path,
+            crate::attachments::ImageKind::VideoFrame,
+            None,
+        )
+    });
 
     let mut out = String::new();
+    let handle_suffix = handle
+        .as_ref()
+        .map(|h| format!(" (#{})", h.id))
+        .unwrap_or_default();
     let _ = writeln!(
         out,
-        "Extracted {} from {}.",
+        "Extracted {} from {}{handle_suffix}.",
         selector.describe(),
         video_path.display()
     );
@@ -1868,6 +1889,7 @@ async fn run_txt2vid(args: &VideoGenArgs, ctx: &ToolContext) -> Result<String> {
     let queued_summary = format_video_queued(&params);
     let output_dir = resolve_video_output_dir(&ctx.config.comfyui, &ctx.root);
     let session_id = ctx.session_id.clone();
+    let attachments = ctx.attachments.clone();
     let save_video_node_id = built.save_video_node_id;
     let save_last_frame_node_id = built.save_last_frame_node_id;
 
@@ -1892,7 +1914,13 @@ async fn run_txt2vid(args: &VideoGenArgs, ctx: &ToolContext) -> Result<String> {
         move |base, saved| {
             let (videos, last_frames) =
                 partition_video_outputs(saved, &save_video_node_id, &save_last_frame_node_id);
-            record_video_outputs(session_id.as_deref(), &params, &videos, &last_frames);
+            record_video_outputs(
+                session_id.as_deref(),
+                attachments.as_deref(),
+                &params,
+                &videos,
+                &last_frames,
+            );
             format_video_result(base, &params, &videos, &last_frames)
         },
     )
@@ -2041,6 +2069,7 @@ async fn run_img2vid(args: &VideoGenArgs, ctx: &ToolContext) -> Result<String> {
     let queued_summary = format_video_queued(&params);
     let output_dir = resolve_video_output_dir(&ctx.config.comfyui, &ctx.root);
     let session_id = ctx.session_id.clone();
+    let attachments = ctx.attachments.clone();
     let save_video_node_id = built.save_video_node_id;
     let save_last_frame_node_id = built.save_last_frame_node_id;
 
@@ -2065,7 +2094,13 @@ async fn run_img2vid(args: &VideoGenArgs, ctx: &ToolContext) -> Result<String> {
         move |base, saved| {
             let (videos, last_frames) =
                 partition_video_outputs(saved, &save_video_node_id, &save_last_frame_node_id);
-            record_video_outputs(session_id.as_deref(), &params, &videos, &last_frames);
+            record_video_outputs(
+                session_id.as_deref(),
+                attachments.as_deref(),
+                &params,
+                &videos,
+                &last_frames,
+            );
             format_video_result(base, &params, &videos, &last_frames)
         },
     )
@@ -2741,6 +2776,7 @@ async fn run_ref2vid(args: &VideoGenArgs, ctx: &ToolContext) -> Result<String> {
     let queued_summary = format_ref_video_queued(&resolved);
     let output_dir = resolve_video_output_dir(&ctx.config.comfyui, &ctx.root);
     let session_id = ctx.session_id.clone();
+    let attachments = ctx.attachments.clone();
     let save_video_node_id = built.save_video_node_id;
     let save_last_frame_node_id = built.save_last_frame_node_id;
 
@@ -2765,7 +2801,13 @@ async fn run_ref2vid(args: &VideoGenArgs, ctx: &ToolContext) -> Result<String> {
         move |base, saved| {
             let (videos, last_frames) =
                 partition_video_outputs(saved, &save_video_node_id, &save_last_frame_node_id);
-            record_video_outputs(session_id.as_deref(), &resolved.base, &videos, &last_frames);
+            record_video_outputs(
+                session_id.as_deref(),
+                attachments.as_deref(),
+                &resolved.base,
+                &videos,
+                &last_frames,
+            );
             format_ref_video_result(base, &resolved, &videos, &last_frames)
         },
     )

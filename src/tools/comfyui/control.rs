@@ -7,7 +7,8 @@ use super::{
         SavedMedia, api_url, build_client, comfy_queue_contains_running, comfy_queue_prompt_ids,
         comfy_task_key, download_and_save, format_saved_media, has_audio_extension,
         has_video_extension, record_generated_audio_path, record_generated_images,
-        resolve_audio_output_dir, resolve_image_output_dir, resolve_video_output_dir,
+        register_generated_images_in_registry, resolve_audio_output_dir, resolve_image_output_dir,
+        resolve_video_output_dir,
     },
     inspect::{parse_history_entry, parse_history_map, validate_path_segment},
 };
@@ -395,6 +396,9 @@ pub(super) async fn run_fetch_output(args: &ComfyUiArgs, ctx: &ToolContext) -> R
 
     if !saved_images.is_empty() {
         record_generated_images(ctx.session_id.as_deref(), &saved_images);
+        if let Some(reg) = ctx.attachments.as_deref() {
+            register_generated_images_in_registry(reg, ctx.session_id.as_deref(), &saved_images);
+        }
     }
     for (noun, item) in &saved_other {
         if noun == "audio"

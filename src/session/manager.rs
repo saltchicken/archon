@@ -1,7 +1,8 @@
-use crate::attachments::ImageStaging;
+use crate::attachments::{ImageStaging, PersistedImageMeta, PersistedImageRecord};
 use anyhow::{Context, Result};
 use chrono::Local;
 use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::HashSet;
 use std::sync::Mutex;
 
 use super::{
@@ -40,6 +41,14 @@ impl SessionManager {
                  session_id TEXT NOT NULL,
                  name TEXT NOT NULL,
                  data BLOB NOT NULL,
+                 seq_id INTEGER NOT NULL DEFAULT 0,
+                 kind TEXT NOT NULL DEFAULT '',
+                 mime TEXT NOT NULL DEFAULT '',
+                 width INTEGER NOT NULL DEFAULT 0,
+                 height INTEGER NOT NULL DEFAULT 0,
+                 sha256 TEXT NOT NULL DEFAULT '',
+                 external_path TEXT,
+                 parent_id INTEGER,
                  PRIMARY KEY (session_id, name),
                  FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
              );
@@ -69,6 +78,8 @@ impl SessionManager {
                  ON prompt_history(id DESC);",
         )
         .context("Failed to initialize database schema")?;
+
+        migrate_session_images_schema(&conn)?;
 
         Ok(Self {
             conn: Mutex::new(conn),
@@ -438,21 +449,26 @@ impl SessionManager {
             return Vec::new();
         }
         let conn = self.lock_conn();
-        let Ok(mut stmt) =
-            conn.prepare("SELECT data FROM session_images WHERE session_id = ?1 AND name = ?2")
-        else {
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT data, external_path FROM session_images WHERE session_id = ?1 AND name = ?2",
+        ) else {
             return Vec::new();
         };
 
         names
             .iter()
             .filter_map(|name| {
-                let bytes: Option<Vec<u8>> = stmt
-                    .query_row(params![session_id, name], |row| row.get(0))
+                let row: Option<(Vec<u8>, Option<String>)> = stmt
+                    .query_row(params![session_id, name], |r| Ok((r.get(0)?, r.get(1)?)))
                     .optional()
                     .ok()
                     .flatten();
-                bytes.map(|b| (name.clone(), b))
+                let (data, external_path) = row?;
+                if !data.is_empty() {
+                    return Some((name.clone(), data));
+                }
+                let ext = external_path?;
+                std::fs::read(ext).ok().map(|bytes| (name.clone(), bytes))
             })
             .collect()
     }
@@ -462,6 +478,150 @@ impl SessionManager {
             .into_iter()
             .map(|(_, bytes)| ImageStaging::encode_bytes(&bytes))
             .collect()
+    }
+
+    /// Persist [`SessionImageRegistry`](crate::attachments::SessionImageRegistry)
+    /// metadata for `session_id`.
+    ///
+    /// - External-path entries (`Generated`, `Edited`, `VideoFrame`) are
+    ///   inserted/updated with an empty inline BLOB so multi-MB tool outputs
+    ///   are not duplicated into SQLite.
+    /// - Inline staged entries update the metadata columns on rows whose BLOB
+    ///   was already persisted via [`Self::save`] (leaving unsent attachments
+    ///   out of SQLite until sent).
+    pub fn upsert_image_registry(
+        &self,
+        session_id: &str,
+        entries: &[PersistedImageMeta],
+    ) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock_conn();
+        let session_exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)",
+                params![session_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            != 0;
+        if !session_exists {
+            return Ok(());
+        }
+
+        let tx = conn.transaction()?;
+        for entry in entries {
+            let seq_id = entry.seq_id as i64;
+            let width = i64::from(entry.width);
+            let height = i64::from(entry.height);
+            let parent_id = entry.parent_id.map(|p| p as i64);
+            if let Some(ext_path) = entry.external_path.as_ref() {
+                let ext_str = ext_path.to_string_lossy();
+                tx.execute(
+                    "INSERT INTO session_images
+                        (session_id, name, data, seq_id, kind, mime, width, height, sha256, external_path, parent_id)
+                     VALUES (?1, ?2, X'', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                     ON CONFLICT(session_id, name) DO UPDATE SET
+                        seq_id = excluded.seq_id,
+                        kind = excluded.kind,
+                        mime = excluded.mime,
+                        width = excluded.width,
+                        height = excluded.height,
+                        sha256 = excluded.sha256,
+                        external_path = excluded.external_path,
+                        parent_id = excluded.parent_id",
+                    params![
+                        session_id,
+                        entry.name,
+                        seq_id,
+                        entry.kind.as_str(),
+                        entry.mime,
+                        width,
+                        height,
+                        entry.sha256,
+                        ext_str.as_ref(),
+                        parent_id
+                    ],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE session_images
+                     SET seq_id = ?3,
+                         kind = ?4,
+                         mime = ?5,
+                         width = ?6,
+                         height = ?7,
+                         sha256 = ?8,
+                         parent_id = ?9
+                     WHERE session_id = ?1 AND name = ?2",
+                    params![
+                        session_id,
+                        entry.name,
+                        seq_id,
+                        entry.kind.as_str(),
+                        entry.mime,
+                        width,
+                        height,
+                        entry.sha256,
+                        parent_id
+                    ],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Load all persisted image rows (inline blobs + external outputs +
+    /// metadata) for `session_id` in deterministic `seq_id` order.
+    pub fn load_image_registry(&self, session_id: &str) -> Vec<PersistedImageRecord> {
+        let conn = self.lock_conn();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT name, data, seq_id, kind, mime, width, height, sha256, external_path, parent_id
+             FROM session_images
+             WHERE session_id = ?1
+             ORDER BY CASE WHEN seq_id > 0 THEN 0 ELSE 1 END, seq_id ASC, rowid ASC",
+        ) else {
+            return Vec::new();
+        };
+
+        stmt.query_map(params![session_id], |row| {
+            let seq_raw: i64 = row.get(2)?;
+            let width_raw: i64 = row.get(5)?;
+            let height_raw: i64 = row.get(6)?;
+            let parent_raw: Option<i64> = row.get(9)?;
+            Ok(PersistedImageRecord {
+                name: row.get(0)?,
+                data: row.get(1)?,
+                seq_id: u64::try_from(seq_raw).unwrap_or(0),
+                kind: row.get(3)?,
+                mime: row.get(4)?,
+                width: u32::try_from(width_raw).unwrap_or(0),
+                height: u32::try_from(height_raw).unwrap_or(0),
+                sha256: row.get(7)?,
+                external_path: row.get(8)?,
+                parent_id: parent_raw.and_then(|v| u64::try_from(v).ok()),
+            })
+        })
+        .ok()
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+    }
+
+    /// Copy all `session_images` rows (inline blobs + registry metadata) from
+    /// `from_session_id` into `to_session_id`.
+    pub fn clone_image_registry(&self, from_session_id: &str, to_session_id: &str) -> Result<()> {
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT OR REPLACE INTO session_images
+                (session_id, name, data, seq_id, kind, mime, width, height, sha256, external_path, parent_id)
+             SELECT ?2, name, data, seq_id, kind, mime, width, height, sha256, external_path, parent_id
+             FROM session_images
+             WHERE session_id = ?1",
+            params![from_session_id, to_session_id],
+        )?;
+        Ok(())
     }
 
     pub fn load_pinned_pages(&self, session_id: &str) -> Vec<PinnedPage> {
@@ -591,6 +751,60 @@ impl SessionManager {
     }
 }
 
+/// Idempotently adds Phase-2 image registry metadata columns to existing
+/// `session_images` tables created before metadata tracking existed.
+fn migrate_session_images_schema(conn: &Connection) -> Result<()> {
+    let mut existing = HashSet::new();
+    let mut stmt = conn.prepare("PRAGMA table_info(session_images)")?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+    for col in rows.flatten() {
+        existing.insert(col);
+    }
+
+    const MIGRATIONS: &[(&str, &str)] = &[
+        (
+            "seq_id",
+            "ALTER TABLE session_images ADD COLUMN seq_id INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "kind",
+            "ALTER TABLE session_images ADD COLUMN kind TEXT NOT NULL DEFAULT ''",
+        ),
+        (
+            "mime",
+            "ALTER TABLE session_images ADD COLUMN mime TEXT NOT NULL DEFAULT ''",
+        ),
+        (
+            "width",
+            "ALTER TABLE session_images ADD COLUMN width INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "height",
+            "ALTER TABLE session_images ADD COLUMN height INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "sha256",
+            "ALTER TABLE session_images ADD COLUMN sha256 TEXT NOT NULL DEFAULT ''",
+        ),
+        (
+            "external_path",
+            "ALTER TABLE session_images ADD COLUMN external_path TEXT",
+        ),
+        (
+            "parent_id",
+            "ALTER TABLE session_images ADD COLUMN parent_id INTEGER",
+        ),
+    ];
+
+    for &(col, sql) in MIGRATIONS {
+        if !existing.contains(col) {
+            conn.execute(sql, [])
+                .with_context(|| format!("Failed migrating session_images column '{col}'"))?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -639,6 +853,121 @@ mod tests {
             vec!["prompt-3", "prompt-4", "prompt-5"]
         );
         assert!(mgr.load_prompt_history(0).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn image_registry_persists_inline_and_external_metadata_and_clones() -> Result<()> {
+        let (tmp, mgr) = temp_manager()?;
+        let ext_file = tmp.path().join("Krea2_00001_.png");
+        std::fs::write(&ext_file, b"\x89PNG\r\n\x1a\nfake")?;
+
+        let msg = ChatMessage {
+            image_names: Some(vec!["paste_0001.png".into()]),
+            ..ChatMessage::new("user", "edit this")
+        };
+        mgr.save(
+            "sess-1",
+            None,
+            "qwen3.8:27b",
+            "",
+            32_768,
+            &[msg],
+            &[("paste_0001.png".into(), b"inline-bytes".to_vec())],
+            false,
+            false,
+        )?;
+
+        mgr.upsert_image_registry(
+            "sess-1",
+            &[
+                PersistedImageMeta {
+                    seq_id: 1,
+                    name: "paste_0001.png".into(),
+                    kind: crate::attachments::ImageKind::Paste,
+                    mime: "image/png".into(),
+                    width: 640,
+                    height: 480,
+                    sha256: "hash1".into(),
+                    external_path: None,
+                    parent_id: None,
+                },
+                PersistedImageMeta {
+                    seq_id: 2,
+                    name: "Krea2_00001_.png".into(),
+                    kind: crate::attachments::ImageKind::Generated,
+                    mime: "image/png".into(),
+                    width: 1024,
+                    height: 1024,
+                    sha256: "hash2".into(),
+                    external_path: Some(ext_file.clone()),
+                    parent_id: Some(1),
+                },
+            ],
+        )?;
+
+        let records = mgr.load_image_registry("sess-1");
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].seq_id, 1);
+        assert_eq!(records[0].kind, "paste");
+        assert_eq!(records[0].data, b"inline-bytes");
+        assert_eq!(records[0].width, 640);
+        assert_eq!(records[1].seq_id, 2);
+        assert_eq!(records[1].kind, "generated");
+        assert!(records[1].data.is_empty());
+        assert_eq!(
+            records[1].external_path.as_deref(),
+            Some(ext_file.to_string_lossy().as_ref())
+        );
+        assert_eq!(records[1].parent_id, Some(1));
+
+        // Clone into a second session and verify full preservation.
+        mgr.save(
+            "sess-2",
+            None,
+            "qwen3.8:27b",
+            "",
+            32_768,
+            &[ChatMessage::new("user", "forked")],
+            &[],
+            true,
+            false,
+        )?;
+        mgr.clone_image_registry("sess-1", "sess-2")?;
+        let cloned = mgr.load_image_registry("sess-2");
+        assert_eq!(cloned.len(), 2);
+        assert_eq!(cloned[1].parent_id, Some(1));
+        assert_eq!(cloned[1].sha256, "hash2");
+        Ok(())
+    }
+
+    #[test]
+    fn migrate_session_images_schema_upgrades_legacy_table_idempotently() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY);
+             INSERT INTO sessions (id) VALUES ('old');
+             CREATE TABLE session_images (
+                 session_id TEXT NOT NULL,
+                 name TEXT NOT NULL,
+                 data BLOB NOT NULL,
+                 PRIMARY KEY (session_id, name)
+             );
+             INSERT INTO session_images (session_id, name, data) VALUES ('old', 'paste_1.png', X'89504E47');",
+        )?;
+
+        migrate_session_images_schema(&conn)?;
+        // Second call must be a clean no-op.
+        migrate_session_images_schema(&conn)?;
+
+        let (seq_id, kind, ext): (i64, String, Option<String>) = conn.query_row(
+            "SELECT seq_id, kind, external_path FROM session_images WHERE session_id = 'old' AND name = 'paste_1.png'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        assert_eq!(seq_id, 0);
+        assert_eq!(kind, "");
+        assert_eq!(ext, None);
         Ok(())
     }
 }

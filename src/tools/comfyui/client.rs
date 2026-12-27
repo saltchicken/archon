@@ -869,6 +869,7 @@ where
         let media_noun = spec.media_noun;
         let record_last_image = spec.record_last_image;
         let session_id_bg = session_id.clone();
+        let attachments_bg = ctx.attachments.clone();
 
         let job_id = spawner.spawn_with_cancel(
             BackgroundTaskSpec {
@@ -896,6 +897,9 @@ where
                 .await?;
                 if record_last_image {
                     record_generated_images(Some(&session_id_bg), &poll.media);
+                    if let Some(reg) = attachments_bg.as_deref() {
+                        register_generated_images_in_registry(reg, Some(&session_id_bg), &poll.media);
+                    }
                 }
                 format_result(&base, poll)
             },
@@ -919,6 +923,9 @@ where
     .await?;
     if spec.record_last_image {
         record_generated_images(ctx.session_id.as_deref(), &poll.media);
+        if let Some(reg) = ctx.attachments.as_deref() {
+            register_generated_images_in_registry(reg, ctx.session_id.as_deref(), &poll.media);
+        }
     }
     format_result(&base, poll)
 }
@@ -981,6 +988,26 @@ pub(in crate::tools) fn record_generated_images(session_id: Option<&str>, saved:
         return;
     };
     record_generated_image_path(session_id, path.clone());
+}
+
+/// Register downloaded ComfyUI generated images into the active session's
+/// [`SessionImageRegistry`](crate::attachments::SessionImageRegistry) without
+/// copying their bytes into the temp staging directory.
+pub(in crate::tools) fn register_generated_images_in_registry(
+    registry: &crate::attachments::SessionImageRegistry,
+    session_id: Option<&str>,
+    saved: &[SavedMedia],
+) {
+    for img in saved {
+        if let Some(path) = img.local_path.as_ref() {
+            let _ = registry.register_external_for_session(
+                session_id,
+                path,
+                crate::attachments::ImageKind::Generated,
+                None,
+            );
+        }
+    }
 }
 
 pub(in crate::tools) fn last_generated_image(session_id: &str) -> Option<PathBuf> {
@@ -1280,85 +1307,16 @@ pub(in crate::tools) fn canonical_if_under_image_dirs(path: &Path, output_dir: &
     canonical_if_under_root(path, &std::env::temp_dir())
 }
 
-/// Resolve special session image selectors (`"attachment"`, `"attachment:N"`,
-/// `"attachment:last"`, `"last_generated"`, with optional leading `@`).
-///
-/// Returns `None` if `trimmed` is not a recognized selector token so callers
-/// fall through to normal local-path / server-filename resolution.
-async fn resolve_special_image_token(
-    trimmed: &str,
-    ctx: &ToolContext,
-) -> Option<Result<InputImageSource>> {
-    let token = trimmed.strip_prefix('@').unwrap_or(trimmed);
-    let lower = token.to_ascii_lowercase();
-
-    if lower == "attachment" || lower == "attachment:last" {
-        let attachments = ctx.attachment_paths().await;
-        return Some(match attachments.into_iter().last() {
-            Some(path) => Ok(InputImageSource::LocalUpload(path)),
-            None => Err(anyhow::anyhow!(
-                "No attached image found for `{trimmed}`. Attach an image in the TUI first, or pass a local path or ComfyUI server filename."
-            )),
-        });
-    }
-
-    if let Some(idx_str) = lower.strip_prefix("attachment:") {
-        let attachments = ctx.attachment_paths().await;
-        let parsed = idx_str.parse::<usize>().ok().filter(|&n| n >= 1);
-        return Some(match parsed {
-            Some(n) => match attachments.into_iter().nth(n - 1) {
-                Some(path) => Ok(InputImageSource::LocalUpload(path)),
-                None => Err(anyhow::anyhow!(
-                    "Attachment `{trimmed}` not found (1-based index out of range; attach at least {n} image(s) or use `attachment` for the latest)."
-                )),
-            },
-            None => Err(anyhow::anyhow!(
-                "Invalid attachment selector `{trimmed}`. Use `attachment` (latest) or a 1-based index like `attachment:1`, `attachment:2` (oldest-first)."
-            )),
-        });
-    }
-
-    if lower == "last_generated" {
-        return Some(
-            match ctx.session_id.as_deref().and_then(last_generated_image) {
-                Some(path) => Ok(InputImageSource::LocalUpload(path)),
-                None => Err(anyhow::anyhow!(
-                    "No previously generated image found in this session for `{trimmed}`."
-                )),
-            },
-        );
-    }
-
-    if lower == "last_video" || lower == "last_video:last_frame" {
-        return Some(
-            match ctx
-                .session_id
-                .as_deref()
-                .and_then(last_generated_video)
-                .and_then(|entry| entry.last_frame_path)
-            {
-                Some(path) => Ok(InputImageSource::LocalUpload(path)),
-                None => Err(anyhow::anyhow!(
-                    "No previously generated video with a captured final frame found in this session for `{trimmed}`. Generate a video with `video_gen` first, or pass a local image path."
-                )),
-            },
-        );
-    }
-
-    None
-}
-
 /// Resolve an input image reference for ComfyUI workflows (`edit`, `img2img`,
-/// `img2vid`) and `image_analyze`.
+/// `img2vid`, `ref2vid`).
 ///
 /// - When `raw_image` is empty: uses the most recent TUI attachment, falling
 ///   back to the most recently generated image in the current session.
-/// - When `raw_image` is a session selector (`"attachment"`, `"attachment:N"`,
-///   `"attachment:last"`, `"last_generated"`, `"last_video"`, or
-///   `"last_video:last_frame"`, with optional leading `@`): resolves directly
-///   from staged attachments, the session's last generated image, or the
-///   captured final frame of the session's last generated video (failing fast
-///   if absent).
+/// - When `raw_image` is a session selector (`#N`, `img:N`, `img:last`,
+///   `attachment`, `attachment:N`, `attachment:last`, `last_generated`,
+///   `last_edited`, `last_screenshot`, `last_video`, or `last_video:last_frame`,
+///   with optional leading `@`): resolves directly from the session image
+///   registry (failing fast if absent).
 /// - When `raw_image` is a bare filename: checks the configured image output
 ///   directory, configured video output directory (for captured video frames),
 ///   system temp dir (for backward compatibility), and the workspace first so
@@ -1374,21 +1332,15 @@ pub(in crate::tools) async fn resolve_input_image(
 ) -> Result<InputImageSource> {
     let trimmed = raw_image.trim();
     if trimmed.is_empty() {
-        if let Some(attachment) = ctx.attachment_paths().await.into_iter().last() {
-            return Ok(InputImageSource::LocalUpload(attachment));
-        }
-        if let Some(sid) = ctx.session_id.as_deref()
-            && let Some(last) = last_generated_image(sid)
-        {
-            return Ok(InputImageSource::LocalUpload(last));
-        }
-        bail!(
-            "No attached image found. Attach an image in the TUI first, pass `last_video` to continue from the latest video's final frame, or pass a local image path or a file already on the ComfyUI server."
-        );
+        return crate::tools::image_ref::resolve_empty_selector(
+            crate::tools::image_ref::EmptyFallback::LatestAttachmentOrGenerated,
+            ctx,
+        )
+        .map(|r| InputImageSource::LocalUpload(r.path));
     }
 
-    if let Some(resolved) = resolve_special_image_token(trimmed, ctx).await {
-        return resolved;
+    if let Some(resolved) = crate::tools::image_ref::resolve_session_selector(trimmed, ctx) {
+        return resolved.map(|r| InputImageSource::LocalUpload(r.path));
     }
 
     let output_dir = resolve_image_output_dir(&ctx.config.comfyui, &ctx.root);

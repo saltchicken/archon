@@ -177,10 +177,12 @@ impl ActiveSessionState {
     }
 
     /// Resets per-session transient bookkeeping (auto-approve rules, executed
-    /// hooks, the plan-loop counter, and the auto-compact cooldown) to defaults.
+    /// hooks, sent-image tracking, the plan-loop counter, and the auto-compact
+    /// cooldown) to defaults.
     /// Used when loading or forking a session; `tools` overrides are handled
     /// separately since forks intentionally preserve them.
     fn reset_transient_state(&mut self) {
+        self.sent_images.clear();
         self.auto_approve.clear();
         self.executed_skill_hooks.clear();
         self.clear_tool_knowledge_state();
@@ -289,6 +291,7 @@ pub struct CoreEngine {
     default_knowledge: crate::config::KnowledgeSettings,
     client: Client,
     attachments: Arc<ImageStaging>,
+    last_emitted_attachments_rev: u64,
     sessions: Arc<SessionManager>,
     session: ActiveSessionState,
     turn: TurnConfig,
@@ -311,7 +314,9 @@ impl CoreEngine {
         tx: UnboundedSender<EngineEvent>,
     ) -> anyhow::Result<Self> {
         let provider = config.provider_for(&model);
+        let session = ActiveSessionState::new();
         let attachments = Arc::new(ImageStaging::new()?);
+        attachments.set_session_id(Some(session.id.clone()));
         let sessions = Arc::new(SessionManager::new(&config.app.history_dir)?);
         let client = provider.build_client(&config)?;
         let num_ctx = config.context_for_model(&model);
@@ -331,8 +336,9 @@ impl CoreEngine {
             default_knowledge,
             client,
             attachments,
+            last_emitted_attachments_rev: 0,
             sessions,
-            session: ActiveSessionState::new(),
+            session,
             turn: TurnConfig {
                 system_prompt: String::new(),
                 num_ctx,
@@ -406,7 +412,6 @@ impl CoreEngine {
 
     fn abort_active_state(&mut self) {
         self.inflight.abort_all();
-        self.session.sent_images.clear();
     }
 
     async fn emit_error(&mut self, err: impl Into<String>) {

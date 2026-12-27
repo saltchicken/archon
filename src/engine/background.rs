@@ -581,6 +581,7 @@ impl CoreEngine {
                     output.is_ok()
                 );
                 self.emit_background_tasks();
+                self.sync_attachments_if_changed().await;
                 if include_in_context && session_id == self.session.id {
                     let base_tool = tool_name.split(':').next().unwrap_or(&tool_name);
                     let skill_collections = crate::skills::active_skill_knowledge_collections(

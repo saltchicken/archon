@@ -12,10 +12,9 @@ pub use super::comfyui::LoraSpec;
 pub(crate) use super::comfyui::resolve_image_output_dir;
 #[cfg(test)]
 use super::comfyui::{
-    build_comfy_headers, comfy_status_error_detail, dest_path, extract_outputs, resolve_server_url,
-    same_origin,
+    build_comfy_headers, canonical_if_under_image_dirs, canonical_if_under_root,
+    comfy_status_error_detail, dest_path, extract_outputs, resolve_server_url, same_origin,
 };
-pub(super) use super::comfyui::{canonical_if_under_image_dirs, canonical_if_under_root};
 use super::{
     AsyncTool, ToolContext, ToolMeta,
     comfyui::{

@@ -7,7 +7,6 @@ mod types;
 
 pub use download::{capture_page_for_pin, capture_url_for_pin};
 pub use registry::BrowserRegistry;
-pub(crate) use types::extract_screenshot_path;
 pub use types::{BrowserAction, BrowserArgs, CaptureMode, DialogAction, PasteSource, Tool};
 
 use super::{
@@ -684,11 +683,27 @@ impl AsyncTool for Tool {
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
                 let png = session.screenshot(sel, args.full_page).await?;
+                let byte_len = png.len();
 
-                // Screenshots are never persisted to the workspace. They are written
-                // to a throwaway temp carrier that the engine imports into the
-                // ephemeral image-staging area as an attachment for the next prompt
-                // (and then discards), so nothing durable is left behind.
+                // Stage raw PNG bytes directly into the session's image registry
+                // without a temp-file round-trip or re-encoding. The engine's
+                // revision check automatically emits `AttachmentsUpdated`.
+                if let Some(registry) = ctx.attachments.clone() {
+                    let entry = tokio::task::spawn_blocking(move || {
+                        registry.stage_screenshot_bytes(&png)
+                    })
+                    .await
+                    .map_err(|e| anyhow::anyhow!("Screenshot staging task panicked: {e}"))??;
+                    return Ok(format!(
+                        "Staged screenshot #{} ({}x{}, {byte_len} bytes) as image attachment for the next prompt.\n  image: {}",
+                        entry.id,
+                        entry.dimensions.0,
+                        entry.dimensions.1,
+                        entry.path.display()
+                    ));
+                }
+
+                // Headless / subagent fallback with no active session registry.
                 let out_path = std::env::temp_dir().join(format!(
                     "archon-screenshot-{}.png",
                     chrono::Local::now().format("%Y%m%d_%H%M%S_%3f")
@@ -698,8 +713,7 @@ impl AsyncTool for Tool {
                 })?;
 
                 Ok(format!(
-                    "Saved screenshot ({} bytes) to {}\nStaged as image attachment for the next prompt.",
-                    png.len(),
+                    "Saved screenshot ({byte_len} bytes) to {}\nNo active session to attach to (headless/subagent).",
                     out_path.display()
                 ))
             }
@@ -1046,12 +1060,20 @@ mod tests {
             serde_json::from_str(r#"{"action":"screenshot","attach":true}"#).unwrap();
         assert!(matches!(legacy.action, BrowserAction::Screenshot));
 
-        let out = "Saved screenshot (4096 bytes) to /tmp/archon-screenshot-1.png\nStaged as image attachment for the next prompt.";
-        assert_eq!(
-            extract_screenshot_path(out),
-            Some(PathBuf::from("/tmp/archon-screenshot-1.png"))
-        );
-        assert_eq!(extract_screenshot_path("unrelated output"), None);
+        // Direct in-memory staging via `SessionImageRegistry::stage_screenshot_bytes`
+        // preserves raw PNG bytes verbatim and evicts prior screenshots.
+        let mut png = Vec::new();
+        image::ImageBuffer::from_fn(2, 2, |_, _| image::Rgba([0u8, 128, 255, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let reg = crate::attachments::SessionImageRegistry::new().unwrap();
+        let s1 = reg.stage_screenshot_bytes(&png).unwrap();
+        assert_eq!(s1.id, 1);
+        assert_eq!(std::fs::read(&s1.path).unwrap(), png);
+        let s2 = reg.stage_screenshot_bytes(&png).unwrap();
+        assert_eq!(s2.id, 2);
+        assert!(!s1.path.exists());
+        assert_eq!(reg.list_attachments().len(), 1);
     }
 
     #[test]

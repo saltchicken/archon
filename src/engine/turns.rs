@@ -342,16 +342,15 @@ impl CoreEngine {
         );
         debug!("Prompt content: {}", prompt.replace('\n', " "));
 
-        let (image_names, new_image_blobs) = self.collect_unsent_images().await;
-        let user_msg = ChatMessage {
-            images: None,
-            image_names,
-            ..ChatMessage::new("user", prompt)
-        };
-
         // If a model stream or a tool execution is currently in flight, queue the
         // interjection so the active process finishes cleanly before reading it.
         if self.is_turn_active() {
+            let (image_names, new_image_blobs) = self.collect_unsent_images().await;
+            let user_msg = ChatMessage {
+                images: None,
+                image_names,
+                ..ChatMessage::new("user", prompt)
+            };
             info!("Queuing user interjection while turn is active");
             self.inflight.queued_interjections.push(QueuedInterjection {
                 msg: user_msg,
@@ -376,6 +375,13 @@ impl CoreEngine {
         if !self.apply_skill_model_override(&mut turn).await {
             return;
         }
+
+        let (image_names, new_image_blobs) = self.collect_unsent_images().await;
+        let user_msg = ChatMessage {
+            images: None,
+            image_names,
+            ..ChatMessage::new("user", prompt)
+        };
 
         self.drain_bg_completions_into_current_session();
         self.session.auto_plan_turns = 0;
@@ -834,6 +840,7 @@ impl CoreEngine {
         truncated: bool,
         after_turn: bool,
     ) {
+        self.sync_attachments_if_changed().await;
         self.sync_tool_side_effects(&tool_name);
         info!(
             "Skill hook '{summary}' completed (truncated: {truncated}, after_turn: {after_turn})"
@@ -1199,5 +1206,63 @@ mod tests {
         engine.session.reset_transient_state();
         assert_eq!(engine.session.total_input_tokens, 0);
         assert_eq!(engine.session.total_output_tokens, 0);
+    }
+
+    #[tokio::test]
+    async fn failed_skill_model_override_does_not_consume_unsent_images() {
+        let tmp = tempfile::tempdir().unwrap();
+        let skills_dir = tmp.path().join("skills");
+        let skill_dir = skills_dir.join("broken-model");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "+++\nname = \"broken-model\"\ndescription = \"Skill with unreachable model override\"\nmodel = \"nonexistent-ollama:7b\"\n+++\nBody\n",
+        )
+        .unwrap();
+
+        let src_png = tmp.path().join("pending.png");
+        image::ImageBuffer::from_fn(2, 2, |_, _| image::Rgba([255u8, 0, 0, 255]))
+            .save(&src_png)
+            .unwrap();
+
+        let mut cfg = Config::default();
+        cfg.app.history_dir = tmp.path().join("sessions").to_string_lossy().into_owned();
+        cfg.workspace = Some(tmp.path().to_string_lossy().into_owned());
+        cfg.app.skills_dir = skills_dir.to_string_lossy().into_owned();
+        // Unreachable local port ensures Ollama preflight fails immediately.
+        cfg.ollama.base_url = "http://127.0.0.1:1".into();
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut engine = CoreEngine::new("qwen3.8:27b".into(), cfg, tx).unwrap();
+        engine.set_save_session(false);
+
+        let staged = engine.attachments.import_file(&src_png).unwrap();
+
+        let mut turn = test_turn(32_768);
+        turn.skill.name = Some("broken-model".into());
+
+        engine
+            .handle_send_prompt("Describe this".into(), turn)
+            .await;
+
+        let mut saw_preflight_err = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let EngineEvent::Error(msg) = ev
+                && msg.contains("failed preflight")
+            {
+                saw_preflight_err = true;
+            }
+        }
+        assert!(
+            saw_preflight_err,
+            "expected skill model override preflight error"
+        );
+        assert!(
+            !engine.session.sent_images.contains(&staged),
+            "failed skill model override must not mark unsent images as sent"
+        );
+        let (names, blobs) = engine.collect_unsent_images().await;
+        assert_eq!(names.as_ref().map(Vec::len), Some(1));
+        assert_eq!(blobs.len(), 1);
     }
 }

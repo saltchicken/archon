@@ -530,6 +530,7 @@ impl CoreEngine {
             ) {
                 error!("Failed to save compaction snapshot {snapshot_id}: {e}");
             } else {
+                let _ = sessions.clone_image_registry(&current_id, &snapshot_id);
                 info!(
                     "Saved pre-compaction snapshot as session {snapshot_id} ({} messages)",
                     msgs.len()

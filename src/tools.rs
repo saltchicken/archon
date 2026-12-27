@@ -19,6 +19,7 @@ mod github_repo;
 mod image_analyze;
 mod image_gen;
 mod image_ops;
+mod image_ref;
 pub mod knowledge;
 pub mod loop_guard;
 mod lua;

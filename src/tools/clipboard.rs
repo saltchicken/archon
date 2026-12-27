@@ -20,7 +20,10 @@
 //! user had copied, all actions prompt for approval by default (users can opt
 //! in via `app.auto_approve` in [`crate::config`]).
 
-use super::{BlockingTool, ToolContext, ToolMeta, image_gen};
+use super::{
+    BlockingTool, ToolContext, ToolMeta,
+    image_ref::{EmptyFallback, resolve_local_image},
+};
 use crate::attachments::{
     copy_image_to_clipboard, copy_text_to_clipboard, read_image_from_clipboard,
     read_text_from_clipboard,
@@ -32,7 +35,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::{
     fmt::Write as _,
-    path::{Path, PathBuf},
+    path::PathBuf,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -80,14 +83,6 @@ const DEFAULT_READ_CHARS: usize = 8000;
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
-/// Staged attachment paths for the active session (empty when none are staged).
-fn attachments(ctx: &ToolContext) -> Vec<PathBuf> {
-    ctx.attachments
-        .as_ref()
-        .map(|s| s.attachment_paths())
-        .unwrap_or_default()
-}
-
 /// Truncate clipboard text to `cap` characters, appending a marker when the
 /// source is longer. Pure so it can be unit-tested without a live clipboard.
 fn truncate_clipboard_text(text: &str, cap: usize) -> String {
@@ -124,78 +119,11 @@ fn coerce_positional_value(raw: &str) -> Value {
     }
 }
 
-/// Resolve the image source for `copy_image`: an attachment selector
-/// (`"attachment"`, `"attachment:N"`) or a local path under the workspace /
-/// configured `read_roots`. Mirrors [`super::image_ops`] input resolution.
+/// Resolve the image source for `copy_image` via the unified session image
+/// resolver (`#N`, `img:N`, `attachment`, `attachment:N`, `last_generated`,
+/// `last_edited`, `last_screenshot`, `last_video`, or a local path).
 fn resolve_copy_source(raw: &str, ctx: &ToolContext) -> Result<PathBuf> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return attachments(ctx).into_iter().last().ok_or_else(|| {
-            anyhow::anyhow!(
-                "No image to copy. Pass `image=<path>` or attach an image in the TUI first."
-            )
-        });
-    }
-
-    let token = trimmed.strip_prefix('@').unwrap_or(trimmed);
-    let lower = token.to_ascii_lowercase();
-
-    if lower == "attachment" || lower == "attachment:last" {
-        return attachments(ctx).into_iter().last().ok_or_else(|| {
-            anyhow::anyhow!(
-                "No attached image found for `{trimmed}`. Attach an image in the TUI first."
-            )
-        });
-    }
-
-    if let Some(idx) = lower.strip_prefix("attachment:") {
-        let n: usize = idx.trim().parse().map_err(|_| {
-            anyhow::anyhow!(
-                "Invalid attachment selector `{trimmed}`. Use `attachment` (latest) or a 1-based index like `attachment:1`."
-            )
-        })?;
-        if n < 1 {
-            bail!("Attachment index must be >= 1, got {n}.");
-        }
-        return attachments(ctx).into_iter().nth(n - 1).ok_or_else(|| {
-            anyhow::anyhow!("Attachment `{trimmed}` not found (attach at least {n} image(s)).")
-        });
-    }
-
-    // Allow the configured image output directory (shared with `image_gen`) and
-    // the system temp dir, mirroring `image_ops::resolve_local_image`, so a
-    // freshly generated image can be copied without adding it to `read_roots`.
-    let output_dir = image_gen::resolve_image_output_dir(&ctx.config.comfyui, &ctx.root);
-    let expanded = shellexpand::tilde(trimmed);
-    let candidate = Path::new(expanded.as_ref());
-    let temp_dir = std::env::temp_dir();
-    let allowed = if candidate.is_absolute() {
-        image_gen::canonical_if_under_root(candidate, &output_dir)
-            .map(|c| (c, output_dir.as_path()))
-            .or_else(|| {
-                image_gen::canonical_if_under_root(candidate, &temp_dir)
-                    .map(|c| (c, temp_dir.as_path()))
-            })
-    } else {
-        image_gen::canonical_if_under_root(&ctx.root.join(candidate), &output_dir)
-            .map(|c| (c, output_dir.as_path()))
-    };
-    if let Some((canon, base_dir)) = allowed {
-        if !canon.is_file() {
-            bail!("Image is not a file: {}", canon.display());
-        }
-        let canon_base = dunce::canonicalize(base_dir).unwrap_or_else(|_| base_dir.to_path_buf());
-        let rel = canon.strip_prefix(&canon_base).unwrap_or(&canon);
-        let (exclude_set, neg_exclude_set) = ctx.build_exclude_globsets(&[], true)?;
-        ctx.check_rel_path_allowed_read_root(rel, &exclude_set, &neg_exclude_set)?;
-        return Ok(canon);
-    }
-
-    let p = ctx.resolve_readable_path(expanded.as_ref())?;
-    if !p.is_file() {
-        bail!("Image is not a file: {}", p.display());
-    }
-    Ok(p)
+    resolve_local_image(raw, ctx, EmptyFallback::LatestAttachment).map(|r| r.path)
 }
 
 // ── Action implementations ───────────────────────────────────────────────────
@@ -213,11 +141,15 @@ fn do_read_image(ctx: &ToolContext) -> Result<String> {
     // it on the next turn (and the TUI renders it inline via the `image:` token).
     if let Some(staging) = ctx.attachments.as_ref() {
         let path = staging.paste_clipboard()?;
+        let handle_note = staging
+            .id_for_path(&path)
+            .map(|id| format!(" (#{id})"))
+            .unwrap_or_default();
         let mut out = String::new();
         let _ = write!(out, "image: {}", path.display());
         let _ = writeln!(
             out,
-            "\nClipboard image attached to the conversation — you can now analyze it."
+            "\nClipboard image{handle_note} attached to the conversation — you can now analyze it."
         );
         return Ok(out);
     }
