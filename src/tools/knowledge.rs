@@ -1606,11 +1606,17 @@ fn extract_markdown_outline_and_intro(body: &str) -> (String, Vec<(usize, String
     (intro, headings)
 }
 
+/// Formats a string as a JSON-quoted argument value for inline tool-call hints.
+fn format_json_str(value: &str) -> String {
+    serde_json::to_string(value).unwrap_or_else(|_| format!("\"{value}\""))
+}
+
 /// Renders a pinned playbook verbatim if it fits in `budget_bytes`, otherwise
 /// degrades gracefully to a Markdown heading outline + intro pointing at
-/// `knowledge(action: "get", id: ...)`.
+/// `knowledge(action: "get", collection: ..., title: ...)`.
 fn render_pinned_body_or_outline(
-    source_id: &str,
+    collection: &str,
+    title: &str,
     body: &str,
     budget_bytes: usize,
 ) -> Option<RenderedPinnedBody> {
@@ -1625,10 +1631,12 @@ fn render_pinned_body_or_outline(
     let total_bytes = trimmed.len();
     let outline_cap = budget_bytes.min(MAX_OUTLINE_FALLBACK_BYTES);
     let (intro, headings) = extract_markdown_outline_and_intro(trimmed);
+    let col_arg = format_json_str(collection);
+    let title_arg = format_json_str(title);
 
     if !headings.is_empty() {
         let pointer = format!(
-            "[Playbook is {total_bytes} bytes (exceeds {budget_bytes}-byte brief budget). Read sections with `knowledge(action: \"get\", id: \"{source_id}\", section: \"...\")`.]"
+            "[Playbook is {total_bytes} bytes (exceeds {budget_bytes}-byte brief budget). Read sections with `knowledge(action: \"get\", collection: {col_arg}, title: {title_arg}, section: \"...\")`.]"
         );
         if pointer.len() >= outline_cap {
             return Some(RenderedPinnedBody::Outline(pointer));
@@ -1662,7 +1670,7 @@ fn render_pinned_body_or_outline(
     }
 
     let pointer = format!(
-        "[Truncated from {total_bytes} bytes. Read in full with `knowledge(action: \"get\", id: \"{source_id}\")`.]"
+        "[Truncated from {total_bytes} bytes. Read in full with `knowledge(action: \"get\", collection: {col_arg}, title: {title_arg})`.]"
     );
     if pointer.len() + 40 >= outline_cap {
         return Some(RenderedPinnedBody::Outline(pointer));
@@ -1783,23 +1791,20 @@ fn format_tool_brief_inner(
             // Strip the leading " | " separator; omit brackets entirely when no tag.
             let tag = meta_tag.trim_start_matches(" | ");
             if tag.is_empty() {
-                let _ = writeln!(out, "- \"{}\" (id: {})", row.title, row.id);
+                let _ = writeln!(out, "- \"{}\"", row.title);
             } else {
-                let _ = writeln!(out, "- [{tag}] \"{}\" (id: {})", row.title, row.id);
+                let _ = writeln!(out, "- [{tag}] \"{}\"", row.title);
             }
         } else {
-            let _ = writeln!(
-                out,
-                "- [{}{meta_tag}] \"{}\" (id: {})",
-                row.collection, row.title, row.id
-            );
+            let _ = writeln!(out, "- [{}{meta_tag}] \"{}\"", row.collection, row.title);
         }
         if inline_pinned && row.pinned {
             if already_inlined.contains(&row.id) {
                 let _ = writeln!(
                     out,
-                    "  [Already inlined earlier in this session — call `knowledge(action: \"get\", id: \"{}\")` to re-read.]",
-                    row.id
+                    "  [Already inlined earlier in this session — call `knowledge(action: \"get\", collection: {}, title: {})` to re-read.]",
+                    format_json_str(&row.collection),
+                    format_json_str(&row.title),
                 );
             } else if inlined_count < MAX_TOOL_BRIEF_PINNED_SOURCES
                 && inlined_bytes < max_pinned_bytes
@@ -1807,7 +1812,8 @@ fn format_tool_brief_inner(
                 let remaining = max_pinned_bytes - inlined_bytes;
                 if remaining >= 40
                     && let Ok(Some(body)) = load_source_body(&conn, &row.id)
-                    && let Some(rendered) = render_pinned_body_or_outline(&row.id, &body, remaining)
+                    && let Some(rendered) =
+                        render_pinned_body_or_outline(&row.collection, &row.title, &body, remaining)
                 {
                     append_indented_excerpt(&mut out, rendered.as_str());
                     inlined_bytes = inlined_bytes.saturating_add(rendered.as_str().len());
@@ -1824,14 +1830,14 @@ fn format_tool_brief_inner(
         let _ = writeln!(out, "... and {omitted} more");
     }
     if collections.len() == 1 {
+        let col_arg = format_json_str(&collections[0]);
         let _ = write!(
             out,
-            "Query with `knowledge(action: \"query\", collection: \"{}\", query: \"...\")` or read a full entry with `knowledge(action: \"get\", id: \"...\")`.",
-            collections[0]
+            "Query with `knowledge(action: \"query\", collection: {col_arg}, query: \"...\")` or read a full entry with `knowledge(action: \"get\", collection: {col_arg}, title: \"...\")`."
         );
     } else {
         out.push_str(
-            "Query with `knowledge(action: \"query\", collection: \"...\", query: \"...\")` or read a full entry with `knowledge(action: \"get\", id: \"...\")`.",
+            "Query with `knowledge(action: \"query\", collection: \"...\", query: \"...\")` or read a full entry with `knowledge(action: \"get\", collection: \"...\", title: \"...\")`.",
         );
     }
     Some(ToolBriefOutput {
@@ -1968,7 +1974,7 @@ pub fn prompt_tool_playbook_coverage(
                 tool_emitted = true;
                 inlined_source_ids.push(doc.id.clone());
             } else if let Some(rendered) =
-                render_pinned_body_or_outline(&doc.id, &doc.body, remaining)
+                render_pinned_body_or_outline(&doc.collection, &doc.title, &doc.body, remaining)
             {
                 seen_source_ids.insert(doc.id.as_str());
                 used_bytes = used_bytes.saturating_add(rendered.as_str().len());
@@ -2004,7 +2010,7 @@ pub fn format_tool_playbooks_for_prompt(
     }
 
     let mut out = String::from(
-        "<tool_playbooks>\nPinned working-knowledge playbooks for active tools (read before invoking; use `knowledge(action: \"get\", id: \"...\")` to read full sections or `knowledge(action: \"query\", ...)` for additional lessons):\n",
+        "<tool_playbooks>\nPinned working-knowledge playbooks for active tools (read before invoking; use `knowledge(action: \"get\", collection: \"...\", title: \"...\")` to read full sections or `knowledge(action: \"query\", ...)` for additional lessons):\n",
     );
     let mut seen_source_ids = HashSet::new();
     let mut used_bytes = 0usize;
@@ -2036,7 +2042,8 @@ pub fn format_tool_playbooks_for_prompt(
             if remaining < 40 {
                 break;
             }
-            let Some(rendered) = render_pinned_body_or_outline(&doc.id, &doc.body, remaining)
+            let Some(rendered) =
+                render_pinned_body_or_outline(&doc.collection, &doc.title, &doc.body, remaining)
             else {
                 continue;
             };
@@ -2044,8 +2051,8 @@ pub fn format_tool_playbooks_for_prompt(
             let meta_tag = format_source_meta_tag(doc.kind, true);
             let _ = writeln!(
                 out,
-                "\n### `{tool_name}` — [{}{meta_tag}] \"{}\" (id: {})",
-                doc.collection, doc.title, doc.id
+                "\n### `{tool_name}` — [{}{meta_tag}] \"{}\"",
+                doc.collection, doc.title
             );
             append_indented_excerpt(&mut out, rendered.as_str());
             used_bytes = used_bytes.saturating_add(rendered.as_str().len());
@@ -5376,6 +5383,18 @@ SSRF checks run before requests.
                 .contains("[lesson] \"Krea2 Turbo Recipe\"")
         );
         assert!(
+            !brief.text.contains("(id:") && !brief.text.contains("id: \""),
+            "working-knowledge brief should not include source IDs:\n{}",
+            brief.text
+        );
+        assert!(
+            brief
+                .text
+                .contains("knowledge(action: \"get\", collection: \"image_gen\", title: \"...\")"),
+            "footer hint should reference collection + title:\n{}",
+            brief.text
+        );
+        assert!(
             !brief.text.contains("For krea2_turbo generations"),
             "non-pinned lesson body should not be inlined in brief"
         );
@@ -5828,6 +5847,18 @@ Fix line C.";
         assert!(brief.text.contains("- ## Section 1"));
         assert!(brief.text.contains("knowledge(action: \"get\""));
         assert!(
+            brief
+                .text
+                .contains("collection: \"image_gen\", title: \"Giant Playbook\", section: \"...\""),
+            "outline pointer should reference collection + title:\n{}",
+            brief.text
+        );
+        assert!(
+            !brief.text.contains("(id:") && !brief.text.contains("id: \""),
+            "outline brief should not include source IDs:\n{}",
+            brief.text
+        );
+        assert!(
             brief.inlined_source_ids.is_empty(),
             "outlined playbook must NOT be marked fully inlined for lookup_on_use dedup"
         );
@@ -5915,6 +5946,18 @@ Fix line C.";
                 .text
                 .contains("Already inlined earlier in this session"),
             "second tool in same batch should dedup already-inlined source:\n{}",
+            batch.text
+        );
+        assert!(
+            batch
+                .text
+                .contains("knowledge(action: \"get\", collection: \"media\", title: \"Media Playbook\")"),
+            "already-inlined pointer should reference collection + title:\n{}",
+            batch.text
+        );
+        assert!(
+            !batch.text.contains("(id:") && !batch.text.contains("id: \""),
+            "brief should not include source IDs:\n{}",
             batch.text
         );
 
