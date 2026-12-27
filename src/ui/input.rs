@@ -891,6 +891,9 @@ impl TuiApp {
             // Tab opens the prompt overlay (works even mid-stream to allow interjections).
             KeyCode::Tab if !ctrl && !shift && !alt => {
                 self.modal = ActiveModal::Prompt;
+                if self.prompt_history_idx.is_none() {
+                    let _ = self.cmd_tx.send(EngineCommand::RefreshPromptHistory);
+                }
             }
             KeyCode::PageUp => self.scroll_chat(-page_step),
             KeyCode::PageDown => self.scroll_chat(page_step),

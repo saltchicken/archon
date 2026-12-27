@@ -79,6 +79,29 @@ impl CoreEngine {
         }
     }
 
+    pub(super) async fn emit_prompt_history(&self) {
+        let sessions = Arc::clone(&self.sessions);
+        let limit = self.config.app.prompt_history_limit;
+        if let Ok(history) =
+            tokio::task::spawn_blocking(move || sessions.load_prompt_history(limit)).await
+        {
+            let _ = self.tx.send(EngineEvent::PromptHistoryLoaded(history));
+        }
+    }
+
+    pub(super) async fn handle_record_prompt_history(&self, prompt: String) {
+        if !self.save_session || self.config.app.prompt_history_limit == 0 {
+            return;
+        }
+        let sessions = Arc::clone(&self.sessions);
+        let max_entries = self.config.app.prompt_history_limit;
+        if let Err(e) =
+            spawn_and_flatten(move || sessions.record_prompt(&prompt, max_entries)).await
+        {
+            warn!("Failed to record prompt history: {e}");
+        }
+    }
+
     pub(super) async fn save_and_emit_chat(&mut self, new_images: Vec<(String, Vec<u8>)>) {
         self.save_session_bg(new_images).await;
         self.emit_chat();
@@ -508,5 +531,31 @@ mod tests {
                 name: "image_gen".into(),
             }]
         );
+    }
+
+    #[tokio::test]
+    async fn prompt_history_persists_across_sessions_and_respects_no_save() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.app.history_dir = tmp.path().join("sessions").to_string_lossy().into_owned();
+        cfg.app.prompt_history_limit = 5;
+
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let mut engine = CoreEngine::new(cfg.startup_model(), cfg.clone(), ev_tx).unwrap();
+        engine.handle_record_prompt_history("alpha".into()).await;
+        engine.handle_record_prompt_history("beta".into()).await;
+
+        // With save_session disabled (--no-save), writes are skipped.
+        engine.set_save_session(false);
+        engine
+            .handle_record_prompt_history("ephemeral".into())
+            .await;
+
+        // A new CoreEngine instance (different session) loads the shared history.
+        engine.emit_prompt_history().await;
+        let Some(EngineEvent::PromptHistoryLoaded(history)) = ev_rx.recv().await else {
+            panic!("expected PromptHistoryLoaded event");
+        };
+        assert_eq!(history, vec!["alpha", "beta"]);
     }
 }

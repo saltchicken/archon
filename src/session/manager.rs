@@ -57,7 +57,16 @@ impl SessionManager {
              );
 
              CREATE INDEX IF NOT EXISTS idx_session_pinned_pages_session_pos
-                 ON session_pinned_pages(session_id, position ASC);",
+                 ON session_pinned_pages(session_id, position ASC);
+
+             CREATE TABLE IF NOT EXISTS prompt_history (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 prompt TEXT NOT NULL,
+                 created_at TEXT NOT NULL
+             );
+
+             CREATE INDEX IF NOT EXISTS idx_prompt_history_id
+                 ON prompt_history(id DESC);",
         )
         .context("Failed to initialize database schema")?;
 
@@ -522,6 +531,114 @@ impl SessionManager {
             params![id],
         )?;
         conn.execute("DELETE FROM sessions WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// Loads up to `limit` entries from the shared cross-session prompt history,
+    /// returned in oldest → newest order so the last element is the most recent.
+    pub fn load_prompt_history(&self, limit: usize) -> Vec<String> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let conn = self.lock_conn();
+        let Ok(mut stmt) =
+            conn.prepare("SELECT prompt FROM prompt_history ORDER BY id DESC LIMIT ?1")
+        else {
+            return Vec::new();
+        };
+
+        let limit_i64 = limit.min(i64::MAX as usize) as i64;
+        let mut prompts: Vec<String> = stmt
+            .query_map(params![limit_i64], |row| row.get(0))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .collect();
+        prompts.reverse();
+        prompts
+    }
+
+    /// Records a prompt in the shared cross-session prompt history using
+    /// move-to-end deduplication and trims older rows beyond `max_entries`.
+    pub fn record_prompt(&self, prompt: &str, max_entries: usize) -> Result<()> {
+        if max_entries == 0 || prompt.trim().is_empty() {
+            return Ok(());
+        }
+
+        let created_at = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        let max_entries_i64 = max_entries.min(i64::MAX as usize) as i64;
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+
+        tx.execute(
+            "DELETE FROM prompt_history WHERE prompt = ?1",
+            params![prompt],
+        )?;
+        tx.execute(
+            "INSERT INTO prompt_history (prompt, created_at) VALUES (?1, ?2)",
+            params![prompt, created_at],
+        )?;
+        tx.execute(
+            "DELETE FROM prompt_history
+             WHERE id NOT IN (
+                 SELECT id FROM prompt_history ORDER BY id DESC LIMIT ?1
+             )",
+            params![max_entries_i64],
+        )?;
+
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_manager() -> Result<(tempfile::TempDir, SessionManager)> {
+        let tmp = tempfile::tempdir()?;
+        let mgr = SessionManager::new(&tmp.path().to_string_lossy())?;
+        Ok((tmp, mgr))
+    }
+
+    #[test]
+    fn prompt_history_orders_oldest_to_newest_and_moves_duplicates_to_end() -> Result<()> {
+        let (_tmp, mgr) = temp_manager()?;
+
+        mgr.record_prompt("", 10)?;
+        mgr.record_prompt("   \n\t ", 10)?;
+        mgr.record_prompt("first", 10)?;
+        mgr.record_prompt("second", 10)?;
+        mgr.record_prompt("third", 10)?;
+        mgr.record_prompt("first", 10)?;
+
+        assert_eq!(
+            mgr.load_prompt_history(10),
+            vec!["second", "third", "first"]
+        );
+        assert_eq!(mgr.load_prompt_history(2), vec!["third", "first"]);
+        Ok(())
+    }
+
+    #[test]
+    fn prompt_history_respects_max_entries_and_zero_cap() -> Result<()> {
+        let (_tmp, mgr) = temp_manager()?;
+
+        for i in 1..=5 {
+            mgr.record_prompt(&format!("prompt-{i}"), 3)?;
+        }
+        assert_eq!(
+            mgr.load_prompt_history(10),
+            vec!["prompt-3", "prompt-4", "prompt-5"]
+        );
+
+        // Zero cap disables persistence and returns empty history.
+        mgr.record_prompt("ignored", 0)?;
+        assert_eq!(
+            mgr.load_prompt_history(10),
+            vec!["prompt-3", "prompt-4", "prompt-5"]
+        );
+        assert!(mgr.load_prompt_history(0).is_empty());
         Ok(())
     }
 }

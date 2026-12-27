@@ -150,13 +150,19 @@ impl TuiApp {
 
     fn record_prompt_and_clear(&mut self, raw_prompt: &str) {
         self.prompt_history_idx = None;
-        if !raw_prompt.is_empty()
-            && self
-                .prompt_history
-                .last()
-                .is_none_or(|last| last != raw_prompt)
-        {
+        if !raw_prompt.trim().is_empty() {
+            self.prompt_history.retain(|entry| entry != raw_prompt);
             self.prompt_history.push(raw_prompt.to_string());
+            let limit = self.config.app.prompt_history_limit;
+            if limit > 0 && self.prompt_history.len() > limit {
+                let excess = self.prompt_history.len() - limit;
+                self.prompt_history.drain(..excess);
+            }
+            if limit > 0 {
+                let _ = self
+                    .cmd_tx
+                    .send(EngineCommand::RecordPromptHistory(raw_prompt.to_string()));
+            }
         }
         self.text_area = create_text_area();
     }
@@ -727,6 +733,7 @@ impl TuiApp {
                 Err(_) => {
                     turn.skill.name = Some(cmd_token.to_string());
                     turn.skill.args = (!args_str.is_empty()).then(|| args_str.to_string());
+                    self.record_prompt_and_clear(&raw_prompt);
                     let _ = self.cmd_tx.send(EngineCommand::SendPrompt {
                         prompt: raw_prompt,
                         turn,
@@ -1175,6 +1182,44 @@ mod tests {
         assert!(SlashCommand::matching_triggers("cd").contains(&"/cd".to_string()));
     }
 
+    fn next_action_cmd(
+        cmd_rx: &mut tokio::sync::mpsc::UnboundedReceiver<EngineCommand>,
+    ) -> Result<EngineCommand, tokio::sync::mpsc::error::TryRecvError> {
+        loop {
+            match cmd_rx.try_recv()? {
+                EngineCommand::RecordPromptHistory(_) => continue,
+                other => return Ok(other),
+            }
+        }
+    }
+
+    #[test]
+    fn record_prompt_moves_duplicates_to_end_enforces_cap_and_persists() {
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut cfg = crate::config::Config::default();
+        cfg.app.prompt_history_limit = 3;
+        let mut app = TuiApp::new("test-model".into(), cfg, cmd_tx);
+
+        for p in ["first", "second", "third", "first"] {
+            app.record_prompt_and_clear(p);
+        }
+        assert_eq!(app.prompt_history, vec!["second", "third", "first"]);
+
+        app.record_prompt_and_clear("fourth");
+        assert_eq!(app.prompt_history, vec!["third", "first", "fourth"]);
+
+        let mut recorded = Vec::new();
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            if let EngineCommand::RecordPromptHistory(p) = cmd {
+                recorded.push(p);
+            }
+        }
+        assert_eq!(
+            recorded,
+            vec!["first", "second", "third", "first", "fourth"]
+        );
+    }
+
     #[test]
     fn inject_submit_from_reading_mode_submits_without_leaving_prompt_open() {
         let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1191,7 +1236,7 @@ mod tests {
         });
 
         assert!(matches!(
-            cmd_rx.try_recv(),
+            next_action_cmd(&mut cmd_rx),
             Ok(EngineCommand::SendPrompt { prompt, .. }) if prompt == "run the tests"
         ));
         assert!(app.is_prompt_empty());
@@ -1218,7 +1263,7 @@ mod tests {
         });
 
         assert!(matches!(
-            cmd_rx.try_recv(),
+            next_action_cmd(&mut cmd_rx),
             Ok(EngineCommand::SendPrompt { prompt, .. }) if prompt == "from the voice bridge"
         ));
         assert_eq!(
@@ -1262,37 +1307,33 @@ mod tests {
 
         app.handle_jobs_slash_command("/jobs", "");
         assert!(matches!(
-            cmd_rx.try_recv(),
+            next_action_cmd(&mut cmd_rx),
             Ok(EngineCommand::ListBackgroundTasks)
         ));
-
         app.handle_jobs_slash_command("/jobs list", "list");
         assert!(matches!(
-            cmd_rx.try_recv(),
+            next_action_cmd(&mut cmd_rx),
             Ok(EngineCommand::ListBackgroundTasks)
         ));
-
         app.handle_jobs_slash_command("/jobs cancel bg-1", "cancel bg-1");
         assert!(matches!(
-            cmd_rx.try_recv(),
+            next_action_cmd(&mut cmd_rx),
             Ok(EngineCommand::CancelBackgroundTask(Some(ref id))) if id == "bg-1"
         ));
-
         app.handle_jobs_slash_command("/jobs cancel all", "cancel all");
         assert!(matches!(
-            cmd_rx.try_recv(),
+            next_action_cmd(&mut cmd_rx),
             Ok(EngineCommand::CancelBackgroundTask(None))
         ));
-
         app.handle_jobs_slash_command("/jobs clear", "clear");
         assert!(matches!(
-            cmd_rx.try_recv(),
+            next_action_cmd(&mut cmd_rx),
             Ok(EngineCommand::CancelBackgroundTask(None))
         ));
 
         // Bare `/jobs cancel` or invalid args emits a local usage error without sending a command.
         app.handle_jobs_slash_command("/jobs cancel", "cancel");
-        assert!(cmd_rx.try_recv().is_err());
+        assert!(next_action_cmd(&mut cmd_rx).is_err());
         assert!(
             app.messages
                 .last()
@@ -1433,7 +1474,7 @@ mod tests {
         app.text_area = create_text_area_with("/read_file src/main.rs");
         assert!(!app.submit_prompt());
         assert!(matches!(
-            cmd_rx.try_recv(),
+            next_action_cmd(&mut cmd_rx),
             Ok(EngineCommand::RunManualTool { ref raw_input, include_in_context: false })
                 if raw_input == "read_file src/main.rs"
         ));
@@ -1441,7 +1482,7 @@ mod tests {
         app.text_area = create_text_area_with("//read_file src/main.rs");
         assert!(!app.submit_prompt());
         assert!(matches!(
-            cmd_rx.try_recv(),
+            next_action_cmd(&mut cmd_rx),
             Ok(EngineCommand::RunManualTool { ref raw_input, include_in_context: true })
                 if raw_input == "read_file src/main.rs"
         ));
@@ -1450,7 +1491,7 @@ mod tests {
         app.text_area = create_text_area_with("#read_file src/main.rs");
         assert!(!app.submit_prompt());
         assert!(matches!(
-            cmd_rx.try_recv(),
+            next_action_cmd(&mut cmd_rx),
             Ok(EngineCommand::SendPrompt { ref prompt, .. })
                 if prompt == "#read_file src/main.rs"
         ));
@@ -1458,7 +1499,7 @@ mod tests {
         // `//` rejects non-tool slash commands with an error.
         app.text_area = create_text_area_with("//tools +git");
         assert!(!app.submit_prompt());
-        assert!(cmd_rx.try_recv().is_err());
+        assert!(next_action_cmd(&mut cmd_rx).is_err());
         assert!(
             app.messages
                 .last()
@@ -1468,7 +1509,7 @@ mod tests {
         // Unknown `/command` emits an error and clears the prompt.
         app.text_area = create_text_area_with("/not_a_real_cmd");
         assert!(!app.submit_prompt());
-        assert!(cmd_rx.try_recv().is_err());
+        assert!(next_action_cmd(&mut cmd_rx).is_err());
         assert!(app.is_prompt_empty());
         assert!(
             app.messages
@@ -1481,7 +1522,7 @@ mod tests {
             app.text_area = create_text_area_with(bare);
             assert!(!app.submit_prompt());
             assert!(
-                cmd_rx.try_recv().is_err(),
+                next_action_cmd(&mut cmd_rx).is_err(),
                 "bare `{bare}` must not emit an engine command"
             );
         }
@@ -1500,8 +1541,10 @@ mod tests {
         app.text_area = create_text_area_with("/knowledge");
         app.submit_prompt();
         assert!(matches!(
-            cmd_rx.try_recv(),
-            Ok(EngineCommand::ManageKnowledge(SessionKnowledgeAction::Status))
+            next_action_cmd(&mut cmd_rx),
+            Ok(EngineCommand::ManageKnowledge(
+                SessionKnowledgeAction::Status
+            ))
         ));
 
         for (cmd, expected_action) in [
@@ -1515,7 +1558,7 @@ mod tests {
             let Ok(EngineCommand::RunManualTool {
                 raw_input,
                 include_in_context: false,
-            }) = cmd_rx.try_recv()
+            }) = next_action_cmd(&mut cmd_rx)
             else {
                 panic!("expected RunManualTool for {cmd}");
             };
@@ -1528,7 +1571,7 @@ mod tests {
         app.text_area = create_text_area_with("/memory");
         app.submit_prompt();
         assert_eq!(app.modal, ActiveModal::Memory);
-        assert!(cmd_rx.try_recv().is_err());
+        assert!(next_action_cmd(&mut cmd_rx).is_err());
 
         for (cmd, expected_action) in [
             ("/memory list", "list"),
@@ -1544,7 +1587,7 @@ mod tests {
             let Ok(EngineCommand::RunManualTool {
                 raw_input,
                 include_in_context: false,
-            }) = cmd_rx.try_recv()
+            }) = next_action_cmd(&mut cmd_rx)
             else {
                 panic!("expected RunManualTool for {cmd}");
             };
@@ -1563,7 +1606,10 @@ mod tests {
             app.text_area = create_text_area_with(cmd);
             app.submit_prompt();
             assert!(
-                matches!(cmd_rx.try_recv(), Ok(EngineCommand::SetMemory(_))),
+                matches!(
+                    next_action_cmd(&mut cmd_rx),
+                    Ok(EngineCommand::SetMemory(_))
+                ),
                 "expected SetMemory for freeform `{cmd}`"
             );
         }
@@ -1571,7 +1617,7 @@ mod tests {
         app.text_area = create_text_area_with("//memory list");
         app.submit_prompt();
         assert!(matches!(
-            cmd_rx.try_recv(),
+            next_action_cmd(&mut cmd_rx),
             Ok(EngineCommand::RunManualTool {
                 include_in_context: true,
                 ..
@@ -1593,7 +1639,7 @@ mod tests {
             let Ok(EngineCommand::RunManualTool {
                 raw_input,
                 include_in_context: false,
-            }) = cmd_rx.try_recv()
+            }) = next_action_cmd(&mut cmd_rx)
             else {
                 panic!("expected RunManualTool for {cmd}");
             };
@@ -1610,7 +1656,7 @@ mod tests {
             app.submit_prompt();
             assert!(
                 matches!(
-                    cmd_rx.try_recv(),
+                    next_action_cmd(&mut cmd_rx),
                     Ok(EngineCommand::ImportPlan { replace: true, .. })
                 ),
                 "expected ImportPlan for {cmd}"

@@ -134,6 +134,12 @@ impl TuiApp {
             EngineEvent::SessionsListed(list) => {
                 self.on_sessions_listed(list);
             }
+            EngineEvent::PromptHistoryLoaded(history) => {
+                // Avoid clobbering the cursor while the user is actively stepping through history.
+                if self.prompt_history_idx.is_none() {
+                    self.prompt_history = history;
+                }
+            }
             EngineEvent::SkillsUpdated(skills) => {
                 self.config.skills = skills;
             }
@@ -198,20 +204,6 @@ impl TuiApp {
         queued_messages: Vec<ChatMessage>,
         num_ctx: u32,
     ) {
-        if self.prompt_history.is_empty() {
-            for m in &messages {
-                let trimmed = m.content.trim();
-                if m.role == "user"
-                    && !trimmed.is_empty()
-                    && self
-                        .prompt_history
-                        .last()
-                        .is_none_or(|last| last != trimmed)
-                {
-                    self.prompt_history.push(trimmed.to_string());
-                }
-            }
-        }
         let session_changed = self.session_id != session_id;
         self.session_id = session_id;
         self.session_is_fork = is_fork;
@@ -584,5 +576,38 @@ mod tests {
             app.chat_scroll, scroll_before,
             "scroll position must be preserved while reading earlier content"
         );
+    }
+
+    #[test]
+    fn prompt_history_event_updates_unless_browsing_and_chat_updated_does_not_backfill() {
+        use crate::config::Config;
+        use tokio::sync::mpsc;
+
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let mut app = TuiApp::new("test-model".into(), Config::default(), cmd_tx);
+
+        // ChatUpdated must not backfill prompt_history from session messages.
+        app.handle_engine_event(EngineEvent::ChatUpdated {
+            session_id: "s1".into(),
+            session_title: "Old".into(),
+            is_fork: false,
+            is_pinned: false,
+            messages: vec![ChatMessage::new("user", "old session prompt")],
+            queued_messages: Vec::new(),
+            num_ctx: 8192,
+        });
+        assert!(app.prompt_history.is_empty());
+
+        // PromptHistoryLoaded populates history when not actively cycling.
+        app.handle_engine_event(EngineEvent::PromptHistoryLoaded(vec![
+            "from-a".into(),
+            "from-b".into(),
+        ]));
+        assert_eq!(app.prompt_history, vec!["from-a", "from-b"]);
+
+        // While actively browsing history, a background refresh must not clobber it.
+        app.prompt_history_idx = Some(0);
+        app.handle_engine_event(EngineEvent::PromptHistoryLoaded(vec!["new-only".into()]));
+        assert_eq!(app.prompt_history, vec!["from-a", "from-b"]);
     }
 }

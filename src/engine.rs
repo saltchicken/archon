@@ -544,6 +544,7 @@ impl CoreEngine {
 
     pub async fn run(mut self, mut cmd_rx: UnboundedReceiver<EngineCommand>) {
         self.emit_estimated_token_usage();
+        self.emit_prompt_history().await;
         loop {
             tokio::select! {
                 maybe_cmd = cmd_rx.recv() => match maybe_cmd {
@@ -602,6 +603,8 @@ impl CoreEngine {
             | EngineCommand::ManageSessionTools(_) => self.dispatch_tool(cmd).await,
             // Session management
             EngineCommand::RefreshSessions
+            | EngineCommand::RecordPromptHistory(_)
+            | EngineCommand::RefreshPromptHistory
             | EngineCommand::LoadSession(_)
             | EngineCommand::ForkSession(_)
             | EngineCommand::RenameSession(_)
@@ -699,6 +702,12 @@ impl CoreEngine {
             EngineCommand::RefreshSessions => {
                 info!("Refreshing sessions list");
                 self.emit_sessions(None).await;
+            }
+            EngineCommand::RecordPromptHistory(prompt) => {
+                self.handle_record_prompt_history(prompt).await;
+            }
+            EngineCommand::RefreshPromptHistory => {
+                self.emit_prompt_history().await;
             }
             EngineCommand::LoadSession(session_id) => {
                 self.handle_load_session(session_id).await;

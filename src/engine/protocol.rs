@@ -150,6 +150,10 @@ pub enum EngineCommand {
     TogglePinSession(Option<String>),
     DeleteSession(String),
     RefreshSessions,
+    /// Persist a submitted prompt in the shared cross-session prompt history.
+    RecordPromptHistory(String),
+    /// Re-read the shared cross-session prompt history from SQLite.
+    RefreshPromptHistory,
     ResetChat,
     CompactChat {
         skill: Option<String>,
@@ -327,6 +331,7 @@ pub enum EngineEvent {
         session_output_tokens: u64,
     },
     SessionsListed(Vec<SessionSummary>),
+    PromptHistoryLoaded(Vec<String>),
     SkillsUpdated(Vec<SkillDefinition>),
     MemoryUpdated(Memory),
     ModelConfigUpdated {

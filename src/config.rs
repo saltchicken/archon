@@ -893,6 +893,10 @@ pub struct AppSettings {
     pub default_model: String,
     pub max_msg_lines: usize,
     pub history_dir: String,
+    /// Maximum number of entries retained in the shared cross-session prompt
+    /// history table in `archon.db`. Set to `0` to disable persistence.
+    /// Default is `1000`.
+    pub prompt_history_limit: usize,
     pub skills_dir: String,
     /// Optional default compaction-guide skill name used by `/compact` when no
     /// explicit `@name` is given (e.g. `compact_skill = "compact"`).
@@ -1194,6 +1198,7 @@ impl Default for AppSettings {
             default_model: "qwen3.8:27b".into(),
             max_msg_lines: 25,
             history_dir: "~/.local/share/archon/sessions".into(),
+            prompt_history_limit: 1000,
             skills_dir: "~/.config/archon/skills".into(),
             compact_skill: None,
             auto_compact: true,
