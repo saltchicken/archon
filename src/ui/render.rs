@@ -2136,4 +2136,122 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
         assert_eq!(app.modal, ActiveModal::Memory);
     }
+
+    #[test]
+    fn images_state_modal_renders_split_preview_and_drives_interactive_actions() {
+        use crate::attachments::{ImageAttachment, ImageKind};
+        use crate::engine::EngineCommand;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let img1 = tmp.path().join("paste_0001.png");
+        let img2 = tmp.path().join("Krea2_00001_.png");
+        image::ImageBuffer::from_fn(16, 16, |_, _| image::Rgba([220u8, 40, 40, 255]))
+            .save(&img1)
+            .unwrap();
+        image::ImageBuffer::from_fn(24, 16, |_, _| image::Rgba([40u8, 120, 220, 255]))
+            .save(&img2)
+            .unwrap();
+
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = TuiApp::new("qwen3.8:27b".into(), Config::default(), cmd_tx);
+        app.attachments = vec![
+            ImageAttachment {
+                id: 1,
+                path: img1,
+                name: "paste_0001.png".into(),
+                kind: ImageKind::Paste,
+                mime: "image/png".into(),
+                dimensions: (16, 16),
+                size_kb: 2,
+                parent_id: None,
+                is_external: false,
+                content_hash: "h1".into(),
+                queued_for_prompt: true,
+                sent: false,
+            },
+            ImageAttachment {
+                id: 2,
+                path: img2,
+                name: "Krea2_00001_.png".into(),
+                kind: ImageKind::Generated,
+                mime: "image/png".into(),
+                dimensions: (24, 16),
+                size_kb: 4,
+                parent_id: Some(1),
+                is_external: true,
+                content_hash: "h2".into(),
+                queued_for_prompt: false,
+                sent: false,
+            },
+        ];
+
+        app.modal = ActiveModal::State;
+        app.state_panel = super::super::StatePanel::Images;
+
+        let backend = TestBackend::new(100, 32);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let buf_text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(buf_text.contains("Images (2, 1 queued)"), "{buf_text}");
+        assert!(buf_text.contains("#1 [queued] [paste]"), "{buf_text}");
+        assert!(buf_text.contains("#2 [catalog] [generated]"), "{buf_text}");
+        assert!(buf_text.contains("← #1"), "{buf_text}");
+        assert!(buf_text.contains("16x16 (2KB)"), "{buf_text}");
+        assert!(
+            !buf_text.contains("(preview unavailable)"),
+            "expected valid PNG thumbnail preview to render"
+        );
+
+        // Down moves selection to #2.
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.state_image_idx, 1);
+
+        // Space toggles prompt queue for #2.
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        assert!(matches!(
+            cmd_rx.try_recv().unwrap(),
+            EngineCommand::ToggleImageQueued(2)
+        ));
+        assert!(
+            app.state_status_msg
+                .as_deref()
+                .is_some_and(|s| s.contains("Queued #2"))
+        );
+
+        // `d` emits RemoveImage for selected #2.
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert!(matches!(
+            cmd_rx.try_recv().unwrap(),
+            EngineCommand::RemoveImage(2)
+        ));
+
+        // Enter inserts `#2 ` into the prompt composer and switches to Prompt modal.
+        app.text_area = super::super::create_text_area_with("Edit");
+        app.text_area.move_cursor(ratatui_textarea::CursorMove::End);
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.modal, ActiveModal::Prompt);
+        assert_eq!(app.text_area.lines().join("\n"), "Edit #2 ");
+
+        // Prompt modal displays queued-images badge in its title when typing normally.
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let prompt_buf: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            prompt_buf.contains("Prompt — 1 image queued (#1)"),
+            "{prompt_buf}"
+        );
+    }
 }

@@ -315,6 +315,8 @@ pub struct TuiApp {
 
     pub(super) state_panel: StatePanel,
     pub(super) state_scroll: usize,
+    pub(super) state_image_idx: usize,
+    pub(super) state_status_msg: Option<String>,
     pub(super) state_tools_skill: Option<String>,
     pub(super) active_turn_skill: Option<String>,
     pub(super) session_tools: SessionToolState,
@@ -461,6 +463,8 @@ impl TuiApp {
             hovered_header_msg: None,
             state_panel: StatePanel::default(),
             state_scroll: 0,
+            state_image_idx: 0,
+            state_status_msg: None,
             state_tools_skill: None,
             active_turn_skill: None,
             session_tools: SessionToolState::default(),

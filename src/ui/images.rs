@@ -320,6 +320,14 @@ fn decode_and_encode(picker: &Picker, path: &Path, bounds: Size) -> Result<Encod
     encode_sliced(picker, Arc::new(img), bounds)
 }
 
+struct ModalPreviewEntry {
+    path: PathBuf,
+    file_sig: FileSig,
+    bounds: Size,
+    protocol: SlicedProtocol,
+    size: Size,
+}
+
 /// Three-tier cache of negative lookups, lightweight header dimensions, and
 /// heavy viewport-scoped encoded terminal graphics protocols (shared across
 /// both local raster images and generated video contact sheets).
@@ -329,6 +337,9 @@ pub(crate) struct InlineImageCache {
     failed: HashMap<PathBuf, FailedEntry>,
     dims: HashMap<PathBuf, DimEntry>,
     protocols: HashMap<PathBuf, ProtocolEntry>,
+    /// Dedicated single-slot preview cache for the Images state modal so modal
+    /// thumbnail bounds never thrash chat-viewport protocol entries.
+    modal_preview: Option<ModalPreviewEntry>,
     video_preview: VideoPreviewSettings,
     video_cache_dir: PathBuf,
     video_semaphore: Arc<Semaphore>,
@@ -355,6 +366,7 @@ impl Default for InlineImageCache {
             failed: HashMap::new(),
             dims: HashMap::new(),
             protocols: HashMap::new(),
+            modal_preview: None,
             video_preview: VideoPreviewSettings::default(),
             video_cache_dir: video_preview::default_cache_dir(),
             video_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_VIDEO_PREVIEWS)),
@@ -372,6 +384,7 @@ impl InlineImageCache {
         self.picker = picker;
         // Encoded protocols depend on the terminal protocol type & font size.
         self.protocols.clear();
+        self.modal_preview = None;
         self.epoch = self.epoch.wrapping_add(1);
     }
 
@@ -426,8 +439,66 @@ impl InlineImageCache {
         self.failed.clear();
         self.dims.clear();
         self.protocols.clear();
+        self.modal_preview = None;
         self.generation = self.generation.wrapping_add(1);
         self.epoch = self.epoch.wrapping_add(1);
+    }
+
+    pub(super) fn clear_modal_preview(&mut self) {
+        self.modal_preview = None;
+    }
+
+    /// Render a centered thumbnail preview of `path` inside `area` for the
+    /// Images modal, caching the encoded protocol in a dedicated single-slot
+    /// entry so it never contends with chat-viewport placements.
+    ///
+    /// Returns `true` if the image was rendered, or `false` if the file is
+    /// missing, oversized, or unreadable.
+    pub(super) fn render_modal_preview(&mut self, path: &Path, area: Rect, buf: &mut Buffer) -> bool {
+        if area.width == 0 || area.height == 0 {
+            return false;
+        }
+        let Some(file_sig) = read_file_sig_with_cap(path, MAX_IMAGE_FILE_BYTES) else {
+            return false;
+        };
+        let bounds = Size::new(area.width, area.height);
+        let cache_hit = self.modal_preview.as_ref().is_some_and(|entry| {
+            entry.path == path && entry.file_sig == file_sig && entry.bounds == bounds
+        });
+
+        if !cache_hit {
+            let cached_source = match self.protocols.get(path) {
+                Some(ProtocolEntry::Ready {
+                    source,
+                    file_sig: cached_sig,
+                    ..
+                }) if *cached_sig == file_sig => Some(Arc::clone(source)),
+                _ => None,
+            };
+            let encoded = match cached_source {
+                Some(source) => encode_sliced(&self.picker, source, bounds),
+                None => decode_and_encode(&self.picker, path, bounds),
+            };
+            let Ok(encoded) = encoded else {
+                return false;
+            };
+            self.modal_preview = Some(ModalPreviewEntry {
+                path: path.to_path_buf(),
+                file_sig,
+                bounds,
+                protocol: encoded.protocol,
+                size: encoded.size,
+            });
+        }
+
+        let Some(entry) = self.modal_preview.as_ref() else {
+            return false;
+        };
+        let pos_x = i16::try_from(area.width.saturating_sub(entry.size.width) / 2).unwrap_or(0);
+        let pos_y = i16::try_from(area.height.saturating_sub(entry.size.height) / 2).unwrap_or(0);
+        let widget = SlicedImage::new(&entry.protocol, SignedPosition::from((pos_x, pos_y)));
+        widget.render(area, buf);
+        true
     }
 
     /// Compute the exact cell dimensions to reserve during layout for a local

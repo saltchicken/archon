@@ -389,10 +389,23 @@ impl TuiApp {
             ActiveModal::State => {
                 match mouse.kind {
                     MouseEventKind::ScrollUp => {
-                        self.state_scroll = self.state_scroll.saturating_sub(1);
+                        if self.state_panel == StatePanel::Images {
+                            self.state_image_idx = self.state_image_idx.saturating_sub(1);
+                            self.state_status_msg = None;
+                        } else {
+                            self.state_scroll = self.state_scroll.saturating_sub(1);
+                        }
                     }
                     MouseEventKind::ScrollDown => {
-                        self.state_scroll = self.state_scroll.saturating_add(1);
+                        if self.state_panel == StatePanel::Images {
+                            if !self.attachments.is_empty() {
+                                self.state_image_idx =
+                                    (self.state_image_idx + 1).min(self.attachments.len() - 1);
+                            }
+                            self.state_status_msg = None;
+                        } else {
+                            self.state_scroll = self.state_scroll.saturating_add(1);
+                        }
                     }
                     _ => {}
                 }
@@ -757,27 +770,36 @@ impl TuiApp {
         }
     }
 
-    /// State modal: close on Esc / `q` / `^B`, scroll any panel, and honor the
-    /// advertised `^N` / `^P` / `^T` shortcuts while open.
+    /// State modal: close on Esc / `q` / `^B`, scroll any panel, honor the
+    /// advertised `^N` / `^P` / `^T` shortcuts, and drive interactive actions
+    /// when viewing `StatePanel::Images`.
     fn handle_state_key(&mut self, code: KeyCode, ctrl: bool) {
+        if self.state_panel == StatePanel::Images {
+            self.handle_images_state_key(code, ctrl);
+            return;
+        }
         match code {
             KeyCode::Esc => {
                 self.modal = ActiveModal::None;
                 self.state_tools_skill = None;
+                self.state_status_msg = None;
             }
             KeyCode::Char('q') if !ctrl => {
                 self.modal = ActiveModal::None;
                 self.state_tools_skill = None;
+                self.state_status_msg = None;
             }
             KeyCode::Char('b') if ctrl => {
                 self.modal = ActiveModal::None;
                 self.state_tools_skill = None;
+                self.state_status_msg = None;
             }
             KeyCode::Char('t') if ctrl => {
                 self.enable_tools = !self.enable_tools;
             }
             KeyCode::Char('n') if ctrl => {
                 self.state_tools_skill = None;
+                self.state_status_msg = None;
                 if self.config.models.is_empty() {
                     self.modal = ActiveModal::None;
                     self.scroll_to_bottom();
@@ -786,6 +808,7 @@ impl TuiApp {
             }
             KeyCode::Char('p') if ctrl => {
                 self.state_tools_skill = None;
+                self.state_status_msg = None;
                 self.open_memory_modal();
             }
             KeyCode::Up => {
@@ -803,6 +826,142 @@ impl TuiApp {
             KeyCode::PageUp => self.state_scroll = self.state_scroll.saturating_sub(10),
             KeyCode::PageDown => self.state_scroll = self.state_scroll.saturating_add(10),
             _ => {}
+        }
+    }
+
+    fn handle_images_state_key(&mut self, code: KeyCode, ctrl: bool) {
+        let close_images_modal = |app: &mut Self| {
+            app.modal = ActiveModal::None;
+            app.state_tools_skill = None;
+            app.state_status_msg = None;
+            app.inline_images.clear_modal_preview();
+        };
+
+        match code {
+            KeyCode::Esc => close_images_modal(self),
+            KeyCode::Char('q') if !ctrl => close_images_modal(self),
+            KeyCode::Char('b') if ctrl => close_images_modal(self),
+            KeyCode::Char('v') if ctrl => {
+                self.state_status_msg = None;
+                let _ = self.cmd_tx.send(EngineCommand::PasteClipboard);
+            }
+            KeyCode::Char('f') if ctrl => {
+                self.state_status_msg = None;
+                self.inline_images.clear_modal_preview();
+                self.file_path_input.clear();
+                self.modal = ActiveModal::AddFile;
+            }
+            KeyCode::Char('x') if ctrl => {
+                self.state_status_msg = Some("Cleared session images".into());
+                self.state_image_idx = 0;
+                self.state_scroll = 0;
+                self.inline_images.clear_modal_preview();
+                let _ = self.cmd_tx.send(EngineCommand::ClearImages);
+            }
+            KeyCode::Up => {
+                self.state_image_idx = self.state_image_idx.saturating_sub(1);
+                self.state_status_msg = None;
+            }
+            KeyCode::Char('k') if !ctrl => {
+                self.state_image_idx = self.state_image_idx.saturating_sub(1);
+                self.state_status_msg = None;
+            }
+            KeyCode::Down => {
+                if !self.attachments.is_empty() {
+                    self.state_image_idx =
+                        (self.state_image_idx + 1).min(self.attachments.len() - 1);
+                }
+                self.state_status_msg = None;
+            }
+            KeyCode::Char('j') if !ctrl => {
+                if !self.attachments.is_empty() {
+                    self.state_image_idx =
+                        (self.state_image_idx + 1).min(self.attachments.len() - 1);
+                }
+                self.state_status_msg = None;
+            }
+            KeyCode::PageUp => {
+                self.state_image_idx = self.state_image_idx.saturating_sub(10);
+                self.state_status_msg = None;
+            }
+            KeyCode::PageDown => {
+                if !self.attachments.is_empty() {
+                    self.state_image_idx =
+                        (self.state_image_idx + 10).min(self.attachments.len() - 1);
+                }
+                self.state_status_msg = None;
+            }
+            KeyCode::Char(' ') if !ctrl => {
+                if let Some(selected) = self.attachments.get(self.state_image_idx) {
+                    let id = selected.id;
+                    let will_queue = !selected.queued_for_prompt;
+                    self.state_status_msg = Some(if will_queue {
+                        format!("Queued #{id} for next prompt")
+                    } else {
+                        format!("Removed #{id} from prompt queue")
+                    });
+                    let _ = self.cmd_tx.send(EngineCommand::ToggleImageQueued(id));
+                }
+            }
+            KeyCode::Enter => {
+                if let Some(selected) = self.attachments.get(self.state_image_idx) {
+                    let id = selected.id;
+                    let cursor = self.text_area.cursor();
+                    let (row, col) = (cursor.0, cursor.1);
+                    let needs_space = self
+                        .text_area
+                        .lines()
+                        .get(row)
+                        .and_then(|l| l.chars().take(col).last())
+                        .is_some_and(|ch| !ch.is_whitespace());
+                    let token = if needs_space {
+                        format!(" #{id} ")
+                    } else {
+                        format!("#{id} ")
+                    };
+                    self.text_area.insert_str(&token);
+                    self.state_status_msg = None;
+                    self.inline_images.clear_modal_preview();
+                    self.modal = ActiveModal::Prompt;
+                }
+            }
+            KeyCode::Char('y' | 'c') if !ctrl => {
+                if let Some(selected) = self.attachments.get(self.state_image_idx) {
+                    let id = selected.id;
+                    match copy_image_to_clipboard(&selected.path) {
+                        Ok(()) => {
+                            self.state_status_msg = Some(format!("Copied #{id} to clipboard"));
+                        }
+                        Err(e) => {
+                            self.state_status_msg = Some(format!("Copy failed: {e}"));
+                        }
+                    }
+                }
+            }
+            KeyCode::Char('o') if !ctrl => {
+                if let Some(selected) = self.attachments.get(self.state_image_idx) {
+                    let id = selected.id;
+                    match super::open::open_image_file(&selected.path) {
+                        Ok(()) => {
+                            self.state_status_msg = Some(format!("Opened #{id} in viewer"));
+                        }
+                        Err(e) => {
+                            self.state_status_msg = Some(format!("Open failed: {e}"));
+                        }
+                    }
+                }
+            }
+            KeyCode::Char('d') if !ctrl => self.remove_selected_image(),
+            KeyCode::Delete | KeyCode::Backspace => self.remove_selected_image(),
+            _ => {}
+        }
+    }
+
+    fn remove_selected_image(&mut self) {
+        if let Some(selected) = self.attachments.get(self.state_image_idx) {
+            let id = selected.id;
+            self.state_status_msg = Some(format!("Removed #{id}"));
+            let _ = self.cmd_tx.send(EngineCommand::RemoveImage(id));
         }
     }
 

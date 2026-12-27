@@ -15,6 +15,7 @@ pub(super) enum SlashCommand {
     Compact,
     Exit,
     Fork,
+    Images,
     Jobs,
     Knowledge,
     Memory,
@@ -36,6 +37,7 @@ impl SlashCommand {
         ("compact", Self::Compact),
         ("exit", Self::Exit),
         ("fork", Self::Fork),
+        ("images", Self::Images),
         ("jobs", Self::Jobs),
         ("knowledge", Self::Knowledge),
         ("memory", Self::Memory),
@@ -500,6 +502,8 @@ impl TuiApp {
         self.state_panel = panel;
         self.state_tools_skill = preview_skill;
         self.state_scroll = 0;
+        self.state_image_idx = 0;
+        self.state_status_msg = None;
         self.modal = ActiveModal::State;
     }
 
@@ -643,6 +647,16 @@ impl TuiApp {
             }
             Some(SlashCommand::State) => {
                 self.handle_state_slash_command(raw_prompt, args);
+                false
+            }
+            Some(SlashCommand::Images) => {
+                self.record_prompt_and_clear(raw_prompt);
+                self.state_panel = StatePanel::Images;
+                self.state_tools_skill = None;
+                self.state_scroll = 0;
+                self.state_image_idx = 0;
+                self.state_status_msg = None;
+                self.modal = ActiveModal::State;
                 false
             }
             Some(_) if !args.is_empty() => false,
@@ -1373,6 +1387,7 @@ mod tests {
             ("/state pins", StatePanel::Pinned),
             ("/state images", StatePanel::Images),
             ("/state img", StatePanel::Images),
+            ("/images", StatePanel::Images),
         ] {
             app.modal = ActiveModal::Prompt;
             app.state_scroll = 4;

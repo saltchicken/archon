@@ -5,7 +5,16 @@ use crate::session::{ChatMessage, SessionSummary, ThoughtPart};
 impl TuiApp {
     pub(super) fn handle_engine_event(&mut self, ev: EngineEvent) {
         match ev {
-            EngineEvent::AttachmentsUpdated(list) => self.attachments = list,
+            EngineEvent::AttachmentsUpdated(list) => {
+                self.attachments = list;
+                if self.attachments.is_empty() {
+                    self.state_image_idx = 0;
+                    self.state_scroll = 0;
+                    self.inline_images.clear_modal_preview();
+                } else {
+                    self.state_image_idx = self.state_image_idx.min(self.attachments.len() - 1);
+                }
+            }
             EngineEvent::ChatUpdated {
                 session_id,
                 is_fork,

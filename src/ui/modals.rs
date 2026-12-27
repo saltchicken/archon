@@ -10,7 +10,7 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Clear, List, ListItem, Paragraph, Widget, Wrap},
+    widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Widget, Wrap},
 };
 
 fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
@@ -280,8 +280,28 @@ impl TuiApp {
                 titled_block(title).border_style(Style::default().fg(theme::BORDER_PROMPT_HINT)),
             );
         } else {
+            let queued_ids: Vec<String> = self
+                .attachments
+                .iter()
+                .filter(|a| a.queued_for_prompt)
+                .map(|a| format!("#{}", a.id))
+                .collect();
+            let title = if queued_ids.is_empty() {
+                " Prompt ".to_string()
+            } else {
+                let noun = if queued_ids.len() == 1 {
+                    "image"
+                } else {
+                    "images"
+                };
+                format!(
+                    " Prompt — {} {noun} queued ({}) ",
+                    queued_ids.len(),
+                    queued_ids.join(", ")
+                )
+            };
             self.text_area.set_block(
-                titled_block(" Prompt ").border_style(Style::default().fg(theme::BORDER_PROMPT)),
+                titled_block(title).border_style(Style::default().fg(theme::BORDER_PROMPT)),
             );
         }
 
@@ -646,6 +666,11 @@ impl TuiApp {
     /// Renders the floating state panel — a single view selected by `/state <panel>`
     /// (Config / Tools / Pinned / Images). All panels share scrolling and clamping.
     pub(super) fn draw_state_modal(&mut self, f: &mut Frame) {
+        if self.state_panel == StatePanel::Images {
+            self.draw_images_state_modal(f);
+            return;
+        }
+
         let area = centered_rect(72, 62, f.area());
         f.render_widget(Clear, area);
 
@@ -686,41 +711,7 @@ impl TuiApp {
                     lines,
                 )
             }
-            StatePanel::Images => {
-                let lines = if self.attachments.is_empty() {
-                    vec![Line::from(Span::styled(
-                        "No images in session",
-                        Style::default().fg(theme::STATE_EMPTY_IMAGES),
-                    ))]
-                } else {
-                    self.attachments
-                        .iter()
-                        .map(|a| {
-                            let status = if a.queued_for_prompt {
-                                "queued"
-                            } else if a.sent {
-                                "sent"
-                            } else {
-                                "catalog"
-                            };
-                            let lineage = a
-                                .parent_id
-                                .map(|p| format!(" ← #{p}"))
-                                .unwrap_or_default();
-                            Line::from(format!(
-                                "• #{} [{}] [{status}] {} ({}x{}, {}KB){lineage}",
-                                a.id,
-                                a.kind.as_str(),
-                                a.name,
-                                a.dimensions.0,
-                                a.dimensions.1,
-                                a.size_kb
-                            ))
-                        })
-                        .collect()
-                };
-                (format!(" Images ({}) ", self.attachments.len()), lines)
-            }
+            StatePanel::Images => unreachable!("handled by draw_images_state_modal"),
         };
 
         let block = chat_block(title).border_style(accent);
@@ -743,6 +734,231 @@ impl TuiApp {
             " [Esc/^B] Close{scroll_hint}   /state config · tools · pinned · images"
         ))];
         f.render_widget(Paragraph::new(footer_lines), chunks[1]);
+    }
+
+    /// Interactive split-pane Images panel: selectable catalog on the left,
+    /// live terminal-graphics thumbnail preview + metadata on the right.
+    fn draw_images_state_modal(&mut self, f: &mut Frame) {
+        let total = self.attachments.len();
+        let queued = self
+            .attachments
+            .iter()
+            .filter(|a| a.queued_for_prompt)
+            .count();
+        let area = if total == 0 {
+            centered_rect(72, 50, f.area())
+        } else {
+            centered_rect(82, 68, f.area())
+        };
+        f.render_widget(Clear, area);
+
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Fill(1), Constraint::Length(1)])
+            .split(area);
+
+        let accent = Style::default().fg(theme::BORDER_MODAL_ACCENT);
+        let title = if queued > 0 {
+            format!(" Images ({total}, {queued} queued) ")
+        } else {
+            format!(" Images ({total}) ")
+        };
+
+        if total == 0 {
+            let block = chat_block(title).border_style(accent);
+            let empty = vec![Line::from(Span::styled(
+                "No images in session — press ^V to paste from clipboard or ^F to import a file.",
+                Style::default().fg(theme::STATE_EMPTY_IMAGES),
+            ))];
+            f.render_widget(Paragraph::new(empty).block(block), chunks[0]);
+            let footer = self
+                .state_status_msg
+                .as_deref()
+                .map(|m| {
+                    Line::from(Span::styled(
+                        format!(" {m}"),
+                        Style::default().fg(theme::STATUS_ENABLED),
+                    ))
+                })
+                .unwrap_or_else(|| {
+                    hint_line(
+                        " [^V] Paste   [^F] Add file   [Esc/^B] Close   /state config · tools · pinned · images",
+                    )
+                });
+            f.render_widget(Paragraph::new(vec![footer]), chunks[1]);
+            return;
+        }
+
+        self.state_image_idx = self.state_image_idx.min(total - 1);
+        let selected = self.attachments[self.state_image_idx].clone();
+
+        let outer_block = chat_block(title).border_style(accent);
+        let outer_inner = outer_block.inner(chunks[0]);
+        f.render_widget(outer_block, chunks[0]);
+
+        let split_panes = outer_inner.width >= 54;
+        let (list_area, preview_area) = if split_panes {
+            let cols = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Percentage(56), Constraint::Percentage(44)])
+                .split(outer_inner);
+            (cols[0], Some(cols[1]))
+        } else {
+            (outer_inner, None)
+        };
+
+        // Keep `state_scroll` centered around `state_image_idx`.
+        let list_h = usize::from(list_area.height).max(1);
+        if self.state_image_idx < self.state_scroll {
+            self.state_scroll = self.state_image_idx;
+        } else if self.state_image_idx >= self.state_scroll + list_h {
+            self.state_scroll = self.state_image_idx + 1 - list_h;
+        }
+        let max_scroll = total.saturating_sub(list_h);
+        self.state_scroll = self.state_scroll.min(max_scroll);
+
+        let list_lines: Vec<Line<'static>> = self
+            .attachments
+            .iter()
+            .enumerate()
+            .skip(self.state_scroll)
+            .take(list_h)
+            .map(|(i, a)| {
+                let is_sel = i == self.state_image_idx;
+                let (prefix, base_style) = selection_style(is_sel, false);
+                let (status_label, status_color) = if a.queued_for_prompt {
+                    ("queued", theme::STATUS_ENABLED)
+                } else if a.sent {
+                    ("sent", theme::MODAL_MUTED)
+                } else {
+                    ("catalog", theme::BORDER_MODAL_ACCENT)
+                };
+                let lineage = a
+                    .parent_id
+                    .map(|p| format!(" ← #{p}"))
+                    .unwrap_or_default();
+                let id_str = format!("{prefix}#{} ", a.id);
+                let status_str = format!("[{status_label}] ");
+                let kind_str = format!("[{}] ", a.kind.as_str());
+                let fixed_w = id_str.chars().count()
+                    + status_str.chars().count()
+                    + kind_str.chars().count()
+                    + lineage.chars().count();
+                let avail_for_name = usize::from(list_area.width).saturating_sub(fixed_w + 1);
+                let short_name = if a.name.chars().count() <= avail_for_name {
+                    a.name.clone()
+                } else {
+                    truncate_str(&a.name, avail_for_name.saturating_sub(3))
+                };
+                Line::from(vec![
+                    Span::styled(id_str, base_style),
+                    Span::styled(
+                        status_str,
+                        Style::default()
+                            .fg(status_color)
+                            .add_modifier(if is_sel {
+                                Modifier::BOLD
+                            } else {
+                                Modifier::empty()
+                            }),
+                    ),
+                    Span::styled(format!("{kind_str}{short_name}{lineage}"), base_style),
+                ])
+            })
+            .collect();
+        f.render_widget(Paragraph::new(list_lines), list_area);
+
+        if let Some(right_area) = preview_area {
+            let right_block = Block::default()
+                .borders(Borders::LEFT)
+                .border_style(Style::default().fg(theme::MODAL_MUTED));
+            let right_inner = right_block.inner(right_area);
+            f.render_widget(right_block, right_area);
+
+            let meta_h = 4u16.min(right_inner.height);
+            let right_chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Fill(1), Constraint::Length(meta_h)])
+                .split(right_inner);
+
+            // Render thumbnail preview inside the top section.
+            let preview_box = Rect {
+                x: right_chunks[0].x.saturating_add(1),
+                y: right_chunks[0].y,
+                width: right_chunks[0].width.saturating_sub(2),
+                height: right_chunks[0].height,
+            };
+            if !self
+                .inline_images
+                .render_modal_preview(&selected.path, preview_box, f.buffer_mut())
+            {
+                let fallback = Paragraph::new(Line::from(Span::styled(
+                    "(preview unavailable)",
+                    Style::default().fg(theme::MODAL_MUTED),
+                )));
+                f.render_widget(fallback, preview_box);
+            }
+
+            // Render compact metadata footer below the thumbnail.
+            let meta_w = usize::from(right_chunks[1].width).saturating_sub(2).max(12);
+            let status_desc = if selected.queued_for_prompt {
+                "queued for next prompt"
+            } else if selected.sent {
+                "sent in session"
+            } else {
+                "catalog only (press Space to queue)"
+            };
+            let lineage_part = selected
+                .parent_id
+                .map(|p| format!(" · parent #{p}"))
+                .unwrap_or_default();
+            let display_path = crate::config::format_tilde_path(&selected.path);
+            let meta_lines = vec![
+                Line::from(Span::styled(
+                    format!(
+                        " #{} · {} · {}x{} ({}KB)",
+                        selected.id,
+                        selected.kind.as_str(),
+                        selected.dimensions.0,
+                        selected.dimensions.1,
+                        selected.size_kb
+                    ),
+                    Style::default()
+                        .fg(theme::MODAL_TITLE_ACCENT)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(Span::styled(
+                    format!(" {status_desc}{lineage_part}"),
+                    Style::default().fg(if selected.queued_for_prompt {
+                        theme::STATUS_ENABLED
+                    } else {
+                        theme::MODAL_MUTED
+                    }),
+                )),
+                Line::from(Span::styled(
+                    format!(" {}", truncate_str(&display_path, meta_w)),
+                    Style::default().fg(theme::MODAL_MUTED),
+                )),
+            ];
+            f.render_widget(Paragraph::new(meta_lines), right_chunks[1]);
+        }
+
+        let footer = self
+            .state_status_msg
+            .as_deref()
+            .map(|m| {
+                Line::from(Span::styled(
+                    format!(" {m}"),
+                    Style::default().fg(theme::STATUS_ENABLED),
+                ))
+            })
+            .unwrap_or_else(|| {
+                hint_line(format!(
+                    " [↑/↓] Select   [Space] Queue   [⏎] Insert #{}   [y] Copy   [o] Open   [d] Remove   [Esc] Close",
+                    selected.id
+                ))
+            });
+        f.render_widget(Paragraph::new(vec![footer]), chunks[1]);
     }
 
     pub(super) fn draw_context_menu(&self, f: &mut Frame, menu: &super::ContextMenu) {

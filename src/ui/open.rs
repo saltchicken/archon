@@ -103,6 +103,18 @@ pub(super) fn open_link(target: &LinkTarget) -> Result<()> {
     spawn_app(program, &args)
 }
 
+/// Open a local image file with the OS default image viewer (`xdg-open` on
+/// Linux, `open` on macOS).
+pub(super) fn open_image_file(path: &std::path::Path) -> Result<()> {
+    let path_str = path.to_string_lossy().into_owned();
+    if path_str.trim().is_empty() {
+        return Ok(());
+    }
+    let program = browser_opener();
+    tracing::info!(program, path = %path_str, "Opening image in external viewer");
+    spawn_app(program, &[path_str])
+}
+
 /// Spawn `program` with `args`, detaching stdio so it never blocks the TUI and
 /// reaping the child on a background thread so exited viewers do not accumulate
 /// as zombie processes.
