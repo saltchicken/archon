@@ -194,6 +194,210 @@ pub(in crate::tools) fn snap_dim(value: f64, multiple: u32) -> u32 {
     (snapped as u32).max(multiple)
 }
 
+/// Cap downloaded bytes when probing a server-side input image's dimensions.
+const MAX_PROBE_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+
+/// Ignore tiny aspect-ratio rounding trims (<= 1.5%, such as snapping true 16:9
+/// `1920×1080` to ×32 `1376×768`, which trims ~0.78% vertically) when deciding
+/// whether to emit a user-facing crop/reframe note.
+const CROP_NOTE_THRESHOLD: f64 = 0.015;
+
+/// How a tool handles an input image whose aspect ratio differs from the
+/// predetermined target canvas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::tools) enum AspectMismatchMode {
+    /// Pixel-aligned scaling (`img2img`, `img2vid` keyframes): cover-scales
+    /// with Lanczos-3 and center-crops so aspect ratio is never skewed.
+    CenterCrop,
+    /// Visual-conditioning edit (`image_gen edit` / Qwen Image 2.1): passes
+    /// `<image1>` uncropped into the encoder while sampling onto a target
+    /// `EmptyLatentImage`, so the model reframes/crops/extends without skewing.
+    Reframe,
+}
+
+/// Decision for how to scale a single input image to a predetermined target
+/// canvas without skewing its aspect ratio.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::tools) struct ResizePlan {
+    /// `false` only when probed dimensions already match `(dst_w, dst_h)`
+    /// exactly — callers bypass the resize node completely for zero loss.
+    pub needs_resize: bool,
+    /// User-facing note emitted when a meaningful aspect-ratio mismatch
+    /// (`> CROP_NOTE_THRESHOLD`) will require center-cropping or reframing.
+    pub crop_note: Option<String>,
+}
+
+/// Plan whether an input image needs scaling and whether a meaningful crop or
+/// reframe note should be shown to the user.
+pub(in crate::tools) fn compute_resize_plan(
+    src: Option<(u32, u32)>,
+    dst: (u32, u32),
+    label: &str,
+    mode: AspectMismatchMode,
+) -> ResizePlan {
+    let (dw, dh) = dst;
+    let Some((sw, sh)) = src else {
+        return ResizePlan {
+            needs_resize: true,
+            crop_note: None,
+        };
+    };
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
+        return ResizePlan {
+            needs_resize: true,
+            crop_note: None,
+        };
+    }
+    if sw == dw && sh == dh {
+        return ResizePlan {
+            needs_resize: false,
+            crop_note: None,
+        };
+    }
+
+    let src_ratio = sw as f64 / sh as f64;
+    let dst_ratio = dw as f64 / dh as f64;
+    let (trim_frac, axis_desc, edges_desc) = if src_ratio > dst_ratio {
+        (1.0 - dst_ratio / src_ratio, "width", "left/right edges")
+    } else {
+        (1.0 - src_ratio / dst_ratio, "height", "top/bottom edges")
+    };
+
+    let crop_note = if trim_frac > CROP_NOTE_THRESHOLD {
+        let pct = (trim_frac * 100.0).round().max(1.0) as u32;
+        Some(match mode {
+            AspectMismatchMode::CenterCrop => format!(
+                "{label} ({sw}x{sh}) aspect ratio differs from target {dw}x{dh}; center-cropping ~{pct}% of {axis_desc} ({edges_desc}) without skewing."
+            ),
+            AspectMismatchMode::Reframe => format!(
+                "{label} ({sw}x{sh}) aspect ratio differs from target {dw}x{dh} (~{pct}% {axis_desc} delta); canvas is passed uncropped to Qwen Image 2.1, which will reframe to fit {dw}x{dh} without skewing."
+            ),
+        })
+    } else {
+        None
+    };
+
+    ResizePlan {
+        needs_resize: true,
+        crop_note,
+    }
+}
+
+/// Read an image's display pixel dimensions, applying EXIF orientation so
+/// rotated portrait JPEGs/WebPs/TIFFs swap width and height (matching
+/// ComfyUI's `LoadImage` transpose).
+pub(in crate::tools) fn read_image_dims_with_orientation<R: std::io::BufRead + std::io::Seek>(
+    reader: R,
+) -> Option<(u32, u32)> {
+    use image::ImageDecoder as _;
+    use image::metadata::Orientation;
+
+    let mut decoder = image::ImageReader::new(reader)
+        .with_guessed_format()
+        .ok()?
+        .into_decoder()
+        .ok()?;
+    let (w, h) = decoder.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let orient = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    match orient {
+        Orientation::Rotate90
+        | Orientation::Rotate270
+        | Orientation::Rotate90FlipH
+        | Orientation::Rotate270FlipH => Some((h, w)),
+        _ => Some((w, h)),
+    }
+}
+
+pub(in crate::tools) async fn probe_local_image_dims(path: &Path) -> Option<(u32, u32)> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let file = std::fs::File::open(path).ok()?;
+        read_image_dims_with_orientation(std::io::BufReader::new(file))
+    })
+    .await
+    .ok()?
+}
+
+pub(in crate::tools) async fn probe_server_image_dims(
+    client: &Client,
+    base: &Url,
+    server_name: &str,
+) -> Option<(u32, u32)> {
+    let (subfolder, filename) = server_name
+        .rsplit_once(['/', '\\'])
+        .unwrap_or(("", server_name));
+    let url = view_url(base, filename, subfolder, "input");
+    let mut resp = client
+        .get(url)
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    if resp
+        .content_length()
+        .is_some_and(|len| len > MAX_PROBE_IMAGE_BYTES as u64)
+    {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await.ok()? {
+        if bytes.len().saturating_add(chunk.len()) > MAX_PROBE_IMAGE_BYTES {
+            return None;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    read_image_dims_with_orientation(std::io::Cursor::new(&bytes))
+}
+
+/// Probe display pixel dimensions of an [`InputImageSource`] (local file or
+/// ComfyUI server-side `input/` image) without mutating or re-encoding it.
+pub(in crate::tools) async fn probe_input_image_dims(
+    client: &Client,
+    base: &Url,
+    source: &InputImageSource,
+) -> Option<(u32, u32)> {
+    match source {
+        InputImageSource::LocalUpload(path) => probe_local_image_dims(path).await,
+        InputImageSource::ServerFilename(name) => probe_server_image_dims(client, base, name).await,
+    }
+}
+
+/// Insert a core ComfyUI `ImageScale` node using Lanczos-3 resampling and
+/// center-cropping so images are scaled to `(width, height)` with minimal
+/// quality loss and zero aspect-ratio skew.
+pub(in crate::tools) fn insert_lanczos_center_scale<F>(
+    graph: &mut serde_json::Map<String, Value>,
+    new_id: &mut F,
+    image_in: Value,
+    width: u32,
+    height: u32,
+) -> String
+where
+    F: FnMut() -> String,
+{
+    let id = new_id();
+    graph.insert(
+        id.clone(),
+        json!({
+            "class_type": "ImageScale",
+            "inputs": {
+                "image": image_in,
+                "upscale_method": "lanczos",
+                "width": width,
+                "height": height,
+                "crop": "center"
+            }
+        }),
+    );
+    id
+}
+
 // ── HTTP helpers ─────────────────────────────────────────────────────────────
 
 /// Resolved per-call ComfyUI timeout and polling cadence.
@@ -2012,5 +2216,98 @@ pub(in crate::tools) fn format_saved_media(
                 let _ = writeln!(out, "    metadata: {}", parts.join(", "));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+
+    #[test]
+    fn compute_resize_plan_bypasses_on_exact_match() {
+        let plan = compute_resize_plan(
+            Some((1200, 1600)),
+            (1200, 1600),
+            "input image",
+            AspectMismatchMode::CenterCrop,
+        );
+        assert!(!plan.needs_resize);
+        assert!(plan.crop_note.is_none());
+    }
+
+    #[test]
+    fn compute_resize_plan_scales_without_crop_note_on_same_aspect_or_tiny_snap() {
+        // Exact 3:4 downscale: 1200x1600 -> 768x1024 (0% crop).
+        let exact = compute_resize_plan(
+            Some((1200, 1600)),
+            (768, 1024),
+            "first_frame",
+            AspectMismatchMode::CenterCrop,
+        );
+        assert!(exact.needs_resize);
+        assert!(exact.crop_note.is_none());
+
+        // True 16:9 -> 1376x768 (~0.78% vertical trim from ×32 snap): ignored.
+        let snap_16_9 = compute_resize_plan(
+            Some((1920, 1080)),
+            (1376, 768),
+            "first_frame",
+            AspectMismatchMode::CenterCrop,
+        );
+        assert!(snap_16_9.needs_resize);
+        assert!(snap_16_9.crop_note.is_none());
+
+        // Unknown source dimensions: defensively resize, no spurious crop note.
+        let unknown = compute_resize_plan(
+            None,
+            (1200, 1600),
+            "input image",
+            AspectMismatchMode::CenterCrop,
+        );
+        assert!(unknown.needs_resize);
+        assert!(unknown.crop_note.is_none());
+    }
+
+    #[test]
+    fn compute_resize_plan_emits_crop_and_reframe_notes_on_mismatch() {
+        // 16:9 landscape -> 3:4 portrait: trims left/right width (~58%).
+        let crop_w = compute_resize_plan(
+            Some((1920, 1080)),
+            (1200, 1600),
+            "input image",
+            AspectMismatchMode::CenterCrop,
+        );
+        assert!(crop_w.needs_resize);
+        let note_w = crop_w.crop_note.expect("expected width crop note");
+        assert!(note_w.contains("1920x1080"), "{note_w}");
+        assert!(note_w.contains("1200x1600"), "{note_w}");
+        assert!(note_w.contains("~58% of width"), "{note_w}");
+        assert!(note_w.contains("left/right edges"), "{note_w}");
+
+        // 3:4 portrait -> 16:9 landscape video: trims top/bottom height (~58%).
+        let crop_h = compute_resize_plan(
+            Some((1200, 1600)),
+            (1376, 768),
+            "first_frame",
+            AspectMismatchMode::CenterCrop,
+        );
+        assert!(crop_h.needs_resize);
+        let note_h = crop_h.crop_note.expect("expected height crop note");
+        assert!(note_h.contains("first_frame"), "{note_h}");
+        assert!(note_h.contains("~58% of height"), "{note_h}");
+        assert!(note_h.contains("top/bottom edges"), "{note_h}");
+
+        // Edit reframe note (Option A): uncropped canvas passed to Qwen Image 2.1.
+        let reframe = compute_resize_plan(
+            Some((1600, 1200)),
+            (1200, 1600),
+            "canvas (<image1>)",
+            AspectMismatchMode::Reframe,
+        );
+        assert!(reframe.needs_resize);
+        let note_r = reframe.crop_note.expect("expected reframe note");
+        assert!(note_r.contains("uncropped to Qwen Image 2.1"), "{note_r}");
+        assert!(note_r.contains("1200x1600"), "{note_r}");
     }
 }

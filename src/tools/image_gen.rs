@@ -18,11 +18,13 @@ use super::comfyui::{
 use super::{
     AsyncTool, ToolContext, ToolMeta,
     comfyui::{
-        ComfyTimeouts, InputImageSource, ModelScope, ModelsListRequest, ResolvedLora, SavedMedia,
-        SubmitSpec, append_lora_triggers, build_client, chain_loras, format_list_models_label,
-        format_prompt_label, format_prompt_label_str, format_saved_media, list_models_for_scope,
-        parse_aspect_ratio, random_seed, resolve_input_image, resolve_lora_specs, snap_dim,
-        str_or_default, submit_with_bg_support, upload_source,
+        AspectMismatchMode, ComfyTimeouts, InputImageSource, ModelScope, ModelsListRequest,
+        ResolvedLora, SavedMedia, SubmitSpec, append_lora_triggers, build_client, chain_loras,
+        compute_resize_plan, format_list_models_label, format_prompt_label,
+        format_prompt_label_str, format_saved_media, insert_lanczos_center_scale,
+        list_models_for_scope, parse_aspect_ratio, probe_input_image_dims, random_seed,
+        resolve_input_image, resolve_lora_specs, snap_dim, str_or_default, submit_with_bg_support,
+        upload_source,
     },
 };
 #[cfg(test)]
@@ -38,8 +40,9 @@ use std::fmt::Write as _;
 #[cfg(test)]
 use std::path::{Path, PathBuf};
 
-const DEFAULT_WIDTH: u32 = 1024;
-const DEFAULT_HEIGHT: u32 = 1024;
+/// Default predetermined portrait canvas (3:4, ~1.92 MP; divisible by 8 and 16).
+const DEFAULT_WIDTH: u32 = 1200;
+const DEFAULT_HEIGHT: u32 = 1600;
 const IMAGE_OUTPUT_KEYS: &[&str] = &["images"];
 
 // ── Qwen Image 2.1 edit defaults ─────────────────────────────────────────────
@@ -255,21 +258,25 @@ pub struct ImageGenArgs {
     /// watermark, jpeg artifact"` for `moss_image`). Pass `""` explicitly to clear it.
     #[serde(default)]
     negative_prompt: Option<String>,
-    /// Output image width in pixels (default 1024; snapped to a multiple of 16
-    /// when using `latent_type="flux2"` / `preset="moss_image"`).
+    /// Output image width in pixels (default 1200; snapped to a multiple of 16
+    /// when using `latent_type="flux2"` / `preset="moss_image"`). Always
+    /// controls the final output size across `txt2img`, `img2img`, and `edit`
+    /// (input images never dictate output resolution).
     #[serde(default)]
     width: Option<u32>,
-    /// Output image height in pixels (default 1024; snapped to a multiple of 16
-    /// when using `latent_type="flux2"` / `preset="moss_image"`).
+    /// Output image height in pixels (default 1600; snapped to a multiple of 16
+    /// when using `latent_type="flux2"` / `preset="moss_image"`). Always
+    /// controls the final output size across `txt2img`, `img2img`, and `edit`
+    /// (input images never dictate output resolution).
     #[serde(default)]
     height: Option<u32>,
-    /// Aspect ratio to generate at, e.g. `"16:9"`, `"9:16"`, `"4:3"`, `"1:1"`,
-    /// `"21:9"` (or a bare number like `"1.78"`). When set and no explicit
-    /// `width`/`height` are given, both dimensions are derived from a ~1 MP base
-    /// area (so detail is preserved across ratios) and snapped to a multiple of 8
-    /// (`standard` latent, e.g. 16:9 → 1368×768) or 16 (`flux2` latent, e.g. 16:9 → 1360×768).
-    /// Explicit `width`/`height` always take precedence. Applies to `txt2img` and `edit`;
-    /// ignored by `img2img`, which matches the input image's size.
+    /// Aspect ratio to generate at, e.g. `"3:4"` (1200×1600), `"4:3"` (1600×1200),
+    /// `"16:9"`, `"9:16"`, `"1:1"`, or a bare number like `"0.75"`. When set and
+    /// no explicit `width`/`height` are given, both dimensions are derived from a
+    /// ~1.92 MP (`1200×1600`) base area and snapped to a multiple of 8
+    /// (`standard` latent) or 16 (`flux2` latent). Explicit `width`/`height`
+    /// always take precedence. Applies to `txt2img`, `img2img`, and `edit`
+    /// (`img2img` scales with Lanczos-3 + center-crop without skewing).
     #[serde(default)]
     aspect_ratio: String,
     /// Random seed. Omit to use a fresh random seed on every run.
@@ -407,7 +414,7 @@ pub struct ImageGenArgs {
 // ── Dimension resolution ─────────────────────────────────────────────────────
 
 /// Resolve output dimensions from explicit `width`/`height`, an `aspect_ratio`,
-/// or the 1024×1024 default using standard 8px alignment.
+/// or the 1200×1600 portrait default using standard 8px alignment.
 fn resolve_dimensions(
     width: Option<u32>,
     height: Option<u32>,
@@ -419,14 +426,15 @@ fn resolve_dimensions(
 /// Resolve output dimensions for the requested latent architecture.
 ///
 /// Precedence:
-/// 1. Any explicit `width`/`height` (each side independently defaults to 1024):
-///    - `LatentType::Standard`: passed through unchanged (preserving existing behavior).
+/// 1. Any explicit `width`/`height` (omitted side defaults to the corresponding
+///    1200×1600 default edge):
+///    - `LatentType::Standard`: passed through unchanged.
 ///    - `LatentType::Flux2`: must be non-zero and snapped to a multiple of 16.
-/// 2. Otherwise, if `aspect_ratio` is set → derive from a ~1 MP base area so
-///    detail is preserved across ratios, snapped to 8 (`Standard`, e.g. 16:9 → 1368×768)
-///    or 16 (`Flux2`, e.g. 16:9 → 1360×768).
+/// 2. Otherwise, if `aspect_ratio` is set → derive from a ~1.92 MP
+///    (`1200×1600`) base area so `3:4` yields exact `1200×1600` and `4:3`
+///    yields exact `1600×1200`, snapped to 8 (`Standard`) or 16 (`Flux2`).
 ///    Returns an error if `aspect_ratio` is non-empty but invalid.
-/// 3. Otherwise → 1024×1024.
+/// 3. Otherwise → 1200×1600 (3:4 portrait).
 fn resolve_dimensions_for_latent(
     width: Option<u32>,
     height: Option<u32>,
@@ -456,10 +464,10 @@ fn resolve_dimensions_for_latent(
     if !raw.is_empty() {
         let ratio = parse_aspect_ratio(raw).ok_or_else(|| {
             anyhow::anyhow!(
-                "Invalid `aspect_ratio`: '{raw}'. Expected formats like '16:9', '4:3', '1:1', or '1.78' (within 1:64..=64:1)."
+                "Invalid `aspect_ratio`: '{raw}'. Expected formats like '3:4', '4:3', '16:9', '1:1', or '0.75' (within 1:64..=64:1)."
             )
         })?;
-        const BASE_AREA: f64 = 1024.0 * 1024.0;
+        const BASE_AREA: f64 = (DEFAULT_WIDTH as f64) * (DEFAULT_HEIGHT as f64);
         let h = (BASE_AREA / ratio).sqrt();
         let w = ratio * h;
         return Ok((snap_dim(w, multiple), snap_dim(h, multiple)));
@@ -481,11 +489,11 @@ struct ResolvedEdit {
     images: Vec<String>,
     prompt: String,
     negative_prompt: String,
-    /// When true, `ComfySwitchNode` selects `EmptyLatentImage` (`width`×`height`)
-    /// instead of matching the input image's dimensions automatically.
-    use_custom_size: bool,
     width: u32,
     height: u32,
+    /// Optional user-facing note emitted when `<image1>`'s aspect ratio differs
+    /// significantly from the predetermined `width`×`height` output canvas.
+    crop_note: Option<String>,
     seed: u64,
     steps: u32,
     cfg: f64,
@@ -501,11 +509,6 @@ fn resolve_edit_params(args: &ImageGenArgs) -> Result<ResolvedEdit> {
         bail!("A non-empty `prompt` (edit instruction) is required for image_gen edit.");
     }
     let (width, height) = resolve_dimensions(args.width, args.height, &args.aspect_ratio)?;
-    // A custom size is requested when explicit dimensions are given OR a valid
-    // aspect ratio is set — both override the input image's native dimensions.
-    let use_custom_size = args.width.is_some()
-        || args.height.is_some()
-        || parse_aspect_ratio(&args.aspect_ratio).is_some();
     Ok(ResolvedEdit {
         unet_name: str_or_default(&args.unet_name, EDIT_DEFAULT_UNET),
         clip_name: str_or_default(&args.clip_name, EDIT_DEFAULT_CLIP),
@@ -518,9 +521,9 @@ fn resolve_edit_params(args: &ImageGenArgs) -> Result<ResolvedEdit> {
             .unwrap_or("")
             .trim()
             .to_string(),
-        use_custom_size,
         width,
         height,
+        crop_note: None,
         seed: args.seed.unwrap_or_else(random_seed),
         steps: args.steps.unwrap_or(EDIT_DEFAULT_STEPS),
         cfg: args.cfg.unwrap_or(EDIT_DEFAULT_CFG),
@@ -554,9 +557,16 @@ struct ResolvedTxt2Img {
     /// Ordered list of LoRAs to chain (empty = no LoRA). Multi-LoRA support.
     loras: Vec<ResolvedLora>,
     /// When set (img2img), the ComfyUI server-side filename of the input image;
-    /// the graph feeds it through `LoadImage → VAEEncode` instead of an empty
-    /// latent node. `None` for text-to-image.
+    /// the graph feeds it through `LoadImage [→ ImageScale(lanczos, center)] → VAEEncode`
+    /// instead of an empty latent node. `None` for text-to-image.
     input_image: Option<String>,
+    /// For `img2img`: whether the input image must be scaled/center-cropped to
+    /// `width`×`height` via `ImageScale` (`lanczos`, `center`). Set to `false`
+    /// only when probed input dimensions already match `(width, height)` exactly.
+    input_needs_resize: bool,
+    /// Optional user-facing note emitted when center-cropping is required to
+    /// fit the input image to `width`×`height` without skewing.
+    crop_note: Option<String>,
     width: u32,
     height: u32,
     seed: u64,
@@ -659,6 +669,8 @@ fn resolve_txt2img_params_with_default(
         slg: args.slg.unwrap_or(spec.default_slg),
         loras: resolve_loras(args, spec)?,
         input_image: None,
+        input_needs_resize: true,
+        crop_note: None,
         width,
         height,
         seed: args.seed.unwrap_or_else(random_seed),
@@ -712,9 +724,9 @@ fn resolve_img2img_params(args: &ImageGenArgs) -> Result<ResolvedTxt2Img> {
 ///   (→ `images.image_2`, `images.image_3`, ...), all pre-uploaded to ComfyUI
 /// - `TextEncodeQwenImage21` encodes prompt + all input images → [0]=positive, [1]=negative, [2]=latent
 /// - `QwenImage21Cache` wraps the UNET model for efficient sampling
-/// - `KSampler` samples using the encoded conditioning and latent
-/// - `ComfySwitchNode` selects the encoded-image latent by default (`switch=false`),
-///   or `EmptyLatentImage` (`switch=true`) when explicit `width`/`height` are requested
+/// - `KSampler` samples using the encoded conditioning and an `EmptyLatentImage`
+///   sized to the predetermined `width`×`height` (input `<image1>` is passed
+///   uncropped to `TextEncodeQwenImage21` so Qwen reframes without skewing)
 /// - `VAEDecode` decodes samples
 /// - `SaveImage` writes the PNG result
 fn build_edit_graph(p: &ResolvedEdit) -> Result<Value> {
@@ -790,7 +802,7 @@ fn build_edit_graph(p: &ResolvedEdit) -> Result<Value> {
         }),
     );
 
-    // Fixed tail (IDs 6-11): cache → sampler → latent switch → decode → save.
+    // Fixed tail (IDs 6-10): cache → sampler → empty latent → decode → save.
     graph.insert(
         "6".to_string(),
         json!({
@@ -819,33 +831,22 @@ fn build_edit_graph(p: &ResolvedEdit) -> Result<Value> {
     graph.insert(
         "8".to_string(),
         json!({
-            "class_type": "ComfySwitchNode",
-            "inputs": {
-                "switch": p.use_custom_size,
-                "on_false": ["5", 2],
-                "on_true": ["9", 0]
-            }
-        }),
-    );
-    graph.insert(
-        "9".to_string(),
-        json!({
             "class_type": "EmptyLatentImage",
             "inputs": { "width": p.width, "height": p.height, "batch_size": 1 }
         }),
     );
     graph.insert(
-        "10".to_string(),
+        "9".to_string(),
         json!({
             "class_type": "VAEDecode",
             "inputs": { "samples": ["7", 0], "vae": ["3", 0] }
         }),
     );
     graph.insert(
-        "11".to_string(),
+        "10".to_string(),
         json!({
             "class_type": "SaveImage",
-            "inputs": { "filename_prefix": p.filename_prefix, "images": ["10", 0] }
+            "inputs": { "filename_prefix": p.filename_prefix, "images": ["9", 0] }
         }),
     );
 
@@ -953,8 +954,10 @@ fn build_txt2img_graph(p: &ResolvedTxt2Img) -> Value {
         );
         json!([zero_id, 0])
     };
-    // Latent source: image-to-image (LoadImage → VAEEncode) when an input image
-    // is present, otherwise a fresh EmptyLatentImage (text-to-image).
+    // Latent source: image-to-image (LoadImage [→ ImageScale(lanczos, center)] → VAEEncode)
+    // when an input image is present, otherwise a fresh empty latent node.
+    // Input images never dictate output dimensions; exact-size inputs bypass
+    // `ImageScale` completely for zero resampling loss.
     let latent_out = match &p.input_image {
         Some(filename) => {
             let load_id = new_id();
@@ -965,12 +968,24 @@ fn build_txt2img_graph(p: &ResolvedTxt2Img) -> Value {
                     "inputs": { "image": filename }
                 }),
             );
+            let pixels_in = if p.input_needs_resize {
+                let scale_id = insert_lanczos_center_scale(
+                    &mut graph,
+                    &mut new_id,
+                    json!([load_id, 0]),
+                    p.width,
+                    p.height,
+                );
+                json!([scale_id, 0])
+            } else {
+                json!([load_id, 0])
+            };
             let encode_id = new_id();
             graph.insert(
                 encode_id.clone(),
                 json!({
                     "class_type": "VAEEncode",
-                    "inputs": { "pixels": [load_id, 0], "vae": [vae_id, 0] }
+                    "inputs": { "pixels": pixels_in, "vae": [vae_id, 0] }
                 }),
             );
             json!([encode_id, 0])
@@ -1070,6 +1085,18 @@ async fn run_edit(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
     let timeouts = ComfyTimeouts::for_images(args.timeout_secs, &ctx.config.comfyui);
     let (client, base) = build_client(&args.server_url, ctx).await?;
 
+    // Probe canvas (<image1>) dimensions solely to notify the user when its
+    // aspect ratio differs meaningfully from the predetermined output canvas
+    // (the canvas itself is passed uncropped to Qwen Image 2.1).
+    let canvas_dims = probe_input_image_dims(&client, &base, &sources[0]).await;
+    let plan = compute_resize_plan(
+        canvas_dims,
+        (params.width, params.height),
+        "canvas (<image1>)",
+        AspectMismatchMode::Reframe,
+    );
+    params.crop_note = plan.crop_note;
+
     // Upload local files (canvas → `images.image_1`, refs → `image_2`, ...).
     for source in sources {
         params
@@ -1167,6 +1194,19 @@ async fn run_img2img(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
 
     let timeouts = ComfyTimeouts::for_images(args.timeout_secs, &ctx.config.comfyui);
     let (client, base) = build_client(&args.server_url, ctx).await?;
+
+    // Probe input dimensions to bypass resizing on exact matches and report
+    // any meaningful center-cropping required to fit the predetermined canvas.
+    let src_dims = probe_input_image_dims(&client, &base, &source).await;
+    let plan = compute_resize_plan(
+        src_dims,
+        (params.width, params.height),
+        "input image",
+        AspectMismatchMode::CenterCrop,
+    );
+    params.input_needs_resize = plan.needs_resize;
+    params.crop_note = plan.crop_note;
+
     params.input_image = Some(upload_source(&client, &base, source, timeouts.request_secs).await?);
 
     let graph = build_txt2img_graph(&params);
@@ -1215,10 +1255,9 @@ fn format_edit_inputs(out: &mut String, images: &[String]) {
 fn format_edit_queued(p: &ResolvedEdit) -> String {
     let mut out = String::new();
     format_edit_inputs(&mut out, &p.images);
-    if p.use_custom_size {
-        let _ = writeln!(out, "  size: {}x{}  seed: {}", p.width, p.height, p.seed);
-    } else {
-        let _ = writeln!(out, "  size: auto (matches input)  seed: {}", p.seed);
+    let _ = writeln!(out, "  size: {}x{}  seed: {}", p.width, p.height, p.seed);
+    if let Some(note) = &p.crop_note {
+        let _ = writeln!(out, "  note: {note}");
     }
     let _ = writeln!(
         out,
@@ -1235,10 +1274,9 @@ fn format_txt2img_queued(p: &ResolvedTxt2Img) -> String {
     if let Some(input) = &p.input_image {
         let _ = writeln!(out, "  input_image: {input}");
     }
-    if p.input_image.is_some() {
-        let _ = writeln!(out, "  size: auto (matches input image)  seed: {}", p.seed);
-    } else {
-        let _ = writeln!(out, "  size: {}x{}  seed: {}", p.width, p.height, p.seed);
+    let _ = writeln!(out, "  size: {}x{}  seed: {}", p.width, p.height, p.seed);
+    if let Some(note) = &p.crop_note {
+        let _ = writeln!(out, "  note: {note}");
     }
     let _ = writeln!(
         out,
@@ -1285,10 +1323,9 @@ fn format_txt2img_result(base: &Url, p: &ResolvedTxt2Img, images: &[SavedMedia])
             }
         }
     }
-    if p.input_image.is_some() {
-        let _ = writeln!(out, "  size: auto (matches input image)  seed: {}", p.seed);
-    } else {
-        let _ = writeln!(out, "  size: {}x{}  seed: {}", p.width, p.height, p.seed);
+    let _ = writeln!(out, "  size: {}x{}  seed: {}", p.width, p.height, p.seed);
+    if let Some(note) = &p.crop_note {
+        let _ = writeln!(out, "  note: {note}");
     }
     let _ = writeln!(
         out,
@@ -1324,10 +1361,9 @@ fn format_edit_result(base: &Url, p: &ResolvedEdit, images: &[SavedMedia]) -> St
     let _ = writeln!(out, "  unet: {}", p.unet_name);
     let _ = writeln!(out, "  clip: {}", p.clip_name);
     let _ = writeln!(out, "  vae: {}", p.vae_name);
-    if p.use_custom_size {
-        let _ = writeln!(out, "  size: {}x{}  seed: {}", p.width, p.height, p.seed);
-    } else {
-        let _ = writeln!(out, "  size: auto (matches input)  seed: {}", p.seed);
+    let _ = writeln!(out, "  size: {}x{}  seed: {}", p.width, p.height, p.seed);
+    if let Some(note) = &p.crop_note {
+        let _ = writeln!(out, "  note: {note}");
     }
     let _ = writeln!(
         out,
@@ -1371,7 +1407,7 @@ pub struct Tool;
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "image_gen";
-    const DESCRIPTION: &'static str = "Generate or edit images via a local or remote ComfyUI server (configured under `[comfyui]` in config). Actions: `edit` (apply an edit instruction using Qwen Image 2.1; pass `image=` as the canvas `<image1>` and optional `reference_images=[...]` for reference images `<image2>`, `<image3>`, ... — accepts local paths, ComfyUI filenames, or session selectors `attachment`, `attachment:1`, `last_generated`; in multi-image prompts refer to images as `<image1>`, `<image2>`, ...), `txt2img` (generate an image from a text prompt using equal first-class `preset` profiles — `\"krea2\"` for Krea2 Turbo (8 steps, cfg 1.0, `euler`/`simple`, `zero_out` negative, standard latent) or `\"moss_image\"` for MOSS-Image SFT (25 steps, cfg 2.5, `er_sde`/`simple`, encoded negative prompt with recommended default, FLUX.2 latent with 16px alignment, optional `slg=true` for Skip Layer Guidance); omit `preset` to use `[comfyui] image_preset` or `\"krea2\"`; supports stacking LoRAs via `loras` and per-call overrides for `unet_name`, `clip_name`, `clip_type`, `vae_name`, `latent_type`, `negative_mode`, `negative_prompt`, and sampler settings), `img2img` (re-render an input image with a text prompt using the same `preset` profiles, LoRA stacking, `slg`, and overrides as `txt2img`; pass `image=` or attach in the TUI, and set `denoise` < 1.0 to preserve structure), `list_models` (list installed image models and LoRAs from ComfyUI, strictly scoped to `[comfyui.model_prefixes].image` and grouped by model family prefix; optionally filter with `folder=` and `query=`). In interactive sessions, generation/editing actions submit immediately and poll/download asynchronously in the background so the image appears in chat automatically when finished (pass `wait=true` to block until completion). Use `/jobs` to inspect or cancel Archon background tasks, or `comfyui` (`queue`, `history`, `interrupt`) to inspect/control ComfyUI directly.";
+    const DESCRIPTION: &'static str = "Generate or edit images via a local or remote ComfyUI server (configured under `[comfyui]` in config). Output resolution and aspect ratio are always predetermined (default 1200x1600 portrait 3:4; pass `aspect_ratio=\"4:3\"` or `width=1600, height=1200` for landscape) — input images never dictate output dimensions. Actions: `edit` (apply an edit instruction using Qwen Image 2.1; pass `image=` as the canvas `<image1>` and optional `reference_images=[...]` for reference images `<image2>`, `<image3>`, ... — accepts local paths, ComfyUI filenames, or session selectors `attachment`, `attachment:1`, `last_generated`; in multi-image prompts refer to images as `<image1>`, `<image2>`, ...; `<image1>` is passed uncropped while sampling onto the predetermined target canvas), `txt2img` (generate an image from a text prompt using equal first-class `preset` profiles — `\"krea2\"` for Krea2 Turbo (8 steps, cfg 1.0, `euler`/`simple`, `zero_out` negative, standard latent) or `\"moss_image\"` for MOSS-Image SFT (25 steps, cfg 2.5, `er_sde`/`simple`, encoded negative prompt with recommended default, FLUX.2 latent with 16px alignment, optional `slg=true` for Skip Layer Guidance); omit `preset` to use `[comfyui] image_preset` or `\"krea2\"`; supports stacking LoRAs via `loras` and per-call overrides for `unet_name`, `clip_name`, `clip_type`, `vae_name`, `latent_type`, `negative_mode`, `negative_prompt`, and sampler settings), `img2img` (re-render an input image with a text prompt onto the predetermined target canvas using Lanczos-3 + center-crop scaling without skewing when input dimensions differ; uses the same `preset` profiles, LoRA stacking, `slg`, and overrides as `txt2img`; pass `image=` or attach in the TUI, and set `denoise` < 1.0 to preserve structure), `list_models` (list installed image models and LoRAs from ComfyUI, strictly scoped to `[comfyui.model_prefixes].image` and grouped by model family prefix; optionally filter with `folder=` and `query=`). In interactive sessions, generation/editing actions submit immediately and poll/download asynchronously in the background so the image appears in chat automatically when finished (pass `wait=true` to block until completion). Use `/jobs` to inspect or cancel Archon background tasks, or `comfyui` (`queue`, `history`, `interrupt`) to inspect/control ComfyUI directly.";
     const SUBACTIONS: &'static [&'static str] = &["edit", "txt2img", "img2img", "list_models"];
     const DEFAULT_ACTION: Option<&'static str> = None;
     const PARAM_HINT: &'static str = "<edit|txt2img|img2img|list_models> [preset=krea2|moss_image] [prompt=...] [image=...] [reference_images=[...]] [folder=loras] [query=...] [width=..] [height=..] [aspect_ratio=16:9] [seed=..] [steps=..] [cfg=..] [denoise=..] [slg=true|false] [negative_prompt=..] [lora=.. | loras=[{name,strength,trigger},...]]";
@@ -1911,9 +1947,9 @@ mod tests {
             images: vec![input_image.to_string()],
             prompt: prompt.into(),
             negative_prompt: String::new(),
-            use_custom_size: false,
-            width: 1024,
-            height: 1024,
+            width: DEFAULT_WIDTH,
+            height: DEFAULT_HEIGHT,
+            crop_note: None,
             seed: 12345,
             steps: 25,
             cfg: 1.0,
@@ -1930,7 +1966,7 @@ mod tests {
         p.negative_prompt = "blurry, watermark".into();
         let g = build_edit_graph(&p).unwrap();
         let obj = g.as_object().unwrap();
-        assert_eq!(obj.len(), 11);
+        assert_eq!(obj.len(), 10);
 
         // UNET loader.
         assert_eq!(obj["1"]["class_type"], "UNETLoader");
@@ -1961,7 +1997,7 @@ mod tests {
         assert_eq!(obj["6"]["class_type"], "QwenImage21Cache");
         assert_eq!(obj["6"]["inputs"]["model"], json!(["1", 0]));
 
-        // KSampler wiring.
+        // KSampler wiring directly to predetermined EmptyLatentImage (node 8).
         let ks = &obj["7"]["inputs"];
         assert_eq!(ks["seed"], 12345);
         assert_eq!(ks["steps"], 25);
@@ -1974,29 +2010,26 @@ mod tests {
         assert_eq!(ks["negative"], json!(["5", 1]));
         assert_eq!(ks["latent_image"], json!(["8", 0]));
 
-        // ComfySwitchNode selects the encoded-image latent by default (switch=false).
-        let sw = &obj["8"]["inputs"];
-        assert_eq!(sw["switch"], false);
-        assert_eq!(sw["on_false"], json!(["5", 2]));
-        assert_eq!(sw["on_true"], json!(["9", 0]));
+        // EmptyLatentImage always uses predetermined dimensions (default 1200x1600).
+        assert_eq!(obj["8"]["class_type"], "EmptyLatentImage");
+        assert_eq!(obj["8"]["inputs"]["width"], 1200);
+        assert_eq!(obj["8"]["inputs"]["height"], 1600);
 
         // VAEDecode uses the VAE loader output.
-        assert_eq!(obj["10"]["inputs"]["samples"], json!(["7", 0]));
-        assert_eq!(obj["10"]["inputs"]["vae"], json!(["3", 0]));
+        assert_eq!(obj["9"]["inputs"]["samples"], json!(["7", 0]));
+        assert_eq!(obj["9"]["inputs"]["vae"], json!(["3", 0]));
 
         // Standard SaveImage writes PNG without SaveImageAdvanced DynamicCombo inputs.
-        assert_eq!(obj["11"]["class_type"], "SaveImage");
-        assert_eq!(obj["11"]["inputs"]["filename_prefix"], "image_edit");
-        assert_eq!(obj["11"]["inputs"]["images"], json!(["10", 0]));
+        assert_eq!(obj["10"]["class_type"], "SaveImage");
+        assert_eq!(obj["10"]["inputs"]["filename_prefix"], "image_edit");
+        assert_eq!(obj["10"]["inputs"]["images"], json!(["9", 0]));
 
-        // When custom dimensions are requested, ComfySwitchNode flips to EmptyLatentImage.
-        p.use_custom_size = true;
-        p.width = 512;
-        p.height = 768;
+        // Explicit dimensions flow straight into EmptyLatentImage.
+        p.width = 1600;
+        p.height = 1200;
         let g_custom = build_edit_graph(&p).unwrap();
-        assert_eq!(g_custom["8"]["inputs"]["switch"], true);
-        assert_eq!(g_custom["9"]["inputs"]["width"], 512);
-        assert_eq!(g_custom["9"]["inputs"]["height"], 768);
+        assert_eq!(g_custom["8"]["inputs"]["width"], 1600);
+        assert_eq!(g_custom["8"]["inputs"]["height"], 1200);
     }
 
     #[test]
@@ -2145,7 +2178,6 @@ mod tests {
         assert_eq!(p.vae_name, EDIT_DEFAULT_VAE);
         assert_eq!(p.prompt, "change shirt to blue");
         assert_eq!(p.negative_prompt, "");
-        assert!(!p.use_custom_size);
         assert_eq!(p.steps, 25);
         assert_eq!(p.cfg, 1.0);
         assert_eq!(p.sampler_name, "euler");
@@ -2181,7 +2213,6 @@ mod tests {
         assert_eq!(p.clip_name, "custom_clip.safetensors");
         assert_eq!(p.vae_name, "custom_vae.safetensors");
         assert_eq!(p.negative_prompt, "oversaturated");
-        assert!(p.use_custom_size);
         assert_eq!(p.steps, 40);
         assert_eq!(p.cfg, 2.5);
         assert_eq!(p.sampler_name, "dpmpp_2m");
@@ -2248,39 +2279,43 @@ mod tests {
             resolve_dimensions(Some(512), Some(768), "").unwrap(),
             (512, 768)
         );
-        // One side only → the other defaults to 1024 (existing behavior).
+        // One side only → the other defaults to the 1200×1600 default edge.
         assert_eq!(
             resolve_dimensions(Some(832), None, "").unwrap(),
-            (832, 1024)
+            (832, 1600)
         );
         assert_eq!(
             resolve_dimensions(None, Some(640), "").unwrap(),
-            (1024, 640)
+            (1200, 640)
         );
-        // Nothing set → 1024×1024.
-        assert_eq!(resolve_dimensions(None, None, "").unwrap(), (1024, 1024));
+        // Nothing set → 1200×1600 (3:4 portrait).
+        assert_eq!(resolve_dimensions(None, None, "").unwrap(), (1200, 1600));
     }
 
     #[test]
     fn resolve_dimensions_derives_from_aspect_ratio() {
-        // 1:1 → square at ~1 MP.
-        assert_eq!(resolve_dimensions(None, None, "1:1").unwrap(), (1024, 1024));
+        // 3:4 → exact 1200×1600, 4:3 → exact 1600×1200.
+        assert_eq!(resolve_dimensions(None, None, "3:4").unwrap(), (1200, 1600));
+        assert_eq!(resolve_dimensions(None, None, "4:3").unwrap(), (1600, 1200));
 
-        // 16:9 → landscape, area ≈ 1 MP, both multiples of 8.
+        // 1:1 → square at ~1.92 MP, snapped to multiple of 8.
+        assert_eq!(resolve_dimensions(None, None, "1:1").unwrap(), (1384, 1384));
+
+        // 16:9 → landscape, area ≈ 1.92 MP, both multiples of 8.
         let (w, h) = resolve_dimensions(None, None, "16:9").unwrap();
-        assert_eq!((w, h), (1368, 768));
+        assert_eq!((w, h), (1848, 1040));
         assert_eq!(w % 8, 0);
         assert_eq!(h % 8, 0);
         let area = (w as f64) * (h as f64);
-        let base = 1024.0 * 1024.0;
+        let base = 1200.0 * 1600.0;
         assert!(
             (area - base).abs() / base < 0.05,
-            "area {area} should be within 5% of 1 MP"
+            "area {area} should be within 5% of 1.92 MP"
         );
 
         // 9:16 → portrait (mirror of 16:9).
         let (w, h) = resolve_dimensions(None, None, "9:16").unwrap();
-        assert_eq!((w, h), (768, 1368));
+        assert_eq!((w, h), (1040, 1848));
 
         // Explicit size still wins over aspect ratio.
         assert_eq!(
@@ -2340,31 +2375,26 @@ mod tests {
     }
 
     #[test]
-    fn resolve_edit_params_aspect_ratio_enables_custom_size() {
+    fn resolve_edit_params_aspect_ratio_and_default_size() {
         let args: ImageGenArgs = serde_json::from_value(json!({
             "action": "edit",
             "prompt": "make it sunset",
-            "aspect_ratio": "9:16"
+            "aspect_ratio": "4:3"
         }))
         .unwrap();
         let p = resolve_edit_params(&args).unwrap();
-        assert!(p.use_custom_size, "aspect ratio should force a custom size");
-        assert!(
-            p.height > p.width,
-            "expected portrait: {}x{}",
-            p.width,
-            p.height
-        );
+        assert_eq!((p.width, p.height), (1600, 1200));
 
-        // No aspect ratio and no explicit size → auto (matches input).
+        // No aspect ratio and no explicit size → predetermined 1200×1600 default.
         let args2: ImageGenArgs = serde_json::from_value(json!({
             "action": "edit",
             "prompt": "make it sunset"
         }))
         .unwrap();
-        assert!(!resolve_edit_params(&args2).unwrap().use_custom_size);
+        let p2 = resolve_edit_params(&args2).unwrap();
+        assert_eq!((p2.width, p2.height), (1200, 1600));
 
-        // Invalid aspect_ratio fails instead of silently forcing 1024×1024 custom sizing.
+        // Invalid aspect_ratio fails loudly.
         let args3: ImageGenArgs = serde_json::from_value(json!({
             "action": "edit",
             "prompt": "make it sunset",
@@ -2376,7 +2406,7 @@ mod tests {
     }
 
     #[test]
-    fn format_edit_result_reports_auto_vs_custom_size_and_negative_prompt() {
+    fn format_edit_result_reports_predetermined_size_note_and_negative_prompt() {
         let base = Url::parse("http://localhost:8188").unwrap();
         let mut p = resolved_edit("input.png", "change shirt to blue");
         let img = SavedMedia {
@@ -2389,36 +2419,36 @@ mod tests {
             metadata: None,
             registry_id: None,
         };
-        let out_auto = format_edit_result(&base, &p, std::slice::from_ref(&img));
+        let out_default = format_edit_result(&base, &p, std::slice::from_ref(&img));
         assert!(
-            out_auto.contains("/tmp/image_edit_00001_.png"),
-            "unexpected: {out_auto}"
+            out_default.contains("/tmp/image_edit_00001_.png"),
+            "unexpected: {out_default}"
         );
         assert!(
-            out_auto.contains("Qwen Image 2.1"),
-            "unexpected: {out_auto}"
+            out_default.contains("Qwen Image 2.1"),
+            "unexpected: {out_default}"
         );
         assert!(
-            out_auto.contains("size: auto (matches input)"),
-            "expected auto size label: {out_auto}"
+            out_default.contains("size: 1200x1600"),
+            "expected predetermined size label: {out_default}"
         );
         assert!(
-            !out_auto.contains("1024x1024"),
-            "must not misreport default 1024x1024 when matching input: {out_auto}"
-        );
-        assert!(
-            out_auto.contains("change shirt to blue"),
-            "unexpected: {out_auto}"
+            out_default.contains("change shirt to blue"),
+            "unexpected: {out_default}"
         );
 
-        p.use_custom_size = true;
-        p.width = 512;
-        p.height = 768;
+        p.width = 1600;
+        p.height = 1200;
         p.negative_prompt = "blurry".into();
+        p.crop_note = Some("canvas (<image1>) reframed without skewing.".into());
         let out_custom = format_edit_result(&base, &p, &[img]);
         assert!(
-            out_custom.contains("size: 512x768"),
+            out_custom.contains("size: 1600x1200"),
             "expected custom dimensions: {out_custom}"
+        );
+        assert!(
+            out_custom.contains("note: canvas (<image1>) reframed without skewing."),
+            "expected reframe note: {out_custom}"
         );
         assert!(
             out_custom.contains("negative: blurry"),
@@ -2603,6 +2633,8 @@ mod tests {
             slg: false,
             loras: Vec::new(),
             input_image: None,
+            input_needs_resize: true,
+            crop_note: None,
             width: DEFAULT_WIDTH,
             height: DEFAULT_HEIGHT,
             seed: 594361197674106,
@@ -3010,7 +3042,7 @@ mod tests {
         assert_eq!(p.negative_prompt, MOSS_DEFAULT_NEGATIVE_PROMPT);
         assert!(!p.slg);
         assert!(p.loras.is_empty());
-        assert_eq!((p.width, p.height), (1024, 1024));
+        assert_eq!((p.width, p.height), (1200, 1600));
         assert_eq!(p.steps, MOSS_DEFAULT_STEPS);
         assert_eq!(p.cfg, MOSS_DEFAULT_CFG);
         assert_eq!(p.sampler_name, MOSS_DEFAULT_SAMPLER);
@@ -3094,7 +3126,31 @@ mod tests {
 
     #[test]
     fn resolve_dimensions_for_flux2_enforces_multiple_of_16() {
-        // 16:9 under Flux2 snaps to multiples of 16 (1360×768 rather than 1368×768).
+        // 3:4 and 4:3 under Flux2 produce exact 1200×1600 and 1600×1200.
+        let p_3_4 = resolve_txt2img_params(
+            &serde_json::from_value(json!({
+                "action": "txt2img",
+                "preset": "moss_image",
+                "prompt": "portrait",
+                "aspect_ratio": "3:4"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!((p_3_4.width, p_3_4.height), (1200, 1600));
+        let p_4_3 = resolve_txt2img_params(
+            &serde_json::from_value(json!({
+                "action": "txt2img",
+                "preset": "moss_image",
+                "prompt": "landscape",
+                "aspect_ratio": "4:3"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!((p_4_3.width, p_4_3.height), (1600, 1200));
+
+        // 16:9 under Flux2 snaps to multiples of 16 (1840×1040 rather than 1848×1040).
         let args: ImageGenArgs = serde_json::from_value(json!({
             "action": "txt2img",
             "preset": "moss_image",
@@ -3103,7 +3159,7 @@ mod tests {
         }))
         .unwrap();
         let p = resolve_txt2img_params(&args).unwrap();
-        assert_eq!((p.width, p.height), (1360, 768));
+        assert_eq!((p.width, p.height), (1840, 1040));
         assert_eq!(p.width % 16, 0);
         assert_eq!(p.height % 16, 0);
 
@@ -3116,7 +3172,7 @@ mod tests {
         }))
         .unwrap();
         let pp = resolve_txt2img_params(&portrait).unwrap();
-        assert_eq!((pp.width, pp.height), (768, 1360));
+        assert_eq!((pp.width, pp.height), (1040, 1840));
 
         // Explicit non-multiple-of-16 dimensions snap cleanly to 16 for Flux2.
         let explicit: ImageGenArgs = serde_json::from_value(json!({
@@ -3172,8 +3228,8 @@ mod tests {
         assert_eq!(obj["5"]["class_type"], "CLIPTextEncode");
         assert_eq!(obj["5"]["inputs"]["text"], MOSS_DEFAULT_NEGATIVE_PROMPT);
         assert_eq!(obj["6"]["class_type"], "EmptyFlux2LatentImage");
-        assert_eq!(obj["6"]["inputs"]["width"], 1024);
-        assert_eq!(obj["6"]["inputs"]["height"], 1024);
+        assert_eq!(obj["6"]["inputs"]["width"], 1200);
+        assert_eq!(obj["6"]["inputs"]["height"], 1600);
         assert_eq!(obj["6"]["inputs"]["batch_size"], 1);
         assert_eq!(obj["7"]["class_type"], "KSampler");
         assert_eq!(obj["7"]["inputs"]["model"], json!(["1", 0]));
@@ -3261,11 +3317,17 @@ mod tests {
         let g = build_txt2img_graph(&p);
         let obj = g.as_object().unwrap();
         assert_eq!(obj["6"]["class_type"], "LoadImage");
-        assert_eq!(obj["7"]["class_type"], "VAEEncode");
-        assert_eq!(obj["7"]["inputs"]["vae"], json!(["3", 0]));
-        assert_eq!(obj["8"]["class_type"], "KSampler");
-        assert_eq!(obj["8"]["inputs"]["latent_image"], json!(["7", 0]));
-        assert_eq!(obj["8"]["inputs"]["denoise"], MOSS_IMG2IMG_DEFAULT_DENOISE);
+        assert_eq!(obj["7"]["class_type"], "ImageScale");
+        assert_eq!(obj["7"]["inputs"]["upscale_method"], "lanczos");
+        assert_eq!(obj["7"]["inputs"]["crop"], "center");
+        assert_eq!(obj["7"]["inputs"]["width"], 1200);
+        assert_eq!(obj["7"]["inputs"]["height"], 1600);
+        assert_eq!(obj["8"]["class_type"], "VAEEncode");
+        assert_eq!(obj["8"]["inputs"]["pixels"], json!(["7", 0]));
+        assert_eq!(obj["8"]["inputs"]["vae"], json!(["3", 0]));
+        assert_eq!(obj["9"]["class_type"], "KSampler");
+        assert_eq!(obj["9"]["inputs"]["latent_image"], json!(["8", 0]));
+        assert_eq!(obj["9"]["inputs"]["denoise"], MOSS_IMG2IMG_DEFAULT_DENOISE);
     }
 
     #[test]
@@ -3351,31 +3413,52 @@ mod tests {
     // ── image-to-image (img2img) tests ───────────────────────────────────────
 
     #[test]
-    fn build_txt2img_graph_img2img_uses_loadimage_and_vaeencode() {
+    fn build_txt2img_graph_img2img_uses_loadimage_lanczos_scale_and_vaeencode() {
         let mut p = resolved_txt2img("a woman with green eyes");
         p.input_image = Some("input.png".to_string());
+        p.input_needs_resize = true;
         let g = build_txt2img_graph(&p);
         let obj = g.as_object().unwrap();
 
-        // No LoRA → 10 nodes (loaders + text/zero + LoadImage/VAEEncode + sampler/decode/save).
-        assert_eq!(obj.len(), 10);
+        // No LoRA + resize → 11 nodes (loaders + text/zero + LoadImage/ImageScale/VAEEncode + sampler/decode/save).
+        assert_eq!(obj.len(), 11);
 
         // LoadImage references the uploaded filename.
         assert_eq!(obj["6"]["class_type"], "LoadImage");
         assert_eq!(obj["6"]["inputs"]["image"], "input.png");
 
-        // VAEEncode feeds off LoadImage and the VAE loader.
-        assert_eq!(obj["7"]["class_type"], "VAEEncode");
-        assert_eq!(obj["7"]["inputs"]["pixels"], json!(["6", 0]));
-        assert_eq!(obj["7"]["inputs"]["vae"], json!(["3", 0]));
+        // ImageScale scales with Lanczos-3 + center crop to target dimensions.
+        assert_eq!(obj["7"]["class_type"], "ImageScale");
+        assert_eq!(obj["7"]["inputs"]["image"], json!(["6", 0]));
+        assert_eq!(obj["7"]["inputs"]["upscale_method"], "lanczos");
+        assert_eq!(obj["7"]["inputs"]["crop"], "center");
+        assert_eq!(obj["7"]["inputs"]["width"], 1200);
+        assert_eq!(obj["7"]["inputs"]["height"], 1600);
+
+        // VAEEncode feeds off ImageScale and the VAE loader.
+        assert_eq!(obj["8"]["class_type"], "VAEEncode");
+        assert_eq!(obj["8"]["inputs"]["pixels"], json!(["7", 0]));
+        assert_eq!(obj["8"]["inputs"]["vae"], json!(["3", 0]));
 
         // KSampler reads the encoded latent (not an EmptyLatentImage).
-        assert_eq!(obj["8"]["class_type"], "KSampler");
-        assert_eq!(obj["8"]["inputs"]["latent_image"], json!(["7", 0]));
+        assert_eq!(obj["9"]["class_type"], "KSampler");
+        assert_eq!(obj["9"]["inputs"]["latent_image"], json!(["8", 0]));
 
         // No EmptyLatentImage anywhere in the img2img graph.
         for node in obj.values() {
             assert_ne!(node["class_type"], "EmptyLatentImage");
+        }
+
+        // Exact-size input bypasses ImageScale completely for zero resampling loss.
+        p.input_needs_resize = false;
+        let g_exact = build_txt2img_graph(&p);
+        let obj_exact = g_exact.as_object().unwrap();
+        assert_eq!(obj_exact.len(), 10);
+        assert_eq!(obj_exact["6"]["class_type"], "LoadImage");
+        assert_eq!(obj_exact["7"]["class_type"], "VAEEncode");
+        assert_eq!(obj_exact["7"]["inputs"]["pixels"], json!(["6", 0]));
+        for node in obj_exact.values() {
+            assert_ne!(node["class_type"], "ImageScale");
         }
     }
 
@@ -3391,14 +3474,14 @@ mod tests {
         let g = build_txt2img_graph(&p);
         let obj = g.as_object().unwrap();
 
-        // One LoRA → 11 nodes; the LoRA sits at id "4" between UNET and CLIPTextEncode.
-        assert_eq!(obj.len(), 11);
+        // One LoRA + ImageScale → 12 nodes; LoRA at id "4" between UNET and CLIPTextEncode.
+        assert_eq!(obj.len(), 12);
         assert_eq!(obj["4"]["class_type"], "LoraLoaderModelOnly");
         assert_eq!(obj["4"]["inputs"]["model"], json!(["1", 0]));
 
-        // KSampler (id "9") reads the LoRA output and the encoded latent.
-        assert_eq!(obj["9"]["inputs"]["model"], json!(["4", 0]));
-        assert_eq!(obj["9"]["inputs"]["latent_image"], json!(["8", 0]));
+        // KSampler (id "10") reads the LoRA output and the encoded latent (id "9").
+        assert_eq!(obj["10"]["inputs"]["model"], json!(["4", 0]));
+        assert_eq!(obj["10"]["inputs"]["latent_image"], json!(["9", 0]));
 
         // Trigger phrase is appended to the prompt (CLIPTextEncode at id "5").
         assert_eq!(
@@ -5097,6 +5180,169 @@ mod tests {
         assert!(out.contains("### moss_image/ (1)"), "got:\n{out}");
         assert!(!out.contains("minimax_h3/"), "video leaked:\n{out}");
         assert!(!out.contains("yue2/"), "audio leaked:\n{out}");
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn run_img2img_and_edit_honor_predetermined_size_and_emit_crop_notes() {
+        use axum::{
+            Json, Router,
+            routing::{get, post},
+        };
+        use std::sync::{Arc, Mutex};
+
+        let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let cap_post = captured.clone();
+
+        let app = Router::new()
+            .route(
+                "/api/upload/image",
+                post(|_body: axum::body::Bytes| async {
+                    Json(json!({ "name": "uploaded.png", "subfolder": "", "type": "input" }))
+                }),
+            )
+            .route(
+                "/api/prompt",
+                post(move |body: axum::body::Bytes| {
+                    let cap = cap_post.clone();
+                    async move {
+                        let parsed: Value = serde_json::from_slice(&body).unwrap();
+                        cap.lock().unwrap().push(parsed["prompt"].clone());
+                        Json(json!({ "prompt_id": "p-img-1" }))
+                    }
+                }),
+            )
+            .route(
+                "/api/history/p-img-1",
+                get(|| async {
+                    Json(json!({
+                        "p-img-1": {
+                            "status": { "completed": true, "status_str": "success" },
+                            "outputs": {
+                                "10": { "images": [{ "filename": "out.png", "subfolder": "", "type": "output" }] }
+                            }
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/api/view",
+                get(|| async {
+                    let mut buf = std::io::Cursor::new(Vec::new());
+                    image::RgbImage::new(2, 2)
+                        .write_to(&mut buf, image::ImageFormat::Png)
+                        .unwrap();
+                    ([(axum::http::header::CONTENT_TYPE, "image/png")], buf.into_inner())
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let ws = tempfile::tempdir().unwrap();
+        let out_dir = tempfile::tempdir().unwrap();
+        let wide_png = ws.path().join("wide.png");
+        image::RgbImage::new(1600, 900)
+            .save(&wide_png)
+            .unwrap();
+        let exact_png = ws.path().join("exact.png");
+        image::RgbImage::new(1200, 1600)
+            .save(&exact_png)
+            .unwrap();
+
+        let mut cfg = crate::config::Config::default();
+        cfg.comfyui.server_url = format!("http://{addr}");
+        cfg.comfyui.allow_private = true;
+        cfg.comfyui.output_dir = out_dir.path().to_string_lossy().into_owned();
+        let ctx = ToolContext {
+            root: ws.path().to_path_buf(),
+            active_skill: None,
+            session_id: None,
+            session_tools: crate::tools::SessionToolState::default(),
+            config: cfg,
+            attachments: None,
+            bg_tasks: None,
+            max_output_size: 16_384,
+        };
+
+        // 1. img2img with 16:9 input onto default 1200x1600 -> ImageScale(lanczos, center) + crop note.
+        let args_crop: ImageGenArgs = crate::tools::parse_args(
+            &json!({
+                "action": "img2img",
+                "prompt": "editorial portrait",
+                "image": "wide.png"
+            }),
+            Tool::NAME,
+        )
+        .unwrap();
+        let out_crop = Tool::execute(args_crop, &ctx).await.unwrap();
+        assert!(out_crop.contains("size: 1200x1600"), "got:\n{out_crop}");
+        assert!(out_crop.contains("center-cropping"), "got:\n{out_crop}");
+        let g0 = captured.lock().unwrap()[0].clone();
+        let scale_node = g0
+            .as_object()
+            .unwrap()
+            .values()
+            .find(|v| v["class_type"] == "ImageScale")
+            .expect("expected ImageScale node for mismatched img2img");
+        assert_eq!(scale_node["inputs"]["upscale_method"], "lanczos");
+        assert_eq!(scale_node["inputs"]["crop"], "center");
+        assert_eq!(scale_node["inputs"]["width"], 1200);
+        assert_eq!(scale_node["inputs"]["height"], 1600);
+
+        // 2. img2img with exact 1200x1600 input -> bypasses ImageScale, no crop note.
+        let args_exact: ImageGenArgs = crate::tools::parse_args(
+            &json!({
+                "action": "img2img",
+                "prompt": "editorial portrait",
+                "image": "exact.png"
+            }),
+            Tool::NAME,
+        )
+        .unwrap();
+        let out_exact = Tool::execute(args_exact, &ctx).await.unwrap();
+        assert!(out_exact.contains("size: 1200x1600"), "got:\n{out_exact}");
+        assert!(!out_exact.contains("note:"), "unexpected note:\n{out_exact}");
+        let g1 = captured.lock().unwrap()[1].clone();
+        assert!(
+            !g1.as_object()
+                .unwrap()
+                .values()
+                .any(|v| v["class_type"] == "ImageScale"),
+            "exact-size img2img must bypass ImageScale"
+        );
+
+        // 3. edit with 16:9 canvas onto default 1200x1600 -> uncropped canvas + EmptyLatentImage(1200x1600) + reframe note.
+        let args_edit: ImageGenArgs = crate::tools::parse_args(
+            &json!({
+                "action": "edit",
+                "prompt": "change lighting to golden hour",
+                "image": "wide.png"
+            }),
+            Tool::NAME,
+        )
+        .unwrap();
+        let out_edit = Tool::execute(args_edit, &ctx).await.unwrap();
+        assert!(out_edit.contains("size: 1200x1600"), "got:\n{out_edit}");
+        assert!(
+            out_edit.contains("uncropped to Qwen Image 2.1"),
+            "got:\n{out_edit}"
+        );
+        let g2 = captured.lock().unwrap()[2].clone();
+        assert!(
+            !g2.as_object()
+                .unwrap()
+                .values()
+                .any(|v| v["class_type"] == "ImageScale"),
+            "edit Option A must pass canvas uncropped"
+        );
+        assert_eq!(g2["8"]["class_type"], "EmptyLatentImage");
+        assert_eq!(g2["8"]["inputs"]["width"], 1200);
+        assert_eq!(g2["8"]["inputs"]["height"], 1600);
 
         handle.abort();
     }

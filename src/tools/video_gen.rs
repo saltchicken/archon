@@ -15,16 +15,17 @@
 use super::{
     AsyncTool, ToolContext, ToolMeta,
     comfyui::{
-        ComfyTimeouts, InputImageSource, LastGeneratedVideo, LoraSpec, ModelScope,
-        ModelsListRequest, ResolvedLora, SavedMedia, SubmitSpec, api_url, append_lora_triggers,
-        build_client, chain_loras, format_list_models_label, format_prompt_label,
-        format_prompt_label_str, format_saved_media, has_image_extension, is_last_video_selector,
+        AspectMismatchMode, ComfyTimeouts, InputImageSource, LastGeneratedVideo, LoraSpec,
+        ModelScope, ModelsListRequest, ResolvedLora, SavedMedia, SubmitSpec, api_url,
+        append_lora_triggers, build_client, chain_loras, compute_resize_plan,
+        format_list_models_label, format_prompt_label, format_prompt_label_str, format_saved_media,
+        has_image_extension, insert_lanczos_center_scale, is_last_video_selector,
         last_generated_video, last_generated_video_entry_for_path, list_models_for_scope,
-        parse_aspect_ratio, random_seed, record_generated_image_path, record_generated_video,
-        resolve_input_audio_or_server, resolve_input_image, resolve_input_video,
-        resolve_input_video_or_server, resolve_lora_specs, resolve_video_output_dir,
-        session_generated_video_files, snap_dim, str_or_default, submit_with_bg_support,
-        upload_source, view_url,
+        parse_aspect_ratio, probe_input_image_dims, random_seed, record_generated_image_path,
+        record_generated_video, resolve_input_audio_or_server, resolve_input_image,
+        resolve_input_video, resolve_input_video_or_server, resolve_lora_specs,
+        resolve_video_output_dir, session_generated_video_files, snap_dim, str_or_default,
+        submit_with_bg_support, upload_source,
     },
 };
 use anyhow::{Context, Result, bail};
@@ -59,17 +60,14 @@ const MIN_FRAME_LENGTH: u32 = 5;
 const MAX_FRAME_LENGTH: u32 = 1000;
 const FRAME_GRID_STEP: i64 = 17;
 const FRAME_GRID_OFFSET: i64 = 5;
-/// MiniMax H3 native canvas: 768p 16:9 (1344×768), rounded to a multiple of 32.
-const DEFAULT_WIDTH: u32 = 1344;
+/// MiniMax H3 default landscape canvas: 768p ~16:9 (1376×768), closest multiple of 32.
+const DEFAULT_WIDTH: u32 = 1376;
 const DEFAULT_HEIGHT: u32 = 768;
 const DIM_MULTIPLE: u32 = 32;
 const MIN_DIM: u32 = 64;
-/// Upper bound on either edge for auto-derived 768p dimensions (aspect_ratio /
-/// img2vid frame matching) so extreme aspect ratios cannot blow up VRAM.
+/// Upper bound on either edge for `aspect_ratio`-derived 768p dimensions so
+/// extreme aspect ratios cannot blow up VRAM.
 const MAX_AUTO_DIM: u32 = 2048;
-/// Cap downloaded bytes when probing a server-side input image's dimensions.
-const MAX_PROBE_IMAGE_BYTES: usize = 20 * 1024 * 1024;
-const AUTO_SIZE_MEGAPIXELS: f64 = 0.9;
 const DEFAULT_FILENAME_PREFIX: &str = "video/MiniMax_H3";
 const VIDEO_OUTPUT_KEYS: &[&str] = &["images", "videos", "gifs"];
 const DEFAULT_FFMPEG_TIMEOUT_SECS: u64 = 180;
@@ -134,26 +132,28 @@ pub struct VideoGenArgs {
     /// session selectors as `first_frame` (including `"last_video"`).
     #[serde(default)]
     last_frame: String,
-    /// Output video width in pixels (snapped to a multiple of 32; default 1344
-    /// for `txt2vid`, or matched to the input frame's aspect ratio with the
-    /// shorter side fixed at 768px — capped at 2048px on the longer side,
-    /// falling back to ~0.9 MP if dimensions cannot be probed — for `img2vid`
-    /// when omitted).
+    /// Output video width in pixels (snapped to a multiple of 32; default 1376
+    /// for 768p ~16:9 landscape; pass `aspect_ratio="3:4"` or `width=768,
+    /// height=1024` for 768p portrait). Predetermined by caller/knowledge —
+    /// external input images never dictate output dimensions (continuing
+    /// `"last_video"` preserves the previous clip's exact dimensions unless
+    /// overridden).
     #[serde(default)]
     width: Option<u32>,
     /// Output video height in pixels (snapped to a multiple of 32; default 768
-    /// for `txt2vid`, or matched to the input frame's aspect ratio with the
-    /// shorter side fixed at 768px — capped at 2048px on the longer side,
-    /// falling back to ~0.9 MP if dimensions cannot be probed — for `img2vid`
-    /// when omitted).
+    /// for 768p ~16:9 landscape; pass `aspect_ratio="3:4"` or `width=768,
+    /// height=1024` for 768p portrait). Predetermined by caller/knowledge —
+    /// external input images never dictate output dimensions (continuing
+    /// `"last_video"` preserves the previous clip's exact dimensions unless
+    /// overridden).
     #[serde(default)]
     height: Option<u32>,
-    /// Aspect ratio to generate at, e.g. `"16:9"`, `"9:16"`, `"2:3"`, `"3:2"`,
-    /// `"1:1"` (or a bare number like `"1.78"`). When set and no explicit
-    /// `width`/`height` are given, dimensions are derived with the shorter side
-    /// fixed at 768px (capped at 2048px on the longer side; e.g. 1376×768 for
-    /// 16:9, 768×1152 for 2:3) and snapped to a multiple of 32. Explicit
-    /// `width`/`height` take precedence.
+    /// Aspect ratio to generate at, e.g. `"16:9"` (1376×768), `"3:4"` (768×1024),
+    /// `"9:16"`, `"2:3"`, `"1:1"` (or a bare number like `"1.78"`). When set
+    /// and no explicit `width`/`height` are given, dimensions are derived with
+    /// the shorter side fixed at 768px (capped at 2048px on the longer side)
+    /// and snapped to a multiple of 32. Explicit `width`/`height` take
+    /// precedence.
     #[serde(default)]
     aspect_ratio: String,
     /// Target video duration in seconds (default `5.0`, max `30.0`; MiniMax H3
@@ -368,8 +368,8 @@ fn resolve_frame_length(
 /// 2. `aspect_ratio` with the **shorter side fixed at 768px** and the longer side
 ///    derived from the ratio, capped at `MAX_AUTO_DIM` (2048px) and snapped to a
 ///    multiple of 32 (e.g. `16:9` → `1376×768`, `2:3` → `768×1152`, `1:1` → `768×768`).
-/// 3. Default `1344×768` (or auto-matched to input frame for `img2vid` when
-///    `use_custom_size == false`).
+/// 3. Default `1376×768` (~16:9 landscape; or inherited from `"last_video"`
+///    when continuing a previously generated clip without explicit sizing).
 fn resolve_video_dimensions(
     width: Option<u32>,
     height: Option<u32>,
@@ -439,17 +439,6 @@ fn compute_768p_dims_from_ratio(ratio: f64) -> (u32, u32) {
     }
 }
 
-/// Compute target video dimensions from an input image's pixel dimensions,
-/// fixing the shorter side at 768px (capped at `MAX_AUTO_DIM` on the longer
-/// side) and preserving the input aspect ratio.
-fn compute_768p_dims(input_w: u32, input_h: u32) -> (u32, u32) {
-    if input_w == 0 || input_h == 0 {
-        return (DEFAULT_WIDTH, DEFAULT_HEIGHT);
-    }
-    let ratio = input_w as f64 / input_h as f64;
-    compute_768p_dims_from_ratio(ratio)
-}
-
 // ── Parameter resolution ─────────────────────────────────────────────────────
 
 #[derive(Debug)]
@@ -464,9 +453,17 @@ struct ResolvedVideo {
     first_frame: Option<String>,
     /// Optional ComfyUI server-side filename for the last keyframe (`fl2va`).
     last_frame: Option<String>,
-    /// When `true` (or when no input frames are present), use explicit
-    /// `width`×`height`; when `false` with an input frame, auto-size from the
-    /// frame via `ImageScaleToTotalPixels` + `GetImageSize`.
+    /// Whether `first_frame` needs `ImageScale` (`lanczos`, `center`) to match
+    /// `width`×`height`. `false` only when probed dimensions already match.
+    first_frame_needs_resize: bool,
+    /// Whether `last_frame` needs `ImageScale` (`lanczos`, `center`) to match
+    /// `width`×`height`. `false` only when probed dimensions already match.
+    last_frame_needs_resize: bool,
+    /// User-facing crop notes emitted when a keyframe's aspect ratio differs
+    /// meaningfully from the predetermined `width`×`height` video canvas.
+    crop_notes: Vec<String>,
+    /// `true` when the caller explicitly requested `width`/`height`/`aspect_ratio`
+    /// (prevents `"last_video"` continuation from overriding explicit dimensions).
     use_custom_size: bool,
     width: u32,
     height: u32,
@@ -542,6 +539,9 @@ fn resolve_video_params(args: &VideoGenArgs) -> Result<ResolvedVideo> {
         prompt: args.prompt.trim().to_string(),
         first_frame: None,
         last_frame: None,
+        first_frame_needs_resize: true,
+        last_frame_needs_resize: true,
+        crop_notes: Vec::new(),
         use_custom_size,
         width,
         height,
@@ -587,12 +587,10 @@ fn last_frame_filename_prefix(video_prefix: &str) -> String {
 /// - `UNETLoader`, `CLIPLoader` (`type="minimax"`), video `VAELoader`, audio `VAELoader`
 /// - Optional turbo `LoraLoaderModelOnly` + any user `LoraLoaderModelOnly` chain
 /// - For `fl2va`:
-///   - When `use_custom_size` is false, probes the primary input frame via
-///     `ImageScaleToTotalPixels` (`megapixels=0.9`, `resolution_steps=32`) +
-///     `GetImageSize` to preserve its aspect ratio on a multiple-of-32 canvas,
-///     then resizes each connected keyframe via `ResizeImageMaskNode` (`area`, `center`).
-///   - When `use_custom_size` is true, resizes each connected keyframe directly
-///     to `(width, height)` via `ResizeImageMaskNode`.
+///   - Output dimensions are always the predetermined `(width, height)`.
+///   - Connected keyframes are scaled via `ImageScale` (`lanczos`, `center`)
+///     to `(width, height)` without skewing, or wired directly when probed
+///     dimensions already match `(width, height)` for zero resampling loss.
 /// - `MiniMaxH3ImageToVideo` → `[0]=positive`, `[1]=LATENT`
 /// - `RandomNoise`, `BasicGuider`, `KSamplerSelect`, `BasicScheduler` → `SamplerCustomAdvanced`
 /// - `VAEDecode` (video frames) + `VAEDecodeAudio` (stereo audio) → `CreateVideo` → `SaveVideo`
@@ -677,57 +675,29 @@ fn build_minimax_h3_graph(p: &ResolvedVideo) -> BuiltVideoGraph {
         id
     });
 
-    let primary_load_id = load_first_id.as_ref().or(load_last_id.as_ref());
-    let (width_val, height_val) = if !p.use_custom_size
-        && let Some(probe_src_id) = primary_load_id
-    {
-        let scale_id = new_id();
-        graph.insert(
-            scale_id.clone(),
-            json!({
-                "class_type": "ImageScaleToTotalPixels",
-                "inputs": {
-                    "image": [probe_src_id, 0],
-                    "megapixels": AUTO_SIZE_MEGAPIXELS,
-                    "resolution_steps": DIM_MULTIPLE,
-                    "upscale_method": "nearest-exact"
-                }
-            }),
-        );
-        let size_id = new_id();
-        graph.insert(
-            size_id.clone(),
-            json!({
-                "class_type": "GetImageSize",
-                "inputs": { "image": [scale_id, 0] }
-            }),
-        );
-        (json!([size_id, 0]), json!([size_id, 1]))
-    } else {
-        (json!(p.width), json!(p.height))
+    let width_val = json!(p.width);
+    let height_val = json!(p.height);
+
+    let mut prepare_frame = |load_id: &str, needs_resize: bool| {
+        if needs_resize {
+            insert_lanczos_center_scale(
+                &mut graph,
+                &mut new_id,
+                json!([load_id, 0]),
+                p.width,
+                p.height,
+            )
+        } else {
+            load_id.to_string()
+        }
     };
 
-    let mut resize_frame = |load_id: &str| {
-        let resize_id = new_id();
-        graph.insert(
-            resize_id.clone(),
-            json!({
-                "class_type": "ResizeImageMaskNode",
-                "inputs": {
-                    "input": [load_id, 0],
-                    "resize_type": "scale dimensions",
-                    "resize_type.crop": "center",
-                    "resize_type.width": width_val,
-                    "resize_type.height": height_val,
-                    "scale_method": "area"
-                }
-            }),
-        );
-        resize_id
-    };
-
-    let resized_first_id = load_first_id.as_deref().map(&mut resize_frame);
-    let resized_last_id = load_last_id.as_deref().map(&mut resize_frame);
+    let resized_first_id = load_first_id
+        .as_deref()
+        .map(|id| prepare_frame(id, p.first_frame_needs_resize));
+    let resized_last_id = load_last_id
+        .as_deref()
+        .map(|id| prepare_frame(id, p.last_frame_needs_resize));
 
     // MiniMaxH3ImageToVideo conditioning + latent preparation.
     let mut h3_inputs = serde_json::Map::new();
@@ -1040,12 +1010,7 @@ fn record_video_outputs(
             .and_then(|p| image::image_dimensions(p).ok())
         {
             Some((w, h)) => (Some(w), Some(h)),
-            None if params.use_custom_size
-                || (params.first_frame.is_none() && params.last_frame.is_none()) =>
-            {
-                (Some(params.width), Some(params.height))
-            }
-            None => (None, None),
+            None => (Some(params.width), Some(params.height)),
         },
     };
     let fps = meta.and_then(|m| m.fps).or(Some(params.fps));
@@ -1945,78 +1910,6 @@ async fn run_txt2vid(args: &VideoGenArgs, ctx: &ToolContext) -> Result<String> {
     .await
 }
 
-/// Read an image's display pixel dimensions, applying EXIF orientation so
-/// rotated portrait JPEGs/WebPs/TIFFs swap width and height (matching
-/// ComfyUI's `LoadImage` transpose).
-fn read_image_dims_with_orientation<R: std::io::BufRead + std::io::Seek>(
-    reader: R,
-) -> Option<(u32, u32)> {
-    use image::ImageDecoder as _;
-    use image::metadata::Orientation;
-
-    let mut decoder = image::ImageReader::new(reader)
-        .with_guessed_format()
-        .ok()?
-        .into_decoder()
-        .ok()?;
-    let (w, h) = decoder.dimensions();
-    if w == 0 || h == 0 {
-        return None;
-    }
-    let orient = decoder.orientation().unwrap_or(Orientation::NoTransforms);
-    match orient {
-        Orientation::Rotate90
-        | Orientation::Rotate270
-        | Orientation::Rotate90FlipH
-        | Orientation::Rotate270FlipH => Some((h, w)),
-        _ => Some((w, h)),
-    }
-}
-
-async fn probe_local_image_dims(path: &Path) -> Option<(u32, u32)> {
-    let path = path.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        let file = std::fs::File::open(path).ok()?;
-        read_image_dims_with_orientation(std::io::BufReader::new(file))
-    })
-    .await
-    .ok()?
-}
-
-async fn probe_server_image_dims(
-    client: &reqwest::Client,
-    base: &Url,
-    server_name: &str,
-) -> Option<(u32, u32)> {
-    let (subfolder, filename) = server_name
-        .rsplit_once(['/', '\\'])
-        .unwrap_or(("", server_name));
-    let url = view_url(base, filename, subfolder, "input");
-    let mut resp = client
-        .get(url)
-        .timeout(Duration::from_secs(5))
-        .send()
-        .await
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    if resp
-        .content_length()
-        .is_some_and(|len| len > MAX_PROBE_IMAGE_BYTES as u64)
-    {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = resp.chunk().await.ok()? {
-        if bytes.len().saturating_add(chunk.len()) > MAX_PROBE_IMAGE_BYTES {
-            return None;
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    read_image_dims_with_orientation(std::io::Cursor::new(&bytes))
-}
-
 async fn run_img2vid(args: &VideoGenArgs, ctx: &ToolContext) -> Result<String> {
     let mut params = resolve_video_params(args)?;
 
@@ -2036,42 +1929,42 @@ async fn run_img2vid(args: &VideoGenArgs, ctx: &ToolContext) -> Result<String> {
         None
     };
 
+    // Continuing from a previously generated `"last_video"` preserves that
+    // clip's exact dimensions and fps unless the caller explicitly overrode them.
+    // External input images never dictate output video dimensions.
     if let Some(prev) = matched_last_video(args, first_source.as_ref(), last_source.as_ref(), ctx) {
         inherit_last_video_settings(args, &mut params, &prev)?;
-    }
-
-    // When no explicit dimensions or aspect ratio were provided, probe the
-    // local input image (if available) and compute target dimensions with the
-    // shorter side fixed at 768px (capped at MAX_AUTO_DIM), preserving the
-    // input aspect ratio.
-    if !params.use_custom_size {
-        let probe_src = first_source.as_ref().or(last_source.as_ref());
-        if let Some(InputImageSource::LocalUpload(path)) = probe_src
-            && let Some((w, h)) = probe_local_image_dims(path).await
-        {
-            let (tw, th) = compute_768p_dims(w, h);
-            params.width = tw;
-            params.height = th;
-            params.use_custom_size = true;
-        }
     }
 
     let timeouts = ComfyTimeouts::for_videos(args.timeout_secs, &ctx.config.comfyui);
     let (client, base) = build_client(&args.server_url, ctx).await?;
 
-    // For server-side input filenames (when local probing did not apply),
-    // fetch the image from ComfyUI's `/view` endpoint to read its dimensions
-    // so it follows the same shorter-side-768 sizing; falls back to ~0.9 MP
-    // in the graph if probing fails or exceeds MAX_PROBE_IMAGE_BYTES.
-    if !params.use_custom_size {
-        let probe_src = first_source.as_ref().or(last_source.as_ref());
-        if let Some(InputImageSource::ServerFilename(name)) = probe_src
-            && let Some((w, h)) = probe_server_image_dims(&client, &base, name).await
-        {
-            let (tw, th) = compute_768p_dims(w, h);
-            params.width = tw;
-            params.height = th;
-            params.use_custom_size = true;
+    // Probe keyframe dimensions purely to bypass `ImageScale` on exact matches
+    // (zero resampling loss) and notify the user when center-cropping is needed.
+    if let Some(src) = &first_source {
+        let dims = probe_input_image_dims(&client, &base, src).await;
+        let plan = compute_resize_plan(
+            dims,
+            (params.width, params.height),
+            "first_frame",
+            AspectMismatchMode::CenterCrop,
+        );
+        params.first_frame_needs_resize = plan.needs_resize;
+        if let Some(note) = plan.crop_note {
+            params.crop_notes.push(note);
+        }
+    }
+    if let Some(src) = &last_source {
+        let dims = probe_input_image_dims(&client, &base, src).await;
+        let plan = compute_resize_plan(
+            dims,
+            (params.width, params.height),
+            "last_frame",
+            AspectMismatchMode::CenterCrop,
+        );
+        params.last_frame_needs_resize = plan.needs_resize;
+        if let Some(note) = plan.crop_note {
+            params.crop_notes.push(note);
         }
     }
 
@@ -2720,10 +2613,9 @@ async fn run_ref2vid(args: &VideoGenArgs, ctx: &ToolContext) -> Result<String> {
             .or_else(|| probed.and_then(|p| p.fps));
 
         // Preserve exact ×32 dimensions when continuing a session-recorded clip
-        // (matching `img2vid` continuation and keeping `stitch` seamless). For
-        // external/unrecorded reference videos, derive 768p dimensions from the
-        // video's aspect ratio (shorter side fixed at 768px, capped at
-        // MAX_AUTO_DIM, snapped to ×32).
+        // (matching `img2vid` continuation and keeping `stitch` seamless).
+        // External/unrecorded reference videos never dictate output dimensions
+        // (only fps is inherited if omitted).
         if let Some((w, h)) = recorded.as_ref().and_then(|r| r.width.zip(r.height)) {
             let prev = LastGeneratedVideo {
                 video_path: Some(first_vid_path.clone()),
@@ -2734,17 +2626,6 @@ async fn run_ref2vid(args: &VideoGenArgs, ctx: &ToolContext) -> Result<String> {
             };
             inherit_last_video_settings(args, &mut base_params, &prev)?;
         } else {
-            if !base_params.use_custom_size
-                && let Some(p) = probed
-                && let (Some(w), Some(h)) = (p.width, p.height)
-                && w >= MIN_DIM
-                && h >= MIN_DIM
-            {
-                let (tw, th) = compute_768p_dims(w, h);
-                base_params.width = tw;
-                base_params.height = th;
-                base_params.use_custom_size = true;
-            }
             let prev_fps_only = LastGeneratedVideo {
                 video_path: Some(first_vid_path.clone()),
                 last_frame_path: None,
@@ -2858,12 +2739,7 @@ async fn run_list_models(args: &VideoGenArgs, ctx: &ToolContext) -> Result<Strin
 // ── Output formatting ────────────────────────────────────────────────────────
 
 fn format_video_size(p: &ResolvedVideo) -> String {
-    let has_frames = p.first_frame.is_some() || p.last_frame.is_some();
-    if has_frames && !p.use_custom_size {
-        "auto (matches input frame, ~0.9 MP fallback)".to_string()
-    } else {
-        format!("{}x{}", p.width, p.height)
-    }
+    format!("{}x{}", p.width, p.height)
 }
 
 fn format_video_queued(p: &ResolvedVideo) -> String {
@@ -2883,6 +2759,9 @@ fn format_video_queued(p: &ResolvedVideo) -> String {
         p.fps,
         p.seed
     );
+    for note in &p.crop_notes {
+        let _ = writeln!(out, "  note: {note}");
+    }
     let _ = writeln!(
         out,
         "  sampling: steps={} sampler={} scheduler={} denoise={} turbo={}",
@@ -2950,6 +2829,9 @@ fn format_video_result(
         p.fps,
         p.seed
     );
+    for note in &p.crop_notes {
+        let _ = writeln!(out, "  note: {note}");
+    }
     let _ = writeln!(
         out,
         "  sampling: steps={} sampler={} scheduler={} denoise={} turbo={}",
@@ -2979,7 +2861,7 @@ pub struct Tool;
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "video_gen";
-    const DESCRIPTION: &'static str = "Generate videos with native stereo audio via a local or remote ComfyUI server using MiniMax H3 (configured under `[comfyui]` in config), plus local `ffmpeg` helpers for frame extraction and stitching. Every `txt2vid`, `img2vid`, and `ref2vid` run also captures a lossless PNG of the video's final frame so it can be inspected (e.g. with `image_analyze`) or used directly to continue the video. Actions: `txt2vid` (text-to-video with audio, t2va; default 1344x768, 5s @ 24fps), `img2vid` (first-frame and/or last-frame image-to-video with audio, fl2va; pass `first_frame=` and/or `last_frame=` — accepts local paths, ComfyUI filenames, or session selectors `attachment`, `attachment:1`, `last_generated`, `last_video` / `last_video:last_frame`; passing `last_video` continues from the previous video's captured final frame while preserving its exact dimensions and fps unless overridden; omitting both uses the latest TUI attachment or last generated image; auto-matches the input aspect ratio with the shorter side fixed at 768px (capped at 2048px on the longer side; falls back to ~0.9 MP if dimensions cannot be probed) unless `width`/`height`/`aspect_ratio` are specified), `ref2vid` (Full-Reference mode, ref2va via `MiniMaxH3ReferenceToVideo`; accepts up to 9 `ref_images` [`<Picture 1..9>`], up to 3 `ref_videos` [`<Video 1..3>`, 2–15s @ 24fps; `include_video_audio=true` by default pairs each soundtrack as `<Audio j>`], and up to 3 standalone `ref_audios` [`<Audio j>` after video soundtracks]; auto-discovers a `*ref2va*` UNET from ComfyUI or uses `[comfyui] ref_unet_name` / `unet_name=`; use the 6-section Full-Reference prompt format from the `video_gen` knowledge collection's Full-Reference Mode Prompt Guide), `extract_frame` (extract `frame=\"last\"|\"first\"|\"-N\"|\"<index>\"` or `timestamp=<secs>` from any local video or `last_video`/`video:N` into a PNG via `ffmpeg`), `stitch` (concatenate 2+ clips from `videos=[...]` or all clips generated in this session into one MP4 via `ffmpeg`, trimming `trim_seam_frames` duplicate leading frames — default 1; use `0` for `ref2vid` continuations or hard cuts — and applying a sync-locked stereo audio crossfade), `list_models` (list installed video models and LoRAs from ComfyUI, strictly scoped to `[comfyui.model_prefixes].video` and grouped by model family prefix; optionally filter with `folder=` and `query=`). Set `turbo=true` to enable the 8-step turbo LoRA (default `false`, 20 steps), and stack additional LoRAs via `lora_name` or `loras=[...]`. In interactive sessions, generation submits immediately and polls/downloads asynchronously in the background (pass `wait=true` to block until completion). Use `/jobs` to inspect or cancel Archon background tasks, or `comfyui` (`queue`, `history`, `interrupt`) to inspect/control ComfyUI directly.";
+    const DESCRIPTION: &'static str = "Generate videos with native stereo audio via a local or remote ComfyUI server using MiniMax H3 (configured under `[comfyui]` in config), plus local `ffmpeg` helpers for frame extraction and stitching. Output resolution and aspect ratio are always predetermined (shorter side fixed at 768px, multiple of 32: default 1376x768 for ~16:9 landscape, or pass `aspect_ratio=\"3:4\"` / `width=768, height=1024` for 3:4 portrait) — external input images never dictate output dimensions. Every `txt2vid`, `img2vid`, and `ref2vid` run also captures a lossless PNG of the video's final frame so it can be inspected (e.g. with `image_analyze`) or used directly to continue the video. Actions: `txt2vid` (text-to-video with audio, t2va; default 1376x768, 5s @ 24fps), `img2vid` (first-frame and/or last-frame image-to-video with audio, fl2va; pass `first_frame=` and/or `last_frame=` — accepts local paths, ComfyUI filenames, or session selectors `attachment`, `attachment:1`, `last_generated`, `last_video` / `last_video:last_frame`; passing `last_video` continues from the previous video's captured final frame while preserving its exact dimensions and fps unless overridden; omitting both uses the latest TUI attachment or last generated image; keyframes are scaled to the predetermined canvas via Lanczos-3 + center-crop without skewing, or bypassed on exact dimension match), `ref2vid` (Full-Reference mode, ref2va via `MiniMaxH3ReferenceToVideo`; accepts up to 9 `ref_images` [`<Picture 1..9>`, passed uncropped with `ref_image_size=\"match\"` or `\"max\"`], up to 3 `ref_videos` [`<Video 1..3>`, 2–15s @ 24fps; `include_video_audio=true` by default pairs each soundtrack as `<Audio j>`], and up to 3 standalone `ref_audios` [`<Audio j>` after video soundtracks]; auto-discovers a `*ref2va*` UNET from ComfyUI or uses `[comfyui] ref_unet_name` / `unet_name=`; use the 6-section Full-Reference prompt format from the `video_gen` knowledge collection's Full-Reference Mode Prompt Guide), `extract_frame` (extract `frame=\"last\"|\"first\"|\"-N\"|\"<index>\"` or `timestamp=<secs>` from any local video or `last_video`/`video:N` into a PNG via `ffmpeg`), `stitch` (concatenate 2+ clips from `videos=[...]` or all clips generated in this session into one MP4 via `ffmpeg`, trimming `trim_seam_frames` duplicate leading frames — default 1; use `0` for `ref2vid` continuations or hard cuts — and applying a sync-locked stereo audio crossfade), `list_models` (list installed video models and LoRAs from ComfyUI, strictly scoped to `[comfyui.model_prefixes].video` and grouped by model family prefix; optionally filter with `folder=` and `query=`). Set `turbo=true` to enable the 8-step turbo LoRA (default `false`, 20 steps), and stack additional LoRAs via `lora_name` or `loras=[...]`. In interactive sessions, generation submits immediately and polls/downloads asynchronously in the background (pass `wait=true` to block until completion). Use `/jobs` to inspect or cancel Archon background tasks, or `comfyui` (`queue`, `history`, `interrupt`) to inspect/control ComfyUI directly.";
     const SUBACTIONS: &'static [&'static str] = &[
         "txt2vid",
         "img2vid",
@@ -3070,7 +2952,10 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
     use crate::config::{ComfyUiSettings, Config};
-    use crate::tools::comfyui::{MediaMetadata, extract_outputs};
+    use crate::tools::comfyui::{
+        MediaMetadata, extract_outputs, probe_local_image_dims, probe_server_image_dims,
+        read_image_dims_with_orientation,
+    };
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
@@ -3110,10 +2995,15 @@ mod tests {
 
     #[test]
     fn resolve_video_dimensions_snaps_to_multiple_of_32_and_matches_minimax_canvas() {
-        // Default 768p 16:9 canvas.
+        // Default 768p ~16:9 landscape canvas (1376×768).
         assert_eq!(
             resolve_video_dimensions(None, None, "").unwrap(),
-            (1344, 768, false)
+            (1376, 768, false)
+        );
+        // 3:4 portrait → exact 768×1024 (both multiples of 32).
+        assert_eq!(
+            resolve_video_dimensions(None, None, "3:4").unwrap(),
+            (768, 1024, true)
         );
         // 16:9 → shorter side 768, longer side snapped to ×32.
         assert_eq!(
@@ -3158,9 +3048,6 @@ mod tests {
             resolve_video_dimensions(None, None, "1:64").unwrap(),
             (64, 2048, true)
         );
-        assert_eq!(compute_768p_dims(2000, 20), (2048, 64));
-        assert_eq!(compute_768p_dims(20, 2000), (64, 2048));
-        assert_eq!(compute_768p_dims(0, 100), (DEFAULT_WIDTH, DEFAULT_HEIGHT));
         assert_eq!(
             compute_768p_dims_from_ratio(f64::NAN),
             (DEFAULT_WIDTH, DEFAULT_HEIGHT)
@@ -3326,7 +3213,7 @@ mod tests {
         assert_eq!(p.steps, 20);
         assert_eq!(p.length, 124);
         assert_eq!(p.fps, 24.0);
-        assert_eq!(p.width, 1344);
+        assert_eq!(p.width, 1376);
         assert_eq!(p.height, 768);
         assert_eq!(p.sampler_name, "res_multistep");
         assert_eq!(p.scheduler, "simple");
@@ -3383,7 +3270,7 @@ mod tests {
         // MiniMaxH3ImageToVideo (node 5) has no first_frame or last_frame in txt2vid.
         let h3 = &obj["5"];
         assert_eq!(h3["class_type"], "MiniMaxH3ImageToVideo");
-        assert_eq!(h3["inputs"]["width"], 1344);
+        assert_eq!(h3["inputs"]["width"], 1376);
         assert_eq!(h3["inputs"]["height"], 768);
         assert_eq!(h3["inputs"]["length"], 73);
         assert!(h3["inputs"].get("first_frame").is_none());
@@ -3430,7 +3317,7 @@ mod tests {
     }
 
     #[test]
-    fn build_minimax_h3_graph_img2vid_auto_sizes_and_supports_first_and_last_frames() {
+    fn build_minimax_h3_graph_img2vid_uses_predetermined_size_and_lanczos_center_scale() {
         let args: VideoGenArgs = serde_json::from_value(json!({
             "action": "img2vid",
             "prompt": "Smooth camera push-in.",
@@ -3465,15 +3352,22 @@ mod tests {
         );
         assert_eq!(user_lora["inputs"]["model"], json!(["5", 0]));
 
-        // Both frames loaded and resized via auto-detected GetImageSize dims.
+        // Both frames loaded and scaled via Lanczos-3 + center crop to predetermined 1376x768.
         assert_eq!(find_all("LoadImage").len(), 2);
-        assert_eq!(find_all("ImageScaleToTotalPixels").len(), 1);
-        let (size_id, _) = find_all("GetImageSize")[0];
-        assert_eq!(find_all("ResizeImageMaskNode").len(), 2);
+        assert_eq!(find_all("ImageScaleToTotalPixels").len(), 0);
+        assert_eq!(find_all("GetImageSize").len(), 0);
+        let scales = find_all("ImageScale");
+        assert_eq!(scales.len(), 2);
+        for (_, node) in &scales {
+            assert_eq!(node["inputs"]["upscale_method"], "lanczos");
+            assert_eq!(node["inputs"]["crop"], "center");
+            assert_eq!(node["inputs"]["width"], 1376);
+            assert_eq!(node["inputs"]["height"], 768);
+        }
 
         let (_, h3) = find_all("MiniMaxH3ImageToVideo")[0];
-        assert_eq!(h3["inputs"]["width"], json!([size_id, 0]));
-        assert_eq!(h3["inputs"]["height"], json!([size_id, 1]));
+        assert_eq!(h3["inputs"]["width"], 1376);
+        assert_eq!(h3["inputs"]["height"], 768);
         assert!(h3["inputs"].get("first_frame").is_some());
         assert!(h3["inputs"].get("last_frame").is_some());
         assert_eq!(h3["inputs"]["prompt"], "Smooth camera push-in., film look");
@@ -3487,40 +3381,55 @@ mod tests {
     }
 
     #[test]
-    fn build_minimax_h3_graph_img2vid_with_explicit_aspect_ratio_skips_auto_size_probe() {
+    fn build_minimax_h3_graph_img2vid_bypasses_scale_on_exact_match_and_honors_aspect_ratio() {
         let args: VideoGenArgs = serde_json::from_value(json!({
             "action": "img2vid",
             "prompt": "Portrait motion.",
-            "aspect_ratio": "2:3"
+            "aspect_ratio": "3:4"
         }))
         .unwrap();
         let mut p = resolve_video_params(&args).unwrap();
         p.first_frame = Some("portrait.png".into());
 
+        // When resizing is needed, ImageScale uses lanczos + center to 768x1024.
         let built = build_minimax_h3_graph(&p);
         let obj = built.graph.as_object().unwrap();
-
         assert!(
             !obj.values()
                 .any(|v| v["class_type"] == "ImageScaleToTotalPixels")
         );
-        assert!(!obj.values().any(|v| v["class_type"] == "GetImageSize"));
-
-        let resize = obj
+        let scale = obj
             .values()
-            .find(|v| v["class_type"] == "ResizeImageMaskNode")
+            .find(|v| v["class_type"] == "ImageScale")
             .unwrap();
-        assert_eq!(resize["inputs"]["resize_type.width"], 768);
-        assert_eq!(resize["inputs"]["resize_type.height"], 1152);
+        assert_eq!(scale["inputs"]["upscale_method"], "lanczos");
+        assert_eq!(scale["inputs"]["crop"], "center");
+        assert_eq!(scale["inputs"]["width"], 768);
+        assert_eq!(scale["inputs"]["height"], 1024);
 
         let h3 = obj
             .values()
             .find(|v| v["class_type"] == "MiniMaxH3ImageToVideo")
             .unwrap();
         assert_eq!(h3["inputs"]["width"], 768);
-        assert_eq!(h3["inputs"]["height"], 1152);
+        assert_eq!(h3["inputs"]["height"], 1024);
         assert!(h3["inputs"].get("first_frame").is_some());
         assert!(h3["inputs"].get("last_frame").is_none());
+
+        // When exact dimensions match, ImageScale is bypassed completely (zero loss).
+        p.first_frame_needs_resize = false;
+        let built_exact = build_minimax_h3_graph(&p);
+        let obj_exact = built_exact.graph.as_object().unwrap();
+        assert!(!obj_exact.values().any(|v| v["class_type"] == "ImageScale"));
+        let (load_id, _) = obj_exact
+            .iter()
+            .find(|(_, v)| v["class_type"] == "LoadImage")
+            .unwrap();
+        let h3_exact = obj_exact
+            .values()
+            .find(|v| v["class_type"] == "MiniMaxH3ImageToVideo")
+            .unwrap();
+        assert_eq!(h3_exact["inputs"]["first_frame"], json!([load_id, 0]));
     }
 
     #[test]
@@ -4802,7 +4711,7 @@ mod tests {
             .find(|v| v["class_type"] == "MiniMaxH3ReferenceToVideo")
             .unwrap();
         let inputs = h3["inputs"].as_object().unwrap();
-        assert_eq!(inputs["width"], 1344);
+        assert_eq!(inputs["width"], 1376);
         assert_eq!(inputs["height"], 768);
         assert_eq!(inputs["length"], 73);
         assert_eq!(inputs["ref_image_size"], "max");
@@ -5178,8 +5087,9 @@ mod tests {
             );
         }
 
-        // Run 3: external (unrecorded) 1280x720 reference video derives 768p dims (1376x768).
-        let ext_clip = out_dir.path().join("external_720p.mp4");
+        // Run 3: external (unrecorded) portrait reference video does NOT dictate
+        // output dimensions — keeps the predetermined default 1376x768 canvas.
+        let ext_clip = out_dir.path().join("external_portrait.mp4");
         let status = std::process::Command::new("ffmpeg")
             .args([
                 "-y",
@@ -5188,7 +5098,7 @@ mod tests {
                 "-f",
                 "lavfi",
                 "-i",
-                "color=c=black:s=1280x720:r=24:d=0.2",
+                "color=c=black:s=600x800:r=24:d=0.2",
                 "-c:v",
                 "libx264",
                 "-pix_fmt",
@@ -5197,10 +5107,10 @@ mod tests {
             ])
             .status()
             .unwrap();
-        assert!(status.success(), "failed to synthesize external 720p clip");
+        assert!(status.success(), "failed to synthesize external portrait clip");
         let args3: VideoGenArgs = serde_json::from_value(json!({
             "action": "ref2vid",
-            "prompt": "Follow motion from external 720p clip.",
+            "prompt": "Follow motion from external portrait clip.",
             "ref_videos": [ext_clip.to_string_lossy()],
             "wait": true,
             "server_url": format!("http://{addr}")
@@ -5218,6 +5128,151 @@ mod tests {
             assert_eq!(h3["inputs"]["width"], 1376);
             assert_eq!(h3["inputs"]["height"], 768);
         }
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn run_img2vid_honors_predetermined_size_bypass_and_crop_notes() {
+        use axum::{
+            Json, Router,
+            routing::{get, post},
+        };
+        use std::sync::{Arc, Mutex};
+
+        let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let cap_post = captured.clone();
+
+        let app = Router::new()
+            .route(
+                "/api/upload/image",
+                post(|_body: axum::body::Bytes| async {
+                    Json(json!({ "name": "frame.png", "subfolder": "", "type": "input" }))
+                }),
+            )
+            .route(
+                "/api/prompt",
+                post(move |body: axum::body::Bytes| {
+                    let cap = cap_post.clone();
+                    async move {
+                        let parsed: Value = serde_json::from_slice(&body).unwrap();
+                        cap.lock().unwrap().push(parsed["prompt"].clone());
+                        Json(json!({ "prompt_id": "v-img-1" }))
+                    }
+                }),
+            )
+            .route(
+                "/api/history/v-img-1",
+                get(|| async {
+                    Json(json!({
+                        "v-img-1": {
+                            "status": { "completed": true, "status_str": "success" },
+                            "outputs": {
+                                "14": {
+                                    "animated": [true],
+                                    "images": [{
+                                        "filename": "clip.mp4",
+                                        "subfolder": "video",
+                                        "type": "output"
+                                    }]
+                                }
+                            }
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/api/view",
+                get(|| async { b"\x00\x00\x00\x18ftypmp42".to_vec() }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let out_dir = tempfile::tempdir().unwrap();
+        let ctx = test_video_ctx(Some("sess-vid-predetermined"), None, out_dir.path());
+
+        let portrait_png = out_dir.path().join("portrait_1200x1600.png");
+        image::RgbImage::new(1200, 1600).save(&portrait_png).unwrap();
+        let exact_portrait_png = out_dir.path().join("exact_768x1024.png");
+        image::RgbImage::new(768, 1024)
+            .save(&exact_portrait_png)
+            .unwrap();
+        let hd_16_9_png = out_dir.path().join("hd_1920x1080.png");
+        image::RgbImage::new(1920, 1080).save(&hd_16_9_png).unwrap();
+
+        // 1. Portrait 1200x1600 input without explicit sizing -> stays on default 1376x768,
+        //    scales with Lanczos-3 + center crop, and emits a crop note.
+        let args_mismatch: VideoGenArgs = serde_json::from_value(json!({
+            "action": "img2vid",
+            "prompt": "Slow pan across the scene.",
+            "first_frame": portrait_png.to_string_lossy(),
+            "wait": true,
+            "server_url": format!("http://{addr}")
+        }))
+        .unwrap();
+        let out_mismatch = run_img2vid(&args_mismatch, &ctx).await.unwrap();
+        assert!(out_mismatch.contains("size: 1376x768"), "{out_mismatch}");
+        assert!(
+            out_mismatch.contains("center-cropping ~58% of height"),
+            "{out_mismatch}"
+        );
+        {
+            let g0 = captured.lock().unwrap()[0].clone();
+            let obj = g0.as_object().unwrap();
+            let scale = obj
+                .values()
+                .find(|v| v["class_type"] == "ImageScale")
+                .expect("expected ImageScale for mismatched keyframe");
+            assert_eq!(scale["inputs"]["upscale_method"], "lanczos");
+            assert_eq!(scale["inputs"]["crop"], "center");
+            assert_eq!(scale["inputs"]["width"], 1376);
+            assert_eq!(scale["inputs"]["height"], 768);
+        }
+
+        // 2. Exact 768x1024 input with aspect_ratio="3:4" -> bypasses ImageScale, no crop note.
+        let args_exact: VideoGenArgs = serde_json::from_value(json!({
+            "action": "img2vid",
+            "prompt": "Gentle breathing motion.",
+            "first_frame": exact_portrait_png.to_string_lossy(),
+            "aspect_ratio": "3:4",
+            "wait": true,
+            "server_url": format!("http://{addr}")
+        }))
+        .unwrap();
+        let out_exact = run_img2vid(&args_exact, &ctx).await.unwrap();
+        assert!(out_exact.contains("size: 768x1024"), "{out_exact}");
+        assert!(!out_exact.contains("note:"), "unexpected note:\n{out_exact}");
+        {
+            let g1 = captured.lock().unwrap()[1].clone();
+            assert!(
+                !g1.as_object()
+                    .unwrap()
+                    .values()
+                    .any(|v| v["class_type"] == "ImageScale"),
+                "exact-size keyframe must bypass ImageScale"
+            );
+        }
+
+        // 3. True 16:9 1920x1080 input onto default 1376x768 -> scales with Lanczos-3,
+        //    tiny ~0.78% snapping trim is ignored (no crop note).
+        let args_snap: VideoGenArgs = serde_json::from_value(json!({
+            "action": "img2vid",
+            "prompt": "Static wide shot.",
+            "first_frame": hd_16_9_png.to_string_lossy(),
+            "wait": true,
+            "server_url": format!("http://{addr}")
+        }))
+        .unwrap();
+        let out_snap = run_img2vid(&args_snap, &ctx).await.unwrap();
+        assert!(out_snap.contains("size: 1376x768"), "{out_snap}");
+        assert!(
+            !out_snap.contains("note:"),
+            "tiny snapping trim must not emit a crop note:\n{out_snap}"
+        );
 
         server.abort();
     }
