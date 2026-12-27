@@ -152,7 +152,7 @@ pub struct CliArgs {
     #[arg(long = "plan")]
     raw_plan: Option<String>,
 
-    /// Restrict enabled tools (names or @groups, comma-separated)
+    /// Restrict enabled tools (names, @groups, or !negations, comma-separated)
     #[arg(long = "allowed-tools", visible_alias = "tools")]
     raw_allowed_tools: Option<String>,
 
@@ -306,17 +306,23 @@ impl CliArgs {
         if let Some(raw) = std::mem::take(&mut self.raw_allowed_tools) {
             let mut list = Vec::new();
             for item in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                let is_group_syntax = item.strip_prefix('@').is_some_and(|g| !g.trim().is_empty());
-                if item != "*" && !is_group_syntax && !crate::tools::ALL_TOOL_NAMES.contains(&item)
+                let target = item.strip_prefix('!').map(str::trim).unwrap_or(item);
+                let is_group_syntax = target
+                    .strip_prefix('@')
+                    .is_some_and(|g| !g.trim().is_empty());
+                if target.is_empty()
+                    || (target != "*"
+                        && !is_group_syntax
+                        && !crate::tools::ALL_TOOL_NAMES
+                            .iter()
+                            .any(|&name| name.eq_ignore_ascii_case(target)))
                 {
                     bail!(
                         "Unknown tool '{item}' in --allowed-tools. {}",
                         crate::tools::format_valid_tools_and_groups(&BTreeMap::new())
                     );
                 }
-                if !list.iter().any(|existing| existing == item) {
-                    list.push(item.to_string());
-                }
+                list.push(item.to_string());
             }
             self.allowed_tools = Some(list);
         }
@@ -1748,5 +1754,42 @@ mod tests {
         assert_eq!(cli.profile.as_deref(), Some("work"));
         assert_eq!(cli.prompt.as_deref(), Some("piped prompt"));
         assert!(cli.headless);
+    }
+
+    #[test]
+    fn allowed_tools_parses_negations_and_rejects_invalid_entries() {
+        let cli = CliArgs::parse_with_stdin(
+            ["--allowed-tools", "*,!@media,image_ops,!browser"]
+                .into_iter()
+                .map(String::from),
+            || Ok(None),
+        )
+        .unwrap();
+        assert_eq!(
+            cli.allowed_tools,
+            Some(vec![
+                "*".into(),
+                "!@media".into(),
+                "image_ops".into(),
+                "!browser".into(),
+            ])
+        );
+
+        assert!(
+            CliArgs::parse_with_stdin(
+                ["--allowed-tools", "!"].into_iter().map(String::from),
+                || Ok(None)
+            )
+            .is_err()
+        );
+        assert!(
+            CliArgs::parse_with_stdin(
+                ["--allowed-tools", "!nonexistent_tool"]
+                    .into_iter()
+                    .map(String::from),
+                || Ok(None),
+            )
+            .is_err()
+        );
     }
 }

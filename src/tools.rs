@@ -1346,11 +1346,26 @@ where
 }
 
 pub fn is_tool_enabled(name: &str, config: &Config) -> bool {
-    crate::config::tool_list_contains(&config.app.enabled_tools, name, &config.tool_groups)
+    let default_enabled = ALL_TOOL_NAMES.iter().any(|&t| t.eq_ignore_ascii_case(name))
+        && !OPT_IN_TOOLS.iter().any(|&t| t.eq_ignore_ascii_case(name));
+    crate::config::tool_list_contains_with_default(
+        &config.app.enabled_tools,
+        name,
+        &config.tool_groups,
+        default_enabled,
+    )
 }
 
 pub fn is_core_tool(name: &str, config: &Config) -> bool {
-    crate::config::tool_list_contains(&config.app.core_tools, name, &config.tool_groups)
+    let default_core = crate::config::DEFAULT_CORE_TOOLS
+        .iter()
+        .any(|&t| t.eq_ignore_ascii_case(name));
+    crate::config::tool_list_contains_with_default(
+        &config.app.core_tools,
+        name,
+        &config.tool_groups,
+        default_core,
+    )
 }
 
 pub fn is_tool_session_enabled(

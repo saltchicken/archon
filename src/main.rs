@@ -223,6 +223,17 @@ async fn main() -> Result<()> {
         warn!("Define them under [tool_groups] in your config or remove the references.");
     }
 
+    let unknown_tools = config.unresolved_tool_names();
+    if !unknown_tools.is_empty() {
+        warn!(
+            "Unknown tool(s) in enabled_tools/core_tools: {}.",
+            unknown_tools.join(", "),
+        );
+        warn!(
+            "Check tool names in config.toml (typos in `!tool` negations leave that tool enabled)."
+        );
+    }
+
     let unresolved_kb_tools = config.unresolved_knowledge_tools();
     if !unresolved_kb_tools.is_empty() {
         warn!(

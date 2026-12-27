@@ -630,3 +630,62 @@ fn profile_table_merges_key_by_key_and_arrays_replace() {
         Some(&vec!["edit_file".to_string()])
     );
 }
+
+#[test]
+fn profile_negation_only_enabled_tools_hides_tool_from_model() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base_cfg_path = tmp.path().join("config.toml");
+    let history_dir = tmp.path().join("history");
+    let dir = tmp.path().join("proj");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    std::fs::write(
+        &base_cfg_path,
+        format!(
+            r#"
+            [app]
+            history_dir = "{}"
+
+            [tool_groups]
+            web = ["browser", "fetch_url", "curl"]
+            "#,
+            history_dir.display()
+        ),
+    )
+    .unwrap();
+
+    let profile_path = tmp.path().join("profiles").join("offline.toml");
+    std::fs::create_dir_all(profile_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &profile_path,
+        r#"
+        [app]
+        enabled_tools = ["!@web"]
+        "#,
+    )
+    .unwrap();
+
+    let (cfg, err) = Config::load_with_profile(&base_cfg_path, &dir, Some(&profile_path));
+    assert!(err.is_none(), "{err:?}");
+    assert!(cfg.unresolved_group_refs().is_empty());
+    assert!(cfg.unresolved_tool_names().is_empty());
+
+    assert!(archon::tools::is_tool_enabled("read_file", &cfg));
+    assert!(archon::tools::is_tool_enabled("git", &cfg));
+    assert!(!archon::tools::is_tool_enabled("browser", &cfg));
+    assert!(!archon::tools::is_tool_enabled("fetch_url", &cfg));
+    assert!(!archon::tools::is_tool_enabled("curl", &cfg));
+    assert!(
+        !archon::tools::is_tool_enabled("process_runner", &cfg),
+        "opt-in tools must remain disabled under negation-only enabled_tools"
+    );
+
+    let session_tools = archon::tools::SessionToolState::default();
+    let turn_tools = archon::tools::TurnToolSet::new(&cfg, &session_tools, None);
+    let deferred = turn_tools.deferred_catalog();
+    assert!(!deferred.iter().any(|t| t == "browser"));
+    assert!(!deferred.iter().any(|t| t == "fetch_url"));
+    assert!(!deferred.iter().any(|t| t == "curl"));
+    assert!(!deferred.iter().any(|t| t == "process_runner"));
+    assert!(deferred.iter().any(|t| t == "git"));
+}

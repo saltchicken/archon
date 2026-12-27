@@ -1360,10 +1360,16 @@ pub struct AppSettings {
     /// Maximum number of files visited during directory scans (`search`,
     /// `repo_map`, `dotfiles`, `github_repo`). Default is `10_000`.
     pub max_files: usize,
+    /// Tools available to the model. Supports concrete tool names, `@group`
+    /// references, `"*"`, and left-to-right `!` negations (`!tool`, `!@group`,
+    /// `!*`). A negation-only list (e.g. `["!browser"]`) starts from the
+    /// default enabled toolset (all built-in tools except opt-in tools like
+    /// `process_runner`) and subtracts the negated entries.
     pub enabled_tools: Vec<String>,
     /// Tools whose full JSON schemas are eagerly included on every turn.
     /// Other tools in `enabled_tools` are exposed via `<deferred_tools>` and
-    /// activated on demand with `load_tools`. Supports `@group` entries and `"*"`.
+    /// activated on demand with `load_tools`. Supports `@group` entries, `"*"`,
+    /// and `!` negations (a negation-only list starts from `DEFAULT_CORE_TOOLS`).
     pub core_tools: Vec<String>,
     /// Maximum number of active tool schemas (core + dynamically loaded) per
     /// session before oldest dynamically loaded tools are evicted FIFO. Set to
@@ -1615,6 +1621,18 @@ impl AppSettings {
     }
 }
 
+/// Built-in default `app.core_tools` list.
+pub const DEFAULT_CORE_TOOLS: &[&str] = &[
+    "ask_user",
+    "read_file",
+    "edit_file",
+    "create_file",
+    "search",
+    "repo_map",
+    "plan",
+    "knowledge",
+];
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -1651,18 +1669,10 @@ impl Default for AppSettings {
                 .filter(|&&t| !crate::tools::OPT_IN_TOOLS.contains(&t))
                 .map(|&s| String::from(s))
                 .collect(),
-            core_tools: [
-                "ask_user",
-                "read_file",
-                "edit_file",
-                "create_file",
-                "search",
-                "repo_map",
-                "plan",
-                "knowledge",
-            ]
-            .map(String::from)
-            .into(),
+            core_tools: DEFAULT_CORE_TOOLS
+                .iter()
+                .map(|&s| String::from(s))
+                .collect(),
             max_loaded_tools: 16,
             auto_approve: [
                 "load_tools",
@@ -1917,22 +1927,122 @@ pub fn resolve_cd_target(target: &str, current_dir: &Path) -> Result<PathBuf> {
     Ok(canon)
 }
 
-/// Returns true if `tool_name` is present in `list`, honoring `"*"` and `@group` entries.
+fn tool_spec_matches_single(
+    spec: &str,
+    tool_name: &str,
+    custom_groups: &BTreeMap<String, Vec<String>>,
+) -> bool {
+    if spec == "*" || spec.eq_ignore_ascii_case(tool_name) {
+        return true;
+    }
+    if let Some(group_key) = spec.strip_prefix('@') {
+        return crate::tools::resolve_tool_group(group_key, custom_groups)
+            .is_some_and(|members| members.iter().any(|m| m.eq_ignore_ascii_case(tool_name)));
+    }
+    false
+}
+
+/// Evaluates whether `tool_name` is selected by `list`, honoring `"*"`,
+/// `@group` entries, and left-to-right `!` negations (`!tool`, `!@group`, `!*`).
+///
+/// When `list` contains only valid `!` negations (no positive entries),
+/// evaluation starts from `default_if_negation_only` instead of `false`.
+pub fn tool_list_contains_with_default(
+    list: &[String],
+    tool_name: &str,
+    custom_groups: &BTreeMap<String, Vec<String>>,
+    default_if_negation_only: bool,
+) -> bool {
+    let mut has_positive = false;
+    let mut has_negation = false;
+    for raw in list {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix('!') {
+            if !rest.trim().is_empty() {
+                has_negation = true;
+            }
+        } else {
+            has_positive = true;
+        }
+    }
+
+    let mut matched = if !has_positive && has_negation {
+        default_if_negation_only
+    } else {
+        false
+    };
+
+    for raw in list {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix('!') {
+            let target = rest.trim();
+            if !target.is_empty() && tool_spec_matches_single(target, tool_name, custom_groups) {
+                matched = false;
+            }
+        } else if tool_spec_matches_single(trimmed, tool_name, custom_groups) {
+            matched = true;
+        }
+    }
+
+    matched
+}
+
+/// Returns true if `tool_name` is selected by `list`, honoring `"*"`, `@group`
+/// entries, and left-to-right `!` negations (`!tool`, `!@group`, `!*`).
 pub fn tool_list_contains(
     list: &[String],
     tool_name: &str,
     custom_groups: &BTreeMap<String, Vec<String>>,
 ) -> bool {
-    list.iter().map(|s| s.trim()).any(|t| {
-        if t == "*" || t == tool_name {
-            return true;
+    tool_list_contains_with_default(list, tool_name, custom_groups, false)
+}
+
+/// Validates a tool specification list that may contain `!` negations,
+/// returning `Err(unknown_entries)` for bare `"!"`, unknown tool names, or
+/// unresolved `@group` references.
+fn validate_tool_spec_list_with_negations(
+    specs: &[String],
+    custom_groups: &BTreeMap<String, Vec<String>>,
+) -> Result<Vec<String>, Vec<String>> {
+    let mut targets = Vec::new();
+    let mut unknown = Vec::new();
+    for raw in specs {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
         }
-        if let Some(group_key) = t.strip_prefix('@') {
-            return crate::tools::resolve_tool_group(group_key, custom_groups)
-                .is_some_and(|members| members.iter().any(|m| m == tool_name));
+        if let Some(rest) = trimmed.strip_prefix('!') {
+            let target = rest.trim();
+            if target.is_empty() {
+                if !unknown.iter().any(|u| u == "!") {
+                    unknown.push("!".to_string());
+                }
+            } else {
+                targets.push(target.to_string());
+            }
+        } else {
+            targets.push(trimmed.to_string());
         }
-        false
-    })
+    }
+
+    match crate::tools::expand_tool_spec_checked(&targets, custom_groups) {
+        Ok(expanded) if unknown.is_empty() => Ok(expanded),
+        Ok(_) => Err(unknown),
+        Err(bad) => {
+            for entry in bad {
+                if !unknown.iter().any(|u| u == &entry) {
+                    unknown.push(entry);
+                }
+            }
+            Err(unknown)
+        }
+    }
 }
 
 impl Config {
@@ -1940,10 +2050,10 @@ impl Config {
         self.cli_model_override = true;
     }
 
-    /// Validates `--allowed-tools` entries against built-in tools and both
-    /// built-in and custom `[tool_groups]`.
+    /// Validates `--allowed-tools` entries (including `!` negations) against
+    /// built-in tools and custom `[tool_groups]`.
     pub fn validate_allowed_tools(&self, allowed: &[String]) -> Result<()> {
-        if let Err(unknown) = crate::tools::expand_tool_spec_checked(allowed, &self.tool_groups) {
+        if let Err(unknown) = validate_tool_spec_list_with_negations(allowed, &self.tool_groups) {
             bail!(
                 "Unknown tool/group(s) in --allowed-tools: {}. {}",
                 unknown.join(", "),
@@ -1953,16 +2063,34 @@ impl Config {
         Ok(())
     }
 
-    /// Returns `@group` entries in `enabled_tools` or `core_tools` that do not
-    /// resolve against the current `[tool_groups]` definitions.
+    /// Returns `@group` entries in `enabled_tools` or `core_tools` (including
+    /// negated `!@group` entries) that do not resolve against the current
+    /// `[tool_groups]` definitions.
     ///
     /// An empty result means all group references are valid (or no groups are used).
     pub fn unresolved_group_refs(&self) -> Vec<String> {
         let mut unknown = Vec::new();
         for list in [&self.app.enabled_tools, &self.app.core_tools] {
-            if let Err(entries) = crate::tools::expand_tool_spec_checked(list, &self.tool_groups) {
+            if let Err(entries) = validate_tool_spec_list_with_negations(list, &self.tool_groups) {
                 for e in entries {
                     if e.starts_with('@') && !unknown.iter().any(|u| u == &e) {
+                        unknown.push(e);
+                    }
+                }
+            }
+        }
+        unknown
+    }
+
+    /// Returns unrecognized non-`@group` tool entries in `enabled_tools` or
+    /// `core_tools` (e.g. typos like `!browsre` or a bare `!`).
+    #[must_use]
+    pub fn unresolved_tool_names(&self) -> Vec<String> {
+        let mut unknown = Vec::new();
+        for list in [&self.app.enabled_tools, &self.app.core_tools] {
+            if let Err(entries) = validate_tool_spec_list_with_negations(list, &self.tool_groups) {
+                for e in entries {
+                    if !e.starts_with('@') && !unknown.iter().any(|u| u == &e) {
                         unknown.push(e);
                     }
                 }
@@ -1999,22 +2127,15 @@ impl Config {
                 .filter(|s| !s.is_empty())
                 .collect(),
         );
-        let allow_all = allowed.iter().map(|s| s.trim()).any(|t| t == "*");
-        if allow_all {
-            return;
-        }
-        let expanded_allowed = crate::tools::expand_tool_list(allowed, &self.tool_groups);
-        let expanded_enabled =
-            crate::tools::expand_tool_list(&self.app.enabled_tools, &self.tool_groups);
-        let had_wildcard = expanded_enabled.iter().any(|t| t == "*");
-        if had_wildcard {
-            self.app.enabled_tools = expanded_allowed;
-        } else {
-            self.app.enabled_tools = expanded_enabled
-                .into_iter()
-                .filter(|tool| expanded_allowed.iter().any(|a| a == tool))
-                .collect();
-        }
+        self.app.enabled_tools = crate::tools::ALL_TOOL_NAMES
+            .iter()
+            .copied()
+            .filter(|&tool| {
+                crate::tools::is_tool_enabled(tool, self)
+                    && tool_list_contains_with_default(allowed, tool, &self.tool_groups, true)
+            })
+            .map(String::from)
+            .collect();
     }
 
     pub fn effective_memory(&self) -> Memory {
@@ -2922,6 +3043,150 @@ default_timeout_secs = 30
         cfg.app.enabled_tools = vec!["*".into(), "read_file".into(), "search".into()];
         cfg.app.core_tools = vec!["edit_file".into()];
         assert!(cfg.unresolved_group_refs().is_empty());
+    }
+
+    #[test]
+    fn unresolved_group_refs_and_tool_names_handle_negations() {
+        let mut cfg = Config::default();
+        cfg.tool_groups
+            .insert("media".into(), vec!["image_gen".into(), "video_gen".into()]);
+        cfg.app.enabled_tools = vec![
+            "*".into(),
+            "!@media".into(),
+            "!@missing".into(),
+            "!browsre".into(),
+            "!".into(),
+        ];
+        cfg.app.core_tools = vec!["!plan".into()];
+
+        assert_eq!(cfg.unresolved_group_refs(), vec!["@missing".to_string()]);
+        assert_eq!(
+            cfg.unresolved_tool_names(),
+            vec!["!".to_string(), "browsre".to_string()]
+        );
+
+        cfg.app.enabled_tools = vec!["!@media".into(), "!browser".into()];
+        assert!(cfg.unresolved_group_refs().is_empty());
+        assert!(cfg.unresolved_tool_names().is_empty());
+    }
+
+    #[test]
+    fn enabled_tools_negation_semantics() {
+        let mut cfg = Config::default();
+        cfg.tool_groups.insert(
+            "media".into(),
+            vec!["image_gen".into(), "video_gen".into(), "image_ops".into()],
+        );
+        cfg.tool_groups.insert(
+            "code".into(),
+            vec!["read_file".into(), "edit_file".into(), "search".into()],
+        );
+
+        // Negation-only: starts from default enabled set (excludes OPT_IN_TOOLS) and subtracts.
+        cfg.app.enabled_tools = vec!["!browser".into(), "!@media".into()];
+        assert!(crate::tools::is_tool_enabled("read_file", &cfg));
+        assert!(!crate::tools::is_tool_enabled("browser", &cfg));
+        assert!(!crate::tools::is_tool_enabled("image_gen", &cfg));
+        assert!(!crate::tools::is_tool_enabled("video_gen", &cfg));
+        assert!(!crate::tools::is_tool_enabled("image_ops", &cfg));
+        assert!(
+            !crate::tools::is_tool_enabled("process_runner", &cfg),
+            "negation-only enabled_tools must keep opt-in tools disabled"
+        );
+        assert!(
+            !crate::tools::is_tool_enabled("not_a_real_tool", &cfg),
+            "negation-only enabled_tools must not match unknown tool names"
+        );
+
+        // Wildcard + negation: explicitly enables everything (including opt-in) minus negated entries.
+        cfg.app.enabled_tools = vec!["*".into(), "!@media".into(), "image_ops".into()];
+        assert!(crate::tools::is_tool_enabled("read_file", &cfg));
+        assert!(crate::tools::is_tool_enabled("process_runner", &cfg));
+        assert!(!crate::tools::is_tool_enabled("image_gen", &cfg));
+        assert!(!crate::tools::is_tool_enabled("video_gen", &cfg));
+        assert!(
+            crate::tools::is_tool_enabled("image_ops", &cfg),
+            "later positive entry re-enables a tool excluded by an earlier group negation"
+        );
+
+        // Positive group + negation.
+        cfg.app.enabled_tools = vec!["@code".into(), "!edit_file".into()];
+        assert!(crate::tools::is_tool_enabled("read_file", &cfg));
+        assert!(crate::tools::is_tool_enabled("search", &cfg));
+        assert!(!crate::tools::is_tool_enabled("edit_file", &cfg));
+        assert!(!crate::tools::is_tool_enabled("browser", &cfg));
+
+        // Empty list and bare `!` enable nothing.
+        cfg.app.enabled_tools = vec![];
+        assert!(!crate::tools::is_tool_enabled("read_file", &cfg));
+        cfg.app.enabled_tools = vec!["!".into()];
+        assert!(!crate::tools::is_tool_enabled("read_file", &cfg));
+        cfg.app.enabled_tools = vec!["*".into(), "!*".into()];
+        assert!(!crate::tools::is_tool_enabled("read_file", &cfg));
+    }
+
+    #[test]
+    fn core_tools_negation_semantics() {
+        let mut cfg = Config::default();
+
+        // Negation-only core_tools starts from DEFAULT_CORE_TOOLS.
+        cfg.app.core_tools = vec!["!plan".into()];
+        assert!(crate::tools::is_core_tool("read_file", &cfg));
+        assert!(crate::tools::is_core_tool("ask_user", &cfg));
+        assert!(!crate::tools::is_core_tool("plan", &cfg));
+        assert!(!crate::tools::is_core_tool("browser", &cfg));
+
+        // Wildcard + negation on core_tools.
+        cfg.app.core_tools = vec!["*".into(), "!browser".into()];
+        assert!(crate::tools::is_core_tool("git", &cfg));
+        assert!(!crate::tools::is_core_tool("browser", &cfg));
+    }
+
+    #[test]
+    fn restrict_enabled_tools_and_validate_allowed_tools_handle_negations() {
+        let mut cfg = Config::default();
+        cfg.tool_groups
+            .insert("media".into(), vec!["image_gen".into(), "video_gen".into()]);
+
+        // Validation accepts !tool, !@group, !* and rejects bare ! or unknown targets.
+        assert!(
+            cfg.validate_allowed_tools(&["!browser".into(), "!@media".into()])
+                .is_ok()
+        );
+        assert!(
+            cfg.validate_allowed_tools(&["*".into(), "!browser".into()])
+                .is_ok()
+        );
+        assert!(cfg.validate_allowed_tools(&["!".into()]).is_err());
+        assert!(
+            cfg.validate_allowed_tools(&["!nonexistent".into()])
+                .is_err()
+        );
+        assert!(cfg.validate_allowed_tools(&["!@missing".into()]).is_err());
+
+        // CLI restriction cannot re-enable a tool excluded by config negation.
+        cfg.app.enabled_tools = vec!["*".into(), "!browser".into()];
+        cfg.restrict_enabled_tools(&["read_file".into(), "browser".into()]);
+        assert!(crate::tools::is_tool_enabled("read_file", &cfg));
+        assert!(!crate::tools::is_tool_enabled("browser", &cfg));
+
+        // Negation-only CLI restriction subtracts from current enabled_tools without enabling opt-in tools.
+        let mut cfg2 = Config::default();
+        cfg2.tool_groups
+            .insert("media".into(), vec!["image_gen".into(), "video_gen".into()]);
+        cfg2.restrict_enabled_tools(&["!browser".into(), "!@media".into()]);
+        assert!(crate::tools::is_tool_enabled("read_file", &cfg2));
+        assert!(!crate::tools::is_tool_enabled("browser", &cfg2));
+        assert!(!crate::tools::is_tool_enabled("image_gen", &cfg2));
+        assert!(!crate::tools::is_tool_enabled("process_runner", &cfg2));
+
+        // `*,!git` via CLI still honors the negation (must not short-circuit on `*`).
+        let mut cfg3 = Config::default();
+        cfg3.app.enabled_tools = vec!["read_file".into(), "git".into(), "cargo".into()];
+        cfg3.restrict_enabled_tools(&["*".into(), "!git".into()]);
+        assert!(crate::tools::is_tool_enabled("read_file", &cfg3));
+        assert!(crate::tools::is_tool_enabled("cargo", &cfg3));
+        assert!(!crate::tools::is_tool_enabled("git", &cfg3));
     }
 
     #[test]
