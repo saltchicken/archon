@@ -143,6 +143,9 @@ pub(in crate::tools) struct SavedMedia {
     pub download_error: Option<String>,
     /// Optional metadata reported by ComfyUI (e.g. video duration, fps, dimensions).
     pub metadata: Option<MediaMetadata>,
+    /// Assigned 1-based handle in the active session's `SessionImageRegistry`,
+    /// populated when this output is registered as a session image.
+    pub registry_id: Option<u64>,
 }
 
 // ── Aspect ratio / dimension helpers ─────────────────────────────────────────
@@ -667,6 +670,7 @@ where
                                     local_path: Some(path),
                                     download_error: None,
                                     metadata: item.metadata,
+                                    registry_id: None,
                                 }),
                                 Err(e) => saved.push(SavedMedia {
                                     node_id: item.node_id,
@@ -676,6 +680,7 @@ where
                                     local_path: None,
                                     download_error: Some(format!("{e:#}")),
                                     metadata: item.metadata,
+                                    registry_id: None,
                                 }),
                             }
                         }
@@ -830,6 +835,9 @@ pub(in crate::tools) struct SubmitSpec<'a> {
     pub output_keys: &'static [&'static str],
     pub media_noun: &'static str,
     pub record_last_image: bool,
+    /// Optional `#id` of the primary input image used to produce this output
+    /// (recorded as `parent_id` lineage in `SessionImageRegistry`).
+    pub parent_image_id: Option<u64>,
 }
 
 /// Shared execution pipeline for ComfyUI workflows (`image_gen`, `video_gen`,
@@ -868,6 +876,7 @@ where
         let output_keys = spec.output_keys;
         let media_noun = spec.media_noun;
         let record_last_image = spec.record_last_image;
+        let parent_image_id = spec.parent_image_id;
         let session_id_bg = session_id.clone();
         let attachments_bg = ctx.attachments.clone();
 
@@ -884,7 +893,7 @@ where
             })),
             move |progress| async move {
                 progress.report(format!("submitted (prompt_id={prompt_id_bg})"));
-                let poll = poll_history_and_download(
+                let mut poll = poll_history_and_download(
                     &client,
                     &base,
                     &prompt_id_bg,
@@ -898,7 +907,12 @@ where
                 if record_last_image {
                     record_generated_images(Some(&session_id_bg), &poll.media);
                     if let Some(reg) = attachments_bg.as_deref() {
-                        register_generated_images_in_registry(reg, Some(&session_id_bg), &poll.media);
+                        register_generated_images_in_registry(
+                            reg,
+                            Some(&session_id_bg),
+                            &mut poll.media,
+                            parent_image_id,
+                        );
                     }
                 }
                 format_result(&base, poll)
@@ -911,7 +925,7 @@ where
         ));
     }
 
-    let poll = submit_and_collect_full(
+    let mut poll = submit_and_collect_full(
         &client,
         &base,
         graph,
@@ -924,7 +938,12 @@ where
     if spec.record_last_image {
         record_generated_images(ctx.session_id.as_deref(), &poll.media);
         if let Some(reg) = ctx.attachments.as_deref() {
-            register_generated_images_in_registry(reg, ctx.session_id.as_deref(), &poll.media);
+            register_generated_images_in_registry(
+                reg,
+                ctx.session_id.as_deref(),
+                &mut poll.media,
+                spec.parent_image_id,
+            );
         }
     }
     format_result(&base, poll)
@@ -992,20 +1011,24 @@ pub(in crate::tools) fn record_generated_images(session_id: Option<&str>, saved:
 
 /// Register downloaded ComfyUI generated images into the active session's
 /// [`SessionImageRegistry`](crate::attachments::SessionImageRegistry) without
-/// copying their bytes into the temp staging directory.
+/// copying their bytes into the temp staging directory, annotating each
+/// [`SavedMedia::registry_id`] with its assigned `#id` handle.
 pub(in crate::tools) fn register_generated_images_in_registry(
     registry: &crate::attachments::SessionImageRegistry,
     session_id: Option<&str>,
-    saved: &[SavedMedia],
+    saved: &mut [SavedMedia],
+    parent_id: Option<u64>,
 ) {
     for img in saved {
-        if let Some(path) = img.local_path.as_ref() {
-            let _ = registry.register_external_for_session(
+        if let Some(path) = img.local_path.as_ref()
+            && let Some(entry) = registry.register_external_for_session(
                 session_id,
                 path,
                 crate::attachments::ImageKind::Generated,
-                None,
-            );
+                parent_id,
+            )
+        {
+            img.registry_id = Some(entry.id);
         }
     }
 }
@@ -1950,8 +1973,12 @@ pub(in crate::tools) fn format_saved_media(
     include_metadata: bool,
 ) {
     for item in media {
+        let handle_tag = item
+            .registry_id
+            .map(|id| format!(" [#{id}]"))
+            .unwrap_or_default();
         if let Some(local) = &item.local_path {
-            let _ = writeln!(out, "  {noun}: {}", local.display());
+            let _ = writeln!(out, "  {noun}: {}{handle_tag}", local.display());
         } else {
             let url = view_url(base, &item.filename, &item.subfolder, &item.typ);
             let _ = writeln!(out, "  {noun}: {}", item.filename);

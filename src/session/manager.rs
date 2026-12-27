@@ -2,7 +2,7 @@ use crate::attachments::{ImageStaging, PersistedImageMeta, PersistedImageRecord}
 use anyhow::{Context, Result};
 use chrono::Local;
 use rusqlite::{Connection, OptionalExtension, params};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use super::{
@@ -49,9 +49,12 @@ impl SessionManager {
                  sha256 TEXT NOT NULL DEFAULT '',
                  external_path TEXT,
                  parent_id INTEGER,
-                 PRIMARY KEY (session_id, name),
+                 PRIMARY KEY (session_id, seq_id),
                  FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
              );
+
+             CREATE INDEX IF NOT EXISTS idx_session_images_session_name
+                 ON session_images(session_id, name);
 
              CREATE TABLE IF NOT EXISTS session_pinned_pages (
                  session_id TEXT NOT NULL,
@@ -161,11 +164,33 @@ impl SessionManager {
         )?;
 
         for (name, bytes) in new_images {
-            tx.execute(
-                "INSERT OR REPLACE INTO session_images (session_id, name, data)
-                 VALUES (?1, ?2, ?3)",
-                params![id, name, bytes],
-            )?;
+            let existing_seq: Option<i64> = tx
+                .query_row(
+                    "SELECT seq_id FROM session_images
+                     WHERE session_id = ?1 AND name = ?2
+                     ORDER BY seq_id DESC LIMIT 1",
+                    params![id, name],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(seq_id) = existing_seq {
+                tx.execute(
+                    "UPDATE session_images SET data = ?3
+                     WHERE session_id = ?1 AND seq_id = ?2",
+                    params![id, seq_id, bytes],
+                )?;
+            } else {
+                let next_seq: i64 = tx.query_row(
+                    "SELECT COALESCE(MAX(seq_id), 0) + 1 FROM session_images WHERE session_id = ?1",
+                    params![id],
+                    |r| r.get(0),
+                )?;
+                tx.execute(
+                    "INSERT INTO session_images (session_id, seq_id, name, data)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![id, next_seq, name, bytes],
+                )?;
+            }
         }
 
         tx.commit()?;
@@ -450,7 +475,9 @@ impl SessionManager {
         }
         let conn = self.lock_conn();
         let Ok(mut stmt) = conn.prepare(
-            "SELECT data, external_path FROM session_images WHERE session_id = ?1 AND name = ?2",
+            "SELECT data, external_path FROM session_images
+             WHERE session_id = ?1 AND name = ?2
+             ORDER BY seq_id DESC LIMIT 1",
         ) else {
             return Vec::new();
         };
@@ -473,6 +500,40 @@ impl SessionManager {
             .collect()
     }
 
+    /// Load raw bytes for a single persisted session image by its exact 1-based
+    /// `seq_id`, reading inline SQLite BLOB bytes or falling back to
+    /// `external_path` on disk.
+    pub fn load_image_by_id(&self, session_id: &str, seq_id: u64) -> Option<Vec<u8>> {
+        let conn = self.lock_conn();
+        let row: Option<(Vec<u8>, Option<String>)> = conn
+            .query_row(
+                "SELECT data, external_path FROM session_images
+                 WHERE session_id = ?1 AND seq_id = ?2",
+                params![session_id, seq_id as i64],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let (data, external_path) = row?;
+        if !data.is_empty() {
+            return Some(data);
+        }
+        let ext = external_path?;
+        std::fs::read(ext).ok()
+    }
+
+    /// Delete a single image entry by `(session_id, seq_id)` from
+    /// `session_images`.
+    pub fn delete_image_by_id(&self, session_id: &str, seq_id: u64) -> Result<()> {
+        let conn = self.lock_conn();
+        conn.execute(
+            "DELETE FROM session_images WHERE session_id = ?1 AND seq_id = ?2",
+            params![session_id, seq_id as i64],
+        )?;
+        Ok(())
+    }
+
     pub fn load_images_base64(&self, session_id: &str, names: &[String]) -> Vec<String> {
         self.load_images(session_id, names)
             .into_iter()
@@ -481,20 +542,32 @@ impl SessionManager {
     }
 
     /// Persist [`SessionImageRegistry`](crate::attachments::SessionImageRegistry)
-    /// metadata for `session_id`.
-    ///
-    /// - External-path entries (`Generated`, `Edited`, `VideoFrame`) are
-    ///   inserted/updated with an empty inline BLOB so multi-MB tool outputs
-    ///   are not duplicated into SQLite.
-    /// - Inline staged entries update the metadata columns on rows whose BLOB
-    ///   was already persisted via [`Self::save`] (leaving unsent attachments
-    ///   out of SQLite until sent).
+    /// metadata for `session_id` without inserting new inline BLOBs.
     pub fn upsert_image_registry(
         &self,
         session_id: &str,
         entries: &[PersistedImageMeta],
     ) -> Result<()> {
-        if entries.is_empty() {
+        self.upsert_image_registry_with_blobs(session_id, entries, &HashMap::new())
+    }
+
+    /// Atomically persist [`SessionImageRegistry`](crate::attachments::SessionImageRegistry)
+    /// metadata and any newly-sent inline BLOBs keyed by exact `seq_id`.
+    ///
+    /// - External-path entries (`Generated`, `Edited`, `VideoFrame`) are
+    ///   inserted/updated with an empty inline BLOB so multi-MB tool outputs
+    ///   are not duplicated into SQLite.
+    /// - Inline entries with a blob in `blobs_by_id` are upserted with both
+    ///   their BLOB and full metadata in one shot (never wiping metadata).
+    /// - Inline entries without a blob update metadata on already-persisted
+    ///   rows (leaving unsent attachments out of SQLite until sent).
+    pub fn upsert_image_registry_with_blobs(
+        &self,
+        session_id: &str,
+        entries: &[PersistedImageMeta],
+        blobs_by_id: &HashMap<u64, Vec<u8>>,
+    ) -> Result<()> {
+        if entries.is_empty() && blobs_by_id.is_empty() {
             return Ok(());
         }
         let mut conn = self.lock_conn();
@@ -520,10 +593,10 @@ impl SessionManager {
                 let ext_str = ext_path.to_string_lossy();
                 tx.execute(
                     "INSERT INTO session_images
-                        (session_id, name, data, seq_id, kind, mime, width, height, sha256, external_path, parent_id)
-                     VALUES (?1, ?2, X'', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-                     ON CONFLICT(session_id, name) DO UPDATE SET
-                        seq_id = excluded.seq_id,
+                        (session_id, seq_id, name, data, kind, mime, width, height, sha256, external_path, parent_id)
+                     VALUES (?1, ?2, ?3, X'', ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                     ON CONFLICT(session_id, seq_id) DO UPDATE SET
+                        name = excluded.name,
                         kind = excluded.kind,
                         mime = excluded.mime,
                         width = excluded.width,
@@ -533,8 +606,8 @@ impl SessionManager {
                         parent_id = excluded.parent_id",
                     params![
                         session_id,
-                        entry.name,
                         seq_id,
+                        entry.name,
                         entry.kind.as_str(),
                         entry.mime,
                         width,
@@ -544,21 +617,26 @@ impl SessionManager {
                         parent_id
                     ],
                 )?;
-            } else {
+            } else if let Some(bytes) = blobs_by_id.get(&entry.seq_id) {
                 tx.execute(
-                    "UPDATE session_images
-                     SET seq_id = ?3,
-                         kind = ?4,
-                         mime = ?5,
-                         width = ?6,
-                         height = ?7,
-                         sha256 = ?8,
-                         parent_id = ?9
-                     WHERE session_id = ?1 AND name = ?2",
+                    "INSERT INTO session_images
+                        (session_id, seq_id, name, data, kind, mime, width, height, sha256, external_path, parent_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10)
+                     ON CONFLICT(session_id, seq_id) DO UPDATE SET
+                        name = excluded.name,
+                        data = excluded.data,
+                        kind = excluded.kind,
+                        mime = excluded.mime,
+                        width = excluded.width,
+                        height = excluded.height,
+                        sha256 = excluded.sha256,
+                        external_path = NULL,
+                        parent_id = excluded.parent_id",
                     params![
                         session_id,
-                        entry.name,
                         seq_id,
+                        entry.name,
+                        bytes,
                         entry.kind.as_str(),
                         entry.mime,
                         width,
@@ -567,6 +645,55 @@ impl SessionManager {
                         parent_id
                     ],
                 )?;
+            } else {
+                let updated = tx.execute(
+                    "UPDATE session_images
+                     SET name = ?3,
+                         kind = ?4,
+                         mime = ?5,
+                         width = ?6,
+                         height = ?7,
+                         sha256 = ?8,
+                         parent_id = ?9
+                     WHERE session_id = ?1 AND seq_id = ?2",
+                    params![
+                        session_id,
+                        seq_id,
+                        entry.name,
+                        entry.kind.as_str(),
+                        entry.mime,
+                        width,
+                        height,
+                        entry.sha256,
+                        parent_id
+                    ],
+                )?;
+                if updated == 0 {
+                    // Fallback for legacy callers that inserted a blob by name
+                    // via `save()` before metadata existed.
+                    let _ = tx.execute(
+                        "UPDATE session_images
+                         SET seq_id = ?3,
+                             kind = ?4,
+                             mime = ?5,
+                             width = ?6,
+                             height = ?7,
+                             sha256 = ?8,
+                             parent_id = ?9
+                         WHERE session_id = ?1 AND name = ?2",
+                        params![
+                            session_id,
+                            entry.name,
+                            seq_id,
+                            entry.kind.as_str(),
+                            entry.mime,
+                            width,
+                            height,
+                            entry.sha256,
+                            parent_id
+                        ],
+                    );
+                }
             }
         }
         tx.commit()?;
@@ -751,14 +878,27 @@ impl SessionManager {
     }
 }
 
-/// Idempotently adds Phase-2 image registry metadata columns to existing
-/// `session_images` tables created before metadata tracking existed.
+/// Idempotently upgrades existing `session_images` tables:
+/// 1. Adds missing image registry metadata columns (`seq_id`, `kind`, `mime`,
+///    `width`, `height`, `sha256`, `external_path`, `parent_id`).
+/// 2. Migrates legacy `PRIMARY KEY (session_id, name)` tables to
+///    `PRIMARY KEY (session_id, seq_id)` (assigning deterministic sequential
+///    `seq_id`s to any `seq_id <= 0` rows per session) so distinct external
+///    images sharing a basename never overwrite each other.
 fn migrate_session_images_schema(conn: &Connection) -> Result<()> {
     let mut existing = HashSet::new();
-    let mut stmt = conn.prepare("PRAGMA table_info(session_images)")?;
-    let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
-    for col in rows.flatten() {
-        existing.insert(col);
+    let mut name_is_pk = false;
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(session_images)")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(1)?, row.get::<_, i64>(5)?))
+        })?;
+        for (col, pk) in rows.flatten() {
+            if col == "name" && pk > 0 {
+                name_is_pk = true;
+            }
+            existing.insert(col);
+        }
     }
 
     const MIGRATIONS: &[(&str, &str)] = &[
@@ -802,6 +942,106 @@ fn migrate_session_images_schema(conn: &Connection) -> Result<()> {
                 .with_context(|| format!("Failed migrating session_images column '{col}'"))?;
         }
     }
+
+    if name_is_pk {
+        conn.execute_batch(
+            "BEGIN IMMEDIATE;
+             CREATE TABLE session_images_v2 (
+                 session_id TEXT NOT NULL,
+                 name TEXT NOT NULL,
+                 data BLOB NOT NULL,
+                 seq_id INTEGER NOT NULL DEFAULT 0,
+                 kind TEXT NOT NULL DEFAULT '',
+                 mime TEXT NOT NULL DEFAULT '',
+                 width INTEGER NOT NULL DEFAULT 0,
+                 height INTEGER NOT NULL DEFAULT 0,
+                 sha256 TEXT NOT NULL DEFAULT '',
+                 external_path TEXT,
+                 parent_id INTEGER,
+                 PRIMARY KEY (session_id, seq_id),
+                 FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+             );",
+        )
+        .context("Failed starting session_images PK migration")?;
+
+        let migrate_rows = (|| -> Result<()> {
+            let mut select = conn.prepare(
+                "SELECT session_id, name, data, seq_id, kind, mime, width, height, sha256, external_path, parent_id
+                 FROM session_images
+                 ORDER BY session_id ASC, CASE WHEN seq_id > 0 THEN 0 ELSE 1 END, seq_id ASC, rowid ASC",
+            )?;
+            let mut insert = conn.prepare(
+                "INSERT INTO session_images_v2
+                    (session_id, name, data, seq_id, kind, mime, width, height, sha256, external_path, parent_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            )?;
+
+            let mut used_ids: HashMap<String, HashSet<i64>> = HashMap::new();
+            let mut next_id_for: HashMap<String, i64> = HashMap::new();
+
+            let rows = select.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, i64>(7)?,
+                    r.get::<_, String>(8)?,
+                    r.get::<_, Option<String>>(9)?,
+                    r.get::<_, Option<i64>>(10)?,
+                ))
+            })?;
+
+            for row in rows {
+                let (sid, name, data, raw_seq, kind, mime, w, h, sha, ext, parent) = row?;
+                let used = used_ids.entry(sid.clone()).or_default();
+                let next = next_id_for.entry(sid.clone()).or_insert(1);
+                let seq = if raw_seq > 0 && !used.contains(&raw_seq) {
+                    if raw_seq >= *next {
+                        *next = raw_seq + 1;
+                    }
+                    raw_seq
+                } else {
+                    while used.contains(next) {
+                        *next += 1;
+                    }
+                    let assigned = *next;
+                    *next += 1;
+                    assigned
+                };
+                used.insert(seq);
+                insert.execute(params![
+                    sid, name, data, seq, kind, mime, w, h, sha, ext, parent
+                ])?;
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = migrate_rows {
+            let _ = conn.execute_batch("ROLLBACK;");
+            return Err(err).context("Failed copying rows during session_images PK migration");
+        }
+
+        conn.execute_batch(
+            "DROP TABLE session_images;
+             ALTER TABLE session_images_v2 RENAME TO session_images;
+             CREATE INDEX IF NOT EXISTS idx_session_images_session_name
+                 ON session_images(session_id, name);
+             COMMIT;",
+        )
+        .context("Failed finalizing session_images PK migration")?;
+    } else {
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_session_images_session_name
+                 ON session_images(session_id, name)",
+            [],
+        )
+        .context("Failed ensuring session_images name index")?;
+    }
+
     Ok(())
 }
 
@@ -965,9 +1205,73 @@ mod tests {
             [],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
-        assert_eq!(seq_id, 0);
+        assert_eq!(seq_id, 1);
         assert_eq!(kind, "");
         assert_eq!(ext, None);
+        Ok(())
+    }
+
+    #[test]
+    fn session_images_pk_by_seq_id_preserves_colliding_filenames_and_deletes_by_id() -> Result<()> {
+        let (tmp, mgr) = temp_manager()?;
+        let dir_a = tmp.path().join("dir_a");
+        let dir_b = tmp.path().join("dir_b");
+        std::fs::create_dir_all(&dir_a)?;
+        std::fs::create_dir_all(&dir_b)?;
+        let file_a = dir_a.join("out.png");
+        let file_b = dir_b.join("out.png");
+        std::fs::write(&file_a, b"bytes-from-dir-a")?;
+        std::fs::write(&file_b, b"bytes-from-dir-b")?;
+
+        mgr.save(
+            "sess-collide",
+            None,
+            "qwen3.8:27b",
+            "",
+            32_768,
+            &[ChatMessage::new("user", "two outs")],
+            &[],
+            false,
+            false,
+        )?;
+
+        mgr.upsert_image_registry(
+            "sess-collide",
+            &[
+                PersistedImageMeta {
+                    seq_id: 1,
+                    name: "out.png".into(),
+                    kind: crate::attachments::ImageKind::Generated,
+                    mime: "image/png".into(),
+                    width: 100,
+                    height: 100,
+                    sha256: "ha".into(),
+                    external_path: Some(file_a),
+                    parent_id: None,
+                },
+                PersistedImageMeta {
+                    seq_id: 2,
+                    name: "out.png".into(),
+                    kind: crate::attachments::ImageKind::Edited,
+                    mime: "image/png".into(),
+                    width: 200,
+                    height: 200,
+                    sha256: "hb".into(),
+                    external_path: Some(file_b),
+                    parent_id: Some(1),
+                },
+            ],
+        )?;
+
+        let records = mgr.load_image_registry("sess-collide");
+        assert_eq!(records.len(), 2, "distinct seq_ids sharing a basename must not collide");
+        assert_eq!(mgr.load_image_by_id("sess-collide", 1).as_deref(), Some(b"bytes-from-dir-a".as_slice()));
+        assert_eq!(mgr.load_image_by_id("sess-collide", 2).as_deref(), Some(b"bytes-from-dir-b".as_slice()));
+
+        mgr.delete_image_by_id("sess-collide", 1)?;
+        let remaining = mgr.load_image_registry("sess-collide");
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].seq_id, 2);
         Ok(())
     }
 }

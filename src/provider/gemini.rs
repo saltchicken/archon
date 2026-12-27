@@ -108,7 +108,22 @@ pub fn build_payload(
                 if !m.content.is_empty() {
                     parts.push(json!({ "text": m.content }));
                 }
-                for b64 in m.images.iter().flatten().filter(|b| !b.is_empty()) {
+                for (idx, b64) in m
+                    .images
+                    .iter()
+                    .flatten()
+                    .enumerate()
+                    .filter(|(_, b)| !b.is_empty())
+                {
+                    if let Some(label) = m
+                        .image_labels
+                        .as_ref()
+                        .and_then(|labels| labels.get(idx))
+                        .map(String::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        parts.push(json!({ "text": format!("[Image {label}]") }));
+                    }
                     let mime = sniff_image_mime_type(b64);
                     parts.push(json!({ "inlineData": { "mimeType": mime, "data": b64 } }));
                 }
@@ -653,5 +668,36 @@ mod tests {
             payload["contents"][0]["parts"][1]["inlineData"]["mimeType"],
             json!("image/jpeg")
         );
+    }
+
+    #[test]
+    fn build_payload_interleaves_image_labels_before_inline_data() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+        let png = STANDARD.encode([0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0]);
+        let jpg = STANDARD.encode([0xFF, 0xD8, 0xFF, 0xE0, 0, 0, 0, 0, 0, 0, 0, 0]);
+
+        let msgs = vec![ChatMessage {
+            images: Some(vec![png, jpg]),
+            image_labels: Some(vec![
+                "#1 · paste · paste_0001.png (640x480)".into(),
+                "#2 · generated · out.png (1600x800 → 1280x640) ← #1".into(),
+            ]),
+            ..ChatMessage::new("user", "compare these")
+        }];
+        let payload = build_payload(&msgs, "", None);
+        let parts = payload["contents"][0]["parts"].as_array().unwrap();
+        assert_eq!(parts.len(), 5);
+        assert_eq!(parts[0]["text"], json!("compare these"));
+        assert_eq!(
+            parts[1]["text"],
+            json!("[Image #1 · paste · paste_0001.png (640x480)]")
+        );
+        assert_eq!(parts[2]["inlineData"]["mimeType"], json!("image/png"));
+        assert_eq!(
+            parts[3]["text"],
+            json!("[Image #2 · generated · out.png (1600x800 → 1280x640) ← #1]")
+        );
+        assert_eq!(parts[4]["inlineData"]["mimeType"], json!("image/jpeg"));
     }
 }

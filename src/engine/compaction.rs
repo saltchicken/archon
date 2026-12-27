@@ -45,7 +45,7 @@ pub(super) fn split_messages_for_auto_compact(
         let has_trailing_user = tail.iter().any(|m| {
             m.role == "user"
                 && (!m.content.trim().is_empty()
-                    || m.image_names.as_ref().is_some_and(|i| !i.is_empty())
+                    || m.has_image_refs()
                     || m.images.as_ref().is_some_and(|i| !i.is_empty()))
         });
         if has_trailing_user {
@@ -155,7 +155,7 @@ pub(super) fn should_auto_compact(
             }
             _ => {
                 !m.content.trim().is_empty()
-                    || m.image_names.as_ref().is_some_and(|i| !i.is_empty())
+                    || m.has_image_refs()
                     || m.images.as_ref().is_some_and(|i| !i.is_empty())
             }
         })
@@ -513,22 +513,7 @@ impl CoreEngine {
         let base_title = session::effective_title(custom_title.as_deref(), &msgs, false);
         let snapshot_title = format!("{}{}", session::SNAPSHOT_TITLE_PREFIX, base_title);
 
-        // Collect image names referenced by messages so we can copy them.
-        let all_image_names: Vec<String> = msgs
-            .iter()
-            .filter_map(|m| m.image_names.as_ref())
-            .flatten()
-            .cloned()
-            .collect();
-
         let _ = tokio::task::spawn_blocking(move || {
-            // Load existing image blobs from the current session to copy into snapshot.
-            let image_blobs: Vec<(String, Vec<u8>)> = if all_image_names.is_empty() {
-                Vec::new()
-            } else {
-                sessions.load_images(&current_id, &all_image_names)
-            };
-
             if let Err(e) = sessions.save(
                 &snapshot_id,
                 Some(&snapshot_title),
@@ -536,7 +521,7 @@ impl CoreEngine {
                 &sys,
                 ctx,
                 &msgs,
-                &image_blobs,
+                &[],
                 false, // not a fork
                 false, // not pinned
             ) {

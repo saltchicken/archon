@@ -18,7 +18,8 @@ use super::comfyui::{
 use super::{
     AsyncTool, ToolContext, ToolMeta,
     comfyui::{
-        ComfyTimeouts, ResolvedLora, SavedMedia, SubmitSpec, append_lora_triggers, build_client,
+        ComfyTimeouts, InputImageSource, ResolvedLora, SavedMedia, SubmitSpec,
+        append_lora_triggers, build_client,
         chain_loras, format_prompt_label, format_prompt_label_str, format_saved_media,
         parse_aspect_ratio, random_seed, resolve_input_image, resolve_lora_specs, snap_dim,
         str_or_default, submit_with_bg_support, upload_source,
@@ -1046,6 +1047,11 @@ async fn run_edit(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
         sources.push(resolve_input_image(ref_raw, ctx).await?);
     }
 
+    let parent_image_id = match &sources[0] {
+        InputImageSource::LocalUpload(p) => ctx.attachments.as_deref().and_then(|r| r.id_for_path(p)),
+        InputImageSource::ServerFilename(_) => None,
+    };
+
     let timeouts = ComfyTimeouts::for_images(args.timeout_secs, &ctx.config.comfyui);
     let (client, base) = build_client(&args.server_url, ctx).await?;
 
@@ -1077,6 +1083,7 @@ async fn run_edit(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
             output_keys: IMAGE_OUTPUT_KEYS,
             media_noun: "image",
             record_last_image: true,
+            parent_image_id,
         },
         move |base, saved| format_edit_result(base, &params, saved),
     )
@@ -1117,6 +1124,7 @@ async fn run_txt2img(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
             output_keys: IMAGE_OUTPUT_KEYS,
             media_noun: "image",
             record_last_image: true,
+            parent_image_id: None,
         },
         move |base, saved| format_txt2img_result(base, &params, saved),
     )
@@ -1137,6 +1145,10 @@ async fn run_img2img(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
     // attachment or invalid local path fails fast with an actionable error
     // instead of an SSRF/DNS failure.
     let source = resolve_input_image(&args.image, ctx).await?;
+    let parent_image_id = match &source {
+        InputImageSource::LocalUpload(p) => ctx.attachments.as_deref().and_then(|r| r.id_for_path(p)),
+        InputImageSource::ServerFilename(_) => None,
+    };
 
     let timeouts = ComfyTimeouts::for_images(args.timeout_secs, &ctx.config.comfyui);
     let (client, base) = build_client(&args.server_url, ctx).await?;
@@ -1164,6 +1176,7 @@ async fn run_img2img(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
             output_keys: IMAGE_OUTPUT_KEYS,
             media_noun: "image",
             record_last_image: true,
+            parent_image_id,
         },
         move |base, saved| format_txt2img_result(base, &params, saved),
     )
@@ -1674,6 +1687,7 @@ mod tests {
                 "ComfyUI /view returned HTTP 404 for 'Krea2_turbo_00001_.png'".to_string(),
             ),
             metadata: None,
+            registry_id: None,
         };
         let mut out = String::new();
         format_saved_media(&mut out, &base, &[img], "image", false);
@@ -1699,6 +1713,7 @@ mod tests {
             local_path: None,
             download_error: None,
             metadata: None,
+            registry_id: None,
         };
         let mut out2 = String::new();
         format_saved_media(&mut out2, &base, &[img_noreason], "image", false);
@@ -1999,6 +2014,7 @@ mod tests {
             local_path: Some(PathBuf::from("/tmp/out.png")),
             download_error: None,
             metadata: None,
+            registry_id: None,
         };
 
         // Single image: plain `input_image:`.
@@ -2339,6 +2355,7 @@ mod tests {
             local_path: Some(PathBuf::from("/tmp/image_edit_00001_.png")),
             download_error: None,
             metadata: None,
+            registry_id: None,
         };
         let out_auto = format_edit_result(&base, &p, std::slice::from_ref(&img));
         assert!(
@@ -2891,6 +2908,7 @@ mod tests {
             local_path: Some(PathBuf::from("/tmp/out.png")),
             download_error: None,
             metadata: None,
+            registry_id: None,
         };
 
         let mut p_zero = resolved_txt2img("a lantern");
@@ -3268,6 +3286,7 @@ mod tests {
             local_path: Some(PathBuf::from("/tmp/moss_image_t2i_00001_.png")),
             download_error: None,
             metadata: None,
+            registry_id: None,
         };
         let result = format_txt2img_result(&base, &p, &[img]);
         assert!(result.contains("  preset: moss_image"), "got: {result}");
@@ -3470,6 +3489,7 @@ mod tests {
             local_path: Some(PathBuf::from("/tmp/Krea2_turbo_00001_.png")),
             download_error: None,
             metadata: None,
+            registry_id: None,
         };
         let out = format_txt2img_result(&base, &p, &[img]);
         assert!(out.contains("Generated"), "unexpected: {out}");
@@ -3508,6 +3528,7 @@ mod tests {
             local_path: Some(PathBuf::from("/tmp/Krea2_turbo_00001_.png")),
             download_error: None,
             metadata: None,
+            registry_id: None,
         };
         let out = format_txt2img_result(&base, &p, &[img]);
         assert!(out.contains("loras (2):"), "unexpected: {out}");
@@ -4201,6 +4222,7 @@ mod tests {
                 local_path: Some(tmp_img.clone()),
                 download_error: None,
                 metadata: None,
+            registry_id: None,
             }],
         );
         let got_last = resolve_input_image("", &ctx).await.unwrap();
@@ -4391,6 +4413,7 @@ mod tests {
                 local_path: Some(src_png.clone()),
                 download_error: None,
                 metadata: None,
+            registry_id: None,
             }],
         );
         let err = resolve_input_image("attachment", &ctx)

@@ -852,7 +852,23 @@ impl TuiApp {
                 self.modal = ActiveModal::AddFile;
             }
             KeyCode::Char('x') if ctrl => {
-                self.state_status_msg = Some("Cleared session images".into());
+                let max_turns = self.config.app.max_inline_image_turns;
+                let has_visible = self.attachments.iter().any(|a| {
+                    crate::attachments::is_image_visible_to_model(
+                        a.id,
+                        &a.name,
+                        &self.messages,
+                        max_turns,
+                    )
+                });
+                self.state_status_msg = Some(
+                    if has_visible {
+                        "Cleared removable images (kept visible)"
+                    } else {
+                        "Cleared session images"
+                    }
+                    .into(),
+                );
                 self.state_image_idx = 0;
                 self.state_scroll = 0;
                 self.inline_images.clear_modal_preview();
@@ -960,6 +976,17 @@ impl TuiApp {
     fn remove_selected_image(&mut self) {
         if let Some(selected) = self.attachments.get(self.state_image_idx) {
             let id = selected.id;
+            if crate::attachments::is_image_visible_to_model(
+                id,
+                &selected.name,
+                &self.messages,
+                self.config.app.max_inline_image_turns,
+            ) {
+                self.state_status_msg = Some(format!(
+                    "Cannot remove #{id} while visible to the model"
+                ));
+                return;
+            }
             self.state_status_msg = Some(format!("Removed #{id}"));
             let _ = self.cmd_tx.send(EngineCommand::RemoveImage(id));
         }

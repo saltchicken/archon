@@ -374,6 +374,7 @@ pub(super) async fn run_fetch_output(args: &ComfyUiArgs, ctx: &ToolContext) -> R
                 local_path: Some(path),
                 download_error: None,
                 metadata: item.metadata,
+                registry_id: None,
             },
             Err(e) => SavedMedia {
                 node_id: item.node_id,
@@ -383,6 +384,7 @@ pub(super) async fn run_fetch_output(args: &ComfyUiArgs, ctx: &ToolContext) -> R
                 local_path: None,
                 download_error: Some(format!("{e:#}")),
                 metadata: item.metadata,
+                registry_id: None,
             },
         };
 
@@ -397,7 +399,12 @@ pub(super) async fn run_fetch_output(args: &ComfyUiArgs, ctx: &ToolContext) -> R
     if !saved_images.is_empty() {
         record_generated_images(ctx.session_id.as_deref(), &saved_images);
         if let Some(reg) = ctx.attachments.as_deref() {
-            register_generated_images_in_registry(reg, ctx.session_id.as_deref(), &saved_images);
+            register_generated_images_in_registry(
+                reg,
+                ctx.session_id.as_deref(),
+                &mut saved_images,
+                None,
+            );
         }
     }
     for (noun, item) in &saved_other {

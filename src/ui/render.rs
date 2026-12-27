@@ -92,8 +92,13 @@ fn is_message_header_line(line: &Line<'_>) -> bool {
 }
 
 fn image_badge(m: &ChatMessage) -> String {
+    if let Some(ids) = m.image_ids.as_ref().filter(|v| !v.is_empty()) {
+        let handles: Vec<String> = ids.iter().map(|id| format!("#{id}")).collect();
+        return format!(" [{}]", handles.join(", "));
+    }
     m.images
         .as_ref()
+        .filter(|v| !v.is_empty())
         .map_or_else(String::new, |v| format!(" [+{} img]", v.len()))
 }
 
@@ -2202,7 +2207,7 @@ mod tests {
             .collect();
         assert!(buf_text.contains("Images (2, 1 queued)"), "{buf_text}");
         assert!(buf_text.contains("#1 [queued] [paste]"), "{buf_text}");
-        assert!(buf_text.contains("#2 [catalog] [generated]"), "{buf_text}");
+        assert!(buf_text.contains("#2 [ref] [generated]"), "{buf_text}");
         assert!(buf_text.contains("← #1"), "{buf_text}");
         assert!(buf_text.contains("16x16 (2KB)"), "{buf_text}");
         assert!(
@@ -2252,6 +2257,80 @@ mod tests {
         assert!(
             prompt_buf.contains("Prompt — 1 image queued (#1)"),
             "{prompt_buf}"
+        );
+    }
+
+    #[test]
+    fn images_modal_disallows_removing_visible_sent_image_and_chat_shows_handle_badges() {
+        use crate::attachments::{ImageAttachment, ImageKind};
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let img1 = tmp.path().join("paste_0001.png");
+        image::ImageBuffer::from_fn(16, 16, |_, _| image::Rgba([40u8, 200, 120, 255]))
+            .save(&img1)
+            .unwrap();
+
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = TuiApp::new("qwen3.8:27b".into(), Config::default(), cmd_tx);
+        app.messages = vec![ChatMessage {
+            images: Some(vec![String::new()]),
+            image_ids: Some(vec![1]),
+            image_names: Some(vec!["paste_0001.png".into()]),
+            ..ChatMessage::new("user", "Check this out")
+        }];
+        app.attachments = vec![ImageAttachment {
+            id: 1,
+            path: img1,
+            name: "paste_0001.png".into(),
+            kind: ImageKind::Paste,
+            mime: "image/png".into(),
+            dimensions: (16, 16),
+            size_kb: 2,
+            parent_id: None,
+            is_external: false,
+            content_hash: "h1".into(),
+            queued_for_prompt: false,
+            sent: true,
+        }];
+
+        // Chat badge shows `[#1]` instead of `[+1 img]`.
+        assert_eq!(image_badge(&app.messages[0]), " [#1]");
+
+        app.modal = ActiveModal::State;
+        app.state_panel = super::super::StatePanel::Images;
+
+        let backend = TestBackend::new(110, 32);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let buf_text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(buf_text.contains("Images (1, 1 visible)"), "{buf_text}");
+        assert!(buf_text.contains("#1 [visible] [paste]"), "{buf_text}");
+        assert!(buf_text.contains("visible to model (turn 1"), "{buf_text}");
+        assert!(
+            !buf_text.contains("[d] Remove"),
+            "footer must hide `[d] Remove` for visible sent images: {buf_text}"
+        );
+
+        // Pressing `d` on a visible sent image must be disallowed (no command emitted).
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "must not emit RemoveImage for a visible sent image"
+        );
+        assert!(
+            app.state_status_msg
+                .as_deref()
+                .is_some_and(|s| s.contains("Cannot remove #1 while visible")),
+            "status message: {:?}",
+            app.state_status_msg
         );
     }
 }

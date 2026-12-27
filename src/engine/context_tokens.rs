@@ -205,11 +205,15 @@ pub fn estimate_json_bytes(val: &Value) -> usize {
 /// using the same inclusion/exclusion semantics as
 /// `provider::sanitize_messages_for_turn`.
 pub fn estimate_messages_tokens(messages: &[ChatMessage]) -> (u64, u64) {
-    estimate_messages_tokens_with_options(messages, None, 0, 0)
+    estimate_messages_tokens_with_options(messages, None, None, 0, 0)
 }
+
+/// Approximate text token cost of an inline per-image handle label (`[Image #N ...]`).
+const INLINE_IMAGE_LABEL_TOKENS: u64 = 12;
 
 fn estimate_messages_tokens_with_options(
     messages: &[ChatMessage],
+    image_dims_by_id: Option<&HashMap<u64, (u32, u32)>>,
     image_dims: Option<&HashMap<String, (u32, u32)>>,
     vision_max_dim: u32,
     max_inline_image_turns: usize,
@@ -218,25 +222,11 @@ fn estimate_messages_tokens_with_options(
     let mut total_image_tokens: u64 = 0;
     let mut extra_stub_tokens: u64 = 0;
 
-    let image_msg_indices: Vec<usize> = messages
-        .iter()
-        .enumerate()
-        .filter(|(_, m)| {
-            !matches!(m.role.as_str(), "assistant" | "local" | "hook" | "error")
-                && m.image_names
-                    .as_ref()
-                    .is_some_and(|names| !names.is_empty())
-        })
-        .map(|(idx, _)| idx)
-        .collect();
-
-    let keep_from_idx = if max_inline_image_turns == 0
-        || image_msg_indices.len() <= max_inline_image_turns
-    {
-        0
-    } else {
-        image_msg_indices[image_msg_indices.len() - max_inline_image_turns]
-    };
+    let image_msg_indices = crate::attachments::image_bearing_message_indices(messages);
+    let keep_from_idx = crate::attachments::inline_window_start_index(
+        &image_msg_indices,
+        max_inline_image_turns,
+    );
 
     for (idx, m) in messages.iter().enumerate() {
         match m.role.as_str() {
@@ -279,19 +269,47 @@ fn estimate_messages_tokens_with_options(
                 if let Some(name) = m.tool_name.as_deref().filter(|n| !n.is_empty()) {
                     total_bytes += name.len() + 12;
                 }
-                if let Some(names) = m.image_names.as_ref().filter(|n| !n.is_empty()) {
+                if m.has_image_refs() {
+                    let count = m
+                        .image_ids
+                        .as_ref()
+                        .filter(|v| !v.is_empty())
+                        .map(Vec::len)
+                        .or_else(|| m.image_names.as_ref().map(Vec::len))
+                        .unwrap_or(0);
                     if idx < keep_from_idx {
                         extra_stub_tokens = extra_stub_tokens.saturating_add(
-                            (names.len() as u64).saturating_mul(PRUNED_IMAGE_STUB_TOKENS),
+                            (count as u64).saturating_mul(PRUNED_IMAGE_STUB_TOKENS),
                         );
                     } else {
-                        for name in names {
-                            let img_tok = image_dims
-                                .and_then(|map| map.get(name).copied())
-                                .map_or(ESTIMATED_TOKENS_PER_IMAGE, |dims| {
-                                    estimate_image_tokens_for_dims(dims, vision_max_dim)
+                        extra_stub_tokens = extra_stub_tokens.saturating_add(
+                            (count as u64).saturating_mul(INLINE_IMAGE_LABEL_TOKENS),
+                        );
+                        if let Some(ids) = m.image_ids.as_ref().filter(|v| !v.is_empty()) {
+                            let names = m.image_names.as_ref();
+                            for (i, &id) in ids.iter().enumerate() {
+                                let dims = image_dims_by_id
+                                    .and_then(|map| map.get(&id).copied())
+                                    .or_else(|| {
+                                        names
+                                            .and_then(|n| n.get(i))
+                                            .and_then(|name| image_dims.and_then(|m| m.get(name).copied()))
+                                    });
+                                let img_tok = dims.map_or(ESTIMATED_TOKENS_PER_IMAGE, |d| {
+                                    estimate_image_tokens_for_dims(d, vision_max_dim)
                                 });
-                            total_image_tokens = total_image_tokens.saturating_add(img_tok);
+                                total_image_tokens = total_image_tokens.saturating_add(img_tok);
+                            }
+                        } else if let Some(names) = m.image_names.as_ref().filter(|n| !n.is_empty())
+                        {
+                            for name in names {
+                                let img_tok = image_dims
+                                    .and_then(|map| map.get(name).copied())
+                                    .map_or(ESTIMATED_TOKENS_PER_IMAGE, |dims| {
+                                        estimate_image_tokens_for_dims(dims, vision_max_dim)
+                                    });
+                                total_image_tokens = total_image_tokens.saturating_add(img_tok);
+                            }
                         }
                     }
                 } else if let Some(imgs) = m.images.as_ref().filter(|i| !i.is_empty()) {
@@ -342,6 +360,31 @@ pub fn estimate_turn_tokens_with_image_dims(
     pinned_pages: &[PinnedPage],
     image_dims: Option<&HashMap<String, (u32, u32)>>,
 ) -> ContextTokenBreakdown {
+    estimate_turn_tokens_with_registry_dims(
+        config,
+        messages,
+        turn,
+        session_id,
+        session_tools,
+        pinned_pages,
+        None,
+        image_dims,
+    )
+}
+
+/// Same as [`estimate_turn_tokens_with_image_dims`], preferring exact `#id`
+/// dimension lookup when `image_ids` are recorded on `ChatMessage`.
+#[allow(clippy::too_many_arguments)]
+pub fn estimate_turn_tokens_with_registry_dims(
+    config: &Config,
+    messages: &[ChatMessage],
+    turn: &TurnConfig,
+    session_id: Option<&str>,
+    session_tools: &SessionToolState,
+    pinned_pages: &[PinnedPage],
+    image_dims_by_id: Option<&HashMap<u64, (u32, u32)>>,
+    image_dims_by_name: Option<&HashMap<String, (u32, u32)>>,
+) -> ContextTokenBreakdown {
     let active_skill = turn.skill.name.as_deref();
     let effective_system_prompt = skills::compose_system_prompt_for_turn(
         &turn.system_prompt,
@@ -371,7 +414,8 @@ pub fn estimate_turn_tokens_with_image_dims(
 
     let (mut message_tokens, image_tokens) = estimate_messages_tokens_with_options(
         messages,
-        image_dims,
+        image_dims_by_id,
+        image_dims_by_name,
         config.app.vision_max_dim,
         config.app.max_inline_image_turns,
     );

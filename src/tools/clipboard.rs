@@ -137,19 +137,17 @@ fn do_read_text(max_chars: Option<usize>) -> Result<String> {
 }
 
 fn do_read_image(ctx: &ToolContext) -> Result<String> {
-    // Preferred path: stage into the active session so the vision model can see
-    // it on the next turn (and the TUI renders it inline via the `image:` token).
+    // Option A: capture into the active session registry as a ref-only image
+    // (`queued_for_prompt = false`) so tools never hijack the user's prompt tray,
+    // while keeping the TUI inline preview (`image: <path>`) and `#N` handle.
     if let Some(staging) = ctx.attachments.as_ref() {
-        let path = staging.paste_clipboard()?;
-        let handle_note = staging
-            .id_for_path(&path)
-            .map(|id| format!(" (#{id})"))
-            .unwrap_or_default();
+        let entry = staging.paste_clipboard_with_queued(false)?;
+        let id = entry.id;
         let mut out = String::new();
-        let _ = write!(out, "image: {}", path.display());
+        let _ = write!(out, "image: {}", entry.path.display());
         let _ = writeln!(
             out,
-            "\nClipboard image{handle_note} attached to the conversation — you can now analyze it."
+            "\nClipboard image (#{id}) captured as a ref-only session image — inspect with `image_analyze(\"#{id}\")` or reference `#{id}` in image tools."
         );
         return Ok(out);
     }

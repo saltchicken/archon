@@ -12,7 +12,7 @@ use super::compaction::{
 
 pub(super) struct QueuedInterjection {
     pub(super) msg: ChatMessage,
-    pub(super) new_images: Vec<(String, Vec<u8>)>,
+    pub(super) new_images: Vec<(u64, Vec<u8>)>,
     pub(super) turn: TurnConfig,
 }
 
@@ -347,16 +347,17 @@ impl CoreEngine {
         // If a model stream or a tool execution is currently in flight, queue the
         // interjection so the active process finishes cleanly before reading it.
         if self.is_turn_active() {
-            let (image_names, new_image_blobs) = self.collect_unsent_images().await;
+            let collected = self.collect_unsent_images().await;
             let user_msg = ChatMessage {
                 images: None,
-                image_names,
+                image_ids: collected.image_ids,
+                image_names: collected.image_names,
                 ..ChatMessage::new("user", prompt)
             };
             info!("Queuing user interjection while turn is active");
             self.inflight.queued_interjections.push(QueuedInterjection {
                 msg: user_msg,
-                new_images: new_image_blobs,
+                new_images: collected.blobs,
                 turn,
             });
             self.emit_queued_interjections();
@@ -378,10 +379,11 @@ impl CoreEngine {
             return;
         }
 
-        let (image_names, new_image_blobs) = self.collect_unsent_images().await;
+        let collected = self.collect_unsent_images().await;
         let user_msg = ChatMessage {
             images: None,
-            image_names,
+            image_ids: collected.image_ids,
+            image_names: collected.image_names,
             ..ChatMessage::new("user", prompt)
         };
 
@@ -390,7 +392,7 @@ impl CoreEngine {
         self.turn = turn.clone();
         self.session.messages.push(user_msg);
 
-        self.save_and_emit_chat(new_image_blobs).await;
+        self.save_and_emit_chat(collected.blobs).await;
         self.emit_estimated_token_usage();
         // A standalone (non-workflow) turn always uses the full shared history;
         // clear any isolation slice left over from a prior workflow step.
@@ -883,6 +885,9 @@ impl CoreEngine {
 /// - Encodes hydrated images through `SessionImageRegistry::vision_base64_cached`
 ///   at `vision_max_dim` (`0` = original dimensions), loading bytes from the
 ///   live file on disk when present or falling back to SQLite `session_images`.
+/// - Populates `image_labels` alongside `images` so Gemini and Ollama wire
+///   payloads unambiguously label each inline image with its `#N` handle, kind,
+///   and dimensions.
 /// - Replaces pruned older messages' raw image bytes with a compact `#id`
 ///   metadata stub so the model can still inspect or edit them via tools.
 fn hydrate_messages_for_turn(
@@ -893,48 +898,59 @@ fn hydrate_messages_for_turn(
     vision_max_dim: u32,
     max_inline_image_turns: usize,
 ) -> Vec<ChatMessage> {
-    let image_msg_indices: Vec<usize> = msgs
-        .iter()
-        .enumerate()
-        .filter(|(_, m)| {
-            m.image_names
-                .as_ref()
-                .is_some_and(|names| !names.is_empty())
-        })
-        .map(|(idx, _)| idx)
-        .collect();
-
+    let image_msg_indices = crate::attachments::image_bearing_message_indices(&msgs);
     if image_msg_indices.is_empty() {
         return msgs;
     }
 
-    let keep_from_idx = if max_inline_image_turns == 0
-        || image_msg_indices.len() <= max_inline_image_turns
-    {
-        0
-    } else {
-        image_msg_indices[image_msg_indices.len() - max_inline_image_turns]
-    };
+    let keep_from_idx = crate::attachments::inline_window_start_index(
+        &image_msg_indices,
+        max_inline_image_turns,
+    );
 
     for idx in image_msg_indices {
-        let Some(names) = msgs[idx].image_names.clone() else {
-            continue;
-        };
+        let refs: Vec<(Option<u64>, Option<String>)> =
+            if let Some(ids) = msgs[idx].image_ids.as_ref().filter(|v| !v.is_empty()) {
+                let names = msgs[idx].image_names.as_ref();
+                ids.iter()
+                    .enumerate()
+                    .map(|(i, &id)| (Some(id), names.and_then(|n| n.get(i)).cloned()))
+                    .collect()
+            } else if let Some(names) = msgs[idx].image_names.as_ref().filter(|v| !v.is_empty()) {
+                names.iter().map(|n| (None, Some(n.clone()))).collect()
+            } else {
+                continue;
+            };
 
         if idx < keep_from_idx {
             msgs[idx].images = None;
-            let mut stub_lines = Vec::with_capacity(names.len());
-            for name in &names {
-                if let Some(entry) = registry.find_by_name(name) {
+            msgs[idx].image_labels = None;
+            let mut stub_lines = Vec::with_capacity(refs.len());
+            for (maybe_id, maybe_name) in &refs {
+                let entry = maybe_id
+                    .and_then(|id| registry.get_by_id(id))
+                    .or_else(|| maybe_name.as_deref().and_then(|n| registry.find_by_name(n)));
+                if let Some(entry) = entry {
+                    let lineage = entry
+                        .parent_id
+                        .map(|p| format!(" ← #{p}"))
+                        .unwrap_or_default();
                     stub_lines.push(format!(
-                        "  - #{} [{}] {} ({}x{})",
+                        "  - #{} [{}] {} ({}x{}){lineage}",
                         entry.id,
                         entry.kind.as_str(),
                         entry.name,
                         entry.dimensions.0,
                         entry.dimensions.1
                     ));
-                } else {
+                } else if let Some(id) = maybe_id {
+                    match maybe_name.as_deref() {
+                        Some(name) => stub_lines
+                            .push(format!("  - #{id} {name} (removed from session catalog)")),
+                        None => stub_lines
+                            .push(format!("  - #{id} (removed from session catalog)")),
+                    }
+                } else if let Some(name) = maybe_name.as_deref() {
                     stub_lines.push(format!("  - {name}"));
                 }
             }
@@ -951,29 +967,84 @@ fn hydrate_messages_for_turn(
             continue;
         }
 
-        let mut b64s = Vec::with_capacity(names.len());
-        for name in &names {
-            let entry = registry.find_by_name(name);
+        let mut b64s = Vec::with_capacity(refs.len());
+        let mut labels = Vec::with_capacity(refs.len());
+        for (maybe_id, maybe_name) in &refs {
+            let entry = maybe_id
+                .and_then(|id| registry.get_by_id(id))
+                .or_else(|| maybe_name.as_deref().and_then(|n| registry.find_by_name(n)));
             let raw_bytes = entry
                 .as_ref()
                 .and_then(|e| std::fs::read(&e.path).ok())
+                .or_else(|| maybe_id.and_then(|id| sessions.load_image_by_id(session_id, id)))
                 .or_else(|| {
-                    sessions
-                        .load_images(session_id, std::slice::from_ref(name))
-                        .into_iter()
-                        .next()
-                        .map(|(_, bytes)| bytes)
+                    maybe_name.as_deref().and_then(|name| {
+                        sessions
+                            .load_images(session_id, &[name.to_string()])
+                            .into_iter()
+                            .next()
+                            .map(|(_, bytes)| bytes)
+                    })
                 });
             if let Some(bytes) = raw_bytes {
-                let cache_key = entry
+                let fallback_key;
+                let cache_key = if let Some(h) = entry
                     .as_ref()
-                    .filter(|e| !e.content_hash.is_empty())
-                    .map_or(name.as_str(), |e| e.content_hash.as_str());
+                    .map(|e| e.content_hash.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    h
+                } else if let Some(name) = maybe_name.as_deref() {
+                    name
+                } else {
+                    fallback_key = maybe_id.map_or_else(String::new, |id| format!("id:{id}"));
+                    fallback_key.as_str()
+                };
                 b64s.push(registry.vision_base64_cached(cache_key, &bytes, vision_max_dim));
+
+                let label = if let Some(e) = entry.as_ref() {
+                    let sent_dims =
+                        crate::attachments::vision_target_dims(e.dimensions, vision_max_dim);
+                    let lineage = e.parent_id.map(|p| format!(" ← #{p}")).unwrap_or_default();
+                    if e.dimensions.0 > 0 && e.dimensions.1 > 0 {
+                        if sent_dims != e.dimensions {
+                            format!(
+                                "#{} · {} · {} ({}x{} → {}x{}){lineage}",
+                                e.id,
+                                e.kind.as_str(),
+                                e.name,
+                                e.dimensions.0,
+                                e.dimensions.1,
+                                sent_dims.0,
+                                sent_dims.1
+                            )
+                        } else {
+                            format!(
+                                "#{} · {} · {} ({}x{}){lineage}",
+                                e.id,
+                                e.kind.as_str(),
+                                e.name,
+                                e.dimensions.0,
+                                e.dimensions.1
+                            )
+                        }
+                    } else {
+                        format!("#{} · {} · {}{lineage}", e.id, e.kind.as_str(), e.name)
+                    }
+                } else if let Some(id) = maybe_id {
+                    match maybe_name.as_deref() {
+                        Some(name) => format!("#{id} · {name}"),
+                        None => format!("#{id}"),
+                    }
+                } else {
+                    maybe_name.clone().unwrap_or_default()
+                };
+                labels.push(label);
             }
         }
         if !b64s.is_empty() {
             msgs[idx].images = Some(b64s);
+            msgs[idx].image_labels = Some(labels);
         }
     }
 
@@ -1363,12 +1434,14 @@ mod tests {
             "expected skill model override preflight error"
         );
         assert!(
-            !engine.session.sent_images.contains(&staged),
+            engine.attachments.get_by_id(1).is_some_and(|e| e.queued_for_prompt && !e.sent),
             "failed skill model override must not mark unsent images as sent"
         );
-        let (names, blobs) = engine.collect_unsent_images().await;
-        assert_eq!(names.as_ref().map(Vec::len), Some(1));
-        assert_eq!(blobs.len(), 1);
+        let collected = engine.collect_unsent_images().await;
+        assert_eq!(collected.image_ids, Some(vec![1]));
+        assert_eq!(collected.image_names.as_ref().map(Vec::len), Some(1));
+        assert_eq!(collected.blobs.len(), 1);
+        let _ = staged;
     }
 
     #[test]
@@ -1423,7 +1496,7 @@ mod tests {
         assert!(hydrated[0].content.contains("#1 [import]"));
         assert!(hydrated[0].content.contains("320x240"));
 
-        // Turn 2 (1600x800) is hydrated & downscaled to 800x400 JPEG.
+        // Turn 2 (1600x800) is hydrated & downscaled to 800x400 JPEG with `#2` label.
         let b64_2 = &hydrated[2].images.as_ref().unwrap()[0];
         assert!(b64_2.starts_with("/9j/"));
         let decoded_2 = image::load_from_memory(
@@ -1431,9 +1504,16 @@ mod tests {
         )
         .unwrap();
         assert_eq!((decoded_2.width(), decoded_2.height()), (800, 400));
+        let labels_2 = hydrated[2].image_labels.as_ref().unwrap();
+        assert_eq!(labels_2.len(), 1);
+        assert!(labels_2[0].contains("#2"), "{labels_2:?}");
+        assert!(labels_2[0].contains("1600x800 → 800x400"), "{labels_2:?}");
 
-        // Turn 4 (400x300) is hydrated verbatim.
+        // Turn 4 (400x300) is hydrated verbatim with `#3` label.
         assert_eq!(hydrated[4].images.as_ref().map(Vec::len), Some(1));
+        let labels_4 = hydrated[4].image_labels.as_ref().unwrap();
+        assert!(labels_4[0].contains("#3"), "{labels_4:?}");
+        assert!(labels_4[0].contains("400x300"), "{labels_4:?}");
 
         // Unlimited (`max_inline_image_turns = 0`) hydrates all 3.
         let all_hydrated = hydrate_messages_for_turn(msgs, &sessions, "s1", &registry, 800, 0);

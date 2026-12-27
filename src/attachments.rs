@@ -7,7 +7,7 @@ use image::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt::Write as _,
     fs,
     io::{Cursor, Read},
@@ -238,6 +238,162 @@ pub struct ImageAttachment {
     /// True once this image has been sent in at least one user message in the
     /// session.
     pub sent: bool,
+}
+
+/// Canonical visibility state of a tracked session image from the model's
+/// perspective, computed from `SessionImageRegistry` + current `ChatMessage`
+/// history + `max_inline_image_turns`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageVisibility {
+    /// Queued in the prompt attachment tray; pixels will be sent with the next
+    /// user prompt. `also_visible` is true when an earlier turn in the active
+    /// inline window already carries this image's pixels.
+    Queued { also_visible: bool },
+    /// Pixels are currently hydrated and sent to the model on every turn.
+    Visible {
+        /// 1-based user-turn ordinal of the most recent message carrying this
+        /// image.
+        last_sent_user_turn: usize,
+        /// How many more image-bearing turns remain before this image ages out
+        /// of the inline window (`None` when `max_inline_image_turns == 0`).
+        turns_until_prune: Option<usize>,
+    },
+    /// Model does not currently receive pixels for this image (either a tool
+    /// output/capture that was never attached inline, or an older sent image
+    /// pruned to a text stub outside `max_inline_image_turns`).
+    Ref {
+        /// 1-based user-turn ordinal if previously sent and later pruned.
+        pruned_from_user_turn: Option<usize>,
+    },
+}
+
+/// Computes the pixel dimensions `encode_image_bytes_for_vision` will emit for
+/// `orig_dims` under `max_dim` (`0` = unchanged), without decoding pixels.
+pub fn vision_target_dims(orig_dims: (u32, u32), max_dim: u32) -> (u32, u32) {
+    let (w, h) = orig_dims;
+    if w == 0 || h == 0 || max_dim == 0 {
+        return orig_dims;
+    }
+    let effective_max = max_dim.max(MIN_VISION_MAX_DIM);
+    if w <= effective_max && h <= effective_max {
+        return orig_dims;
+    }
+    let wratio = f64::from(effective_max) / f64::from(w);
+    let hratio = f64::from(effective_max) / f64::from(h);
+    let ratio = wratio.min(hratio);
+    let nw = ((f64::from(w) * ratio).round() as u64).max(1) as u32;
+    let nh = ((f64::from(h) * ratio).round() as u64).max(1) as u32;
+    (nw, nh)
+}
+
+/// Returns indices of context-bearing messages in `messages` that reference
+/// one or more session images (ignoring `assistant`, `local`, `hook`, `error`).
+/// Shared by turn hydration, pre-flight token estimation, engine guards, and
+/// `/images` visibility rendering so all four agree identically.
+pub fn image_bearing_message_indices(messages: &[crate::session::ChatMessage]) -> Vec<usize> {
+    messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| {
+            !matches!(m.role.as_str(), "assistant" | "local" | "hook" | "error")
+                && m.has_image_refs()
+        })
+        .map(|(idx, _)| idx)
+        .collect()
+}
+
+/// Returns the first message index in `messages` whose inline image pixels are
+/// kept in the active vision window (`0` keeps all).
+pub fn inline_window_start_index(
+    image_msg_indices: &[usize],
+    max_inline_image_turns: usize,
+) -> usize {
+    if max_inline_image_turns == 0 || image_msg_indices.len() <= max_inline_image_turns {
+        0
+    } else {
+        image_msg_indices[image_msg_indices.len() - max_inline_image_turns]
+    }
+}
+
+/// Returns `true` if `msg` references image `(id, name)` via `image_ids` (exact
+/// match when present) or falls back to `image_names` for legacy messages.
+pub fn message_references_image(msg: &crate::session::ChatMessage, id: u64, name: &str) -> bool {
+    if let Some(ids) = msg.image_ids.as_ref().filter(|v| !v.is_empty()) {
+        return ids.contains(&id);
+    }
+    msg.image_names
+        .as_ref()
+        .is_some_and(|names| names.iter().any(|n| n == name))
+}
+
+/// Returns `true` when image `(id, name)` is currently hydrated with inline
+/// pixels for the model (inside the active `max_inline_image_turns` window).
+pub fn is_image_visible_to_model(
+    id: u64,
+    name: &str,
+    messages: &[crate::session::ChatMessage],
+    max_inline_image_turns: usize,
+) -> bool {
+    let image_msg_indices = image_bearing_message_indices(messages);
+    if image_msg_indices.is_empty() {
+        return false;
+    }
+    let keep_from_idx = inline_window_start_index(&image_msg_indices, max_inline_image_turns);
+    image_msg_indices
+        .iter()
+        .rev()
+        .take_while(|&&idx| idx >= keep_from_idx)
+        .any(|&idx| message_references_image(&messages[idx], id, name))
+}
+
+/// Computes the canonical [`ImageVisibility`] of `entry` given the active
+/// session's `messages` and `max_inline_image_turns`.
+pub fn compute_image_visibility(
+    entry: &ImageAttachment,
+    messages: &[crate::session::ChatMessage],
+    max_inline_image_turns: usize,
+) -> ImageVisibility {
+    let image_msg_indices = image_bearing_message_indices(messages);
+    let keep_from_idx = inline_window_start_index(&image_msg_indices, max_inline_image_turns);
+
+    let last_pos = image_msg_indices
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|&(_, &msg_idx)| message_references_image(&messages[msg_idx], entry.id, &entry.name))
+        .map(|(pos, _)| pos);
+
+    if entry.queued_for_prompt {
+        let also_visible = last_pos.is_some_and(|p| image_msg_indices[p] >= keep_from_idx);
+        return ImageVisibility::Queued { also_visible };
+    }
+
+    let Some(pos) = last_pos else {
+        return ImageVisibility::Ref {
+            pruned_from_user_turn: None,
+        };
+    };
+
+    let msg_idx = image_msg_indices[pos];
+    let user_turn = messages[..=msg_idx]
+        .iter()
+        .filter(|m| m.role == "user")
+        .count()
+        .max(1);
+
+    if msg_idx >= keep_from_idx {
+        let newer = (image_msg_indices.len() - 1).saturating_sub(pos);
+        let turns_until_prune =
+            (max_inline_image_turns > 0).then(|| max_inline_image_turns.saturating_sub(newer));
+        ImageVisibility::Visible {
+            last_sent_user_turn: user_turn,
+            turns_until_prune,
+        }
+    } else {
+        ImageVisibility::Ref {
+            pruned_from_user_turn: Some(user_turn),
+        }
+    }
 }
 
 /// Encoded vision-ready image payload (optionally downscaled and compressed for
@@ -703,6 +859,17 @@ impl SessionImageRegistry {
             .collect()
     }
 
+    /// Snapshot `id -> (width, height)` for dimension-aware pre-flight token
+    /// estimation using exact `#id` handles.
+    pub fn dims_by_id(&self) -> HashMap<u64, (u32, u32)> {
+        self.lock_state()
+            .entries
+            .iter()
+            .filter(|e| e.dimensions.0 > 0 && e.dimensions.1 > 0)
+            .map(|e| (e.id, e.dimensions))
+            .collect()
+    }
+
     /// Format a compact Markdown catalog stub of all images currently tracked in
     /// the session, used in compaction checkpoints so the model retains handle
     /// awareness (`#1`, `#2`, ...) after earlier messages are summarized away.
@@ -734,11 +901,31 @@ impl SessionImageRegistry {
 
     /// Stage raw image bytes directly into the registry, preserving native
     /// PNG/JPEG/WebP bytes without unnecessary re-encoding.
+    ///
+    /// User-initiated attachments (`Paste` / `Import`) default to queued for
+    /// the next prompt; tool-captured `Screenshot` entries default to ref-only
+    /// (`queued_for_prompt = false`) so tools never hijack the user's prompt tray.
     pub fn stage_bytes(
         &self,
         raw_bytes: &[u8],
         kind: ImageKind,
         parent_id: Option<u64>,
+    ) -> Result<ImageAttachment> {
+        let queued = matches!(kind, ImageKind::Paste | ImageKind::Import);
+        self.stage_bytes_with_queued(raw_bytes, kind, parent_id, queued)
+    }
+
+    /// Stage raw image bytes with explicit `queued_for_prompt` control.
+    ///
+    /// When `kind == ImageKind::Screenshot`, only previously staged **unsent,
+    /// unqueued** screenshots are evicted so already-sent or user-queued
+    /// screenshots remain intact in `/images` and conversation history.
+    pub fn stage_bytes_with_queued(
+        &self,
+        raw_bytes: &[u8],
+        kind: ImageKind,
+        parent_id: Option<u64>,
+        queued_for_prompt: bool,
     ) -> Result<ImageAttachment> {
         let PreparedStagedImage {
             bytes: out_bytes,
@@ -754,7 +941,7 @@ impl SessionImageRegistry {
             let mut state = self.lock_state();
             if kind == ImageKind::Screenshot {
                 state.entries.retain(|e| {
-                    if e.kind == ImageKind::Screenshot {
+                    if e.kind == ImageKind::Screenshot && !e.sent && !e.queued_for_prompt {
                         if !e.is_external {
                             evicted_paths.push(e.path.clone());
                         }
@@ -789,7 +976,7 @@ impl SessionImageRegistry {
             parent_id,
             is_external: false,
             content_hash,
-            queued_for_prompt: kind.is_attachment(),
+            queued_for_prompt,
             sent: false,
         };
 
@@ -798,22 +985,30 @@ impl SessionImageRegistry {
         Ok(entry)
     }
 
-    /// Stage raw screenshot bytes directly (e.g. from CDP `browser screenshot`),
-    /// evicting any prior screenshot without temp-file round-trips or PNG
+    /// Stage raw screenshot bytes directly (e.g. from CDP `browser screenshot`)
+    /// as a ref-only session image (`queued_for_prompt = false`), evicting any
+    /// prior unsent/unqueued screenshot without temp-file round-trips or PNG
     /// re-encoding.
     pub fn stage_screenshot_bytes(&self, raw_bytes: &[u8]) -> Result<ImageAttachment> {
-        self.stage_bytes(raw_bytes, ImageKind::Screenshot, None)
+        self.stage_bytes_with_queued(raw_bytes, ImageKind::Screenshot, None, false)
     }
 
-    pub fn paste_clipboard(&self) -> Result<PathBuf> {
+    /// Read an image from the system clipboard and stage it with explicit
+    /// `queued_for_prompt` control (`true` for user `Ctrl+V` paste; `false` for
+    /// tool-initiated `clipboard read_image` ref-only capture).
+    pub fn paste_clipboard_with_queued(&self, queued_for_prompt: bool) -> Result<ImageAttachment> {
         if let Some(bytes) = read_wayland_clipboard_image() {
-            return Ok(self.stage_bytes(&bytes, ImageKind::Paste, None)?.path);
+            return self.stage_bytes_with_queued(&bytes, ImageKind::Paste, None, queued_for_prompt);
         }
         let img = read_image_from_clipboard()?;
         let mut png_bytes = Vec::new();
         img.write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
             .context("Failed to encode clipboard image as PNG")?;
-        Ok(self.stage_bytes(&png_bytes, ImageKind::Paste, None)?.path)
+        self.stage_bytes_with_queued(&png_bytes, ImageKind::Paste, None, queued_for_prompt)
+    }
+
+    pub fn paste_clipboard(&self) -> Result<PathBuf> {
+        Ok(self.paste_clipboard_with_queued(true)?.path)
     }
 
     pub fn import_file(&self, src: impl AsRef<Path>) -> Result<PathBuf> {
@@ -821,20 +1016,20 @@ impl SessionImageRegistry {
         let bytes =
             fs::read(src).with_context(|| format!("Cannot open image: {}", src.display()))?;
         let entry = self
-            .stage_bytes(&bytes, ImageKind::Import, None)
+            .stage_bytes_with_queued(&bytes, ImageKind::Import, None, true)
             .with_context(|| format!("Cannot open image: {}", src.display()))?;
         Ok(entry.path)
     }
 
-    /// Stage a screenshot from a file path, evicting any previously staged
-    /// screenshot first. Prefer [`Self::stage_screenshot_bytes`] when raw bytes
-    /// are already in memory.
+    /// Stage a screenshot from a file path as a ref-only session image,
+    /// evicting any previously staged unsent/unqueued screenshot first. Prefer
+    /// [`Self::stage_screenshot_bytes`] when raw bytes are already in memory.
     pub fn stage_screenshot(&self, src: impl AsRef<Path>) -> Result<PathBuf> {
         let src = src.as_ref();
         let bytes =
             fs::read(src).with_context(|| format!("Cannot open image: {}", src.display()))?;
         let entry = self
-            .stage_bytes(&bytes, ImageKind::Screenshot, None)
+            .stage_bytes_with_queued(&bytes, ImageKind::Screenshot, None, false)
             .with_context(|| format!("Cannot open image: {}", src.display()))?;
         Ok(entry.path)
     }
@@ -926,15 +1121,14 @@ impl SessionImageRegistry {
     }
 
     /// Restore the session's image registry from persisted SQLite rows,
-    /// preserving exact `#id` ordering, kinds, MIME types, lineage, and both
-    /// inline blobs and durable external paths.
-    ///
-    /// Returns the filesystem paths of restored inline attachments (to populate
-    /// `sent_images` so previously sent messages are not re-attached).
+    /// preserving exact `#id` ordering, kinds, MIME types, lineage, accurate
+    /// `sent` state (for both inline and external entries), and both inline
+    /// blobs and durable external paths.
     pub fn restore_from_registry(
         &self,
         records: &[PersistedImageRecord],
         message_image_order: &[String],
+        sent_image_ids: &HashSet<u64>,
     ) -> Vec<PathBuf> {
         self.clear();
 
@@ -1010,6 +1204,7 @@ impl SessionImageRegistry {
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_else(|| format!("external_{id}.png"))
                 };
+                let was_sent = sent_image_ids.contains(&id) || msg_rank.contains_key(name.as_str());
                 max_id = max_id.max(id);
                 restored_entries.push(ImageAttachment {
                     id,
@@ -1023,7 +1218,7 @@ impl SessionImageRegistry {
                     is_external: true,
                     content_hash: rec.sha256.clone(),
                     queued_for_prompt: false,
-                    sent: false,
+                    sent: was_sent,
                 });
                 continue;
             }
@@ -1104,7 +1299,7 @@ impl SessionImageRegistry {
                 parent_id: None,
             })
             .collect();
-        self.restore_from_registry(&records, &[])
+        self.restore_from_registry(&records, &[], &HashSet::new())
     }
 
     pub fn clear(&self) {
@@ -1303,7 +1498,7 @@ mod tests {
             },
         ];
 
-        let restored_inline = staging.restore_from_registry(&records, &[]);
+        let restored_inline = staging.restore_from_registry(&records, &[], &HashSet::new());
         assert_eq!(restored_inline.len(), 1);
         let list = staging.list_attachments();
         assert_eq!(list.len(), 2, "missing external file should be skipped");
@@ -1413,5 +1608,140 @@ mod tests {
         assert!(stub.contains("`#1` [import]"), "{stub}");
         assert!(stub.contains("`#2` [generated]"), "{stub}");
         assert!(stub.contains("← `#1`"), "{stub}");
+    }
+
+    #[test]
+    fn screenshot_option_a_is_ref_only_and_preserves_sent_screenshots() {
+        let staging = SessionImageRegistry::new().unwrap();
+        let src_dir = tempfile::tempdir().unwrap();
+        let src = make_png(src_dir.path());
+        let bytes = fs::read(&src).unwrap();
+
+        // Option A: screenshots start ref-only (`queued_for_prompt == false`).
+        let s1 = staging.stage_screenshot_bytes(&bytes).unwrap();
+        assert_eq!(s1.id, 1);
+        assert!(!s1.queued_for_prompt);
+
+        // Manually queue & send #1 so it enters conversation history.
+        staging.set_queued(1, true);
+        let taken = staging.take_queued_for_prompt();
+        assert_eq!(taken.len(), 1);
+        assert!(staging.get_by_id(1).unwrap().sent);
+
+        // Taking screenshot #2 must NOT evict already-sent screenshot #1.
+        let s2 = staging.stage_screenshot_bytes(&bytes).unwrap();
+        assert_eq!(s2.id, 2);
+        assert!(!s2.queued_for_prompt);
+        assert!(staging.get_by_id(1).is_some(), "sent screenshot #1 must survive");
+        assert!(s1.path.exists());
+
+        // Taking screenshot #3 evicts unsent/unqueued #2 while still keeping #1.
+        let s3 = staging.stage_screenshot_bytes(&bytes).unwrap();
+        assert_eq!(s3.id, 3);
+        assert!(staging.get_by_id(1).is_some());
+        assert!(staging.get_by_id(2).is_none());
+        assert!(!s2.path.exists());
+        assert!(staging.get_by_id(3).is_some());
+    }
+
+    #[test]
+    fn compute_image_visibility_tracks_queued_visible_pruned_and_ref_states() {
+        use crate::session::ChatMessage;
+
+        let make_entry = |id: u64, name: &str, queued: bool, sent: bool| ImageAttachment {
+            id,
+            path: PathBuf::from(format!("/tmp/{name}")),
+            name: name.into(),
+            kind: ImageKind::Import,
+            mime: "image/png".into(),
+            dimensions: (1600, 800),
+            size_kb: 10,
+            parent_id: None,
+            is_external: false,
+            content_hash: format!("h{id}"),
+            queued_for_prompt: queued,
+            sent,
+        };
+
+        let e1 = make_entry(1, "file_0001.png", false, true);
+        let e2 = make_entry(2, "file_0002.png", false, true);
+        let e3 = make_entry(3, "file_0003.png", true, true);
+        let e4 = make_entry(4, "gen_0004.png", false, false);
+        let e5 = make_entry(5, "paste_0005.png", true, false);
+
+        let msgs = vec![
+            ChatMessage {
+                image_ids: Some(vec![1]),
+                image_names: Some(vec!["file_0001.png".into()]),
+                ..ChatMessage::new("user", "turn 1")
+            },
+            ChatMessage::new("assistant", "ok"),
+            ChatMessage {
+                image_ids: Some(vec![2]),
+                image_names: Some(vec!["file_0002.png".into()]),
+                ..ChatMessage::new("user", "turn 2")
+            },
+            ChatMessage::new("assistant", "ok"),
+            ChatMessage {
+                image_ids: Some(vec![3]),
+                image_names: Some(vec!["file_0003.png".into()]),
+                ..ChatMessage::new("user", "turn 3")
+            },
+        ];
+
+        // With max_inline_image_turns = 2, turn 1 (#1) is pruned, turns 2 & 3 (#2, #3) are visible.
+        assert_eq!(
+            compute_image_visibility(&e1, &msgs, 2),
+            ImageVisibility::Ref {
+                pruned_from_user_turn: Some(1)
+            }
+        );
+        assert!(!is_image_visible_to_model(1, &e1.name, &msgs, 2));
+
+        assert_eq!(
+            compute_image_visibility(&e2, &msgs, 2),
+            ImageVisibility::Visible {
+                last_sent_user_turn: 2,
+                turns_until_prune: Some(1)
+            }
+        );
+        assert!(is_image_visible_to_model(2, &e2.name, &msgs, 2));
+
+        // #3 is visible AND re-queued -> Queued { also_visible: true } and still visible.
+        assert_eq!(
+            compute_image_visibility(&e3, &msgs, 2),
+            ImageVisibility::Queued { also_visible: true }
+        );
+        assert!(is_image_visible_to_model(3, &e3.name, &msgs, 2));
+
+        // #4 never sent -> Ref { pruned_from_user_turn: None }.
+        assert_eq!(
+            compute_image_visibility(&e4, &msgs, 2),
+            ImageVisibility::Ref {
+                pruned_from_user_turn: None
+            }
+        );
+
+        // #5 newly queued, never sent -> Queued { also_visible: false }.
+        assert_eq!(
+            compute_image_visibility(&e5, &msgs, 2),
+            ImageVisibility::Queued {
+                also_visible: false
+            }
+        );
+
+        // Unlimited window (`max_inline_image_turns = 0`) keeps #1 visible with None countdown.
+        assert_eq!(
+            compute_image_visibility(&e1, &msgs, 0),
+            ImageVisibility::Visible {
+                last_sent_user_turn: 1,
+                turns_until_prune: None
+            }
+        );
+
+        // Vision downscale dimension helper matches 1600x800 @ 1280 -> 1280x640.
+        assert_eq!(vision_target_dims((1600, 800), 1280), (1280, 640));
+        assert_eq!(vision_target_dims((800, 600), 1280), (800, 600));
+        assert_eq!(vision_target_dims((1600, 800), 0), (1600, 800));
     }
 }

@@ -1090,6 +1090,7 @@ fn finalize_music_poll(
                 local_path: m.local_path.clone(),
                 download_error: m.download_error.clone(),
                 metadata: m.metadata.clone(),
+                registry_id: m.registry_id,
             })
             .collect();
         if matched.is_empty() {
@@ -1101,6 +1102,7 @@ fn finalize_music_poll(
                 local_path: m.local_path.clone(),
                 download_error: m.download_error.clone(),
                 metadata: m.metadata.clone(),
+                registry_id: m.registry_id,
             }).collect()
         } else {
             matched
@@ -1116,6 +1118,7 @@ fn finalize_music_poll(
                 local_path: m.local_path.clone(),
                 download_error: m.download_error.clone(),
                 metadata: m.metadata.clone(),
+                registry_id: m.registry_id,
             })
             .collect()
     };
@@ -1284,6 +1287,7 @@ async fn run_cover(args: &AudioGenArgs, ctx: &ToolContext) -> Result<String> {
             output_keys: AUDIO_OUTPUT_KEYS,
             media_noun: "audio",
             record_last_image: false,
+            parent_image_id: None,
         },
         move |base, poll| {
             finalize_music_poll(
@@ -1352,6 +1356,7 @@ async fn run_txt2music(args: &AudioGenArgs, ctx: &ToolContext) -> Result<String>
             output_keys: AUDIO_OUTPUT_KEYS,
             media_noun: "audio",
             record_last_image: false,
+            parent_image_id: None,
         },
         move |base, poll| {
             finalize_music_poll(
@@ -1440,6 +1445,7 @@ async fn run_transcribe(args: &AudioGenArgs, ctx: &ToolContext) -> Result<String
             output_keys: TEXT_ONLY_OUTPUT_KEYS,
             media_noun: "transcription",
             record_last_image: false,
+            parent_image_id: None,
         },
         move |_base, poll| {
             let abc_text = extract_node_text(&poll, preview_abc_node_id.as_deref()).ok_or_else(

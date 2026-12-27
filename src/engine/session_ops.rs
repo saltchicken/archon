@@ -1,10 +1,24 @@
 use super::{
     ActiveSessionState, CoreEngine, EngineEvent, PlanTaskItem, PlanUpdateKind, spawn_and_flatten,
 };
-use crate::attachments::ImageStaging;
+use crate::attachments::{ImageStaging, is_image_visible_to_model};
 use crate::session::{self, ChatMessage, SessionManager};
-use std::{collections::VecDeque, path::PathBuf, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    path::PathBuf,
+    sync::Arc,
+};
 use tracing::{error, info, warn};
+
+/// Queued images drained from the prompt attachment tray when submitting a user
+/// message.
+pub(super) struct CollectedPromptImages {
+    pub(super) image_ids: Option<Vec<u64>>,
+    pub(super) image_names: Option<Vec<String>>,
+    /// Newly-sent inline image blobs keyed by exact 1-based `#id` (external
+    /// outputs are intentionally omitted so multi-MB files stay on disk).
+    pub(super) blobs: Vec<(u64, Vec<u8>)>,
+}
 
 impl CoreEngine {
     pub(super) async fn flush_save_task(&mut self) {
@@ -23,8 +37,52 @@ impl CoreEngine {
         {
             self.last_emitted_attachments_rev = observed_rev;
         }
-        self.session.sent_images.clear();
         let _ = self.tx.send(EngineEvent::AttachmentsUpdated(vec![]));
+    }
+
+    /// Clears all non-visible images from the session registry (queued unsent
+    /// attachments and ref-only entries) while preserving images whose pixels
+    /// are currently visible to the model in the active conversation window.
+    pub(super) async fn handle_clear_images(&mut self) {
+        let max_turns = self.config.app.max_inline_image_turns;
+        let removable_ids: Vec<u64> = self
+            .attachments
+            .list_attachments()
+            .into_iter()
+            .filter(|entry| {
+                !is_image_visible_to_model(
+                    entry.id,
+                    &entry.name,
+                    &self.session.messages,
+                    max_turns,
+                )
+            })
+            .map(|entry| entry.id)
+            .collect();
+
+        if removable_ids.is_empty() {
+            return;
+        }
+
+        let staging = Arc::clone(&self.attachments);
+        let sessions = self.save_session.then(|| Arc::clone(&self.sessions));
+        let session_id = self.session.id.clone();
+        if let Ok((observed_rev, list)) = tokio::task::spawn_blocking(move || {
+            for id in removable_ids {
+                if staging.remove_by_id(id).is_some()
+                    && let Some(ref mgr) = sessions
+                {
+                    let _ = mgr.delete_image_by_id(&session_id, id);
+                }
+            }
+            let observed_rev = staging.revision();
+            (observed_rev, staging.list_attachments())
+        })
+        .await
+        {
+            self.last_emitted_attachments_rev = observed_rev;
+            let _ = self.tx.send(EngineEvent::AttachmentsUpdated(list));
+        }
     }
 
     pub(super) async fn update_attachments<F>(&mut self, op: F)
@@ -83,61 +141,76 @@ impl CoreEngine {
     }
 
     pub(super) async fn handle_remove_image(&mut self, id: u64) {
+        if let Some(entry) = self.attachments.get_by_id(id)
+            && is_image_visible_to_model(
+                entry.id,
+                &entry.name,
+                &self.session.messages,
+                self.config.app.max_inline_image_turns,
+            )
+        {
+            info!("Refusing to remove image #{id} while visible in the active conversation window");
+            return;
+        }
+
         let staging = Arc::clone(&self.attachments);
-        if let Ok((removed, observed_rev, list)) = tokio::task::spawn_blocking(move || {
-            let removed = staging.remove_by_id(id);
+        let sessions = self.save_session.then(|| Arc::clone(&self.sessions));
+        let session_id = self.session.id.clone();
+        if let Ok((observed_rev, list)) = tokio::task::spawn_blocking(move || {
+            if staging.remove_by_id(id).is_some()
+                && let Some(ref mgr) = sessions
+            {
+                let _ = mgr.delete_image_by_id(&session_id, id);
+            }
             let observed_rev = staging.revision();
-            (removed, observed_rev, staging.list_attachments())
+            (observed_rev, staging.list_attachments())
         })
         .await
         {
-            if let Some(entry) = removed {
-                self.session.sent_images.remove(&entry.path);
-            }
             self.last_emitted_attachments_rev = observed_rev;
             let _ = self.tx.send(EngineEvent::AttachmentsUpdated(list));
         }
     }
 
-    pub(super) async fn collect_unsent_images(
-        &mut self,
-    ) -> (Option<Vec<String>>, Vec<(String, Vec<u8>)>) {
+    pub(super) async fn collect_unsent_images(&mut self) -> CollectedPromptImages {
         let staging = Arc::clone(&self.attachments);
 
-        let (names, blobs, newly_sent, observed_rev, list) =
-            tokio::task::spawn_blocking(move || {
-                let mut names = Vec::new();
-                let mut blobs = Vec::new();
-                let mut sent = Vec::new();
+        let (ids, names, blobs, observed_rev, list) = tokio::task::spawn_blocking(move || {
+            let mut ids = Vec::new();
+            let mut names = Vec::new();
+            let mut blobs = Vec::new();
 
-                for entry in staging.take_queued_for_prompt() {
-                    if entry.is_external {
-                        // External outputs (`Generated`, `Edited`, `VideoFrame`)
-                        // stay on disk and are hydrated via `external_path` without
-                        // duplicating their bytes into SQLite.
-                        if entry.path.is_file() {
-                            names.push(entry.name);
-                            sent.push(entry.path);
-                        }
-                    } else if let Ok(bytes) = std::fs::read(&entry.path) {
-                        names.push(entry.name.clone());
-                        blobs.push((entry.name, bytes));
-                        sent.push(entry.path);
+            for entry in staging.take_queued_for_prompt() {
+                if entry.is_external {
+                    // External outputs (`Generated`, `Edited`, `VideoFrame`)
+                    // stay on disk and are hydrated via `external_path` without
+                    // duplicating their bytes into SQLite.
+                    if entry.path.is_file() {
+                        ids.push(entry.id);
+                        names.push(entry.name);
                     }
+                } else if let Ok(bytes) = std::fs::read(&entry.path) {
+                    ids.push(entry.id);
+                    names.push(entry.name);
+                    blobs.push((entry.id, bytes));
                 }
-                let observed_rev = staging.revision();
-                let list = (!names.is_empty()).then(|| staging.list_attachments());
-                (names, blobs, sent, observed_rev, list)
-            })
-            .await
-            .unwrap_or_default();
+            }
+            let observed_rev = staging.revision();
+            let list = (!ids.is_empty()).then(|| staging.list_attachments());
+            (ids, names, blobs, observed_rev, list)
+        })
+        .await
+        .unwrap_or_default();
 
-        self.session.sent_images.extend(newly_sent);
         if let Some(updated_list) = list {
             self.last_emitted_attachments_rev = observed_rev;
             let _ = self.tx.send(EngineEvent::AttachmentsUpdated(updated_list));
         }
-        ((!names.is_empty()).then_some(names), blobs)
+        CollectedPromptImages {
+            image_ids: (!ids.is_empty()).then_some(ids),
+            image_names: (!names.is_empty()).then_some(names),
+            blobs,
+        }
     }
 
     pub(super) async fn emit_sessions(&mut self, delete_first: Option<String>) {
@@ -178,12 +251,12 @@ impl CoreEngine {
         }
     }
 
-    pub(super) async fn save_and_emit_chat(&mut self, new_images: Vec<(String, Vec<u8>)>) {
+    pub(super) async fn save_and_emit_chat(&mut self, new_images: Vec<(u64, Vec<u8>)>) {
         self.save_session_bg(new_images).await;
         self.emit_chat();
     }
 
-    pub(super) async fn save_session_bg(&mut self, new_images: Vec<(String, Vec<u8>)>) {
+    pub(super) async fn save_session_bg(&mut self, new_images: Vec<(u64, Vec<u8>)>) {
         if !self.save_session {
             return;
         }
@@ -199,6 +272,7 @@ impl CoreEngine {
         let ctx = self.turn.num_ctx;
         let msgs = self.session.messages.clone();
         let registry_meta = self.attachments.persisted_metadata_snapshot();
+        let blobs_by_id: HashMap<u64, Vec<u8>> = new_images.into_iter().collect();
 
         self.save_task = Some(tokio::task::spawn_blocking(move || {
             if let Err(e) = sessions.save(
@@ -208,13 +282,14 @@ impl CoreEngine {
                 &sys,
                 ctx,
                 &msgs,
-                &new_images,
+                &[],
                 is_fork,
                 is_pinned,
             ) {
                 error!("Failed to save session {id}: {e}");
-            } else if !registry_meta.is_empty()
-                && let Err(e) = sessions.upsert_image_registry(&id, &registry_meta)
+            } else if (!registry_meta.is_empty() || !blobs_by_id.is_empty())
+                && let Err(e) =
+                    sessions.upsert_image_registry_with_blobs(&id, &registry_meta, &blobs_by_id)
             {
                 warn!("Failed to persist image registry metadata for session {id}: {e}");
             }
@@ -263,10 +338,21 @@ impl CoreEngine {
                 .flatten()
                 .cloned()
                 .collect();
+            let sent_image_ids: HashSet<u64> = data
+                .messages
+                .iter()
+                .filter_map(|m| m.image_ids.as_ref())
+                .flatten()
+                .copied()
+                .collect();
 
             let pinned_pages = sessions.load_pinned_pages(&data.id);
             let registry_records = sessions.load_image_registry(&data.id);
-            let restored_paths = staging.restore_from_registry(&registry_records, &all_image_names);
+            let _ = staging.restore_from_registry(
+                &registry_records,
+                &all_image_names,
+                &sent_image_ids,
+            );
             let attachments_rev = staging.revision();
             let attachments = staging.list_attachments();
             let plan_tasks: Vec<PlanTaskItem> =
@@ -284,7 +370,6 @@ impl CoreEngine {
             Ok((
                 data,
                 pinned_pages,
-                restored_paths,
                 attachments_rev,
                 attachments,
                 plan_tasks,
@@ -298,7 +383,6 @@ impl CoreEngine {
             Ok((
                 data,
                 pinned_pages,
-                restored_staging_paths,
                 attachments_rev,
                 attachments,
                 plan_tasks,
@@ -317,7 +401,6 @@ impl CoreEngine {
                 let _ = self.tx.send(EngineEvent::PinnedPagesUpdated(
                     self.session.pinned_pages.clone(),
                 ));
-                self.session.sent_images.extend(restored_staging_paths);
                 self.last_emitted_attachments_rev = attachments_rev;
                 let _ = self.tx.send(EngineEvent::AttachmentsUpdated(attachments));
 
@@ -436,39 +519,49 @@ impl CoreEngine {
             .flatten()
             .cloned()
             .collect();
+        let sent_image_ids: HashSet<u64> = self
+            .session
+            .messages
+            .iter()
+            .filter_map(|m| m.image_ids.as_ref())
+            .flatten()
+            .copied()
+            .collect();
 
         let sessions = Arc::clone(&self.sessions);
         let staging = Arc::clone(&self.attachments);
         let new_session_id_for_reg = self.session.id.clone();
-        let (image_blobs, restored_paths, attachments_rev, attachments) =
-            tokio::task::spawn_blocking(move || {
-                let keep_names: std::collections::HashSet<&str> =
-                    all_image_names.iter().map(String::as_str).collect();
-                let all_records = sessions.load_image_registry(&old_session_id);
-                let filtered_records: Vec<_> = all_records
-                    .into_iter()
-                    .filter(|r| {
-                        r.external_path
-                            .as_deref()
-                            .is_some_and(|p| !p.trim().is_empty())
-                            || keep_names.contains(r.name.as_str())
-                    })
-                    .collect();
-                let blobs: Vec<(String, Vec<u8>)> = filtered_records
-                    .iter()
-                    .filter(|r| !r.data.is_empty())
-                    .map(|r| (r.name.clone(), r.data.clone()))
-                    .collect();
-                staging.set_session_id(Some(new_session_id_for_reg));
-                let paths = staging.restore_from_registry(&filtered_records, &all_image_names);
-                let rev = staging.revision();
-                let list = staging.list_attachments();
-                (blobs, paths, rev, list)
-            })
-            .await
-            .unwrap_or_default();
+        let (image_blobs, attachments_rev, attachments) = tokio::task::spawn_blocking(move || {
+            let keep_names: HashSet<&str> = all_image_names.iter().map(String::as_str).collect();
+            let all_records = sessions.load_image_registry(&old_session_id);
+            let filtered_records: Vec<_> = all_records
+                .into_iter()
+                .filter(|r| {
+                    r.external_path
+                        .as_deref()
+                        .is_some_and(|p| !p.trim().is_empty())
+                        || (r.seq_id > 0 && sent_image_ids.contains(&r.seq_id))
+                        || keep_names.contains(r.name.as_str())
+                })
+                .collect();
+            staging.set_session_id(Some(new_session_id_for_reg));
+            let _ = staging.restore_from_registry(
+                &filtered_records,
+                &all_image_names,
+                &sent_image_ids,
+            );
+            let list = staging.list_attachments();
+            let blobs: Vec<(u64, Vec<u8>)> = list
+                .iter()
+                .filter(|e| !e.is_external)
+                .filter_map(|e| std::fs::read(&e.path).ok().map(|bytes| (e.id, bytes)))
+                .collect();
+            let rev = staging.revision();
+            (blobs, rev, list)
+        })
+        .await
+        .unwrap_or_default();
 
-        self.session.sent_images.extend(restored_paths);
         self.last_emitted_attachments_rev = attachments_rev;
         let _ = self.tx.send(EngineEvent::AttachmentsUpdated(attachments));
         let _ = self
@@ -709,7 +802,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn clear_attachments_clears_sent_images_and_abort_preserves_them() {
+    async fn clear_attachments_clears_staging_and_abort_preserves_sent_state() {
         let tmp = tempfile::tempdir().unwrap();
         let mut cfg = Config::default();
         cfg.app.history_dir = tmp.path().join("sessions").to_string_lossy().into_owned();
@@ -718,22 +811,22 @@ mod tests {
         let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
         let mut engine = CoreEngine::new(cfg.startup_model(), cfg, ev_tx).unwrap();
 
-        let staged = engine.attachments.import_file(&src).unwrap();
-        let (names, blobs) = engine.collect_unsent_images().await;
-        assert_eq!(names.as_ref().map(Vec::len), Some(1));
-        assert_eq!(blobs.len(), 1);
-        assert!(engine.session.sent_images.contains(&staged));
+        engine.attachments.import_file(&src).unwrap();
+        let collected = engine.collect_unsent_images().await;
+        assert_eq!(collected.image_ids, Some(vec![1]));
+        assert_eq!(collected.image_names.as_ref().map(Vec::len), Some(1));
+        assert_eq!(collected.blobs.len(), 1);
+        assert!(engine.attachments.get_by_id(1).unwrap().sent);
 
-        // Aborting inflight state must NOT wipe `sent_images` (would re-send on next turn).
+        // Aborting inflight state must NOT re-queue already-sent images.
         engine.abort_active_state();
-        assert!(engine.session.sent_images.contains(&staged));
-        let (names_again, blobs_again) = engine.collect_unsent_images().await;
-        assert!(names_again.is_none());
-        assert!(blobs_again.is_empty());
+        let again = engine.collect_unsent_images().await;
+        assert!(again.image_ids.is_none());
+        assert!(again.image_names.is_none());
+        assert!(again.blobs.is_empty());
 
-        // Clearing attachments removes both staged files and `sent_images` entries.
+        // Clearing attachments removes staged files cleanly.
         engine.clear_attachments().await;
-        assert!(engine.session.sent_images.is_empty());
         assert!(engine.attachments.attachment_paths().is_empty());
     }
 
@@ -751,7 +844,7 @@ mod tests {
 
         // Stage #1 (import) and register #2 (external generated image with parent_id = 1).
         engine.attachments.import_file(&src_att).unwrap();
-        let (image_names, new_blobs) = engine.collect_unsent_images().await;
+        let collected = engine.collect_unsent_images().await;
         let gen_entry = engine
             .attachments
             .register_external(&gen_out, crate::attachments::ImageKind::Generated, Some(1))
@@ -760,10 +853,11 @@ mod tests {
 
         engine.session.messages.push(ChatMessage {
             images: None,
-            image_names,
+            image_ids: collected.image_ids,
+            image_names: collected.image_names,
             ..ChatMessage::new("user", "generate from this")
         });
-        engine.save_session_bg(new_blobs).await;
+        engine.save_session_bg(collected.blobs).await;
         engine.flush_save_task().await;
 
         // Reset into a brand new empty session.
@@ -789,9 +883,9 @@ mod tests {
             Some(dunce::canonicalize(&gen_out).unwrap())
         );
         // Restored inline attachment #1 is marked already sent so it won't re-send.
-        let (unsent_names, unsent_blobs) = engine.collect_unsent_images().await;
-        assert!(unsent_names.is_none());
-        assert!(unsent_blobs.is_empty());
+        let unsent = engine.collect_unsent_images().await;
+        assert!(unsent.image_names.is_none());
+        assert!(unsent.blobs.is_empty());
     }
 
     #[tokio::test]
@@ -815,10 +909,11 @@ mod tests {
         engine.handle_toggle_image_queued(1).await;
         engine.handle_toggle_image_queued(2).await;
 
-        let (names, blobs) = engine.collect_unsent_images().await;
-        assert_eq!(names, Some(vec!["Krea2_00002_.png".to_string()]));
+        let collected = engine.collect_unsent_images().await;
+        assert_eq!(collected.image_ids, Some(vec![2]));
+        assert_eq!(collected.image_names, Some(vec!["Krea2_00002_.png".to_string()]));
         assert!(
-            blobs.is_empty(),
+            collected.blobs.is_empty(),
             "external images queued into prompt tray must not duplicate bytes into SQLite blobs"
         );
 
@@ -831,5 +926,99 @@ mod tests {
             .try_recv()
             .expect("expected AttachmentsUpdated after remove");
         assert!(matches!(ev, EngineEvent::AttachmentsUpdated(list) if list.len() == 1));
+    }
+
+    #[tokio::test]
+    async fn remove_and_clear_protect_visible_sent_images_while_allowing_pruned_and_ref_removal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.app.history_dir = tmp.path().join("sessions").to_string_lossy().into_owned();
+        cfg.app.max_inline_image_turns = 1; // Only latest 1 image turn is visible.
+        let img1 = write_test_png(tmp.path(), "one.png");
+        let img2 = write_test_png(tmp.path(), "two.png");
+        let gen_out = write_test_png(tmp.path(), "Krea2_00009_.png");
+
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let mut engine = CoreEngine::new(cfg.startup_model(), cfg, ev_tx).unwrap();
+        let sid = engine.session.id.clone();
+
+        // Turn 1 sends #1.
+        engine.attachments.import_file(&img1).unwrap();
+        let c1 = engine.collect_unsent_images().await;
+        engine.session.messages.push(ChatMessage {
+            image_ids: c1.image_ids,
+            image_names: c1.image_names,
+            ..ChatMessage::new("user", "first")
+        });
+        engine.save_session_bg(c1.blobs).await;
+
+        // Turn 2 sends #2 -> #1 is now pruned, #2 is visible!
+        engine.attachments.import_file(&img2).unwrap();
+        let c2 = engine.collect_unsent_images().await;
+        engine.session.messages.push(ChatMessage {
+            image_ids: c2.image_ids,
+            image_names: c2.image_names,
+            ..ChatMessage::new("user", "second")
+        });
+        // #3 is a ref-only generated image.
+        engine
+            .attachments
+            .register_external(&gen_out, crate::attachments::ImageKind::Generated, Some(2))
+            .unwrap();
+        engine.save_session_bg(c2.blobs).await;
+        engine.flush_save_task().await;
+
+        // Trying to remove visible #2 must be disallowed.
+        engine.handle_remove_image(2).await;
+        assert!(engine.attachments.get_by_id(2).is_some());
+
+        // Removing pruned #1 is allowed and also deletes it from SQLite.
+        engine.handle_remove_image(1).await;
+        assert!(engine.attachments.get_by_id(1).is_none());
+
+        // ClearImages (`Ctrl+X`) removes ref-only #3 while preserving visible #2.
+        engine.handle_clear_images().await;
+        let remaining = engine.attachments.list_attachments();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, 2);
+
+        // Reloading the session confirms #1 and #3 stay removed and #2 survives.
+        engine.handle_load_session(sid).await;
+        let reloaded = engine.attachments.list_attachments();
+        assert_eq!(reloaded.len(), 1);
+        assert_eq!(reloaded[0].id, 2);
+    }
+
+    #[tokio::test]
+    async fn reload_restores_sent_state_on_external_generated_image() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.app.history_dir = tmp.path().join("sessions").to_string_lossy().into_owned();
+        let gen_out = write_test_png(tmp.path(), "Krea2_sent_.png");
+
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let mut engine = CoreEngine::new(cfg.startup_model(), cfg, ev_tx).unwrap();
+        let sid = engine.session.id.clone();
+
+        engine
+            .attachments
+            .register_external(&gen_out, crate::attachments::ImageKind::Generated, None)
+            .unwrap();
+        engine.handle_toggle_image_queued(1).await;
+        let collected = engine.collect_unsent_images().await;
+        engine.session.messages.push(ChatMessage {
+            image_ids: collected.image_ids,
+            image_names: collected.image_names,
+            ..ChatMessage::new("user", "inspect generated")
+        });
+        engine.save_session_bg(collected.blobs).await;
+        engine.flush_save_task().await;
+
+        engine.handle_reset_chat().await;
+        engine.handle_load_session(sid).await;
+
+        let entry = engine.attachments.get_by_id(1).unwrap();
+        assert!(entry.is_external);
+        assert!(entry.sent, "sent external image must retain sent=true after reload");
     }
 }

@@ -10,6 +10,7 @@ use futures_util::StreamExt;
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::fmt::Write as _;
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::{error, info};
@@ -149,7 +150,28 @@ pub fn build_payload(
     }
 
     for m in messages {
-        let mut msg_obj = json!({ "role": m.role, "content": m.content });
+        let content = if let Some(imgs) = m.images.as_ref().filter(|i| !i.is_empty())
+            && let Some(labels) = m.image_labels.as_ref().filter(|l| !l.is_empty())
+        {
+            let manifest = if labels.len() == 1 {
+                format!("[Attached image: {}]", labels[0])
+            } else {
+                let mut out = String::from("[Attached images (in order):");
+                for (i, label) in labels.iter().take(imgs.len()).enumerate() {
+                    let _ = write!(out, "\n  {}. {label}", i + 1);
+                }
+                out.push_str("\n]");
+                out
+            };
+            if m.content.trim().is_empty() {
+                manifest
+            } else {
+                format!("{}\n\n{manifest}", m.content)
+            }
+        } else {
+            m.content.clone()
+        };
+        let mut msg_obj = json!({ "role": m.role, "content": content });
         if let Some(thoughts) = m.thoughts.as_ref() {
             let thinking_text: String = thoughts
                 .iter()
@@ -515,5 +537,37 @@ mod tests {
         };
         let payload = build_payload("m", &[], "", 4096, Some(&preset), None);
         assert_eq!(payload["think"], "high");
+    }
+
+    #[test]
+    fn build_payload_appends_image_manifest_when_image_labels_present() {
+        let single = vec![ChatMessage {
+            images: Some(vec!["b64_a".into()]),
+            image_labels: Some(vec!["#1 · paste · paste_0001.png (640x480)".into()]),
+            ..ChatMessage::new("user", "inspect this")
+        }];
+        let p_single = build_payload("m", &single, "", 4096, None, None);
+        let content_single = p_single["messages"][0]["content"].as_str().unwrap();
+        assert!(content_single.contains("inspect this"), "{content_single}");
+        assert!(
+            content_single.contains("[Attached image: #1 · paste · paste_0001.png (640x480)]"),
+            "{content_single}"
+        );
+        assert_eq!(p_single["messages"][0]["images"], json!(["b64_a"]));
+
+        let multi = vec![ChatMessage {
+            images: Some(vec!["b64_a".into(), "b64_b".into()]),
+            image_labels: Some(vec![
+                "#1 · paste · paste_0001.png (640x480)".into(),
+                "#2 · import · file_0002.png (800x600)".into(),
+            ]),
+            ..ChatMessage::new("user", "compare")
+        }];
+        let p_multi = build_payload("m", &multi, "", 4096, None, None);
+        let content_multi = p_multi["messages"][0]["content"].as_str().unwrap();
+        assert!(
+            content_multi.contains("[Attached images (in order):\n  1. #1 · paste · paste_0001.png (640x480)\n  2. #2 · import · file_0002.png (800x600)\n]"),
+            "{content_multi}"
+        );
     }
 }

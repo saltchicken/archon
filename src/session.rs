@@ -51,8 +51,16 @@ pub struct ChatMessage {
     pub tool_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub images: Option<Vec<String>>,
+    /// Transient per-image labels populated during turn hydration alongside
+    /// `images` (e.g. `"#1 · paste · 1280x720"`). Never serialized to disk.
+    #[serde(skip)]
+    pub image_labels: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image_names: Option<Vec<String>>,
+    /// Session-scoped 1-based `#id` handles of images attached to this message
+    /// (parallel to `image_names` when present).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_ids: Option<Vec<u64>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ToolCall>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -99,14 +107,23 @@ impl ChatMessage {
         }
     }
 
+    /// Whether this message references one or more session images (via
+    /// `image_ids` or legacy `image_names`).
+    pub fn has_image_refs(&self) -> bool {
+        self.image_ids.as_ref().is_some_and(|ids| !ids.is_empty())
+            || self.image_names.as_ref().is_some_and(|n| !n.is_empty())
+    }
+
     pub fn with_ui_image_placeholders(&self) -> Self {
         let count = self
             .images
             .as_ref()
             .map_or(0, Vec::len)
-            .max(self.image_names.as_ref().map_or(0, Vec::len));
+            .max(self.image_names.as_ref().map_or(0, Vec::len))
+            .max(self.image_ids.as_ref().map_or(0, Vec::len));
         Self {
             images: (count > 0).then(|| vec![String::new(); count]),
+            image_labels: None,
             ..self.clone()
         }
     }

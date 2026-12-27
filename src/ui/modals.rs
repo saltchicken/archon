@@ -739,12 +739,34 @@ impl TuiApp {
     /// Interactive split-pane Images panel: selectable catalog on the left,
     /// live terminal-graphics thumbnail preview + metadata on the right.
     fn draw_images_state_modal(&mut self, f: &mut Frame) {
+        use crate::attachments::{
+            ImageVisibility, compute_image_visibility, is_image_visible_to_model,
+            vision_target_dims,
+        };
+
         let total = self.attachments.len();
-        let queued = self
+        let max_turns = self.config.app.max_inline_image_turns;
+        let vision_max_dim = self.config.app.vision_max_dim;
+        let visibilities: Vec<ImageVisibility> = self
             .attachments
             .iter()
-            .filter(|a| a.queued_for_prompt)
+            .map(|a| compute_image_visibility(a, &self.messages, max_turns))
+            .collect();
+        let queued = visibilities
+            .iter()
+            .filter(|v| matches!(v, ImageVisibility::Queued { .. }))
             .count();
+        let visible = visibilities
+            .iter()
+            .filter(|v| {
+                matches!(
+                    v,
+                    ImageVisibility::Visible { .. }
+                        | ImageVisibility::Queued { also_visible: true }
+                )
+            })
+            .count();
+
         let area = if total == 0 {
             centered_rect(72, 50, f.area())
         } else {
@@ -758,11 +780,14 @@ impl TuiApp {
             .split(area);
 
         let accent = Style::default().fg(theme::BORDER_MODAL_ACCENT);
-        let title = if queued > 0 {
-            format!(" Images ({total}, {queued} queued) ")
-        } else {
-            format!(" Images ({total}) ")
-        };
+        let mut counts = vec![format!("{total}")];
+        if queued > 0 {
+            counts.push(format!("{queued} queued"));
+        }
+        if visible > 0 {
+            counts.push(format!("{visible} visible"));
+        }
+        let title = format!(" Images ({}) ", counts.join(", "));
 
         if total == 0 {
             let block = chat_block(title).border_style(accent);
@@ -791,6 +816,9 @@ impl TuiApp {
 
         self.state_image_idx = self.state_image_idx.min(total - 1);
         let selected = self.attachments[self.state_image_idx].clone();
+        let selected_vis = visibilities[self.state_image_idx];
+        let selected_is_visible =
+            is_image_visible_to_model(selected.id, &selected.name, &self.messages, max_turns);
 
         let outer_block = chat_block(title).border_style(accent);
         let outer_inner = outer_block.inner(chunks[0]);
@@ -826,12 +854,10 @@ impl TuiApp {
             .map(|(i, a)| {
                 let is_sel = i == self.state_image_idx;
                 let (prefix, base_style) = selection_style(is_sel, false);
-                let (status_label, status_color) = if a.queued_for_prompt {
-                    ("queued", theme::STATUS_ENABLED)
-                } else if a.sent {
-                    ("sent", theme::MODAL_MUTED)
-                } else {
-                    ("catalog", theme::BORDER_MODAL_ACCENT)
+                let (status_label, status_color) = match visibilities[i] {
+                    ImageVisibility::Queued { .. } => ("queued", theme::STATUS_ENABLED),
+                    ImageVisibility::Visible { .. } => ("visible", theme::BORDER_MODAL_ACCENT),
+                    ImageVisibility::Ref { .. } => ("ref", theme::MODAL_MUTED),
                 };
                 let lineage = a
                     .parent_id
@@ -901,26 +927,72 @@ impl TuiApp {
 
             // Render compact metadata footer below the thumbnail.
             let meta_w = usize::from(right_chunks[1].width).saturating_sub(2).max(12);
-            let status_desc = if selected.queued_for_prompt {
-                "queued for next prompt"
-            } else if selected.sent {
-                "sent in session"
+            let sent_dims = vision_target_dims(selected.dimensions, vision_max_dim);
+            let dims_part = if sent_dims != selected.dimensions
+                && selected.dimensions.0 > 0
+                && selected.dimensions.1 > 0
+            {
+                format!(
+                    "{}x{} → {}x{}",
+                    selected.dimensions.0, selected.dimensions.1, sent_dims.0, sent_dims.1
+                )
             } else {
-                "catalog only (press Space to queue)"
+                format!("{}x{}", selected.dimensions.0, selected.dimensions.1)
+            };
+            let (status_desc, status_color) = match selected_vis {
+                ImageVisibility::Queued { also_visible: true } => (
+                    "queued for next prompt (also visible in context)".to_string(),
+                    theme::STATUS_ENABLED,
+                ),
+                ImageVisibility::Queued {
+                    also_visible: false,
+                } => (
+                    "queued for next prompt (pixels will be sent)".to_string(),
+                    theme::STATUS_ENABLED,
+                ),
+                ImageVisibility::Visible {
+                    last_sent_user_turn,
+                    turns_until_prune: Some(n),
+                } => {
+                    let noun = if n == 1 { "turn" } else { "turns" };
+                    (
+                        format!(
+                            "visible to model (turn {last_sent_user_turn} · {n} image {noun} left)"
+                        ),
+                        theme::BORDER_MODAL_ACCENT,
+                    )
+                }
+                ImageVisibility::Visible {
+                    last_sent_user_turn,
+                    turns_until_prune: None,
+                } => (
+                    format!("visible to model (turn {last_sent_user_turn})"),
+                    theme::BORDER_MODAL_ACCENT,
+                ),
+                ImageVisibility::Ref {
+                    pruned_from_user_turn: Some(turn),
+                } => (
+                    format!("ref only (turn {turn}, pruned · Space to attach pixels)"),
+                    theme::MODAL_MUTED,
+                ),
+                ImageVisibility::Ref {
+                    pruned_from_user_turn: None,
+                } => (
+                    "ref only (pixels not sent · Space to attach)".to_string(),
+                    theme::MODAL_MUTED,
+                ),
             };
             let lineage_part = selected
                 .parent_id
-                .map(|p| format!(" · parent #{p}"))
+                .map(|p| format!(" · ← #{p}"))
                 .unwrap_or_default();
             let display_path = crate::config::format_tilde_path(&selected.path);
             let meta_lines = vec![
                 Line::from(Span::styled(
                     format!(
-                        " #{} · {} · {}x{} ({}KB)",
+                        " #{} · {} · {dims_part} ({}KB)",
                         selected.id,
                         selected.kind.as_str(),
-                        selected.dimensions.0,
-                        selected.dimensions.1,
                         selected.size_kb
                     ),
                     Style::default()
@@ -928,12 +1000,8 @@ impl TuiApp {
                         .add_modifier(Modifier::BOLD),
                 )),
                 Line::from(Span::styled(
-                    format!(" {status_desc}{lineage_part}"),
-                    Style::default().fg(if selected.queued_for_prompt {
-                        theme::STATUS_ENABLED
-                    } else {
-                        theme::MODAL_MUTED
-                    }),
+                    format!(" {}", truncate_str(&format!("{status_desc}{lineage_part}"), meta_w)),
+                    Style::default().fg(status_color),
                 )),
                 Line::from(Span::styled(
                     format!(" {}", truncate_str(&display_path, meta_w)),
@@ -953,8 +1021,13 @@ impl TuiApp {
                 ))
             })
             .unwrap_or_else(|| {
+                let remove_hint = if selected_is_visible {
+                    ""
+                } else {
+                    "   [d] Remove"
+                };
                 hint_line(format!(
-                    " [↑/↓] Select   [Space] Queue   [⏎] Insert #{}   [y] Copy   [o] Open   [d] Remove   [Esc] Close",
+                    " [↑/↓] Select   [Space] Attach pixels   [⏎] Insert #{} ref   [y] Copy   [o] Open{remove_hint}   [Esc] Close",
                     selected.id
                 ))
             });

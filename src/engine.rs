@@ -32,7 +32,6 @@ use reqwest::Client;
 use runner::PendingTruncatedTool;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    path::PathBuf,
     sync::Arc,
 };
 use tokio::{
@@ -67,7 +66,6 @@ struct ActiveSessionState {
     custom_title: Option<String>,
     messages: Vec<ChatMessage>,
     pinned_pages: Vec<PinnedPage>,
-    sent_images: HashSet<PathBuf>,
     auto_approve: HashSet<String>,
     executed_skill_hooks: HashSet<String>,
     /// Tools with `knowledge.tools.<name>.nudge_on_recovery` enabled that have
@@ -140,7 +138,6 @@ impl ActiveSessionState {
             custom_title: None,
             messages: Vec::new(),
             pinned_pages: Vec::new(),
-            sent_images: HashSet::new(),
             auto_approve: HashSet::new(),
             executed_skill_hooks: HashSet::new(),
             errored_knowledge_tools: HashSet::new(),
@@ -177,12 +174,10 @@ impl ActiveSessionState {
     }
 
     /// Resets per-session transient bookkeeping (auto-approve rules, executed
-    /// hooks, sent-image tracking, the plan-loop counter, and the auto-compact
-    /// cooldown) to defaults.
+    /// hooks, the plan-loop counter, and the auto-compact cooldown) to defaults.
     /// Used when loading or forking a session; `tools` overrides are handled
     /// separately since forks intentionally preserve them.
     fn reset_transient_state(&mut self) {
-        self.sent_images.clear();
         self.auto_approve.clear();
         self.executed_skill_hooks.clear();
         self.clear_tool_knowledge_state();
@@ -494,15 +489,17 @@ impl CoreEngine {
     }
 
     fn estimate_context_tokens_for(&self, turn: &TurnConfig) -> (u64, u64) {
-        let image_dims = self.attachments.dims_by_name();
-        let breakdown = context_tokens::estimate_turn_tokens_with_image_dims(
+        let image_dims_by_id = self.attachments.dims_by_id();
+        let image_dims_by_name = self.attachments.dims_by_name();
+        let breakdown = context_tokens::estimate_turn_tokens_with_registry_dims(
             &self.config,
             self.active_context_messages(),
             turn,
             Some(self.session.id.as_str()),
             &self.session.tools,
             &self.session.pinned_pages,
-            Some(&image_dims),
+            Some(&image_dims_by_id),
+            Some(&image_dims_by_name),
         );
         let raw = breakdown.total();
         let calibrated = self.token_calibration.apply(raw);
@@ -770,8 +767,8 @@ impl CoreEngine {
                 self.update_attachments(move |s| s.import_file(&path)).await;
             }
             EngineCommand::ClearImages => {
-                info!("Clearing attached images");
-                self.clear_attachments().await;
+                info!("Clearing removable session images");
+                self.handle_clear_images().await;
             }
             EngineCommand::ToggleImageQueued(id) => {
                 info!("Toggling prompt queue for image #{id}");

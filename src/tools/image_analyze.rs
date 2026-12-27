@@ -137,6 +137,7 @@ fn collect_selectors(args: &ImageAnalyzeArgs) -> Result<Vec<String>> {
 
 struct EncodedImage {
     path: PathBuf,
+    registry_id: Option<u64>,
     b64: String,
     orig_dims: (u32, u32),
     sent_dims: (u32, u32),
@@ -165,6 +166,7 @@ fn encode_image_for_vision(path: &Path, max_dim: u32) -> Result<EncodedImage> {
         .with_context(|| format!("Cannot decode image file: {}", path.display()))?;
     Ok(EncodedImage {
         path: path.to_path_buf(),
+        registry_id: None,
         b64: rendition.b64,
         orig_dims: rendition.orig_dims,
         sent_dims: rendition.sent_dims,
@@ -187,17 +189,21 @@ fn format_response(
             .file_name()
             .and_then(|n| n.to_str())
             .map_or_else(|| item.path.display().to_string(), String::from);
+        let handle = item
+            .registry_id
+            .map(|id| format!(" #{id}"))
+            .unwrap_or_default();
         let kb = (item.bytes_sent / 1024).max(1);
         if item.orig_dims == item.sent_dims {
             let _ = writeln!(
                 out,
-                "Image: {name} ({}x{}, {}, ~{kb} KB)",
+                "Image{handle}: {name} ({}x{}, {}, ~{kb} KB)",
                 item.orig_dims.0, item.orig_dims.1, item.format_label
             );
         } else {
             let _ = writeln!(
                 out,
-                "Image: {name} ({}x{} -> {}x{}, {}, ~{kb} KB)",
+                "Image{handle}: {name} ({}x{} -> {}x{}, {}, ~{kb} KB)",
                 item.orig_dims.0,
                 item.orig_dims.1,
                 item.sent_dims.0,
@@ -383,7 +389,9 @@ impl AsyncTool for Tool {
             let mut items = Vec::with_capacity(selectors.len());
             for sel in &selectors {
                 let resolved = resolve_local_image(sel, &ctx_clone, EmptyFallback::LatestAttachment)?;
-                items.push(encode_image_for_vision(&resolved.path, max_dim)?);
+                let mut item = encode_image_for_vision(&resolved.path, max_dim)?;
+                item.registry_id = resolved.registry_id;
+                items.push(item);
             }
             Ok(items)
         })

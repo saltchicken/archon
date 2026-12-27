@@ -996,24 +996,28 @@ fn record_video_outputs(
     params: &ResolvedVideo,
     videos: &[&SavedMedia],
     last_frames: &[&SavedMedia],
-) {
+) -> Option<u64> {
     let last_frame_path = last_frames
         .iter()
         .rev()
         .find_map(|img| img.local_path.as_ref())
         .cloned();
-    if let (Some(reg), Some(frame_path)) = (attachments, last_frame_path.as_ref()) {
-        let _ = reg.register_external_for_session(
-            session_id,
-            frame_path,
-            crate::attachments::ImageKind::VideoFrame,
-            None,
-        );
-    }
+    let registered_frame_id =
+        if let (Some(reg), Some(frame_path)) = (attachments, last_frame_path.as_ref()) {
+            reg.register_external_for_session(
+                session_id,
+                frame_path,
+                crate::attachments::ImageKind::VideoFrame,
+                None,
+            )
+            .map(|entry| entry.id)
+        } else {
+            None
+        };
     let primary_video = videos.last().copied();
     let video_path = primary_video.and_then(|v| v.local_path.clone());
     if video_path.is_none() && last_frame_path.is_none() {
-        return;
+        return registered_frame_id;
     }
     let meta = primary_video.and_then(|v| v.metadata.as_ref());
 
@@ -1044,6 +1048,7 @@ fn record_video_outputs(
             fps,
         },
     );
+    registered_frame_id
 }
 
 // ── Local ffmpeg / ffprobe helpers (`extract_frame` & `stitch`) ──────────────
@@ -1910,18 +1915,19 @@ async fn run_txt2vid(args: &VideoGenArgs, ctx: &ToolContext) -> Result<String> {
             output_keys: VIDEO_OUTPUT_KEYS,
             media_noun: "video",
             record_last_image: false,
+            parent_image_id: None,
         },
         move |base, saved| {
             let (videos, last_frames) =
                 partition_video_outputs(saved, &save_video_node_id, &save_last_frame_node_id);
-            record_video_outputs(
+            let frame_id = record_video_outputs(
                 session_id.as_deref(),
                 attachments.as_deref(),
                 &params,
                 &videos,
                 &last_frames,
             );
-            format_video_result(base, &params, &videos, &last_frames)
+            format_video_result(base, &params, &videos, &last_frames, frame_id)
         },
     )
     .await
@@ -2090,18 +2096,19 @@ async fn run_img2vid(args: &VideoGenArgs, ctx: &ToolContext) -> Result<String> {
             output_keys: VIDEO_OUTPUT_KEYS,
             media_noun: "video",
             record_last_image: false,
+            parent_image_id: None,
         },
         move |base, saved| {
             let (videos, last_frames) =
                 partition_video_outputs(saved, &save_video_node_id, &save_last_frame_node_id);
-            record_video_outputs(
+            let frame_id = record_video_outputs(
                 session_id.as_deref(),
                 attachments.as_deref(),
                 &params,
                 &videos,
                 &last_frames,
             );
-            format_video_result(base, &params, &videos, &last_frames)
+            format_video_result(base, &params, &videos, &last_frames, frame_id)
         },
     )
     .await
@@ -2566,6 +2573,7 @@ fn format_ref_video_result(
     p: &ResolvedRefVideo,
     videos: &[&SavedMedia],
     last_frames: &[&SavedMedia],
+    last_frame_id: Option<u64>,
 ) -> String {
     let mut out = String::new();
     let _ = writeln!(
@@ -2621,9 +2629,12 @@ fn format_ref_video_result(
         format_saved_media(&mut out, base, std::slice::from_ref(item), "video", true);
     }
     if last_frames.iter().any(|item| item.local_path.is_some()) {
+        let handle = last_frame_id
+            .map(|id| format!(", handle: #{id}"))
+            .unwrap_or_default();
         let _ = writeln!(
             out,
-            "  last_frame: saved for continuation (selector: \"last_video\")"
+            "  last_frame: saved for continuation (selector: \"last_video\"{handle})"
         );
     }
     out.trim_end().to_string()
@@ -2797,18 +2808,19 @@ async fn run_ref2vid(args: &VideoGenArgs, ctx: &ToolContext) -> Result<String> {
             output_keys: VIDEO_OUTPUT_KEYS,
             media_noun: "video",
             record_last_image: false,
+            parent_image_id: None,
         },
         move |base, saved| {
             let (videos, last_frames) =
                 partition_video_outputs(saved, &save_video_node_id, &save_last_frame_node_id);
-            record_video_outputs(
+            let frame_id = record_video_outputs(
                 session_id.as_deref(),
                 attachments.as_deref(),
                 &resolved.base,
                 &videos,
                 &last_frames,
             );
-            format_ref_video_result(base, &resolved, &videos, &last_frames)
+            format_ref_video_result(base, &resolved, &videos, &last_frames, frame_id)
         },
     )
     .await
@@ -2975,6 +2987,7 @@ fn format_video_result(
     p: &ResolvedVideo,
     videos: &[&SavedMedia],
     last_frames: &[&SavedMedia],
+    last_frame_id: Option<u64>,
 ) -> String {
     let mut out = String::new();
     let mode = if p.first_frame.is_some() || p.last_frame.is_some() {
@@ -3039,9 +3052,12 @@ fn format_video_result(
         format_saved_media(&mut out, base, std::slice::from_ref(item), "video", true);
     }
     if last_frames.iter().any(|item| item.local_path.is_some()) {
+        let handle = last_frame_id
+            .map(|id| format!(", handle: #{id}"))
+            .unwrap_or_default();
         let _ = writeln!(
             out,
-            "  last_frame: saved for continuation (selector: \"last_video\")"
+            "  last_frame: saved for continuation (selector: \"last_video\"{handle})"
         );
     }
     out.trim_end().to_string()
@@ -4077,6 +4093,7 @@ mod tests {
                 local_path: Some(PathBuf::from("/tmp/MiniMax_H3_00001_.mp4")),
                 download_error: None,
                 metadata: None,
+                registry_id: None,
             },
             SavedMedia {
                 node_id: "16".into(),
@@ -4086,6 +4103,7 @@ mod tests {
                 local_path: Some(PathBuf::from("/tmp/MiniMax_H3_lastframe_00001_.png")),
                 download_error: None,
                 metadata: None,
+                registry_id: None,
             },
             // Unrecognized node IDs fall back to filename extension.
             SavedMedia {
@@ -4096,6 +4114,7 @@ mod tests {
                 local_path: None,
                 download_error: None,
                 metadata: None,
+                registry_id: None,
             },
             SavedMedia {
                 node_id: "100".into(),
@@ -4105,6 +4124,7 @@ mod tests {
                 local_path: None,
                 download_error: None,
                 metadata: None,
+                registry_id: None,
             },
         ];
 

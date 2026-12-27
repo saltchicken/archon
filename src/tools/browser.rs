@@ -695,10 +695,12 @@ impl AsyncTool for Tool {
                     .await
                     .map_err(|e| anyhow::anyhow!("Screenshot staging task panicked: {e}"))??;
                     return Ok(format!(
-                        "Staged screenshot #{} ({}x{}, {byte_len} bytes) as image attachment for the next prompt.\n  image: {}",
+                        "Captured screenshot #{} ({}x{}, {byte_len} bytes) as a ref-only session image — inspect with `image_analyze(\"#{}\")` or reference `#{}` in image tools.\n  image: {}",
                         entry.id,
                         entry.dimensions.0,
                         entry.dimensions.1,
+                        entry.id,
+                        entry.id,
                         entry.path.display()
                     ));
                 }
