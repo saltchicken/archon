@@ -1712,8 +1712,9 @@ impl Config {
         let mut active_profile_name: Option<String> = None;
         let mut base_figment =
             Figment::from(Serialized::defaults(Self::default())).merge(Toml::file(base_path));
-        let base_comfyui_url = base_figment
-            .extract::<Self>()
+        let base_extracted = base_figment.extract::<Self>();
+        let base_ok = base_extracted.is_ok();
+        let base_comfyui_url = base_extracted
             .ok()
             .map(|c| c.comfyui.resolved_server_url().to_string());
         let mut profile_comfyui_meta: Option<ComfyUiLayerMeta> = None;
@@ -1737,7 +1738,7 @@ impl Config {
                             .map(str::to_string);
                     }
                     Err(e) => {
-                        if base_figment.clone().extract::<Self>().is_ok() {
+                        if base_ok {
                             profile_err = Some(format!(
                                 "Profile '{}' error (ignoring profile overrides): {e}",
                                 profile.display()
@@ -1799,7 +1800,11 @@ impl Config {
                     workspace: Some(canon_cwd_str),
                     ..Self::default()
                 },
-                Some(format!("Config error (using defaults): {e}")),
+                Some(if !base_ok {
+                    format!("Config error in '{}': {e}", base_path.display())
+                } else {
+                    format!("Config error: {e}")
+                }),
             ),
         };
 

@@ -498,6 +498,83 @@ fn broken_profile_toml_preserves_base_and_clears_profile_name() {
 }
 
 #[test]
+fn missing_commas_in_auto_approve_returns_config_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base_cfg_path = tmp.path().join("config.toml");
+    let dir = tmp.path().join("dir");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    std::fs::write(
+        &base_cfg_path,
+        r#"
+[app]
+auto_approve = [
+    "read_file"
+    "search"
+]
+"#,
+    )
+    .unwrap();
+
+    let (_cfg, err) = Config::load(&base_cfg_path, &dir);
+    let err = err.expect("expected config error for missing comma in auto_approve");
+    assert!(err.contains("Config error"), "unexpected error: {err}");
+    assert!(
+        !err.contains("using defaults"),
+        "error should not claim defaults are used: {err}"
+    );
+    assert!(
+        err.contains(&base_cfg_path.display().to_string()),
+        "expected config file path in error: {err}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn binary_exits_nonzero_on_invalid_config_toml() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_dir = tmp.path().join("archon");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    let cfg_path = cfg_dir.join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        r#"
+[app]
+auto_approve = [
+    "read_file"
+    "search"
+]
+"#,
+    )
+    .unwrap();
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_archon"))
+        .env("XDG_CONFIG_HOME", tmp.path())
+        .env("HOME", tmp.path())
+        .current_dir(tmp.path())
+        .arg("-p")
+        .arg("hello")
+        .output()
+        .unwrap();
+
+    assert!(
+        !output.status.success(),
+        "expected non-zero exit status on invalid config.toml, stdout={:?} stderr={:?}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Config error"),
+        "expected 'Config error' on stderr, got: {stderr}"
+    );
+    assert!(
+        stderr.contains(&cfg_path.display().to_string()),
+        "expected config path on stderr, got: {stderr}"
+    );
+}
+
+#[test]
 fn profile_table_merges_key_by_key_and_arrays_replace() {
     let tmp = tempfile::tempdir().unwrap();
     let base_cfg_path = tmp.path().join("config.toml");

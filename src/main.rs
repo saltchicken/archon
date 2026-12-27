@@ -142,11 +142,12 @@ async fn main() -> Result<()> {
 
     let (mut config, config_err) =
         Config::load_with_profile(&base_config_path, &cwd, profile_path.as_deref());
+    if let Some(cfg_err) = config_err {
+        eprintln!("{cfg_err}");
+        std::process::exit(1);
+    }
     if profile_path.is_some() && config.profile_name.is_none() {
-        bail!(
-            "{}",
-            config_err.unwrap_or_else(|| "Failed to load requested profile.".to_string())
-        );
+        bail!("Failed to load requested profile.");
     }
     if cli_args.scratch {
         // `--scratch` must win over any global `app.workspace`, otherwise tools
@@ -173,11 +174,7 @@ async fn main() -> Result<()> {
         _ => Some("trace"),
     };
     let guard = archon::logger::init(&config.app.history_dir, log_filter);
-    if let Some(ref err) = config_err {
-        warn!("{err}");
-    } else {
-        info!("Archon starting up. Config loaded successfully.");
-    }
+    info!("Archon starting up. Config loaded successfully.");
     if cli_args.listen && cli_args.headless {
         warn!("--listen has no effect in headless mode; ignoring.");
     }
@@ -250,9 +247,6 @@ async fn main() -> Result<()> {
 
     if let Err(e) = provider.run_preflight(&target_model, &config).await {
         error!("Preflight failed: {}", e);
-        if let Some(cfg_err) = config_err {
-            eprintln!("Warning: {cfg_err}");
-        }
         eprintln!("{e}");
         drop(guard);
         std::process::exit(1);
