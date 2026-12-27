@@ -15,14 +15,16 @@
 use super::{
     AsyncTool, ToolContext, ToolMeta,
     comfyui::{
-        ComfyTimeouts, InputImageSource, LastGeneratedVideo, LoraSpec, ResolvedLora, SavedMedia,
-        SubmitSpec, api_url, append_lora_triggers, build_client, chain_loras, format_prompt_label,
+        ComfyTimeouts, InputImageSource, LastGeneratedVideo, LoraSpec, ModelScope,
+        ModelsListRequest, ResolvedLora, SavedMedia, SubmitSpec, api_url, append_lora_triggers,
+        build_client, chain_loras, format_list_models_label, format_prompt_label,
         format_prompt_label_str, format_saved_media, has_image_extension, is_last_video_selector,
-        last_generated_video, last_generated_video_entry_for_path, parse_aspect_ratio, random_seed,
-        record_generated_image_path, record_generated_video, resolve_input_audio_or_server,
-        resolve_input_image, resolve_input_video, resolve_input_video_or_server,
-        resolve_lora_specs, resolve_video_output_dir, session_generated_video_files, snap_dim,
-        str_or_default, submit_with_bg_support, upload_source, view_url,
+        last_generated_video, last_generated_video_entry_for_path, list_models_for_scope,
+        parse_aspect_ratio, random_seed, record_generated_image_path, record_generated_video,
+        resolve_input_audio_or_server, resolve_input_image, resolve_input_video,
+        resolve_input_video_or_server, resolve_lora_specs, resolve_video_output_dir,
+        session_generated_video_files, snap_dim, str_or_default, submit_with_bg_support,
+        upload_source, view_url,
     },
 };
 use anyhow::{Context, Result, bail};
@@ -98,9 +100,8 @@ enum VideoGenAction {
     ExtractFrame,
     /// Stitch 2 or more local video clips into a single continuous MP4 via `ffmpeg`, trimming duplicate seam frames and applying a sync-locked stereo audio crossfade.
     Stitch,
-    /// Query ComfyUI's live `/object_info` endpoint and report every available
-    /// model (grouped by UNET / CLIP / VAE / LoRA) so the tool knows what is
-    /// actually installed rather than relying only on hardcoded defaults.
+    /// List installed video-generation models on ComfyUI (scoped to
+    /// `[comfyui.model_prefixes].video` and grouped by model family prefix).
     #[serde(rename = "list_models")]
     ListModels,
 }
@@ -309,6 +310,17 @@ pub struct VideoGenArgs {
     /// (several times slower).
     #[serde(default)]
     ref_image_size: String,
+    /// For `list_models`: restrict listing to a single ComfyUI model folder
+    /// (e.g. `"loras"`, `"diffusion_models"`, `"vae"`, `"text_encoders"`).
+    #[serde(default)]
+    folder: String,
+    /// For `list_models`: case-insensitive substring filter applied to model
+    /// filenames within the `video` scope.
+    #[serde(default)]
+    query: String,
+    /// For `list_models`: maximum models shown per folder (default `50`, max `500`).
+    #[serde(default)]
+    limit: Option<usize>,
 }
 
 // ── Frame length & dimension resolution ──────────────────────────────────────
@@ -2149,7 +2161,7 @@ fn resolve_ref_image_size(raw: &str) -> Result<String> {
 }
 
 /// Pick the best `ref2va` UNET filename from a ComfyUI `/object_info/UNETLoader`
-/// model list, honoring `video_model_prefixes` when configured.
+/// model list, honoring `[comfyui.model_prefixes].video` when configured.
 fn pick_ref2va_unet(unets: &[String], prefixes: &[String]) -> Option<String> {
     let matches_prefix = |name: &str| {
         prefixes.is_empty() || prefixes.iter().any(|p| name.starts_with(p.as_str()))
@@ -2226,7 +2238,8 @@ async fn resolve_ref_unet(
         .with_context(|| "Invalid JSON from ComfyUI /object_info/UNETLoader")?;
     let unets = extract_unet_names_from_object_info(&info);
 
-    if let Some(found) = pick_ref2va_unet(&unets, &ctx.config.comfyui.video_model_prefixes) {
+    let video_prefixes = ctx.config.comfyui.model_prefixes.resolved_video();
+    if let Some(found) = pick_ref2va_unet(&unets, &video_prefixes) {
         return Ok(found);
     }
 
@@ -2826,123 +2839,20 @@ async fn run_ref2vid(args: &VideoGenArgs, ctx: &ToolContext) -> Result<String> {
     .await
 }
 
-/// Query ComfyUI's live `/object_info` endpoint and report every available
-/// model-file option exposed by the loader nodes used in the MiniMax H3
-/// pipeline (UNET / CLIP / VAE / LoRA). This lets the tool discover what is
-/// actually installed on the server instead of relying only on the hardcoded
-/// `DEFAULT_*` filenames.
+/// List installed video-generation models on ComfyUI, strictly scoped to
+/// `[comfyui.model_prefixes].video` via the shared `comfyui` model engine.
 async fn run_list_models(args: &VideoGenArgs, ctx: &ToolContext) -> Result<String> {
-    let timeouts = ComfyTimeouts::for_videos(args.timeout_secs, &ctx.config.comfyui);
-    let (client, base) = build_client(&args.server_url, ctx).await?;
-
-    let url = api_url(&base, "object_info")?;
-    let resp = client
-        .get(url)
-        .timeout(std::time::Duration::from_secs(timeouts.request_secs))
-        .send()
-        .await
-        .with_context(|| "Failed to GET ComfyUI /object_info")?;
-    let status = resp.status();
-    let text = resp
-        .text()
-        .await
-        .with_context(|| "Failed to read ComfyUI /object_info body")?;
-    if !status.is_success() {
-        bail!("ComfyUI /object_info returned HTTP {status}: {text}");
-    }
-    let info: Value = serde_json::from_str(&text)
-        .with_context(|| "Invalid JSON from ComfyUI /object_info")?;
-
-    format_object_info(&info, &ctx.config.comfyui.video_model_prefixes)
-}
-
-/// Render the `/object_info` payload into a human-readable report of every
-/// available model-file option exposed by the MiniMax H3 loader nodes.
-/// When `prefixes` is non-empty, only model entries starting with one of the
-/// prefixes are shown (e.g. `["minimax_h3/"]` to hide image-gen models).
-fn format_object_info(info: &Value, prefixes: &[String]) -> Result<String> {
-    // Loader node classes that expose model-file pickers, in display order.
-    const LOADER_NODES: &[&str] =
-        &["UNETLoader", "CLIPLoader", "VAELoader", "LoraLoaderModelOnly"];
-
-    let mut out = String::new();
-    writeln!(out, "Available ComfyUI models (from /object_info):")?;
-    if !prefixes.is_empty() {
-        writeln!(out, "  (filtered to prefixes: {})", prefixes.join(", "))?;
-    }
-    writeln!(out)?;
-
-    for node in LOADER_NODES {
-        let Some(node_info) = info.get(node) else {
-            continue;
-        };
-        writeln!(out, "### {node}")?;
-        let mut found_any = false;
-        let mut filtered_out = 0usize;
-        for section in ["required", "optional"] {
-            let Some(params) = node_info
-                .get("input")
-                .and_then(|i| i.get(section))
-                .and_then(Value::as_object)
-            else {
-                continue;
-            };
-            for (param, spec) in params {
-                // A model picker looks like: [ [ "a.safetensors", ... ], {...} ]
-                if let Some(list) = spec.get(0).and_then(Value::as_array)
-                    && !list.is_empty()
-                    && list.iter().all(Value::is_string)
-                {
-                    found_any = true;
-                    // Apply prefix filter when configured, but only to items
-                    // that look like model file paths (contain `/` or end in a
-                    // known extension). This avoids filtering enum-like options
-                    // such as `type: ["minimax", "sdxl"]`.
-                    let all: Vec<&str> = list.iter().filter_map(Value::as_str).collect();
-                    let has_model_files = all.iter().any(|s| {
-                        s.contains('/') || s.ends_with(".safetensors") || s.ends_with(".ckpt")
-                    });
-                    let filtered: Vec<&str> = if prefixes.is_empty() || !has_model_files {
-                        all
-                    } else {
-                        let is_model_file =
-                            |s: &&str| s.contains('/') || s.ends_with(".safetensors") || s.ends_with(".ckpt");
-                        let hidden: Vec<&str> = all
-                            .iter()
-                            .filter(|s| is_model_file(s) && !prefixes.iter().any(|p| s.starts_with(p.as_str())))
-                            .copied()
-                            .collect();
-                        filtered_out += hidden.len();
-                        all.into_iter()
-                            .filter(|s| {
-                                (s.contains('/') || s.ends_with(".safetensors") || s.ends_with(".ckpt"))
-                                    && prefixes.iter().any(|p| s.starts_with(p.as_str()))
-                            })
-                            .collect()
-                    };
-                    if filtered.is_empty() {
-                        writeln!(out, "  {param}: (none match configured prefixes)")?;
-                    } else {
-                        writeln!(out, "  {param}:")?;
-                        for item in &filtered {
-                            writeln!(out, "    - {item}")?;
-                        }
-                    }
-                } else if let Some(scalar) = spec.get(0).and_then(Value::as_str) {
-                    found_any = true;
-                    writeln!(out, "  {param}: {scalar}")?;
-                }
-            }
-        }
-        if !found_any {
-            writeln!(out, "  (no model options reported)")?;
-        } else if filtered_out > 0 {
-            writeln!(out, "  ({filtered_out} non-matching entries hidden)")?;
-        }
-        writeln!(out)?;
-    }
-
-    Ok(out)
+    list_models_for_scope(
+        &ModelsListRequest {
+            scope: ModelScope::Video,
+            folder: &args.folder,
+            query: &args.query,
+            limit: args.limit,
+            server_url: &args.server_url,
+        },
+        ctx,
+    )
+    .await
 }
 
 // ── Output formatting ────────────────────────────────────────────────────────
@@ -3069,7 +2979,7 @@ pub struct Tool;
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "video_gen";
-    const DESCRIPTION: &'static str = "Generate videos with native stereo audio via a local or remote ComfyUI server using MiniMax H3 (configured under `[comfyui]` in config), plus local `ffmpeg` helpers for frame extraction and stitching. Every `txt2vid`, `img2vid`, and `ref2vid` run also captures a lossless PNG of the video's final frame so it can be inspected (e.g. with `image_analyze`) or used directly to continue the video. Actions: `txt2vid` (text-to-video with audio, t2va; default 1344x768, 5s @ 24fps), `img2vid` (first-frame and/or last-frame image-to-video with audio, fl2va; pass `first_frame=` and/or `last_frame=` — accepts local paths, ComfyUI filenames, or session selectors `attachment`, `attachment:1`, `last_generated`, `last_video` / `last_video:last_frame`; passing `last_video` continues from the previous video's captured final frame while preserving its exact dimensions and fps unless overridden; omitting both uses the latest TUI attachment or last generated image; auto-matches the input aspect ratio with the shorter side fixed at 768px (capped at 2048px on the longer side; falls back to ~0.9 MP if dimensions cannot be probed) unless `width`/`height`/`aspect_ratio` are specified), `ref2vid` (Full-Reference mode, ref2va via `MiniMaxH3ReferenceToVideo`; accepts up to 9 `ref_images` [`<Picture 1..9>`], up to 3 `ref_videos` [`<Video 1..3>`, 2–15s @ 24fps; `include_video_audio=true` by default pairs each soundtrack as `<Audio j>`], and up to 3 standalone `ref_audios` [`<Audio j>` after video soundtracks]; auto-discovers a `*ref2va*` UNET from ComfyUI or uses `[comfyui] ref_unet_name` / `unet_name=`; use the 6-section Full-Reference prompt format from the `video_gen` knowledge collection's Full-Reference Mode Prompt Guide), `extract_frame` (extract `frame=\"last\"|\"first\"|\"-N\"|\"<index>\"` or `timestamp=<secs>` from any local video or `last_video`/`video:N` into a PNG via `ffmpeg`), `stitch` (concatenate 2+ clips from `videos=[...]` or all clips generated in this session into one MP4 via `ffmpeg`, trimming `trim_seam_frames` duplicate leading frames — default 1; use `0` for `ref2vid` continuations or hard cuts — and applying a sync-locked stereo audio crossfade), `list_models` (query ComfyUI's live `/object_info` endpoint and report every available model grouped by UNET / CLIP / VAE / LoRA). Set `turbo=true` to enable the 8-step turbo LoRA (default `false`, 20 steps), and stack additional LoRAs via `lora_name` or `loras=[...]`. In interactive sessions, generation submits immediately and polls/downloads asynchronously in the background (pass `wait=true` to block until completion). Use `/jobs` to inspect or cancel Archon background tasks, or `comfyui` (`queue`, `history`, `interrupt`) to inspect/control ComfyUI directly.";
+    const DESCRIPTION: &'static str = "Generate videos with native stereo audio via a local or remote ComfyUI server using MiniMax H3 (configured under `[comfyui]` in config), plus local `ffmpeg` helpers for frame extraction and stitching. Every `txt2vid`, `img2vid`, and `ref2vid` run also captures a lossless PNG of the video's final frame so it can be inspected (e.g. with `image_analyze`) or used directly to continue the video. Actions: `txt2vid` (text-to-video with audio, t2va; default 1344x768, 5s @ 24fps), `img2vid` (first-frame and/or last-frame image-to-video with audio, fl2va; pass `first_frame=` and/or `last_frame=` — accepts local paths, ComfyUI filenames, or session selectors `attachment`, `attachment:1`, `last_generated`, `last_video` / `last_video:last_frame`; passing `last_video` continues from the previous video's captured final frame while preserving its exact dimensions and fps unless overridden; omitting both uses the latest TUI attachment or last generated image; auto-matches the input aspect ratio with the shorter side fixed at 768px (capped at 2048px on the longer side; falls back to ~0.9 MP if dimensions cannot be probed) unless `width`/`height`/`aspect_ratio` are specified), `ref2vid` (Full-Reference mode, ref2va via `MiniMaxH3ReferenceToVideo`; accepts up to 9 `ref_images` [`<Picture 1..9>`], up to 3 `ref_videos` [`<Video 1..3>`, 2–15s @ 24fps; `include_video_audio=true` by default pairs each soundtrack as `<Audio j>`], and up to 3 standalone `ref_audios` [`<Audio j>` after video soundtracks]; auto-discovers a `*ref2va*` UNET from ComfyUI or uses `[comfyui] ref_unet_name` / `unet_name=`; use the 6-section Full-Reference prompt format from the `video_gen` knowledge collection's Full-Reference Mode Prompt Guide), `extract_frame` (extract `frame=\"last\"|\"first\"|\"-N\"|\"<index>\"` or `timestamp=<secs>` from any local video or `last_video`/`video:N` into a PNG via `ffmpeg`), `stitch` (concatenate 2+ clips from `videos=[...]` or all clips generated in this session into one MP4 via `ffmpeg`, trimming `trim_seam_frames` duplicate leading frames — default 1; use `0` for `ref2vid` continuations or hard cuts — and applying a sync-locked stereo audio crossfade), `list_models` (list installed video models and LoRAs from ComfyUI, strictly scoped to `[comfyui.model_prefixes].video` and grouped by model family prefix; optionally filter with `folder=` and `query=`). Set `turbo=true` to enable the 8-step turbo LoRA (default `false`, 20 steps), and stack additional LoRAs via `lora_name` or `loras=[...]`. In interactive sessions, generation submits immediately and polls/downloads asynchronously in the background (pass `wait=true` to block until completion). Use `/jobs` to inspect or cancel Archon background tasks, or `comfyui` (`queue`, `history`, `interrupt`) to inspect/control ComfyUI directly.";
     const SUBACTIONS: &'static [&'static str] = &[
         "txt2vid",
         "img2vid",
@@ -3132,7 +3042,7 @@ impl ToolMeta for Tool {
                     Some("stitch".to_string())
                 }
             }
-            "list_models" => Some("list_models".to_string()),
+            "list_models" => Some(format_list_models_label(args)),
             _ => Some(action.to_string()),
         }
     }
@@ -3701,108 +3611,65 @@ mod tests {
             Tool::header_label(&json!({ "action": "list_models" })).as_deref(),
             Some("list_models")
         );
+        assert_eq!(
+            Tool::header_label(&json!({ "action": "list_models", "folder": "loras" })).as_deref(),
+            Some("list_models [loras]")
+        );
         // And it deserializes from JSON.
         let args: VideoGenArgs =
             crate::tools::parse_args(&json!({ "action": "list_models" }), Tool::NAME).unwrap();
         assert_eq!(args.action, VideoGenAction::ListModels);
     }
 
-    #[test]
-    fn format_object_info_reports_loader_options() {
-        let info = json!({
-            "UNETLoader": { "input": { "required": { "unet_name": [ ["a.safetensors", "b.safetensors"], {}] } } },
-            "CLIPLoader": { "input": { "required": {
-                "clip_name1": [ ["clip1.safetensors"], {} ],
-                "type": [ ["minimax", "sdxl"], {} ]
-            } } },
-            "VAELoader": { "input": { "required": { "vae_name": [ ["vae.safetensors"], {}] } } },
-            "LoraLoaderModelOnly": { "input": { "required": { "name": [ ["lora1.safetensors", "lora2.safetensors"], {}] } } },
-            "SomeOtherNode": { "input": { "required": { "foo": [ ["ignored"], {}] } } }
-        });
-        let out = format_object_info(&info, &[]).unwrap();
-        assert!(out.contains("### UNETLoader"));
-        assert!(out.contains("unet_name:"));
-        assert!(out.contains("- a.safetensors"));
-        assert!(out.contains("- b.safetensors"));
-        assert!(out.contains("### CLIPLoader"));
-        assert!(out.contains("clip_name1:"));
-        assert!(out.contains("type:"));
-        assert!(out.contains("- minimax"));
-        assert!(out.contains("### VAELoader"));
-        assert!(out.contains("- vae.safetensors"));
-        assert!(out.contains("### LoraLoaderModelOnly"));
-        assert!(out.contains("- lora1.safetensors"));
-        // Non-loader nodes are not reported.
-        assert!(!out.contains("SomeOtherNode"));
-        assert!(!out.contains("ignored"));
-    }
+    #[tokio::test]
+    async fn list_models_uses_video_scope_and_hides_other_modalities() {
+        use axum::{Json, Router, extract::Path as AxumPath, routing::get};
 
-    #[test]
-    fn format_object_info_handles_missing_nodes() {
-        let out = format_object_info(&json!({}), &[]).unwrap();
-        // Header is still emitted; no loader sections appear.
-        assert!(out.contains("Available ComfyUI models"));
-        assert!(!out.contains("### "));
-    }
-
-    #[test]
-    fn format_object_info_filters_by_prefix() {
-        let info = json!({
-            "UNETLoader": { "input": { "required": { "unet_name": [
-                ["minimax_h3/video_model.safetensors", "sdxl_base.safetensors", "flux_dev.safetensors"], {}
-            ] } } },
-            "CLIPLoader": { "input": { "required": {
-                "clip_name1": [ ["minimax_h3/clip.safetensors", "sdxl_clip.safetensors"], {} ],
-                "type": [ ["minimax", "sdxl"], {} ]
-            } } },
-            "VAELoader": { "input": { "required": { "vae_name": [
-                ["minimax_h3/video_vae.safetensors", "sdxl_vae.safetensors"], {}
-            ] } } },
-            "LoraLoaderModelOnly": { "input": { "required": { "name": [
-                ["minimax_h3/turbo_lora.safetensors", "style_lora.safetensors"], {}
-            ] } } }
+        let app = Router::new()
+            .route(
+                "/api/models",
+                get(|| async { Json(json!(["diffusion_models", "loras", "checkpoints"])) }),
+            )
+            .route(
+                "/api/models/{folder}",
+                get(|AxumPath(folder): AxumPath<String>| async move {
+                    match folder.as_str() {
+                        "diffusion_models" => Json(json!([
+                            "minimax_h3/video_model.safetensors",
+                            "krea2/krea2_turbo_fp8_scaled.safetensors"
+                        ])),
+                        "loras" => Json(json!([
+                            "minimax_h3/turbo_lora.safetensors",
+                            "krea2/darkbrush.safetensors",
+                            "yue2/ar_lora.safetensors"
+                        ])),
+                        "checkpoints" => Json(json!(["yue2/yue2_3b.safetensors"])),
+                        _ => Json(json!([])),
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
         });
 
-        // With no prefixes, all models are shown.
-        let out_all = format_object_info(&info, &[]).unwrap();
-        assert!(out_all.contains("- minimax_h3/video_model.safetensors"));
-        assert!(out_all.contains("- sdxl_base.safetensors"));
-        assert!(out_all.contains("- flux_dev.safetensors"));
+        let out_dir = tempfile::tempdir().unwrap();
+        let ctx = test_video_ctx(None, None, out_dir.path());
+        let args: VideoGenArgs = crate::tools::parse_args(
+            &json!({ "action": "list_models", "server_url": format!("http://{addr}") }),
+            Tool::NAME,
+        )
+        .unwrap();
+        let out = Tool::execute(args, &ctx).await.unwrap();
+        assert!(out.contains("### minimax_h3/ (2)"), "got:\n{out}");
+        assert!(out.contains("minimax_h3/video_model.safetensors"), "got:\n{out}");
+        assert!(out.contains("minimax_h3/turbo_lora.safetensors"), "got:\n{out}");
+        assert!(!out.contains("krea2/"), "image leaked:\n{out}");
+        assert!(!out.contains("yue2/"), "audio leaked:\n{out}");
+        assert!(out.contains("outside configured video prefixes hidden"), "got:\n{out}");
 
-        // With "minimax_h3/" prefix, only matching models are shown.
-        let prefixes = vec!["minimax_h3/".to_string()];
-        let out_filtered = format_object_info(&info, &prefixes).unwrap();
-        assert!(out_filtered.contains("(filtered to prefixes: minimax_h3/)"));
-        assert!(out_filtered.contains("- minimax_h3/video_model.safetensors"));
-        assert!(out_filtered.contains("- minimax_h3/clip.safetensors"));
-        assert!(out_filtered.contains("- minimax_h3/video_vae.safetensors"));
-        assert!(out_filtered.contains("- minimax_h3/turbo_lora.safetensors"));
-        // Non-matching models are hidden.
-        assert!(!out_filtered.contains("- sdxl_base.safetensors"));
-        assert!(!out_filtered.contains("- flux_dev.safetensors"));
-        assert!(!out_filtered.contains("- sdxl_clip.safetensors"));
-        assert!(!out_filtered.contains("- sdxl_vae.safetensors"));
-        assert!(!out_filtered.contains("- style_lora.safetensors"));
-        // Filtered-out count is reported.
-        assert!(out_filtered.contains("non-matching entries hidden"));
-
-        // Scalar params (like "type") are still shown unfiltered.
-        assert!(out_filtered.contains("type:"));
-        assert!(out_filtered.contains("- minimax"));
-        assert!(out_filtered.contains("- sdxl"));
-    }
-
-    #[test]
-    fn format_object_info_prefix_no_match_shows_placeholder() {
-        let info = json!({
-            "UNETLoader": { "input": { "required": { "unet_name": [
-                ["sdxl_base.safetensors"], {}
-            ] } } }
-        });
-        let prefixes = vec!["minimax_h3/".to_string()];
-        let out = format_object_info(&info, &prefixes).unwrap();
-        assert!(out.contains("(none match configured prefixes)"));
-        assert!(!out.contains("- sdxl_base.safetensors"));
+        handle.abort();
     }
 
     fn test_video_ctx(
@@ -5204,7 +5071,7 @@ mod tests {
         std::fs::write(&ref_aud, b"RIFFfakewav").unwrap();
 
         let mut ctx = test_video_ctx(Some("sess-ref2vid-e2e"), None, out_dir.path());
-        ctx.config.comfyui.video_model_prefixes = vec!["minimax_h3/".into()];
+        ctx.config.comfyui.model_prefixes.video = Some(vec!["minimax_h3/".into()]);
 
         record_generated_video(
             Some("sess-ref2vid-e2e"),

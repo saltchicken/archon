@@ -18,9 +18,9 @@ use super::comfyui::{
 use super::{
     AsyncTool, ToolContext, ToolMeta,
     comfyui::{
-        ComfyTimeouts, InputImageSource, ResolvedLora, SavedMedia, SubmitSpec,
-        append_lora_triggers, build_client,
-        chain_loras, format_prompt_label, format_prompt_label_str, format_saved_media,
+        ComfyTimeouts, InputImageSource, ModelScope, ModelsListRequest, ResolvedLora, SavedMedia,
+        SubmitSpec, append_lora_triggers, build_client, chain_loras, format_list_models_label,
+        format_prompt_label, format_prompt_label_str, format_saved_media, list_models_for_scope,
         parse_aspect_ratio, random_seed, resolve_input_image, resolve_lora_specs, snap_dim,
         str_or_default, submit_with_bg_support, upload_source,
     },
@@ -222,6 +222,10 @@ enum ImageGenAction {
     /// Re-render an input image with a text prompt (image-to-image).
     #[serde(rename = "img2img")]
     Img2Img,
+    /// List installed image-generation models on ComfyUI (scoped to
+    /// `[comfyui.model_prefixes].image` and grouped by model family prefix).
+    #[serde(rename = "list_models")]
+    ListModels,
 }
 
 // ── Args ─────────────────────────────────────────────────────────────────────
@@ -229,7 +233,7 @@ enum ImageGenAction {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ImageGenArgs {
-    /// The image_gen action to run (`edit`, `txt2img`, or `img2img`).
+    /// The image_gen action to run (`edit`, `txt2img`, `img2img`, or `list_models`).
     action: ImageGenAction,
     /// Model preset for `txt2img` / `img2img`:
     /// - `"krea2"`: Krea2 Turbo (8 steps, cfg 1.0, `euler`/`simple`, `zero_out` negative, standard latent).
@@ -387,6 +391,17 @@ pub struct ImageGenArgs {
     /// CLI, subagents, hooks, and tests, actions always run synchronously.
     #[serde(default)]
     wait: Option<bool>,
+    /// For `list_models`: restrict listing to a single ComfyUI model folder
+    /// (e.g. `"loras"`, `"diffusion_models"`, `"vae"`, `"text_encoders"`).
+    #[serde(default)]
+    folder: String,
+    /// For `list_models`: case-insensitive substring filter applied to model
+    /// filenames within the `image` scope.
+    #[serde(default)]
+    query: String,
+    /// For `list_models`: maximum models shown per folder (default `50`, max `500`).
+    #[serde(default)]
+    limit: Option<usize>,
 }
 
 // ── Dimension resolution ─────────────────────────────────────────────────────
@@ -1336,18 +1351,32 @@ fn extract_images(outputs: &Value) -> Vec<(String, String, String)> {
         .collect()
 }
 
+async fn run_list_models(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
+    list_models_for_scope(
+        &ModelsListRequest {
+            scope: ModelScope::Image,
+            folder: &args.folder,
+            query: &args.query,
+            limit: args.limit,
+            server_url: &args.server_url,
+        },
+        ctx,
+    )
+    .await
+}
+
 // ── Tool wiring ──────────────────────────────────────────────────────────────
 
 pub struct Tool;
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "image_gen";
-    const DESCRIPTION: &'static str = "Generate or edit images via a local or remote ComfyUI server (configured under `[comfyui]` in config). Actions: `edit` (apply an edit instruction using Qwen Image 2.1; pass `image=` as the canvas `<image1>` and optional `reference_images=[...]` for reference images `<image2>`, `<image3>`, ... — accepts local paths, ComfyUI filenames, or session selectors `attachment`, `attachment:1`, `last_generated`; in multi-image prompts refer to images as `<image1>`, `<image2>`, ...), `txt2img` (generate an image from a text prompt using equal first-class `preset` profiles — `\"krea2\"` for Krea2 Turbo (8 steps, cfg 1.0, `euler`/`simple`, `zero_out` negative, standard latent) or `\"moss_image\"` for MOSS-Image SFT (25 steps, cfg 2.5, `er_sde`/`simple`, encoded negative prompt with recommended default, FLUX.2 latent with 16px alignment, optional `slg=true` for Skip Layer Guidance); omit `preset` to use `[comfyui] image_preset` or `\"krea2\"`; supports stacking LoRAs via `loras` and per-call overrides for `unet_name`, `clip_name`, `clip_type`, `vae_name`, `latent_type`, `negative_mode`, `negative_prompt`, and sampler settings), `img2img` (re-render an input image with a text prompt using the same `preset` profiles, LoRA stacking, `slg`, and overrides as `txt2img`; pass `image=` or attach in the TUI, and set `denoise` < 1.0 to preserve structure). In interactive sessions, generation/editing actions submit immediately and poll/download asynchronously in the background so the image appears in chat automatically when finished (pass `wait=true` to block until completion). Use `/jobs` to inspect or cancel Archon background tasks, or `comfyui` (`queue`, `history`, `interrupt`) to inspect/control ComfyUI directly.";
-    const SUBACTIONS: &'static [&'static str] = &["edit", "txt2img", "img2img"];
+    const DESCRIPTION: &'static str = "Generate or edit images via a local or remote ComfyUI server (configured under `[comfyui]` in config). Actions: `edit` (apply an edit instruction using Qwen Image 2.1; pass `image=` as the canvas `<image1>` and optional `reference_images=[...]` for reference images `<image2>`, `<image3>`, ... — accepts local paths, ComfyUI filenames, or session selectors `attachment`, `attachment:1`, `last_generated`; in multi-image prompts refer to images as `<image1>`, `<image2>`, ...), `txt2img` (generate an image from a text prompt using equal first-class `preset` profiles — `\"krea2\"` for Krea2 Turbo (8 steps, cfg 1.0, `euler`/`simple`, `zero_out` negative, standard latent) or `\"moss_image\"` for MOSS-Image SFT (25 steps, cfg 2.5, `er_sde`/`simple`, encoded negative prompt with recommended default, FLUX.2 latent with 16px alignment, optional `slg=true` for Skip Layer Guidance); omit `preset` to use `[comfyui] image_preset` or `\"krea2\"`; supports stacking LoRAs via `loras` and per-call overrides for `unet_name`, `clip_name`, `clip_type`, `vae_name`, `latent_type`, `negative_mode`, `negative_prompt`, and sampler settings), `img2img` (re-render an input image with a text prompt using the same `preset` profiles, LoRA stacking, `slg`, and overrides as `txt2img`; pass `image=` or attach in the TUI, and set `denoise` < 1.0 to preserve structure), `list_models` (list installed image models and LoRAs from ComfyUI, strictly scoped to `[comfyui.model_prefixes].image` and grouped by model family prefix; optionally filter with `folder=` and `query=`). In interactive sessions, generation/editing actions submit immediately and poll/download asynchronously in the background so the image appears in chat automatically when finished (pass `wait=true` to block until completion). Use `/jobs` to inspect or cancel Archon background tasks, or `comfyui` (`queue`, `history`, `interrupt`) to inspect/control ComfyUI directly.";
+    const SUBACTIONS: &'static [&'static str] = &["edit", "txt2img", "img2img", "list_models"];
     const DEFAULT_ACTION: Option<&'static str> = None;
-    const PARAM_HINT: &'static str = "<edit|txt2img|img2img> [preset=krea2|moss_image] [prompt=...] [image=...] [reference_images=[...]] [width=..] [height=..] [aspect_ratio=16:9] [seed=..] [steps=..] [cfg=..] [denoise=..] [slg=true|false] [negative_prompt=..] [lora=.. | loras=[{name,strength,trigger},...]]";
+    const PARAM_HINT: &'static str = "<edit|txt2img|img2img|list_models> [preset=krea2|moss_image] [prompt=...] [image=...] [reference_images=[...]] [folder=loras] [query=...] [width=..] [height=..] [aspect_ratio=16:9] [seed=..] [steps=..] [cfg=..] [denoise=..] [slg=true|false] [negative_prompt=..] [lora=.. | loras=[{name,strength,trigger},...]]";
     const SHORT_SUMMARY: &'static str =
-        "Generate or edit images via ComfyUI (edit, txt2img, img2img; presets: krea2, moss_image).";
+        "Generate or edit images via ComfyUI (edit, txt2img, img2img, list_models; presets: krea2, moss_image).";
     type Args = ImageGenArgs;
 
     fn positional_keys(
@@ -1361,6 +1390,7 @@ impl ToolMeta for Tool {
             "edit" => &["prompt", "image"],
             "txt2img" => &["prompt"],
             "img2img" => &["prompt", "image"],
+            "list_models" => &[],
             _ => &["prompt"],
         }
     }
@@ -1381,6 +1411,7 @@ impl ToolMeta for Tool {
                     Some(format_prompt_label(action, args))
                 }
             }
+            "list_models" => Some(format_list_models_label(args)),
             _ => Some(action.to_string()),
         }
     }
@@ -1396,6 +1427,7 @@ impl AsyncTool for Tool {
             ImageGenAction::Edit => run_edit(&args, ctx).await,
             ImageGenAction::Txt2Img => run_txt2img(&args, ctx).await,
             ImageGenAction::Img2Img => run_img2img(&args, ctx).await,
+            ImageGenAction::ListModels => run_list_models(&args, ctx).await,
         }
     }
 }
@@ -4990,5 +5022,82 @@ mod tests {
         .unwrap();
         assert_eq!(args.loras.len(), 1);
         assert_eq!(args.loras[0].strength, Some(1.0));
+    }
+
+    #[tokio::test]
+    async fn list_models_metadata_and_image_scope_isolation() {
+        use axum::{Json, Router, extract::Path as AxumPath, routing::get};
+
+        let mut map = serde_json::Map::new();
+        assert_eq!(Tool::positional_keys("list_models", &map), &["action"]);
+        map.insert("action".into(), json!("list_models"));
+        assert_eq!(Tool::positional_keys("anything", &map), &[] as &[&str]);
+        assert_eq!(
+            Tool::header_label(&json!({ "action": "list_models" })).as_deref(),
+            Some("list_models")
+        );
+        assert_eq!(
+            Tool::header_label(&json!({ "action": "list_models", "folder": "loras" })).as_deref(),
+            Some("list_models [loras]")
+        );
+
+        let app = Router::new()
+            .route(
+                "/api/models",
+                get(|| async { Json(json!(["diffusion_models", "loras", "checkpoints"])) }),
+            )
+            .route(
+                "/api/models/{folder}",
+                get(|AxumPath(folder): AxumPath<String>| async move {
+                    match folder.as_str() {
+                        "diffusion_models" => Json(json!([
+                            "krea2/krea2_turbo_fp8_scaled.safetensors",
+                            "moss_image/moss_image_sft_int8_convrot.safetensors",
+                            "qwen_image/qwen_image_2.1_int8_convrot.safetensors",
+                            "minimax_h3/minimax_h3_fl2va.safetensors"
+                        ])),
+                        "loras" => Json(json!([
+                            "krea2/krea2_darkbrush.safetensors",
+                            "minimax_h3/turbo.safetensors",
+                            "yue2/ar_lora_inst_v3abc.safetensors"
+                        ])),
+                        "checkpoints" => Json(json!(["yue2/yue2_3b_int8_convrot.safetensors"])),
+                        _ => Json(json!([])),
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut cfg = crate::config::Config::default();
+        cfg.comfyui.server_url = format!("http://{addr}");
+        cfg.comfyui.allow_private = true;
+        let ctx = ToolContext {
+            root: std::env::temp_dir(),
+            active_skill: None,
+            session_id: None,
+            session_tools: crate::tools::SessionToolState::default(),
+            config: cfg,
+            attachments: None,
+            bg_tasks: None,
+            max_output_size: 16_384,
+        };
+
+        let args: ImageGenArgs = crate::tools::parse_args(
+            &json!({ "action": "list_models", "server_url": format!("http://{addr}") }),
+            Tool::NAME,
+        )
+        .unwrap();
+        let out = Tool::execute(args, &ctx).await.unwrap();
+        assert!(out.contains("### krea2/ (2)"), "got:\n{out}");
+        assert!(out.contains("### qwen_image/ (1)"), "got:\n{out}");
+        assert!(out.contains("### moss_image/ (1)"), "got:\n{out}");
+        assert!(!out.contains("minimax_h3/"), "video leaked:\n{out}");
+        assert!(!out.contains("yue2/"), "audio leaked:\n{out}");
+
+        handle.abort();
     }
 }

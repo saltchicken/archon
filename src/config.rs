@@ -193,10 +193,91 @@ pub const DEFAULT_COMFYUI_AUDIO_POLL_TIMEOUT_SECS: u64 = 600;
 pub const DEFAULT_COMFYUI_POLL_INTERVAL_MS: u64 = 1000;
 const MIN_COMFYUI_POLL_INTERVAL_MS: u64 = 50;
 
+pub const DEFAULT_COMFYUI_IMAGE_MODEL_PREFIXES: &[&str] = &["krea2/", "qwen_image/", "moss_image/"];
+pub const DEFAULT_COMFYUI_VIDEO_MODEL_PREFIXES: &[&str] = &["minimax_h3/"];
+pub const DEFAULT_COMFYUI_AUDIO_MODEL_PREFIXES: &[&str] = &["yue2/"];
+
+/// Per-modality model path prefix filters under `[comfyui.model_prefixes]`.
+///
+/// Omitting a modality (`None`) falls back to Archon's built-in preset prefixes
+/// (`krea2/`, `qwen_image/`, `moss_image/` for image; `minimax_h3/` for video;
+/// `yue2/` for audio). Passing an explicit empty list (`[]`) disables prefix
+/// filtering for that modality.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ComfyModelPrefixes {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<Vec<String>>,
+}
+
+impl ComfyModelPrefixes {
+    pub fn is_empty(&self) -> bool {
+        self.image.is_none() && self.video.is_none() && self.audio.is_none()
+    }
+
+    fn normalize(configured: Option<&[String]>, defaults: &[&str]) -> Vec<String> {
+        match configured {
+            Some(list) => list
+                .iter()
+                .map(|s| s.trim().replace('\\', "/"))
+                .filter(|s| !s.is_empty())
+                .collect(),
+            None => defaults.iter().map(|s| (*s).to_string()).collect(),
+        }
+    }
+
+    /// Resolved prefix list for `image` models (`image_gen list_models`,
+    /// `comfyui models scope=image`).
+    pub fn resolved_image(&self) -> Vec<String> {
+        Self::normalize(
+            self.image.as_deref(),
+            DEFAULT_COMFYUI_IMAGE_MODEL_PREFIXES,
+        )
+    }
+
+    /// Resolved prefix list for `video` models (`video_gen list_models`,
+    /// `video_gen ref2vid` auto-discovery, `comfyui models scope=video`).
+    pub fn resolved_video(&self) -> Vec<String> {
+        Self::normalize(
+            self.video.as_deref(),
+            DEFAULT_COMFYUI_VIDEO_MODEL_PREFIXES,
+        )
+    }
+
+    /// Resolved prefix list for `audio` models (`audio_gen list_models`,
+    /// `comfyui models scope=audio`).
+    pub fn resolved_audio(&self) -> Vec<String> {
+        Self::normalize(
+            self.audio.as_deref(),
+            DEFAULT_COMFYUI_AUDIO_MODEL_PREFIXES,
+        )
+    }
+
+    /// Deduplicated union of all configured/default modality prefixes.
+    pub fn all_resolved(&self) -> Vec<String> {
+        let mut all = Vec::new();
+        for p in self
+            .resolved_image()
+            .into_iter()
+            .chain(self.resolved_video())
+            .chain(self.resolved_audio())
+        {
+            if !all.iter().any(|e: &String| e.eq_ignore_ascii_case(&p)) {
+                all.push(p);
+            }
+        }
+        all
+    }
+}
+
 /// Settings for connecting `comfyui`, `image_gen`, `video_gen`, and `audio_gen`
 /// to a local or remote ComfyUI instance.
 #[derive(Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ComfyUiSettings {
     /// Base URL of the ComfyUI server (e.g. `"http://192.168.1.50:8188"` or
     /// `"https://comfy.example.com/comfyui/"`). Blank falls back to
@@ -262,11 +343,14 @@ pub struct ComfyUiSettings {
     /// (default) falls back to `"krea2"`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub image_preset: String,
-    /// When non-empty, `video_gen list_models` only shows model entries whose
-    /// name starts with one of these prefixes (e.g. `["minimax_h3/"]`).
-    /// Empty (default) shows all models reported by ComfyUI.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub video_model_prefixes: Vec<String>,
+    /// Per-modality model path prefixes (`[comfyui.model_prefixes]`) used to
+    /// isolate `image`, `video`, and `audio` models in `comfyui models` and
+    /// `*_gen list_models` (as well as `video_gen ref2vid` UNET auto-discovery).
+    /// Unset keys fall back to built-in preset prefixes; an explicit `[]`
+    /// disables prefix filtering for that modality. Kept after all scalar keys
+    /// so TOML serialization emits subtables last.
+    #[serde(default, skip_serializing_if = "ComfyModelPrefixes::is_empty")]
+    pub model_prefixes: ComfyModelPrefixes,
     /// Optional extra HTTP headers sent on every ComfyUI request (e.g. reverse
     /// proxy headers such as `CF-Access-Client-Id`, `X-API-Key`, or a custom
     /// `Authorization` scheme). Blank header values are ignored. Kept last so
@@ -302,7 +386,7 @@ impl std::fmt::Debug for ComfyUiSettings {
             .field("audio_output_dir", &self.audio_output_dir)
             .field("ref_unet_name", &self.ref_unet_name)
             .field("image_preset", &self.image_preset)
-            .field("video_model_prefixes", &self.video_model_prefixes)
+            .field("model_prefixes", &self.model_prefixes)
             .field("headers", &redacted_headers)
             .finish()
     }
@@ -367,7 +451,7 @@ impl Default for ComfyUiSettings {
             audio_output_dir: String::new(),
             ref_unet_name: String::new(),
             image_preset: String::new(),
-            video_model_prefixes: Vec::new(),
+            model_prefixes: ComfyModelPrefixes::default(),
         }
     }
 }
@@ -1280,6 +1364,9 @@ impl Default for AppSettings {
                 "comfyui:queue",
                 "comfyui:models",
                 "comfyui:system_stats",
+                "image_gen:list_models",
+                "video_gen:list_models",
+                "audio_gen:list_models",
                 "lua:lint",
                 "lua:fmt_check",
                 "lua:test",
@@ -2167,11 +2254,43 @@ allow_private = true
 poll_interval_ms = 10
 output_dir = "~/Pictures/comfy"
 
+[comfyui.model_prefixes]
+image = ["krea2/", "flux/"]
+video = []
+
 [comfyui.headers]
 CF-Access-Client-Id = "abc"
 "#,
         )
         .unwrap();
+        assert_eq!(
+            partial.comfyui.model_prefixes.resolved_image(),
+            vec!["krea2/", "flux/"]
+        );
+        assert!(partial.comfyui.model_prefixes.resolved_video().is_empty());
+        assert_eq!(
+            partial.comfyui.model_prefixes.resolved_audio(),
+            vec!["yue2/"]
+        );
+        assert_eq!(
+            def.model_prefixes.resolved_image(),
+            vec!["krea2/", "qwen_image/", "moss_image/"]
+        );
+        assert_eq!(def.model_prefixes.resolved_video(), vec!["minimax_h3/"]);
+        assert_eq!(def.model_prefixes.resolved_audio(), vec!["yue2/"]);
+
+        // Unknown keys under [comfyui] fail loudly instead of being silently ignored.
+        let unknown_key_err = toml::from_str::<Config>(
+            r#"
+[comfyui]
+image_model_prefixes = ["krea2/"]
+"#,
+        )
+        .unwrap_err();
+        assert!(
+            unknown_key_err.to_string().contains("image_model_prefixes"),
+            "unexpected error: {unknown_key_err}"
+        );
         assert_eq!(
             partial.comfyui.resolved_server_url(),
             "https://comfy.example.com/app/"
@@ -2213,7 +2332,7 @@ CF-Access-Client-Id = "abc"
             audio_output_dir: String::new(),
             ref_unet_name: String::new(),
             image_preset: String::new(),
-            video_model_prefixes: Vec::new(),
+            model_prefixes: ComfyModelPrefixes::default(),
         };
         assert_eq!(
             blank.resolved_video_poll_timeout_secs(),

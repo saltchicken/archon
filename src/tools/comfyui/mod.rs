@@ -12,6 +12,9 @@ pub(super) use client::*;
 pub(crate) use client::{
     resolve_audio_output_dir, resolve_image_output_dir, resolve_video_output_dir,
 };
+pub(super) use inspect::{
+    ModelScope, ModelsListRequest, format_list_models_label, list_models_for_scope,
+};
 
 use super::{AsyncTool, ToolContext, ToolMeta};
 use crate::config::Config;
@@ -36,7 +39,8 @@ enum ComfyUiAction {
     /// and pending prompts (including runs started outside Archon).
     Queue,
     /// List installed models on ComfyUI (`GET /models` / `GET /models/{folder}`,
-    /// with `/object_info` fallback), filterable by `folder` and `query`.
+    /// with `/object_info` fallback), filterable by `scope`
+    /// (`all`/`image`/`video`/`audio`/`unassigned`), `folder`, and `query`.
     Models,
     /// Inspect ComfyUI server versions, system RAM, and GPU/VRAM usage
     /// (`GET /system_stats`).
@@ -88,6 +92,12 @@ pub struct ComfyUiArgs {
     /// max `50`) still sets `max_items`. Takes precedence over `raw`.
     #[serde(default)]
     raw_json: Option<bool>,
+    /// For `models`: restrict listing to a modality scope (`all`, `image`,
+    /// `video`, `audio`, or `unassigned`). Defaults to `all`. Scoped views
+    /// apply `[comfyui.model_prefixes]` and group models by family prefix
+    /// first, then folder, so image/video/audio models never mix.
+    #[serde(default)]
+    scope: ModelScope,
     /// For `models`: restrict listing to a single ComfyUI model folder (e.g.
     /// `"loras"`, `"diffusion_models"`, `"unet"`, `"vae"`, `"text_encoders"`,
     /// `"checkpoints"`). Omit to list all non-empty folders.
@@ -120,7 +130,7 @@ pub struct Tool;
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "comfyui";
-    const DESCRIPTION: &'static str = "Inspect and manage a ComfyUI server configured under `[comfyui]` in config. Actions: `history` (inspect recent runs or a specific `prompt_id` — status, duration, error details, models/LoRAs/prompts/sampler params, and outputs; pass `limit=1` for the last run, `raw=true` for the full prompt graph, or `raw_json=true` for the raw unprocessed JSON response body), `queue` (live running and pending jobs on the server), `models` (list installed models from `/models` with `/object_info` fallback, filterable by `folder=` and `query=`), `system_stats` (GPU/VRAM, RAM, ComfyUI/PyTorch/Python versions), `free` (unload models and/or free VRAM via `/free`), `interrupt` (interrupt current run, cancel a specific `prompt_id`, and/or `clear_queue=true`), and `fetch_output` (download outputs from `prompt_id` or the latest run into Archon's local image/video output directory).";
+    const DESCRIPTION: &'static str = "Inspect and manage a ComfyUI server configured under `[comfyui]` in config. Actions: `history` (inspect recent runs or a specific `prompt_id` — status, duration, error details, models/LoRAs/prompts/sampler params, and outputs; pass `limit=1` for the last run, `raw=true` for the full prompt graph, or `raw_json=true` for the raw unprocessed JSON response body), `queue` (live running and pending jobs on the server), `models` (list installed models from `/models` with `/object_info` fallback, filterable by `scope=all|image|video|audio|unassigned`, `folder=`, and `query=`; scoped views apply `[comfyui.model_prefixes]` and group by family prefix first), `system_stats` (GPU/VRAM, RAM, ComfyUI/PyTorch/Python versions), `free` (unload models and/or free VRAM via `/free`), `interrupt` (interrupt current run, cancel a specific `prompt_id`, and/or `clear_queue=true`), and `fetch_output` (download outputs from `prompt_id` or the latest run into Archon's local image/video output directory).";
     const SUBACTIONS: &'static [&'static str] = &[
         "history",
         "queue",
@@ -131,7 +141,7 @@ impl ToolMeta for Tool {
         "fetch_output",
     ];
     const DEFAULT_ACTION: Option<&'static str> = Some("history");
-    const PARAM_HINT: &'static str = "<history|queue|models|system_stats|free|interrupt|fetch_output> [prompt_id=...] [limit=5] [folder=loras] [query=...] [raw=true] [raw_json=true] [unload_models=true] [free_memory=true] [clear_queue=true]";
+    const PARAM_HINT: &'static str = "<history|queue|models|system_stats|free|interrupt|fetch_output> [prompt_id=...] [limit=5] [scope=all|image|video|audio|unassigned] [folder=loras] [query=...] [raw=true] [raw_json=true] [unload_models=true] [free_memory=true] [clear_queue=true]";
     const SHORT_SUMMARY: &'static str = "Inspect and manage a ComfyUI server (history, queue, models, system_stats, free, interrupt, fetch_output).";
     type Args = ComfyUiArgs;
 
@@ -172,6 +182,11 @@ impl ToolMeta for Tool {
                 }
             }
             "models" => {
+                let scope = args
+                    .get("scope")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
                 let folder = args
                     .get("folder")
                     .and_then(Value::as_str)
@@ -182,11 +197,22 @@ impl ToolMeta for Tool {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .trim();
-                match (!folder.is_empty(), !query.is_empty()) {
-                    (true, true) => Some(format!("models [{folder}: {query}]")),
-                    (true, false) => Some(format!("models [{folder}]")),
-                    (false, true) => Some(format!("models [query={query}]")),
-                    (false, false) => Some("models".to_string()),
+                let scope_prefix = if !scope.is_empty() && !scope.eq_ignore_ascii_case("all") {
+                    Some(scope)
+                } else {
+                    None
+                };
+                let detail = match (!folder.is_empty(), !query.is_empty()) {
+                    (true, true) => Some(format!("{folder}: {query}")),
+                    (true, false) => Some(folder.to_string()),
+                    (false, true) => Some(format!("query={query}")),
+                    (false, false) => None,
+                };
+                match (scope_prefix, detail) {
+                    (Some(s), Some(d)) => Some(format!("models [{s}, {d}]")),
+                    (Some(s), None) => Some(format!("models [{s}]")),
+                    (None, Some(d)) => Some(format!("models [{d}]")),
+                    (None, None) => Some("models".to_string()),
                 }
             }
             "interrupt" => {
@@ -718,6 +744,150 @@ mod tests {
         assert!(out.contains("/object_info fallback"), "got: {out}");
         assert!(out.contains("flux/dev.safetensors"), "got: {out}");
         assert!(out.contains("style/ink.safetensors"), "got: {out}");
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn models_scope_isolates_image_video_audio_and_unassigned() {
+        let app = Router::new()
+            .route(
+                "/api/models",
+                get(|| async {
+                    Json(json!([
+                        "diffusion_models",
+                        "unet",
+                        "text_encoders",
+                        "vae",
+                        "loras",
+                        "checkpoints",
+                        "audio_encoders"
+                    ]))
+                }),
+            )
+            .route(
+                "/api/models/{folder}",
+                get(|AxumPath(folder): AxumPath<String>| async move {
+                    match folder.as_str() {
+                        // `unet` mirrors `diffusion_models` to verify alias deduplication.
+                        "diffusion_models" | "unet" => Json(json!([
+                            "krea2/krea2_turbo_fp8_scaled.safetensors",
+                            "moss_image/moss_image_sft_int8_convrot.safetensors",
+                            "minimax_h3/minimax_h3_fl2va.safetensors",
+                            "misc_experiment.gguf"
+                        ])),
+                        "text_encoders" => Json(json!([
+                            "krea2/qwen3vl_4b.safetensors",
+                            "minimax_h3/qwen3vl_32b.safetensors"
+                        ])),
+                        "vae" => Json(json!([
+                            "krea2/qwen_image_vae.safetensors",
+                            "minimax_h3/minimax_h3_video_vae.safetensors"
+                        ])),
+                        "loras" => Json(json!([
+                            "krea2/darkbrush.safetensors",
+                            "minimax_h3/turbo.safetensors",
+                            "yue2/ar_lora_inst_v3abc.safetensors",
+                            "orphan_style.safetensors"
+                        ])),
+                        "checkpoints" => Json(json!([
+                            "yue2/yue2_3b_int8_convrot.safetensors",
+                            "sdxl_base.safetensors"
+                        ])),
+                        "audio_encoders" => Json(json!(["sheetsage2_bf16.safetensors"])),
+                        _ => Json(json!([])),
+                    }
+                }),
+            )
+            .route(
+                "/api/object_info/{node}",
+                get(|AxumPath(node): AxumPath<String>| async move {
+                    match node.as_str() {
+                        "YuE2Options" => Json(json!({
+                            "YuE2Options": {
+                                "input": {
+                                    "optional": {
+                                        "checkpoint": [[
+                                            "auto",
+                                            "checkpoints/yue2/yue2_3b_bf16.safetensors",
+                                            "checkpoints/sdxl/other.safetensors"
+                                        ]]
+                                    }
+                                }
+                            }
+                        })),
+                        "YuE2GenerateMusic" | "YuE2LoRA" => Json(json!({ node: {} })),
+                        _ => Json(json!({})),
+                    }
+                }),
+            );
+
+        let (base_url, handle) = spawn_mock_server(app).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = test_ctx(&base_url, tmp.path());
+
+        // 1. Image scope: prefix-grouped, hides video/audio/orphan, dedups `unet` alias.
+        let args: ComfyUiArgs =
+            serde_json::from_value(json!({ "action": "models", "scope": "image" })).unwrap();
+        let out = Tool::execute(args, &ctx).await.unwrap();
+        assert!(out.contains("### krea2/ (4)"), "got:\n{out}");
+        assert!(out.contains("### moss_image/ (1)"), "got:\n{out}");
+        assert!(out.contains("krea2/darkbrush.safetensors"), "got:\n{out}");
+        assert!(!out.contains("minimax_h3/"), "video leaked into image:\n{out}");
+        assert!(!out.contains("yue2/"), "audio leaked into image:\n{out}");
+        assert!(!out.contains("misc_experiment.gguf"), "unassigned leaked:\n{out}");
+        assert!(!out.contains("unet ("), "duplicate unet alias leaked:\n{out}");
+        assert!(out.contains("outside configured image prefixes hidden"), "got:\n{out}");
+
+        // 2. Video scope: only minimax_h3/ models, no image/audio models.
+        let args: ComfyUiArgs =
+            serde_json::from_value(json!({ "action": "models", "scope": "video" })).unwrap();
+        let out = Tool::execute(args, &ctx).await.unwrap();
+        assert!(out.contains("### minimax_h3/ (4)"), "got:\n{out}");
+        assert!(out.contains("minimax_h3/turbo.safetensors"), "got:\n{out}");
+        assert!(!out.contains("krea2/"), "image leaked into video:\n{out}");
+        assert!(!out.contains("yue2/"), "audio leaked into video:\n{out}");
+
+        // 3. Audio scope: yue2/ checkpoints + loras, unfiltered audio_encoders,
+        //    prefix-filtered YuE2Options.checkpoint, and detected audio nodes.
+        let args: ComfyUiArgs =
+            serde_json::from_value(json!({ "action": "models", "scope": "audio" })).unwrap();
+        let out = Tool::execute(args, &ctx).await.unwrap();
+        assert!(out.contains("### yue2/ (2)"), "got:\n{out}");
+        assert!(out.contains("yue2/yue2_3b_int8_convrot.safetensors"), "got:\n{out}");
+        assert!(out.contains("yue2/ar_lora_inst_v3abc.safetensors"), "got:\n{out}");
+        assert!(out.contains("### audio_encoders (1)"), "got:\n{out}");
+        assert!(out.contains("sheetsage2_bf16.safetensors"), "got:\n{out}");
+        assert!(out.contains("### YuE2Options.checkpoint (2)"), "got:\n{out}");
+        assert!(out.contains("checkpoints/yue2/yue2_3b_bf16.safetensors"), "got:\n{out}");
+        assert!(!out.contains("checkpoints/sdxl/other.safetensors"), "non-audio ckpt leaked:\n{out}");
+        assert!(out.contains("Detected audio nodes: YuE2GenerateMusic, YuE2LoRA, YuE2Options"), "got:\n{out}");
+        assert!(!out.contains("krea2/"), "image leaked into audio:\n{out}");
+        assert!(!out.contains("minimax_h3/"), "video leaked into audio:\n{out}");
+
+        // 4. Unassigned scope: shows only models outside all configured prefixes
+        //    (excluding inherently-audio `audio_encoders`).
+        let args: ComfyUiArgs =
+            serde_json::from_value(json!({ "action": "models", "scope": "unassigned" })).unwrap();
+        let out = Tool::execute(args, &ctx).await.unwrap();
+        assert!(out.contains("misc_experiment.gguf"), "got:\n{out}");
+        assert!(out.contains("orphan_style.safetensors"), "got:\n{out}");
+        assert!(out.contains("sdxl_base.safetensors"), "got:\n{out}");
+        assert!(!out.contains("krea2/"), "assigned image leaked:\n{out}");
+        assert!(!out.contains("minimax_h3/"), "assigned video leaked:\n{out}");
+        assert!(!out.contains("yue2/"), "assigned audio leaked:\n{out}");
+        assert!(!out.contains("sheetsage2_bf16.safetensors"), "audio_encoder leaked:\n{out}");
+
+        // 5. Header label reflects scope cleanly.
+        assert_eq!(
+            Tool::header_label(&json!({ "action": "models", "scope": "image" })).as_deref(),
+            Some("models [image]")
+        );
+        assert_eq!(
+            Tool::header_label(&json!({ "action": "models", "scope": "video", "folder": "loras" }))
+                .as_deref(),
+            Some("models [video, loras]")
+        );
 
         handle.abort();
     }

@@ -24,8 +24,9 @@
 use super::{
     AsyncTool, ToolContext, ToolMeta,
     comfyui::{
-        ComfyTimeouts, InputImageSource, PollResult, SavedMedia, SubmitSpec, api_url, build_client,
-        format_prompt_label_str, format_saved_media, has_abc_extension, random_seed,
+        ComfyTimeouts, InputImageSource, ModelScope, ModelsListRequest, PollResult, SavedMedia,
+        SubmitSpec, build_client, format_list_models_label, format_prompt_label_str,
+        format_saved_media, has_abc_extension, list_models_for_scope, random_seed,
         record_generated_abc_path, record_generated_audio_path, resolve_audio_output_dir,
         resolve_input_abc_file, resolve_input_audio_or_server, str_or_default,
         submit_with_bg_support_full, upload_source,
@@ -111,9 +112,9 @@ enum AudioGenAction {
     /// Transcribe a reference `audio` file into an editable `.abc` score using
     /// SheetSage2 (`SheetSage2AudioToABC`) without generating music.
     Transcribe,
-    /// Query ComfyUI's live `/object_info` endpoint and report installed audio
-    /// checkpoints (`CheckpointLoaderSimple`) and audio encoders
-    /// (`AudioEncoderLoader`).
+    /// List installed audio-generation models on ComfyUI (scoped to
+    /// `[comfyui.model_prefixes].audio`, plus `audio_encoders`,
+    /// `YuE2Options.checkpoint` labels, and detected audio nodes).
     #[serde(rename = "list_models")]
     ListModels,
 }
@@ -462,6 +463,17 @@ pub struct AudioGenArgs {
     /// synchronously.
     #[serde(default)]
     wait: Option<bool>,
+    /// For `list_models`: restrict listing to a single ComfyUI model folder
+    /// (e.g. `"checkpoints"`, `"loras"`, `"audio_encoders"`).
+    #[serde(default)]
+    folder: String,
+    /// For `list_models`: case-insensitive substring filter applied to model
+    /// filenames within the `audio` scope.
+    #[serde(default)]
+    query: String,
+    /// For `list_models`: maximum models shown per folder (default `50`, max `500`).
+    #[serde(default)]
+    limit: Option<usize>,
 }
 
 // ── Resolved parameters & graph building ─────────────────────────────────────
@@ -2044,96 +2056,17 @@ async fn run_transcribe(args: &AudioGenArgs, ctx: &ToolContext) -> Result<String
 }
 
 async fn run_list_models(args: &AudioGenArgs, ctx: &ToolContext) -> Result<String> {
-    let timeouts = ComfyTimeouts::for_audio(args.timeout_secs, &ctx.config.comfyui);
-    let (client, base) = build_client(&args.server_url, ctx).await?;
-
-    let url = api_url(&base, "object_info")?;
-    let resp = client
-        .get(url)
-        .timeout(std::time::Duration::from_secs(timeouts.request_secs))
-        .send()
-        .await
-        .with_context(|| "Failed to GET ComfyUI /object_info")?;
-    let status = resp.status();
-    let text = resp
-        .text()
-        .await
-        .with_context(|| "Failed to read ComfyUI /object_info body")?;
-    if !status.is_success() {
-        bail!("ComfyUI /object_info returned HTTP {status}: {text}");
-    }
-    let info: Value = serde_json::from_str(&text)
-        .with_context(|| "Invalid JSON from ComfyUI /object_info")?;
-
-    format_audio_object_info(&info)
-}
-
-fn format_audio_object_info(info: &Value) -> Result<String> {
-    const LOADER_NODES: &[&str] = &["CheckpointLoaderSimple", "AudioEncoderLoader", "YuE2Options"];
-
-    let mut out = String::new();
-    writeln!(out, "Available ComfyUI audio models (from /object_info):")?;
-    writeln!(out)?;
-
-    for node in LOADER_NODES {
-        let Some(node_info) = info.get(node) else {
-            continue;
-        };
-        writeln!(out, "### {node}")?;
-        let mut found_any = false;
-        for section in ["required", "optional"] {
-            let Some(params) = node_info
-                .get("input")
-                .and_then(|i| i.get(section))
-                .and_then(Value::as_object)
-            else {
-                continue;
-            };
-            for (param, spec) in params {
-                if *node == "YuE2Options" && param != "checkpoint" {
-                    continue;
-                }
-                if let Some(list) = spec.get(0).and_then(Value::as_array)
-                    && !list.is_empty()
-                    && list.iter().all(Value::is_string)
-                {
-                    found_any = true;
-                    writeln!(out, "  {param} ({}):", list.len())?;
-                    for item in list {
-                        if let Some(s) = item.as_str() {
-                            writeln!(out, "    - {s}")?;
-                        }
-                    }
-                }
-            }
-        }
-        if !found_any {
-            writeln!(out, "  (none installed)")?;
-        }
-        writeln!(out)?;
-    }
-
-    // Report availability of YuE2 / SheetSage2 / YuE2-ComfyUI nodes for quick diagnostics.
-    let yue2_nodes = [
-        "YuE2GenerateMusic",
-        "YuE2GenerateABC",
-        "EmptyYuE2LatentAudio",
-        "SheetSage2AudioToABC",
-        "SaveAudioAdvanced",
-        "YuE2LoRA",
-        "YuE2Options",
-        "YuE2GenerateSong",
-    ];
-    let present: Vec<&str> = yue2_nodes
-        .iter()
-        .copied()
-        .filter(|n| info.get(*n).is_some())
-        .collect();
-    if !present.is_empty() {
-        writeln!(out, "Detected audio nodes: {}", present.join(", "))?;
-    }
-
-    Ok(out.trim_end().to_string())
+    list_models_for_scope(
+        &ModelsListRequest {
+            scope: ModelScope::Audio,
+            folder: &args.folder,
+            query: &args.query,
+            limit: args.limit,
+            server_url: &args.server_url,
+        },
+        ctx,
+    )
+    .await
 }
 
 // ── Tool wiring ──────────────────────────────────────────────────────────────
@@ -2142,7 +2075,7 @@ pub struct Tool;
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "audio_gen";
-    const DESCRIPTION: &'static str = "Generate music and covers via a local or remote ComfyUI server using YuE2 and SheetSage2 (configured under `[comfyui]` in config). Actions: `cover` (generate a new cover/arrangement from a reference `audio` file — transcribed via SheetSage2 with the resulting `.abc` score automatically saved alongside the output audio — OR directly from a previously transcribed `.abc` file via `abc_file=` [accepts local paths, bare filenames in `audio_output_dir`, or session selectors `last_abc` / `abc:N`] or inline `abc=`, skipping SheetSage2 completely; requires `style=`, optional `lyrics=` — leave empty for instrumental; default `mode=\"melody\"`, `format=\"flac\"`), `txt2music` (generate original music from `style=` and optional `lyrics=`; uses `YuE2GenerateABC` CoT planning with `mode=\"full\"` by default and saves the generated `.abc` sidecar, or pass `generate_abc=false` for direct off-mode), `transcribe` (run SheetSage2 on a reference `audio=` file and save the `.abc` score locally without generating audio, defaulting to synchronous execution so the `.abc` can be inspected, edited, and reused with `cover abc_file=...`), `list_models` (query ComfyUI `/object_info` for installed checkpoints, audio encoders, and `YuE2-ComfyUI` nodes). Pass `ar_lora=`/`ar_lora_strength=` and/or `nar_lora=`/`nar_lora_strength=` (or `loras=[{name, ar?, nar?, strength?}]`) — or `backend=\"yue2_comfy\"` — to route through `pytraveler/YuE2-ComfyUI` (`YuE2LoRA` + `YuE2Options` + `YuE2GenerateSong`), which supports both ComfyUI-layout and m-a-p-layout YuE2 LoRAs including `vae2llm`/`llm2vae` replacements. In interactive sessions, `cover` and `txt2music` submit immediately and poll/download asynchronously in the background (pass `wait=true` to block until completion). Use `/jobs` to inspect or cancel Archon background tasks, or `comfyui` (`queue`, `history`, `interrupt`) to inspect/control ComfyUI directly.";
+    const DESCRIPTION: &'static str = "Generate music and covers via a local or remote ComfyUI server using YuE2 and SheetSage2 (configured under `[comfyui]` in config). Actions: `cover` (generate a new cover/arrangement from a reference `audio` file — transcribed via SheetSage2 with the resulting `.abc` score automatically saved alongside the output audio — OR directly from a previously transcribed `.abc` file via `abc_file=` [accepts local paths, bare filenames in `audio_output_dir`, or session selectors `last_abc` / `abc:N`] or inline `abc=`, skipping SheetSage2 completely; requires `style=`, optional `lyrics=` — leave empty for instrumental; default `mode=\"melody\"`, `format=\"flac\"`), `txt2music` (generate original music from `style=` and optional `lyrics=`; uses `YuE2GenerateABC` CoT planning with `mode=\"full\"` by default and saves the generated `.abc` sidecar, or pass `generate_abc=false` for direct off-mode), `transcribe` (run SheetSage2 on a reference `audio=` file and save the `.abc` score locally without generating audio, defaulting to synchronous execution so the `.abc` can be inspected, edited, and reused with `cover abc_file=...`), `list_models` (list installed audio models, LoRAs, `audio_encoders`, `YuE2Options.checkpoint` labels, and detected YuE2/SheetSage2 nodes from ComfyUI, strictly scoped to `[comfyui.model_prefixes].audio`; optionally filter with `folder=` and `query=`). Pass `ar_lora=`/`ar_lora_strength=` and/or `nar_lora=`/`nar_lora_strength=` (or `loras=[{name, ar?, nar?, strength?}]`) — or `backend=\"yue2_comfy\"` — to route through `pytraveler/YuE2-ComfyUI` (`YuE2LoRA` + `YuE2Options` + `YuE2GenerateSong`), which supports both ComfyUI-layout and m-a-p-layout YuE2 LoRAs including `vae2llm`/`llm2vae` replacements. In interactive sessions, `cover` and `txt2music` submit immediately and poll/download asynchronously in the background (pass `wait=true` to block until completion). Use `/jobs` to inspect or cancel Archon background tasks, or `comfyui` (`queue`, `history`, `interrupt`) to inspect/control ComfyUI directly.";
     const SUBACTIONS: &'static [&'static str] = &["cover", "txt2music", "transcribe", "list_models"];
     const DEFAULT_ACTION: Option<&'static str> = None;
     const PARAM_HINT: &'static str = "<cover|txt2music|transcribe|list_models> [style=...] [lyrics=...] [audio=...] [abc_file=...|abc=...] [mode=melody|full] [generate_abc=true|false] [backend=auto|stock|yue2_comfy] [ar_lora=...] [nar_lora=...] [ar_lora_strength=1.0] [nar_lora_strength=1.0] [loras=[...]] [format=flac|mp3|opus] [quality=V0|128k|320k] [output=...] [seed=..] [steps=32] [max_duration=360]";
@@ -2193,7 +2126,7 @@ impl ToolMeta for Tool {
                     Some("transcribe".to_string())
                 }
             }
-            "list_models" => Some("list_models".to_string()),
+            "list_models" => Some(format_list_models_label(args)),
             _ => Some(action.to_string()),
         }
     }
@@ -2875,11 +2808,14 @@ mod tests {
         }))
         .unwrap();
         let out = Tool::execute(args, &ctx).await.unwrap();
-        assert!(out.contains("### CheckpointLoaderSimple"), "got:\n{out}");
-        assert!(out.contains("yue2/yue2_3b_int8_convrot.safetensors"));
-        assert!(out.contains("### AudioEncoderLoader"));
-        assert!(out.contains("sheetsage2_bf16.safetensors"));
-        assert!(out.contains("Detected audio nodes: YuE2GenerateMusic, SheetSage2AudioToABC"));
+        assert!(out.contains("### yue2/ (1)"), "got:\n{out}");
+        assert!(out.contains("yue2/yue2_3b_int8_convrot.safetensors"), "got:\n{out}");
+        assert!(out.contains("### audio_encoders (1)"), "got:\n{out}");
+        assert!(out.contains("sheetsage2_bf16.safetensors"), "got:\n{out}");
+        assert!(
+            out.contains("Detected audio nodes: YuE2GenerateMusic, SheetSage2AudioToABC"),
+            "got:\n{out}"
+        );
     }
 
     #[tokio::test]
@@ -3147,30 +3083,53 @@ mod tests {
         }
     }
 
-    #[test]
-    fn format_audio_object_info_includes_yue2_options_checkpoints_only() {
+    #[tokio::test]
+    async fn list_models_includes_yue2_options_checkpoints_only() {
+        use axum::{Json, Router, routing::get};
+
         let info = json!({
             "CheckpointLoaderSimple": {
-                "input": { "required": { "ckpt_name": [["yue2/yue2_3b_int8_convrot.safetensors"]] } }
+                "input": { "required": { "ckpt_name": [["yue2/yue2_3b_int8_convrot.safetensors", "sdxl/other.safetensors"]] } }
             },
             "YuE2Options": {
                 "input": {
                     "required": { "cot": [["full", "melody", "off"]] },
                     "optional": {
                         "vae": [["standard", "legacy"]],
-                        "checkpoint": [["auto", "checkpoints/yue2/yue2_3b_bf16.safetensors"]]
+                        "checkpoint": [["auto", "checkpoints/yue2/yue2_3b_bf16.safetensors", "checkpoints/sdxl/other.safetensors"]]
                     }
                 }
             },
             "YuE2LoRA": {},
             "YuE2GenerateSong": {}
         });
-        let out = format_audio_object_info(&info).unwrap();
-        assert!(out.contains("### YuE2Options"), "got:\n{out}");
+        let app = Router::new().route("/api/object_info", get(move || async move { Json(info) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = test_ctx(tmp.path(), None, None);
+        let args: AudioGenArgs = serde_json::from_value(json!({
+            "action": "list_models",
+            "server_url": format!("http://{addr}")
+        }))
+        .unwrap();
+        let out = Tool::execute(args, &ctx).await.unwrap();
+        assert!(out.contains("### YuE2Options.checkpoint"), "got:\n{out}");
         assert!(out.contains("checkpoints/yue2/yue2_3b_bf16.safetensors"), "got:\n{out}");
+        assert!(!out.contains("checkpoints/sdxl/other.safetensors"), "non-audio ckpt leaked:\n{out}");
+        assert!(!out.contains("sdxl/other.safetensors"), "non-audio ckpt leaked:\n{out}");
         assert!(!out.contains("melody"), "unexpected cot enum in list_models:\n{out}");
         assert!(!out.contains("legacy"), "unexpected vae enum in list_models:\n{out}");
-        assert!(out.contains("Detected audio nodes: YuE2LoRA, YuE2Options, YuE2GenerateSong"), "got:\n{out}");
+        assert!(
+            out.contains("Detected audio nodes: YuE2LoRA, YuE2Options, YuE2GenerateSong"),
+            "got:\n{out}"
+        );
+
+        handle.abort();
     }
 
     #[tokio::test]

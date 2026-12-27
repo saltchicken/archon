@@ -7,10 +7,13 @@ use super::{
         OutputItem, api_url, build_client, comfy_status_error_detail, extract_outputs, view_url,
     },
 };
+use crate::config::ComfyUiSettings;
 use crate::tools::ToolContext;
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use reqwest::Url;
+use schemars::JsonSchema;
+use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
@@ -822,14 +825,186 @@ pub(super) async fn run_queue(args: &ComfyUiArgs, ctx: &ToolContext) -> Result<S
 
 // ── Models ───────────────────────────────────────────────────────────────────
 
+/// Domain scope for filtering ComfyUI models so image, video, and audio models
+/// stay cleanly isolated.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(in crate::tools) enum ModelScope {
+    /// Show all models across all ComfyUI folders (unfiltered by modality).
+    #[default]
+    All,
+    /// Show only image-generation models (grouped by `[comfyui.model_prefixes].image`).
+    Image,
+    /// Show only video-generation models (grouped by `[comfyui.model_prefixes].video`).
+    Video,
+    /// Show only audio-generation models (grouped by `[comfyui.model_prefixes].audio`,
+    /// plus `audio_encoders`, `YuE2Options.checkpoint` labels, and detected audio nodes).
+    Audio,
+    /// Show models that do not match any configured `image`, `video`, or `audio`
+    /// prefix (useful for spotting newly downloaded or uncategorized files).
+    Unassigned,
+}
+
+impl ModelScope {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Image => "image",
+            Self::Video => "video",
+            Self::Audio => "audio",
+            Self::Unassigned => "unassigned",
+        }
+    }
+
+    fn allowed_folders(self) -> Option<&'static [&'static str]> {
+        match self {
+            Self::All | Self::Unassigned => None,
+            Self::Image => Some(&[
+                "diffusion_models",
+                "unet",
+                "text_encoders",
+                "clip",
+                "vae",
+                "loras",
+                "checkpoints",
+            ]),
+            Self::Video => Some(&[
+                "diffusion_models",
+                "unet",
+                "text_encoders",
+                "clip",
+                "vae",
+                "loras",
+            ]),
+            Self::Audio => Some(&["checkpoints", "loras", "audio_encoders"]),
+        }
+    }
+
+    fn is_unfiltered_folder(self, folder: &str) -> bool {
+        matches!(self, Self::Audio) && folder.eq_ignore_ascii_case("audio_encoders")
+    }
+
+    fn resolved_prefixes(self, settings: &ComfyUiSettings) -> Vec<String> {
+        match self {
+            Self::All => Vec::new(),
+            Self::Image => settings.model_prefixes.resolved_image(),
+            Self::Video => settings.model_prefixes.resolved_video(),
+            Self::Audio => settings.model_prefixes.resolved_audio(),
+            Self::Unassigned => settings.model_prefixes.all_resolved(),
+        }
+    }
+}
+
+/// Request parameters for the shared ComfyUI model-listing engine used by
+/// `comfyui models`, `image_gen list_models`, `video_gen list_models`, and
+/// `audio_gen list_models`.
+pub(in crate::tools) struct ModelsListRequest<'a> {
+    pub scope: ModelScope,
+    pub folder: &'a str,
+    pub query: &'a str,
+    pub limit: Option<usize>,
+    pub server_url: &'a str,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct AudioNodeDiagnostics {
+    pub yue2_options_checkpoints: Vec<String>,
+    pub detected_nodes: Vec<String>,
+}
+
+const AUDIO_DIAGNOSTIC_NODES: &[&str] = &[
+    "YuE2GenerateMusic",
+    "YuE2GenerateABC",
+    "EmptyYuE2LatentAudio",
+    "SheetSage2AudioToABC",
+    "SaveAudioAdvanced",
+    "YuE2LoRA",
+    "YuE2Options",
+    "YuE2GenerateSong",
+];
+
+fn normalize_model_path(name: &str) -> String {
+    name.replace('\\', "/")
+}
+
+fn match_longest_prefix<'a>(name: &str, prefixes: &'a [String]) -> Option<&'a str> {
+    let norm = normalize_model_path(name);
+    prefixes
+        .iter()
+        .filter(|p| norm.starts_with(p.as_str()))
+        .max_by_key(|p| p.len())
+        .map(String::as_str)
+}
+
+fn matches_root_prefixed_label(label: &str, prefixes: &[String]) -> bool {
+    let trimmed = label.trim();
+    if trimmed.eq_ignore_ascii_case("auto") || prefixes.is_empty() {
+        return true;
+    }
+    let norm = normalize_model_path(trimmed);
+    if prefixes.iter().any(|p| norm.starts_with(p.as_str())) {
+        return true;
+    }
+    if let Some((_, rest)) = norm.split_once('/') {
+        return prefixes.iter().any(|p| rest.starts_with(p.as_str()));
+    }
+    false
+}
+
+fn folder_order_rank(folder: &str) -> (usize, String) {
+    let rank = match folder.to_ascii_lowercase().as_str() {
+        "diffusion_models" => 0,
+        "unet" => 1,
+        "text_encoders" => 2,
+        "clip" => 3,
+        "vae" => 4,
+        "loras" => 5,
+        "checkpoints" => 6,
+        "audio_encoders" => 7,
+        _ => 100,
+    };
+    (rank, folder.to_ascii_lowercase())
+}
+
+fn sort_dedup_names(mut names: Vec<String>) -> Vec<String> {
+    names.retain(|n| !n.trim().is_empty());
+    names.sort_by_key(|s| s.to_ascii_lowercase());
+    names.dedup();
+    names
+}
+
 fn filter_model_names(mut names: Vec<String>, query: &str) -> Vec<String> {
     let q = query.trim().to_ascii_lowercase();
     if !q.is_empty() {
         names.retain(|n| n.to_ascii_lowercase().contains(&q));
     }
-    names.sort_by_key(|s| s.to_ascii_lowercase());
-    names.dedup();
-    names
+    sort_dedup_names(names)
+}
+
+fn dedup_alias_folders(folders: &mut Vec<(String, Vec<String>)>) {
+    let dm = folders
+        .iter()
+        .find(|(f, _)| f.eq_ignore_ascii_case("diffusion_models"))
+        .map(|(_, v)| v.clone());
+    let te = folders
+        .iter()
+        .find(|(f, _)| f.eq_ignore_ascii_case("text_encoders"))
+        .map(|(_, v)| v.clone());
+    folders.retain(|(f, v)| {
+        if f.eq_ignore_ascii_case("unet")
+            && let Some(ref dm_v) = dm
+            && dm_v == v
+        {
+            return false;
+        }
+        if f.eq_ignore_ascii_case("clip")
+            && let Some(ref te_v) = te
+            && te_v == v
+        {
+            return false;
+        }
+        true
+    });
 }
 
 fn append_folder_model_list(
@@ -853,6 +1028,26 @@ fn append_folder_model_list(
     out.push('\n');
 }
 
+fn append_indented_folder_model_list(
+    out: &mut String,
+    folder: &str,
+    items: &[String],
+    limit: usize,
+) {
+    let total = items.len();
+    let _ = writeln!(out, "  {folder} ({total}):");
+    for item in items.iter().take(limit) {
+        let _ = writeln!(out, "    - {item}");
+    }
+    if total > limit {
+        let _ = writeln!(
+            out,
+            "    ... and {} more (raise `limit` or pass `query=` to filter)",
+            total - limit
+        );
+    }
+}
+
 /// Fallback for older ComfyUI builds without `/models` REST routes: extract
 /// model file lists from `/object_info` across common loader nodes.
 pub(super) fn extract_models_from_object_info(info: &Value) -> BTreeMap<String, Vec<String>> {
@@ -864,6 +1059,7 @@ pub(super) fn extract_models_from_object_info(info: &Value) -> BTreeMap<String, 
         ("VAELoader", "vae_name", "vae"),
         ("LoraLoaderModelOnly", "lora_name", "loras"),
         ("LoraLoader", "lora_name", "loras"),
+        ("AudioEncoderLoader", "audio_encoder_name", "audio_encoders"),
         ("ControlNetLoader", "control_net_name", "controlnet"),
         ("UpscaleModelLoader", "model_name", "upscale_models"),
         ("CLIPVisionLoader", "clip_name", "clip_vision"),
@@ -901,14 +1097,41 @@ pub(super) fn extract_models_from_object_info(info: &Value) -> BTreeMap<String, 
         .collect()
 }
 
-async fn run_models_via_object_info(
+pub(super) fn extract_audio_diagnostics(info: &Value) -> AudioNodeDiagnostics {
+    let mut diag = AudioNodeDiagnostics::default();
+    if let Some(yue2_opts) = info.get("YuE2Options") {
+        for section in ["optional", "required"] {
+            if let Some(list) = yue2_opts
+                .get("input")
+                .and_then(|i| i.get(section))
+                .and_then(|s| s.get("checkpoint"))
+                .and_then(|spec| spec.get(0))
+                .and_then(Value::as_array)
+            {
+                for item in list {
+                    if let Some(s) = item.as_str()
+                        && !s.trim().is_empty()
+                        && !diag.yue2_options_checkpoints.iter().any(|e| e == s)
+                    {
+                        diag.yue2_options_checkpoints.push(s.to_string());
+                    }
+                }
+            }
+        }
+    }
+    for &node in AUDIO_DIAGNOSTIC_NODES {
+        if info.get(node).is_some_and(Value::is_object) {
+            diag.detected_nodes.push(node.to_string());
+        }
+    }
+    diag
+}
+
+async fn fetch_full_object_info(
     client: &reqwest::Client,
     base: &Url,
     request_secs: u64,
-    folder_filter: &str,
-    query: &str,
-    limit: usize,
-) -> Result<String> {
+) -> Result<Value> {
     let url = api_url(base, "object_info")?;
     let resp = client
         .get(url)
@@ -924,51 +1147,91 @@ async fn run_models_via_object_info(
     if !status.is_success() {
         bail!("ComfyUI /object_info returned HTTP {status}: {text}");
     }
-    let info: Value =
-        serde_json::from_str(&text).context("Invalid JSON from ComfyUI /object_info")?;
-    let by_folder = extract_models_from_object_info(&info);
-
-    let mut out = String::new();
-    let _ = writeln!(out, "ComfyUI models (via /object_info fallback):\n");
-    let mut matched_any = false;
-    for (folder, names) in by_folder {
-        if !folder_filter.is_empty() && !folder.eq_ignore_ascii_case(folder_filter) {
-            continue;
-        }
-        let filtered = filter_model_names(names, query);
-        if filtered.is_empty() {
-            continue;
-        }
-        matched_any = true;
-        append_folder_model_list(&mut out, &folder, &filtered, limit);
-    }
-    if !matched_any {
-        return Ok(if !folder_filter.is_empty() || !query.is_empty() {
-            format!(
-                "No ComfyUI models matched (folder={:?}, query={:?}).",
-                folder_filter, query
-            )
-        } else {
-            "No models reported by ComfyUI.".to_string()
-        });
-    }
-    Ok(out.trim_end().to_string())
+    serde_json::from_str(&text).context("Invalid JSON from ComfyUI /object_info")
 }
 
-pub(super) async fn run_models(args: &ComfyUiArgs, ctx: &ToolContext) -> Result<String> {
-    let request_secs = ctx.config.comfyui.resolved_request_timeout_secs();
-    let (client, base) = build_client(&args.server_url, ctx).await?;
-    let folder_raw = args.folder.trim();
-    let query = args.query.trim();
-    let limit = args
-        .limit
-        .unwrap_or(DEFAULT_MODELS_LIMIT)
-        .clamp(1, MAX_MODELS_LIMIT);
+async fn fetch_single_object_info_node(
+    client: &reqwest::Client,
+    base: &Url,
+    request_secs: u64,
+    node: &str,
+) -> Option<Result<Option<Value>, u16>> {
+    let url = api_url(base, &format!("object_info/{node}")).ok()?;
+    let resp = client
+        .get(url)
+        .timeout(Duration::from_secs(request_secs))
+        .send()
+        .await
+        .ok()?;
+    let status = resp.status();
+    if status.as_u16() == 404 || status.as_u16() == 405 {
+        return Some(Err(status.as_u16()));
+    }
+    if !status.is_success() {
+        return None;
+    }
+    let text = resp.text().await.ok()?;
+    let parsed: Value = serde_json::from_str(&text).ok()?;
+    Some(Ok(parsed.get(node).filter(|v| v.is_object()).cloned()))
+}
 
-    // Single folder lookup: GET /models/{folder}
+async fn fetch_audio_diagnostics(
+    client: &reqwest::Client,
+    base: &Url,
+    request_secs: u64,
+    cached_object_info: Option<&Value>,
+) -> AudioNodeDiagnostics {
+    if let Some(info) = cached_object_info {
+        return extract_audio_diagnostics(info);
+    }
+
+    // Query only the 8 audio nodes concurrently to avoid transferring the full
+    // multi-MB `/object_info` registry on servers that support `/object_info/{node}`.
+    let (r0, r1, r2, r3, r4, r5, r6, r7) = tokio::join!(
+        fetch_single_object_info_node(client, base, request_secs, AUDIO_DIAGNOSTIC_NODES[0]),
+        fetch_single_object_info_node(client, base, request_secs, AUDIO_DIAGNOSTIC_NODES[1]),
+        fetch_single_object_info_node(client, base, request_secs, AUDIO_DIAGNOSTIC_NODES[2]),
+        fetch_single_object_info_node(client, base, request_secs, AUDIO_DIAGNOSTIC_NODES[3]),
+        fetch_single_object_info_node(client, base, request_secs, AUDIO_DIAGNOSTIC_NODES[4]),
+        fetch_single_object_info_node(client, base, request_secs, AUDIO_DIAGNOSTIC_NODES[5]),
+        fetch_single_object_info_node(client, base, request_secs, AUDIO_DIAGNOSTIC_NODES[6]),
+        fetch_single_object_info_node(client, base, request_secs, AUDIO_DIAGNOSTIC_NODES[7]),
+    );
+    let results = [r0, r1, r2, r3, r4, r5, r6, r7];
+    if results.iter().any(|r| matches!(r, Some(Err(_)))) {
+        if let Ok(info) = fetch_full_object_info(client, base, request_secs).await {
+            return extract_audio_diagnostics(&info);
+        }
+        return AudioNodeDiagnostics::default();
+    }
+
+    let mut synthetic = serde_json::Map::new();
+    for (&node, res) in AUDIO_DIAGNOSTIC_NODES.iter().zip(results) {
+        if let Some(Ok(Some(node_val))) = res {
+            synthetic.insert(node.to_string(), node_val);
+        }
+    }
+    extract_audio_diagnostics(&Value::Object(synthetic))
+}
+
+struct FetchedFolders {
+    folders: Vec<(String, Vec<String>)>,
+    empty_folders: Vec<String>,
+    all_server_folders: Vec<String>,
+    via_object_info: bool,
+    object_info: Option<Value>,
+}
+
+async fn fetch_models_for_scope(
+    client: &reqwest::Client,
+    base: &Url,
+    request_secs: u64,
+    scope: ModelScope,
+    folder_raw: &str,
+) -> Result<FetchedFolders> {
     if !folder_raw.is_empty() {
         let folder = validate_path_segment(folder_raw, "folder")?;
-        let url = api_url(&base, &format!("models/{folder}"))?;
+        let url = api_url(base, &format!("models/{folder}"))?;
         let resp = client
             .get(url)
             .timeout(Duration::from_secs(request_secs))
@@ -977,8 +1240,19 @@ pub(super) async fn run_models(args: &ComfyUiArgs, ctx: &ToolContext) -> Result<
             .with_context(|| format!("Failed to GET ComfyUI /models/{folder}"))?;
         let status = resp.status();
         if status.as_u16() == 404 || status.as_u16() == 405 {
-            return run_models_via_object_info(&client, &base, request_secs, folder, query, limit)
-                .await;
+            let info = fetch_full_object_info(client, base, request_secs).await?;
+            let by_folder = extract_models_from_object_info(&info);
+            let folders = by_folder
+                .into_iter()
+                .filter(|(f, _)| f.eq_ignore_ascii_case(folder))
+                .collect();
+            return Ok(FetchedFolders {
+                folders,
+                empty_folders: Vec::new(),
+                all_server_folders: vec![folder.to_string()],
+                via_object_info: true,
+                object_info: Some(info),
+            });
         }
         let text = resp
             .text()
@@ -989,24 +1263,22 @@ pub(super) async fn run_models(args: &ComfyUiArgs, ctx: &ToolContext) -> Result<
         }
         let raw_list: Vec<String> = serde_json::from_str(&text)
             .with_context(|| format!("Invalid JSON array from ComfyUI /models/{folder}"))?;
-        let filtered = filter_model_names(raw_list, query);
-        if filtered.is_empty() {
-            return Ok(if query.is_empty() {
-                format!("No models found in ComfyUI folder '{folder}'.")
-            } else {
-                format!("No models in ComfyUI folder '{folder}' matched query '{query}'.")
-            });
-        }
-        let mut out = String::new();
-        if !query.is_empty() {
-            let _ = writeln!(out, "Filter: query=\"{query}\"\n");
-        }
-        append_folder_model_list(&mut out, folder, &filtered, limit);
-        return Ok(out.trim_end().to_string());
+        let sorted = sort_dedup_names(raw_list);
+        let (folders, empty_folders) = if sorted.is_empty() {
+            (Vec::new(), vec![folder.to_string()])
+        } else {
+            (vec![(folder.to_string(), sorted)], Vec::new())
+        };
+        return Ok(FetchedFolders {
+            folders,
+            empty_folders,
+            all_server_folders: vec![folder.to_string()],
+            via_object_info: false,
+            object_info: None,
+        });
     }
 
-    // All folders: GET /models, then fetch each folder.
-    let root_url = api_url(&base, "models")?;
+    let root_url = api_url(base, "models")?;
     let resp = client
         .get(root_url)
         .timeout(Duration::from_secs(request_secs))
@@ -1015,7 +1287,23 @@ pub(super) async fn run_models(args: &ComfyUiArgs, ctx: &ToolContext) -> Result<
         .context("Failed to GET ComfyUI /models")?;
     let status = resp.status();
     if status.as_u16() == 404 || status.as_u16() == 405 {
-        return run_models_via_object_info(&client, &base, request_secs, "", query, limit).await;
+        let info = fetch_full_object_info(client, base, request_secs).await?;
+        let by_folder = extract_models_from_object_info(&info);
+        let mut folders: Vec<(String, Vec<String>)> = match scope.allowed_folders() {
+            Some(allowed) => by_folder
+                .into_iter()
+                .filter(|(f, _)| allowed.iter().any(|a| a.eq_ignore_ascii_case(f)))
+                .collect(),
+            None => by_folder.into_iter().collect(),
+        };
+        folders.sort_by_key(|(f, _)| folder_order_rank(f));
+        return Ok(FetchedFolders {
+            folders,
+            empty_folders: Vec::new(),
+            all_server_folders: Vec::new(),
+            via_object_info: true,
+            object_info: Some(info),
+        });
     }
     let text = resp
         .text()
@@ -1024,19 +1312,36 @@ pub(super) async fn run_models(args: &ComfyUiArgs, ctx: &ToolContext) -> Result<
     if !status.is_success() {
         bail!("ComfyUI /models returned HTTP {status}: {text}");
     }
-    let mut folders: Vec<String> =
+    let mut server_folders: Vec<String> =
         serde_json::from_str(&text).context("Invalid JSON array from ComfyUI /models")?;
-    folders.sort();
-    folders.dedup();
+    server_folders.sort();
+    server_folders.dedup();
 
-    let mut non_empty: Vec<(String, Vec<String>)> = Vec::new();
+    let target_folders: Vec<String> = match scope.allowed_folders() {
+        Some(allowed) => {
+            let mut picked = Vec::new();
+            for &want in allowed {
+                if let Some(found) = server_folders
+                    .iter()
+                    .find(|sf| sf.eq_ignore_ascii_case(want))
+                    && !picked.iter().any(|p: &String| p.eq_ignore_ascii_case(found))
+                {
+                    picked.push(found.clone());
+                }
+            }
+            picked
+        }
+        None => server_folders.clone(),
+    };
+
+    let mut folders: Vec<(String, Vec<String>)> = Vec::new();
     let mut empty_folders: Vec<String> = Vec::new();
 
-    for folder in &folders {
+    for folder in &target_folders {
         if validate_path_segment(folder, "folder").is_err() {
             continue;
         }
-        let Ok(url) = api_url(&base, &format!("models/{folder}")) else {
+        let Ok(url) = api_url(base, &format!("models/{folder}")) else {
             continue;
         };
         let Ok(r) = client
@@ -1056,48 +1361,421 @@ pub(super) async fn run_models(args: &ComfyUiArgs, ctx: &ToolContext) -> Result<
         let Ok(items) = serde_json::from_str::<Vec<String>>(&body) else {
             continue;
         };
-        let filtered = filter_model_names(items, query);
-        if filtered.is_empty() {
+        let sorted = sort_dedup_names(items);
+        if sorted.is_empty() {
             empty_folders.push(folder.clone());
         } else {
-            non_empty.push((folder.clone(), filtered));
+            folders.push((folder.clone(), sorted));
         }
     }
 
-    if non_empty.is_empty() {
-        return Ok(if query.is_empty() {
-            if folders.is_empty() {
-                "ComfyUI reported no model folders.".to_string()
-            } else {
-                format!("No models installed across folders: {}.", folders.join(", "))
-            }
-        } else {
-            format!("No ComfyUI models matched query '{query}'.")
-        });
+    if scope != ModelScope::All {
+        dedup_alias_folders(&mut folders);
+        folders.sort_by_key(|(f, _)| folder_order_rank(f));
     }
 
-    let total_models: usize = non_empty.iter().map(|(_, v)| v.len()).sum();
-    let mut out = String::new();
-    if query.is_empty() {
-        let _ = writeln!(
-            out,
-            "ComfyUI models ({total_models} total across {} non-empty folder(s)):\n",
-            non_empty.len()
-        );
-    } else {
-        let _ = writeln!(
-            out,
-            "ComfyUI models matching \"{query}\" ({total_models} match(es) across {} folder(s)):\n",
-            non_empty.len()
-        );
+    Ok(FetchedFolders {
+        folders,
+        empty_folders,
+        all_server_folders: server_folders,
+        via_object_info: false,
+        object_info: None,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn format_scoped_models(
+    scope: ModelScope,
+    folders: &[(String, Vec<String>)],
+    empty_folders: &[String],
+    all_server_folders: &[String],
+    prefixes: &[String],
+    folder_filter: &str,
+    query: &str,
+    limit: usize,
+    via_object_info: bool,
+    audio_diag: Option<&AudioNodeDiagnostics>,
+) -> String {
+    let query = query.trim();
+    let folder_filter = folder_filter.trim();
+
+    // 1. Unscoped (`all`): preserve folder-grouped server overview.
+    if scope == ModelScope::All {
+        let mut non_empty: Vec<(String, Vec<String>)> = Vec::new();
+        let mut empty_out: Vec<String> = empty_folders.to_vec();
+        for (folder, items) in folders {
+            let filtered = filter_model_names(items.clone(), query);
+            if filtered.is_empty() {
+                if !empty_out.contains(folder) {
+                    empty_out.push(folder.clone());
+                }
+            } else {
+                non_empty.push((folder.clone(), filtered));
+            }
+        }
+
+        if !folder_filter.is_empty() && !via_object_info {
+            if non_empty.is_empty() {
+                return if query.is_empty() {
+                    format!("No models found in ComfyUI folder '{folder_filter}'.")
+                } else {
+                    format!("No models in ComfyUI folder '{folder_filter}' matched query '{query}'.")
+                };
+            }
+            let mut out = String::new();
+            if !query.is_empty() {
+                let _ = writeln!(out, "Filter: query=\"{query}\"\n");
+            }
+            for (folder, items) in &non_empty {
+                append_folder_model_list(&mut out, folder, items, limit);
+            }
+            return out.trim_end().to_string();
+        }
+
+        if non_empty.is_empty() {
+            if via_object_info {
+                return if !folder_filter.is_empty() || !query.is_empty() {
+                    format!(
+                        "No ComfyUI models matched (folder={:?}, query={:?}).",
+                        folder_filter, query
+                    )
+                } else {
+                    "No models reported by ComfyUI.".to_string()
+                };
+            }
+            return if query.is_empty() {
+                if all_server_folders.is_empty() {
+                    "ComfyUI reported no model folders.".to_string()
+                } else {
+                    format!(
+                        "No models installed across folders: {}.",
+                        all_server_folders.join(", ")
+                    )
+                }
+            } else {
+                format!("No ComfyUI models matched query '{query}'.")
+            };
+        }
+
+        let mut out = String::new();
+        if via_object_info {
+            let _ = writeln!(out, "ComfyUI models (via /object_info fallback):\n");
+        } else {
+            let total_models: usize = non_empty.iter().map(|(_, v)| v.len()).sum();
+            if query.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "ComfyUI models ({total_models} total across {} non-empty folder(s)):\n",
+                    non_empty.len()
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "ComfyUI models matching \"{query}\" ({total_models} match(es) across {} folder(s)):\n",
+                    non_empty.len()
+                );
+            }
+        }
+        for (folder, items) in &non_empty {
+            append_folder_model_list(&mut out, folder, items, limit);
+        }
+        if !via_object_info && query.is_empty() && !empty_out.is_empty() {
+            let _ = writeln!(out, "Empty folders: {}", empty_out.join(", "));
+        }
+        return out.trim_end().to_string();
     }
-    for (folder, items) in &non_empty {
+
+    // 2. Unassigned: models outside all configured image/video/audio prefixes.
+    if scope == ModelScope::Unassigned {
+        let mut unassigned: Vec<(String, Vec<String>)> = Vec::new();
+        let mut assigned_count = 0usize;
+
+        for (folder, items) in folders {
+            if folder.eq_ignore_ascii_case("audio_encoders") {
+                assigned_count += items.len();
+                continue;
+            }
+            let mut kept = Vec::new();
+            for item in items {
+                if match_longest_prefix(item, prefixes).is_some() {
+                    assigned_count += 1;
+                } else {
+                    kept.push(item.clone());
+                }
+            }
+            let filtered = filter_model_names(kept, query);
+            if !filtered.is_empty() {
+                unassigned.push((folder.clone(), filtered));
+            }
+        }
+
+        if unassigned.is_empty() {
+            let mut msg = if query.is_empty() {
+                "No unassigned ComfyUI models found (every installed model matches a configured image/video/audio prefix).".to_string()
+            } else {
+                format!("No unassigned ComfyUI models matched query '{query}'.")
+            };
+            if assigned_count > 0 {
+                let _ = write!(msg, " ({assigned_count} assigned model(s) excluded.)");
+            }
+            return msg;
+        }
+
+        let total: usize = unassigned.iter().map(|(_, v)| v.len()).sum();
+        let mut out = String::new();
+        let fallback_note = if via_object_info {
+            ", via /object_info fallback"
+        } else {
+            ""
+        };
+        let _ = writeln!(
+            out,
+            "ComfyUI unassigned models ({total} match(es) outside configured prefixes{fallback_note}):\n"
+        );
+        for (folder, items) in &unassigned {
+            append_folder_model_list(&mut out, folder, items, limit);
+        }
+        if assigned_count > 0 {
+            let _ = writeln!(
+                out,
+                "({assigned_count} model(s) assigned to image/video/audio scopes hidden)"
+            );
+        }
+        return out.trim_end().to_string();
+    }
+
+    // 3. Modality-scoped (`image`, `video`, `audio`):
+    //    group by family prefix first, then folder, so architectures never mix.
+    let scope_name = scope.as_str();
+    let mut hidden_outside_scope = 0usize;
+    let mut by_prefix: BTreeMap<usize, Vec<(String, Vec<String>)>> = BTreeMap::new();
+    let mut unprefixed_folders: Vec<(String, Vec<String>)> = Vec::new();
+
+    for (folder, items) in folders {
+        let unfiltered_folder = scope.is_unfiltered_folder(folder) || prefixes.is_empty();
+        if unfiltered_folder && prefixes.is_empty() {
+            let filtered = filter_model_names(items.clone(), query);
+            if !filtered.is_empty() {
+                unprefixed_folders.push((folder.clone(), filtered));
+            }
+            continue;
+        }
+
+        let mut per_prefix: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+        let mut folder_unprefixed: Vec<String> = Vec::new();
+
+        for item in items {
+            if let Some(matched) = match_longest_prefix(item, prefixes)
+                && let Some(idx) = prefixes.iter().position(|p| p == matched)
+            {
+                per_prefix.entry(idx).or_default().push(item.clone());
+            } else if unfiltered_folder {
+                folder_unprefixed.push(item.clone());
+            } else {
+                hidden_outside_scope += 1;
+            }
+        }
+
+        for (idx, group_items) in per_prefix {
+            let filtered = filter_model_names(group_items, query);
+            if !filtered.is_empty() {
+                by_prefix
+                    .entry(idx)
+                    .or_default()
+                    .push((folder.clone(), filtered));
+            }
+        }
+
+        if !folder_unprefixed.is_empty() {
+            let filtered = filter_model_names(folder_unprefixed, query);
+            if !filtered.is_empty() {
+                unprefixed_folders.push((folder.clone(), filtered));
+            }
+        }
+    }
+
+    // Audio-specific diagnostics (YuE2Options.checkpoint + detected custom nodes).
+    let yue2_ckpts: Vec<String> = audio_diag
+        .map(|d| {
+            let kept: Vec<String> = d
+                .yue2_options_checkpoints
+                .iter()
+                .filter(|c| matches_root_prefixed_label(c, prefixes))
+                .cloned()
+                .collect();
+            if query.is_empty() {
+                kept
+            } else {
+                let q = query.to_ascii_lowercase();
+                kept.into_iter()
+                    .filter(|c| c.to_ascii_lowercase().contains(&q))
+                    .collect()
+            }
+        })
+        .unwrap_or_default();
+    let detected_audio_nodes: &[String] = audio_diag
+        .map(|d| d.detected_nodes.as_slice())
+        .unwrap_or(&[]);
+
+    let has_models = !by_prefix.is_empty() || !unprefixed_folders.is_empty();
+    let has_audio_extras = !yue2_ckpts.is_empty() || !detected_audio_nodes.is_empty();
+
+    if !has_models && !has_audio_extras {
+        let mut msg = if !query.is_empty() {
+            format!("No ComfyUI {scope_name} models matched query '{query}'.")
+        } else if !prefixes.is_empty() {
+            format!(
+                "No ComfyUI {scope_name} models matched prefixes [{}].",
+                prefixes.join(", ")
+            )
+        } else {
+            format!("No ComfyUI {scope_name} models found.")
+        };
+        if hidden_outside_scope > 0 {
+            let _ = write!(
+                msg,
+                " ({hidden_outside_scope} model(s) outside configured {scope_name} prefixes hidden; run `comfyui models scope=all` to view all)"
+            );
+        }
+        return msg;
+    }
+
+    let mut out = String::new();
+    let mut meta_parts: Vec<String> = vec![format!("scope={scope_name}")];
+    if !prefixes.is_empty() {
+        meta_parts.push(format!("prefixes: {}", prefixes.join(", ")));
+    }
+    if !folder_filter.is_empty() {
+        meta_parts.push(format!("folder={folder_filter}"));
+    }
+    if !query.is_empty() {
+        meta_parts.push(format!("query=\"{query}\""));
+    }
+    if via_object_info {
+        meta_parts.push("via /object_info fallback".to_string());
+    }
+    let _ = writeln!(
+        out,
+        "ComfyUI {scope_name} models ({}):\n",
+        meta_parts.join(", ")
+    );
+
+    // Render prefix-grouped families first.
+    for (idx, mut folder_lists) in by_prefix {
+        let prefix = &prefixes[idx];
+        folder_lists.sort_by_key(|(f, _)| folder_order_rank(f));
+        let total: usize = folder_lists.iter().map(|(_, v)| v.len()).sum();
+        let _ = writeln!(out, "### {prefix} ({total})");
+        for (folder, items) in &folder_lists {
+            append_indented_folder_model_list(&mut out, folder, items, limit);
+        }
+        out.push('\n');
+    }
+
+    // Render unprefixed folders (e.g. `audio_encoders`, or all folders when prefixes = []).
+    unprefixed_folders.sort_by_key(|(f, _)| folder_order_rank(f));
+    for (folder, items) in &unprefixed_folders {
         append_folder_model_list(&mut out, folder, items, limit);
     }
-    if query.is_empty() && !empty_folders.is_empty() {
-        let _ = writeln!(out, "Empty folders: {}", empty_folders.join(", "));
+
+    // Audio extras: YuE2Options.checkpoint labels + detected custom nodes.
+    if !yue2_ckpts.is_empty() {
+        append_folder_model_list(&mut out, "YuE2Options.checkpoint", &yue2_ckpts, limit);
     }
-    Ok(out.trim_end().to_string())
+    if !detected_audio_nodes.is_empty() {
+        let _ = writeln!(
+            out,
+            "Detected audio nodes: {}",
+            detected_audio_nodes.join(", ")
+        );
+    }
+
+    if hidden_outside_scope > 0 {
+        let _ = writeln!(
+            out,
+            "({hidden_outside_scope} model(s) outside configured {scope_name} prefixes hidden; run `comfyui models scope=all` to view all)"
+        );
+    }
+
+    out.trim_end().to_string()
+}
+
+/// Render a compact header label for `*_gen list_models` actions.
+pub(in crate::tools) fn format_list_models_label(args: &Value) -> String {
+    let folder = args
+        .get("folder")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let query = args
+        .get("query")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    match (!folder.is_empty(), !query.is_empty()) {
+        (true, true) => format!("list_models [{folder}: {query}]"),
+        (true, false) => format!("list_models [{folder}]"),
+        (false, true) => format!("list_models [query={query}]"),
+        (false, false) => "list_models".to_string(),
+    }
+}
+
+/// Shared ComfyUI model-listing entrypoint called by `comfyui models`,
+/// `image_gen list_models`, `video_gen list_models`, and `audio_gen list_models`.
+pub(in crate::tools) async fn list_models_for_scope(
+    req: &ModelsListRequest<'_>,
+    ctx: &ToolContext,
+) -> Result<String> {
+    let request_secs = ctx.config.comfyui.resolved_request_timeout_secs();
+    let (client, base) = build_client(req.server_url, ctx).await?;
+    let limit = req
+        .limit
+        .unwrap_or(DEFAULT_MODELS_LIMIT)
+        .clamp(1, MAX_MODELS_LIMIT);
+
+    let fetched = fetch_models_for_scope(&client, &base, request_secs, req.scope, req.folder).await?;
+    let prefixes = req.scope.resolved_prefixes(&ctx.config.comfyui);
+
+    let audio_diag = if req.scope == ModelScope::Audio {
+        Some(
+            fetch_audio_diagnostics(
+                &client,
+                &base,
+                request_secs,
+                fetched.object_info.as_ref(),
+            )
+            .await,
+        )
+    } else {
+        None
+    };
+
+    Ok(format_scoped_models(
+        req.scope,
+        &fetched.folders,
+        &fetched.empty_folders,
+        &fetched.all_server_folders,
+        &prefixes,
+        req.folder,
+        req.query,
+        limit,
+        fetched.via_object_info,
+        audio_diag.as_ref(),
+    ))
+}
+
+pub(super) async fn run_models(args: &ComfyUiArgs, ctx: &ToolContext) -> Result<String> {
+    list_models_for_scope(
+        &ModelsListRequest {
+            scope: args.scope,
+            folder: &args.folder,
+            query: &args.query,
+            limit: args.limit,
+            server_url: &args.server_url,
+        },
+        ctx,
+    )
+    .await
 }
 
 // ── System stats ─────────────────────────────────────────────────────────────
