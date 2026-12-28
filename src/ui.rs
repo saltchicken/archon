@@ -584,7 +584,9 @@ impl TuiApp {
     }
 
     pub(super) fn is_completion_popup_open(&self) -> bool {
-        !self.prompt_completion.dismissed && !self.prompt_completion.snapshot.candidates.is_empty()
+        self.config.app.completion_popover
+            && !self.prompt_completion.dismissed
+            && !self.prompt_completion.snapshot.candidates.is_empty()
     }
 
     pub(super) fn active_history_ghost(&self) -> Option<String> {

@@ -1372,6 +1372,11 @@ pub struct AppSettings {
     /// Optional default compaction-guide skill name used by `/compact` when no
     /// explicit `@name` is given (e.g. `compact_skill = "compact"`).
     pub compact_skill: Option<String>,
+    /// When `true` (default), the floating completion popover appears above the
+    /// prompt while typing matching `/`, `:`, `::`, `@`, or media (`i#`/`v#`)
+    /// triggers. Set to `false` to disable the popover; the 1-line signature
+    /// bar and fish-style history ghost still work.
+    pub completion_popover: bool,
     /// When `true`, automatically compact conversation history before sending a
     /// model turn whose estimated pre-flight context usage meets or exceeds
     /// `auto_compact_threshold * num_ctx`. Default is `true`.
@@ -1701,6 +1706,7 @@ impl Default for AppSettings {
             prompt_history_limit: 1000,
             skills_dir: "~/.config/archon/skills".into(),
             compact_skill: None,
+            completion_popover: true,
             auto_compact: true,
             auto_compact_threshold: 0.75,
             auto_compact_cooldown_turns: 5,
