@@ -1264,9 +1264,19 @@ mod tests {
         )?;
 
         let records = mgr.load_image_registry("sess-collide");
-        assert_eq!(records.len(), 2, "distinct seq_ids sharing a basename must not collide");
-        assert_eq!(mgr.load_image_by_id("sess-collide", 1).as_deref(), Some(b"bytes-from-dir-a".as_slice()));
-        assert_eq!(mgr.load_image_by_id("sess-collide", 2).as_deref(), Some(b"bytes-from-dir-b".as_slice()));
+        assert_eq!(
+            records.len(),
+            2,
+            "distinct seq_ids sharing a basename must not collide"
+        );
+        assert_eq!(
+            mgr.load_image_by_id("sess-collide", 1).as_deref(),
+            Some(b"bytes-from-dir-a".as_slice())
+        );
+        assert_eq!(
+            mgr.load_image_by_id("sess-collide", 2).as_deref(),
+            Some(b"bytes-from-dir-b".as_slice())
+        );
 
         mgr.delete_image_by_id("sess-collide", 1)?;
         let remaining = mgr.load_image_registry("sess-collide");

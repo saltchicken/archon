@@ -571,7 +571,10 @@ fn split_shell_like_tokens(raw: &str) -> Vec<String> {
             Some(q) => {
                 if c == q {
                     quote = None;
-                } else if q == '"' && c == '\\' && let Some(next) = chars.next() {
+                } else if q == '"'
+                    && c == '\\'
+                    && let Some(next) = chars.next()
+                {
                     cur.push(next);
                 } else {
                     cur.push(c);
@@ -705,7 +708,9 @@ mod tests {
     #[test]
     fn parse_file_paths_handles_uris_quotes_escapes_and_multi_drop() {
         assert_eq!(
-            parse_file_paths_from_text("file:///home/user/My%20Videos/clip%201.mp4\r\n# comment\r\nfile://localhost/tmp/b.mov"),
+            parse_file_paths_from_text(
+                "file:///home/user/My%20Videos/clip%201.mp4\r\n# comment\r\nfile://localhost/tmp/b.mov"
+            ),
             vec![
                 PathBuf::from("/home/user/My Videos/clip 1.mp4"),
                 PathBuf::from("/tmp/b.mov"),
@@ -744,7 +749,11 @@ mod tests {
         assert_eq!(extract_dropped_media_paths(&quoted), vec![vid.clone()]);
 
         // Multi-drop of video + image works.
-        let multi = format!("file://{}\nfile://{}", vid.display().to_string().replace(' ', "%20"), img.display());
+        let multi = format!(
+            "file://{}\nfile://{}",
+            vid.display().to_string().replace(' ', "%20"),
+            img.display()
+        );
         assert_eq!(extract_dropped_media_paths(&multi), vec![vid, img]);
     }
 
@@ -839,8 +848,14 @@ mod tests {
         let cat = format_session_videos_for_prompt(&sid).unwrap();
         assert!(cat.contains("<session_videos>"), "{cat}");
         assert!(cat.contains("`v#1` [attached] `raw.mp4`"), "{cat}");
-        assert!(cat.contains("`v#2` [edited] `raw_24fps.mp4` <- `v#1`"), "{cat}");
-        assert!(cat.contains("`v#3` [generated] `gen.mp4` <- `v#2`"), "{cat}");
+        assert!(
+            cat.contains("`v#2` [edited] `raw_24fps.mp4` <- `v#1`"),
+            "{cat}"
+        );
+        assert!(
+            cat.contains("`v#3` [generated] `gen.mp4` <- `v#2`"),
+            "{cat}"
+        );
         assert!(cat.contains("24.00fps"), "{cat}");
 
         // Clear queued removes unsent attached videos without touching sent history.

@@ -380,7 +380,6 @@ impl TuiApp {
         self.msg_states.resize(total_slots, MsgUiState::default());
         self.auto_scroll_if_at_bottom();
     }
-
 }
 
 #[cfg(test)]
@@ -402,12 +401,18 @@ mod tests {
         // First Esc opens the confirmation dialog instead of cancelling immediately.
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert_eq!(app.modal, ActiveModal::ConfirmCancel);
-        assert!(matches!(cmd_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
 
         // Esc dismisses the dialog without cancelling.
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert_eq!(app.modal, ActiveModal::None);
-        assert!(matches!(cmd_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
 
         // Reopen and confirm with Enter — CancelStream is sent.
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));

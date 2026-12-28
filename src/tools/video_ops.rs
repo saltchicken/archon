@@ -419,7 +419,10 @@ fn validate_preset(raw: &str) -> Result<&str> {
     if VALID.contains(&p) {
         Ok(p)
     } else {
-        bail!("Invalid `preset` '{p}'. Valid x264 presets: {}.", VALID.join(", "));
+        bail!(
+            "Invalid `preset` '{p}'. Valid x264 presets: {}.",
+            VALID.join(", ")
+        );
     }
 }
 
@@ -511,8 +514,8 @@ fn build_resize_filters(
         FitMode::Contain => {
             let (tw, th) = match (width, height) {
                 (Some(w), Some(h)) => {
-                    let scale = (f64::from(w) / f64::from(src_w))
-                        .min(f64::from(h) / f64::from(src_h));
+                    let scale =
+                        (f64::from(w) / f64::from(src_w)).min(f64::from(h) / f64::from(src_h));
                     let nw = snap_even((f64::from(src_w) * scale).round().max(2.0) as u32);
                     let nh = snap_even((f64::from(src_h) * scale).round().max(2.0) as u32);
                     (nw.min(snap_even(w)), nh.min(snap_even(h)))
@@ -538,18 +541,26 @@ fn build_resize_filters(
                 (None, None) => unreachable!(),
             };
             Ok((
-                vec![format!("scale={tw}:{th}:flags=lanczos"), "setsar=1".to_string()],
+                vec![
+                    format!("scale={tw}:{th}:flags=lanczos"),
+                    "setsar=1".to_string(),
+                ],
                 tw,
                 th,
             ))
         }
         FitMode::Stretch => {
             let (Some(w), Some(h)) = (width, height) else {
-                bail!("`fit=\"stretch\"` (or `keep_aspect=false`) requires both `width` and `height`.");
+                bail!(
+                    "`fit=\"stretch\"` (or `keep_aspect=false`) requires both `width` and `height`."
+                );
             };
             let (tw, th) = (snap_even(w), snap_even(h));
             Ok((
-                vec![format!("scale={tw}:{th}:flags=lanczos"), "setsar=1".to_string()],
+                vec![
+                    format!("scale={tw}:{th}:flags=lanczos"),
+                    "setsar=1".to_string(),
+                ],
                 tw,
                 th,
             ))
@@ -689,10 +700,20 @@ fn append_encoding_args(
         args.extend(["-af".to_string(), af_filters.join(",")]);
         match container {
             VideoContainer::Webm => {
-                args.extend(["-c:a".to_string(), "libopus".to_string(), "-b:a".to_string(), "160k".to_string()]);
+                args.extend([
+                    "-c:a".to_string(),
+                    "libopus".to_string(),
+                    "-b:a".to_string(),
+                    "160k".to_string(),
+                ]);
             }
             _ => {
-                args.extend(["-c:a".to_string(), "aac".to_string(), "-b:a".to_string(), "192k".to_string()]);
+                args.extend([
+                    "-c:a".to_string(),
+                    "aac".to_string(),
+                    "-b:a".to_string(),
+                    "192k".to_string(),
+                ]);
             }
         }
     } else if !force_reencode_audio
@@ -702,10 +723,20 @@ fn append_encoding_args(
     } else {
         match container {
             VideoContainer::Webm => {
-                args.extend(["-c:a".to_string(), "libopus".to_string(), "-b:a".to_string(), "160k".to_string()]);
+                args.extend([
+                    "-c:a".to_string(),
+                    "libopus".to_string(),
+                    "-b:a".to_string(),
+                    "160k".to_string(),
+                ]);
             }
             _ => {
-                args.extend(["-c:a".to_string(), "aac".to_string(), "-b:a".to_string(), "192k".to_string()]);
+                args.extend([
+                    "-c:a".to_string(),
+                    "aac".to_string(),
+                    "-b:a".to_string(),
+                    "192k".to_string(),
+                ]);
             }
         }
     }
@@ -816,7 +847,14 @@ async fn run_ffmpeg_to_target(
     timeout_secs: u64,
     action_label: &str,
 ) -> Result<()> {
-    let run_res = run_media_process("ffmpeg", ffmpeg_args, timeout_secs, "video_ops", action_label).await;
+    let run_res = run_media_process(
+        "ffmpeg",
+        ffmpeg_args,
+        timeout_secs,
+        "video_ops",
+        action_label,
+    )
+    .await;
     if let Err(err) = run_res {
         if target.is_temp_swap {
             let _ = fs::remove_file(&target.write_path);
@@ -1529,9 +1567,7 @@ fn build_crop_args(
         );
     }
     if x.saturating_add(w) > src_w || y.saturating_add(h) > src_h {
-        bail!(
-            "Crop rectangle ({x},{y}) {w}x{h} exceeds source video bounds {src_w}x{src_h}."
-        );
+        bail!("Crop rectangle ({x},{y}) {w}x{h} exceeds source video bounds {src_w}x{src_h}.");
     }
 
     let preset = validate_preset(&args.preset)?;
@@ -1667,16 +1703,7 @@ fn build_speed_args(
         input.to_string_lossy().into_owned(),
     ];
     append_encoding_args(
-        &mut cmd,
-        container,
-        probe,
-        args.crf,
-        preset,
-        args.mute,
-        true,
-        target_fps,
-        &vf,
-        &af,
+        &mut cmd, container, probe, args.crf, preset, args.mute, true, target_fps, &vf, &af,
     )?;
     cmd.push(output.to_string_lossy().into_owned());
     Ok((cmd, factor))
@@ -1747,11 +1774,7 @@ fn build_transcode_args(
     Ok(cmd)
 }
 
-fn build_audio_extract_args(
-    input: &Path,
-    output: &Path,
-    audio_fmt: AudioFormat,
-) -> Vec<String> {
+fn build_audio_extract_args(input: &Path, output: &Path, audio_fmt: AudioFormat) -> Vec<String> {
     let mut cmd = vec![
         "-y".to_string(),
         "-v".to_string(),
@@ -1765,11 +1788,7 @@ fn build_audio_extract_args(
     cmd
 }
 
-fn build_audio_strip_args(
-    input: &Path,
-    output: &Path,
-    container: VideoContainer,
-) -> Vec<String> {
+fn build_audio_strip_args(input: &Path, output: &Path, container: VideoContainer) -> Vec<String> {
     let mut cmd = vec![
         "-y".to_string(),
         "-v".to_string(),
@@ -1969,7 +1988,8 @@ async fn run_retime(args: &VideoOpsArgs, ctx: &ToolContext) -> Result<String> {
     let probe = probe_video(&input, timeout_secs, "video_ops", "retime").await?;
     let container = resolve_target_container(args, &input)?;
     let fps_tag = format_fps_arg(args.fps.unwrap_or(DEFAULT_TARGET_FPS)).replace('.', "_");
-    let target = resolve_video_output_target(args, &input, &format!("{fps_tag}fps"), container, ctx)?;
+    let target =
+        resolve_video_output_target(args, &input, &format!("{fps_tag}fps"), container, ctx)?;
 
     let (cmd, target_fps, mode) =
         build_retime_args(&input, &target.write_path, &probe, args, container)?;
@@ -2151,7 +2171,10 @@ async fn run_audio(args: &VideoOpsArgs, ctx: &ToolContext) -> Result<String> {
             }
             let probe = probe_video(&input, timeout_secs, "video_ops", "audio").await?;
             if !probe.has_audio {
-                bail!("Input video '{}' has no audio stream to extract.", input.display());
+                bail!(
+                    "Input video '{}' has no audio stream to extract.",
+                    input.display()
+                );
             }
             let audio_fmt = AudioFormat::parse(&args.audio_format)?;
             let stem = input
@@ -2168,10 +2191,16 @@ async fn run_audio(args: &VideoOpsArgs, ctx: &ToolContext) -> Result<String> {
             let cmd = build_audio_extract_args(&input, &out_path, audio_fmt);
             run_media_process("ffmpeg", &cmd, timeout_secs, "video_ops", "audio").await?;
             let meta = fs::metadata(&out_path).with_context(|| {
-                format!("ffmpeg did not produce extracted audio '{}'", out_path.display())
+                format!(
+                    "ffmpeg did not produce extracted audio '{}'",
+                    out_path.display()
+                )
             })?;
             if meta.len() == 0 {
-                bail!("ffmpeg produced an empty audio file '{}'.", out_path.display());
+                bail!(
+                    "ffmpeg produced an empty audio file '{}'.",
+                    out_path.display()
+                );
             }
             record_generated_audio_path(ctx.session_id.as_deref(), out_path.clone());
             let mut out = String::new();
@@ -2279,9 +2308,9 @@ async fn run_extract_frame(args: &VideoOpsArgs, ctx: &ToolContext) -> Result<Str
 
     let probe = probe_video(&video_path, timeout_secs, "video_ops", "extract_frame").await?;
     let exact_frame_count = match selector {
-        FrameSelector::FromEnd(_) if probe.frame_count.is_none() => Some(
-            count_video_frames(&video_path, timeout_secs, "video_ops", "extract_frame").await?,
-        ),
+        FrameSelector::FromEnd(_) if probe.frame_count.is_none() => {
+            Some(count_video_frames(&video_path, timeout_secs, "video_ops", "extract_frame").await?)
+        }
         _ => probe.frame_count,
     };
 
@@ -2299,7 +2328,14 @@ async fn run_extract_frame(args: &VideoOpsArgs, ctx: &ToolContext) -> Result<Str
 
     let ffmpeg_args =
         build_extract_frame_args(&video_path, &out_path, selector, &probe, exact_frame_count)?;
-    run_media_process("ffmpeg", &ffmpeg_args, timeout_secs, "video_ops", "extract_frame").await?;
+    run_media_process(
+        "ffmpeg",
+        &ffmpeg_args,
+        timeout_secs,
+        "video_ops",
+        "extract_frame",
+    )
+    .await?;
 
     let meta = fs::metadata(&out_path).with_context(|| {
         format!(
@@ -2441,10 +2477,17 @@ async fn run_stitch(args: &VideoOpsArgs, ctx: &ToolContext) -> Result<String> {
 
     run_media_process("ffmpeg", &ffmpeg_args, timeout_secs, "video_ops", "stitch").await?;
 
-    let meta = fs::metadata(&out_path)
-        .with_context(|| format!("ffmpeg did not produce stitched output '{}'", out_path.display()))?;
+    let meta = fs::metadata(&out_path).with_context(|| {
+        format!(
+            "ffmpeg did not produce stitched output '{}'",
+            out_path.display()
+        )
+    })?;
     if meta.len() == 0 {
-        bail!("ffmpeg produced an empty stitched video '{}'.", out_path.display());
+        bail!(
+            "ffmpeg produced an empty stitched video '{}'.",
+            out_path.display()
+        );
     }
 
     let mut details = Vec::new();
@@ -2497,10 +2540,7 @@ impl ToolMeta for Tool {
     const SHORT_SUMMARY: &'static str = "Inspect, retime (fps), trim, resize, crop, transform, speed, audio-edit, transcode, extract frames, or stitch local videos via ffmpeg/ffprobe.";
     type Args = VideoOpsArgs;
 
-    fn positional_keys(
-        token: &str,
-        map: &Map<String, Value>,
-    ) -> &'static [&'static str] {
+    fn positional_keys(token: &str, map: &Map<String, Value>) -> &'static [&'static str] {
         if !map.contains_key("action") && Self::SUBACTIONS.contains(&token) {
             return &["action"];
         }
@@ -2515,7 +2555,10 @@ impl ToolMeta for Tool {
         let action = args.get("action").and_then(Value::as_str).unwrap_or("info");
         match action {
             "retime" => {
-                let fps = args.get("fps").and_then(Value::as_f64).unwrap_or(DEFAULT_TARGET_FPS);
+                let fps = args
+                    .get("fps")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(DEFAULT_TARGET_FPS);
                 Some(format!("retime -> {fps:.0}fps"))
             }
             "extract_frame" => {
@@ -2640,12 +2683,30 @@ mod tests {
     #[test]
     fn parse_frame_selector_covers_keywords_offsets_indices_timestamps_and_errors() {
         assert_eq!(parse_frame_selector("", None).unwrap(), FrameSelector::Last);
-        assert_eq!(parse_frame_selector("last", None).unwrap(), FrameSelector::Last);
-        assert_eq!(parse_frame_selector("-1", None).unwrap(), FrameSelector::Last);
-        assert_eq!(parse_frame_selector("FIRST", None).unwrap(), FrameSelector::First);
-        assert_eq!(parse_frame_selector("0", None).unwrap(), FrameSelector::First);
-        assert_eq!(parse_frame_selector("-3", None).unwrap(), FrameSelector::FromEnd(3));
-        assert_eq!(parse_frame_selector("42", None).unwrap(), FrameSelector::Index(42));
+        assert_eq!(
+            parse_frame_selector("last", None).unwrap(),
+            FrameSelector::Last
+        );
+        assert_eq!(
+            parse_frame_selector("-1", None).unwrap(),
+            FrameSelector::Last
+        );
+        assert_eq!(
+            parse_frame_selector("FIRST", None).unwrap(),
+            FrameSelector::First
+        );
+        assert_eq!(
+            parse_frame_selector("0", None).unwrap(),
+            FrameSelector::First
+        );
+        assert_eq!(
+            parse_frame_selector("-3", None).unwrap(),
+            FrameSelector::FromEnd(3)
+        );
+        assert_eq!(
+            parse_frame_selector("42", None).unwrap(),
+            FrameSelector::Index(42)
+        );
         assert_eq!(
             parse_frame_selector("", Some(2.5)).unwrap(),
             FrameSelector::Timestamp(2.5)
@@ -2702,17 +2763,36 @@ mod tests {
         let plan = build_stitch_filter_complex(&[clip1.clone(), clip2.clone()], 1, None).unwrap();
         assert!(plan.has_audio);
         assert!((plan.effective_crossfade_ms - 1000.0 / 24.0).abs() < 1e-6);
-        assert!(plan.filter_complex.contains("[1:v]trim=start_frame=1,setpts=PTS-STARTPTS"));
-        assert!(plan.filter_complex.contains("scale=1344:768:force_original_aspect_ratio=decrease"));
-        assert!(plan.filter_complex.contains("pad=1344:768:(ow-iw)/2:(oh-ih)/2"));
-        assert!(plan.filter_complex.contains("[v0][v1]concat=n=2:v=1:a=0[vout]"));
-        assert!(plan.filter_complex.contains("[a0][a1]acrossfade=d=0.041667:c1=tri:c2=tri[aout]"));
+        assert!(
+            plan.filter_complex
+                .contains("[1:v]trim=start_frame=1,setpts=PTS-STARTPTS")
+        );
+        assert!(
+            plan.filter_complex
+                .contains("scale=1344:768:force_original_aspect_ratio=decrease")
+        );
+        assert!(
+            plan.filter_complex
+                .contains("pad=1344:768:(ow-iw)/2:(oh-ih)/2")
+        );
+        assert!(
+            plan.filter_complex
+                .contains("[v0][v1]concat=n=2:v=1:a=0[vout]")
+        );
+        assert!(
+            plan.filter_complex
+                .contains("[a0][a1]acrossfade=d=0.041667:c1=tri:c2=tri[aout]")
+        );
         assert!(!plan.filter_complex.contains("atrim=start="));
 
-        let hard = build_stitch_filter_complex(&[clip1.clone(), clip2.clone()], 1, Some(0)).unwrap();
+        let hard =
+            build_stitch_filter_complex(&[clip1.clone(), clip2.clone()], 1, Some(0)).unwrap();
         assert_eq!(hard.effective_crossfade_ms, 0.0);
         assert!(hard.filter_complex.contains("atrim=start=0.041667"));
-        assert!(hard.filter_complex.contains("[a0][a1]concat=n=2:v=0:a=1[aout]"));
+        assert!(
+            hard.filter_complex
+                .contains("[a0][a1]concat=n=2:v=0:a=1[aout]")
+        );
 
         let silent = VideoProbeInfo {
             has_audio: false,
@@ -2720,7 +2800,11 @@ mod tests {
         };
         let mixed = build_stitch_filter_complex(&[clip1.clone(), silent], 1, None).unwrap();
         assert!(mixed.has_audio);
-        assert!(mixed.filter_complex.contains("anullsrc=channel_layout=stereo:sample_rate=48000"));
+        assert!(
+            mixed
+                .filter_complex
+                .contains("anullsrc=channel_layout=stereo:sample_rate=48000")
+        );
 
         let s1 = VideoProbeInfo {
             has_audio: false,
@@ -2735,7 +2819,9 @@ mod tests {
         assert!(!vid_only.filter_complex.contains("[aout]"));
 
         assert!(build_stitch_filter_complex(std::slice::from_ref(&clip1), 1, None).is_err());
-        assert!(build_stitch_filter_complex(&[clip1.clone(), clip2.clone()], 1, Some(5000)).is_err());
+        assert!(
+            build_stitch_filter_complex(&[clip1.clone(), clip2.clone()], 1, Some(5000)).is_err()
+        );
         assert!(build_stitch_filter_complex(&[clip1, clip2], 124, None).is_err());
     }
 
@@ -2823,9 +2909,14 @@ mod tests {
             "width": 320
         }))
         .unwrap();
-        let gif_cmd =
-            build_transcode_args(src, Path::new("/tmp/out.gif"), &probe, &gif_args, VideoContainer::Gif)
-                .unwrap();
+        let gif_cmd = build_transcode_args(
+            src,
+            Path::new("/tmp/out.gif"),
+            &probe,
+            &gif_args,
+            VideoContainer::Gif,
+        )
+        .unwrap();
         assert!(gif_cmd.iter().any(|a| a.contains("palettegen")));
         assert!(gif_cmd.iter().any(|a| a == "-an"));
     }
@@ -2870,7 +2961,10 @@ mod tests {
         record_edited_video_path(Some("sess-vops-resolve"), edited.clone());
 
         // When no generated video exists yet, `last_video` falls back to `last_edited_video`.
-        assert_eq!(resolve_input_video("last_edited_video", &ctx).unwrap(), edited);
+        assert_eq!(
+            resolve_input_video("last_edited_video", &ctx).unwrap(),
+            edited
+        );
         assert_eq!(resolve_input_video("edited_video:1", &ctx).unwrap(), edited);
         assert_eq!(resolve_input_video("last_video", &ctx).unwrap(), edited);
 
@@ -2891,8 +2985,14 @@ mod tests {
         );
         assert_eq!(resolve_input_video("last_video", &ctx).unwrap(), gen1);
         assert_eq!(resolve_input_video("video:1", &ctx).unwrap(), gen1);
-        assert_eq!(resolve_input_video("last_edited_video", &ctx).unwrap(), edited);
-        assert_eq!(session_generated_video_files("sess-vops-resolve"), vec![gen1]);
+        assert_eq!(
+            resolve_input_video("last_edited_video", &ctx).unwrap(),
+            edited
+        );
+        assert_eq!(
+            session_generated_video_files("sess-vops-resolve"),
+            vec![gen1]
+        );
     }
 
     #[tokio::test]
@@ -3040,7 +3140,10 @@ mod tests {
         let resized_probe = probe_video(Path::new(resized_path), 30, "test", "resize")
             .await
             .unwrap();
-        assert_eq!((resized_probe.width, resized_probe.height), (Some(80), Some(64)));
+        assert_eq!(
+            (resized_probe.width, resized_probe.height),
+            (Some(80), Some(64))
+        );
 
         let crop_args: VideoOpsArgs = serde_json::from_value(json!({
             "action": "crop",
@@ -3059,7 +3162,10 @@ mod tests {
         let cropped_probe = probe_video(Path::new(cropped_path), 30, "test", "crop")
             .await
             .unwrap();
-        assert_eq!((cropped_probe.width, cropped_probe.height), (Some(64), Some(48)));
+        assert_eq!(
+            (cropped_probe.width, cropped_probe.height),
+            (Some(64), Some(48))
+        );
 
         let xform_args: VideoOpsArgs = serde_json::from_value(json!({
             "action": "transform",
@@ -3075,7 +3181,10 @@ mod tests {
         let xform_probe = probe_video(Path::new(xform_path), 30, "test", "transform")
             .await
             .unwrap();
-        assert_eq!((xform_probe.width, xform_probe.height), (Some(128), Some(160)));
+        assert_eq!(
+            (xform_probe.width, xform_probe.height),
+            (Some(128), Some(160))
+        );
 
         let speed_args: VideoOpsArgs = serde_json::from_value(json!({
             "action": "speed",
@@ -3229,7 +3338,10 @@ mod tests {
         assert_eq!(attached.id, 1);
         let canon = dunce::canonicalize(&ext_vid).unwrap();
         assert_eq!(resolve_input_video("v#1", &ctx).unwrap(), canon);
-        assert_eq!(resolve_input_video("last_attached_video", &ctx).unwrap(), canon);
+        assert_eq!(
+            resolve_input_video("last_attached_video", &ctx).unwrap(),
+            canon
+        );
         assert_eq!(resolve_input_video("last_video", &ctx).unwrap(), canon);
         assert_eq!(
             resolve_input_video(&ext_vid.to_string_lossy(), &ctx).unwrap(),

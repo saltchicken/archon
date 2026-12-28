@@ -56,6 +56,8 @@ enum ImageAction {
     Convert,
     /// Composite one image on top of another at an offset.
     Overlay,
+    /// Remove (or replace) the background via BiRefNet foreground segmentation.
+    Background,
 }
 
 // ── Args ─────────────────────────────────────────────────────────────────────
@@ -110,7 +112,9 @@ pub struct ImageArgs {
     #[serde(default)]
     degrees: Option<u32>,
     /// Background fill for non-90° rotations: `"transparent"` (default) or a
-    /// hex color like `"#ffffff"`.
+    /// hex color like `"#ffffff"`. For `background`, this is the composite
+    /// color behind the segmented foreground (`"transparent"` keeps the alpha
+    /// channel instead).
     #[serde(default)]
     background: String,
 
@@ -145,6 +149,13 @@ pub struct ImageArgs {
     /// pixel alpha.
     #[serde(default)]
     opacity: Option<f64>,
+
+    // ── background ────────────────────────────────────────────────────────────
+    /// Matte binarization threshold in [0.0, 1.0] for `background`. When set,
+    /// the soft BiRefNet matte is hard-cut at this value; when omitted (default)
+    /// the model's soft alpha values are kept.
+    #[serde(default)]
+    threshold: Option<f64>,
 }
 
 // ── Input resolution ─────────────────────────────────────────────────────────
@@ -695,22 +706,109 @@ fn perform(
                 ctx,
             )
         }
+
+        ImageAction::Background => {
+            let img = open_image(input)?;
+            let mask = super::birefnet::compute_alpha_mask(
+                &img,
+                &ctx.config.birefnet,
+                super::birefnet::MaskOptions {
+                    threshold: args.threshold,
+                },
+            )?;
+            let fill = parse_background(&args.background)?;
+            let base = img.to_rgba8();
+            let out = apply_alpha_matte(&base, &mask, fill);
+            let detail = match args.threshold {
+                Some(t) => format!("threshold {t}"),
+                None => "soft matte".to_string(),
+            };
+            finish(
+                args,
+                input,
+                DynamicImage::ImageRgba8(out),
+                "Background removed",
+                detail,
+                ctx,
+            )
+        }
     }
+}
+
+/// Apply a BiRefNet alpha matte to `base` and optionally composite the result
+/// over an opaque fill color. When `fill` is fully transparent, the matte
+/// becomes the output alpha channel (background removal); otherwise the
+/// masked foreground is alpha-composited over `fill`.
+fn apply_alpha_matte(
+    base: &image::ImageBuffer<image::Rgba<u8>, Vec<u8>>,
+    mask: &image::GrayImage,
+    fill: Rgba<u8>,
+) -> image::ImageBuffer<image::Rgba<u8>, Vec<u8>> {
+    let (w, h) = base.dimensions();
+    let mut out = image::ImageBuffer::new(w, h);
+    if fill[3] == 0 {
+        for y in 0..h {
+            for x in 0..w {
+                let bp = base.get_pixel(x, y);
+                let mp = mask.get_pixel(x, y);
+                out.put_pixel(x, y, image::Rgba([bp[0], bp[1], bp[2], mp[0]]));
+            }
+        }
+    } else {
+        let fa = f32::from(fill[3]) / 255.0;
+        for y in 0..h {
+            for x in 0..w {
+                let bp = base.get_pixel(x, y);
+                let mp = mask.get_pixel(x, y);
+                // Foreground alpha = source alpha × matte.
+                let sa = f32::from(bp[3]) / 255.0;
+                let ma = f32::from(mp[0]) / 255.0;
+                let fg_a = sa * ma;
+                // Composite foreground over the fill color (premultiplied math).
+                let out_a = fg_a + fa * (1.0 - fg_a);
+                if out_a <= 0.0 {
+                    out.put_pixel(x, y, image::Rgba([0, 0, 0, 0]));
+                    continue;
+                }
+                let mix = |f: u8, b: u8| -> u8 {
+                    let v = (f32::from(f) * fg_a + f32::from(b) * fa * (1.0 - fg_a)) / out_a;
+                    v.round().clamp(0.0, 255.0) as u8
+                };
+                out.put_pixel(
+                    x,
+                    y,
+                    image::Rgba([
+                        mix(bp[0], fill[0]),
+                        mix(bp[1], fill[1]),
+                        mix(bp[2], fill[2]),
+                        (out_a * 255.0).round() as u8,
+                    ]),
+                );
+            }
+        }
+    }
+    out
 }
 
 // ── Tool impls ───────────────────────────────────────────────────────────────
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "image_ops";
-    const DESCRIPTION: &'static str = "Deterministic local image manipulation: resize, crop, rotate, flip, convert format, or overlay/composite one image onto another. Works offline with no GPU; the result is written to a new file (or in place) and rendered inline in the TUI.";
+    const DESCRIPTION: &'static str = "Deterministic local image manipulation: resize, crop, rotate, flip, convert format, overlay/composite one image onto another, or remove/replace an image background via BiRefNet ONNX segmentation. Works offline with no GPU; the result is written to a new file (or in place) and rendered inline in the TUI.";
     const SUBACTIONS: &'static [&'static str] = &[
-        "info", "resize", "crop", "rotate", "flip", "convert", "overlay",
+        "info",
+        "resize",
+        "crop",
+        "rotate",
+        "flip",
+        "convert",
+        "overlay",
+        "background",
     ];
     const DEFAULT_ACTION: Option<&'static str> = Some("info");
     const PARAM_HINT: &'static str =
-        "<info|resize|crop|rotate|flip|convert|overlay> [image] [key=value ...]";
-    const SHORT_SUMMARY: &'static str =
-        "Resize, crop, rotate, flip, convert, or overlay local images (deterministic, offline).";
+        "<info|resize|crop|rotate|flip|convert|overlay|background> [image] [key=value ...]";
+    const SHORT_SUMMARY: &'static str = "Resize, crop, rotate, flip, convert, overlay, or background-remove local images (deterministic, offline).";
     type Args = ImageArgs;
 
     fn positional_keys(
@@ -770,6 +868,7 @@ mod tests {
             overlay_x: None,
             overlay_y: None,
             opacity: None,
+            threshold: None,
         }
     }
 
@@ -1047,5 +1146,45 @@ mod tests {
         let e3 = reg.get_by_id(3).unwrap();
         assert_eq!(e3.kind, crate::attachments::ImageKind::Edited);
         assert_eq!(e3.parent_id, Some(2));
+    }
+
+    #[test]
+    fn alpha_matte_transparent_fill_replaces_alpha_channel() {
+        let base = image::ImageBuffer::from_fn(2, 1, |x, _| {
+            Rgba([if x == 0 { 255 } else { 10 }, 20, 30, 255])
+        });
+        let mask = image::GrayImage::from_raw(2, 1, vec![255, 0]).unwrap();
+        let out = apply_alpha_matte(&base, &mask, Rgba([0, 0, 0, 0]));
+        // Kept pixel: RGB preserved, alpha = 255. Removed pixel: alpha = 0.
+        assert_eq!(out.get_pixel(0, 0), &Rgba([255, 20, 30, 255]));
+        assert_eq!(out.get_pixel(1, 0)[3], 0);
+    }
+
+    #[test]
+    fn alpha_matte_opaque_fill_composites_foreground_over_color() {
+        let base = image::ImageBuffer::from_fn(2, 1, |x, _| {
+            Rgba([if x == 0 { 255 } else { 0 }, 0, 0, 255])
+        });
+        let mask = image::GrayImage::from_raw(2, 1, vec![255, 0]).unwrap();
+        // Fully-kept pixel over white fill stays pure foreground; fully-removed
+        // pixel becomes the opaque fill color.
+        let out = apply_alpha_matte(&base, &mask, Rgba([255, 255, 255, 255]));
+        assert_eq!(out.get_pixel(0, 0), &Rgba([255, 0, 0, 255]));
+        assert_eq!(out.get_pixel(1, 0), &Rgba([255, 255, 255, 255]));
+    }
+
+    #[test]
+    fn alpha_matte_soft_values_blend_proportionally() {
+        let base = image::ImageBuffer::from_pixel(1, 1, Rgba([0, 0, 0, 255]));
+        let mask = image::GrayImage::from_raw(1, 1, vec![128]).unwrap();
+        // 50% matte over white: result should be a mid-gray, not pure white.
+        let out = apply_alpha_matte(&base, &mask, Rgba([255, 255, 255, 255]));
+        let p = out.get_pixel(0, 0);
+        assert!(
+            (120..=135).contains(&p[0]),
+            "expected mid-gray, got {:?}",
+            p
+        );
+        assert_eq!(p[3], 255);
     }
 }

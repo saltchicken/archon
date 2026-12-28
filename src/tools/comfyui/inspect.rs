@@ -42,7 +42,9 @@ pub(super) fn validate_path_segment<'a>(raw: &'a str, label: &str) -> Result<&'a
         || trimmed.contains('%')
         || trimmed.chars().any(char::is_whitespace)
     {
-        bail!("Invalid `{label}`: '{trimmed}' (must be a single identifier without path separators or whitespace).");
+        bail!(
+            "Invalid `{label}`: '{trimmed}' (must be a single identifier without path separators or whitespace)."
+        );
     }
     Ok(trimmed)
 }
@@ -258,7 +260,11 @@ pub(super) fn summarize_workflow_graph(graph: &Value) -> WorkflowSummary {
                     } else {
                         base_label.to_string()
                     };
-                    if !summary.prompts.iter().any(|(_, existing)| existing == trimmed) {
+                    if !summary
+                        .prompts
+                        .iter()
+                        .any(|(_, existing)| existing == trimmed)
+                    {
                         summary.prompts.push((label, trimmed.to_string()));
                     }
                 }
@@ -359,7 +365,10 @@ pub(super) fn parse_history_entry(prompt_id: &str, entry: &Value) -> HistoryRun 
     let mut cached_nodes: usize = 0;
     let mut error: Option<HistoryErrorDetail> = None;
 
-    if let Some(messages) = status.and_then(|s| s.get("messages")).and_then(Value::as_array) {
+    if let Some(messages) = status
+        .and_then(|s| s.get("messages"))
+        .and_then(Value::as_array)
+    {
         for msg in messages {
             let kind = msg.get(0).and_then(Value::as_str).unwrap_or_default();
             let payload = msg.get(1);
@@ -407,7 +416,9 @@ pub(super) fn parse_history_entry(prompt_id: &str, entry: &Value) -> HistoryRun 
                         .and_then(Value::as_str)
                         .map(|s| s.trim().to_string())
                         .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| status.map(comfy_status_error_detail).unwrap_or_default());
+                        .unwrap_or_else(|| {
+                            status.map(comfy_status_error_detail).unwrap_or_default()
+                        });
                     error = Some(HistoryErrorDetail {
                         node_id,
                         node_type,
@@ -479,18 +490,9 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     }
 }
 
-fn format_workflow_lines(
-    out: &mut String,
-    wf: &WorkflowSummary,
-    full_prompts: bool,
-    indent: &str,
-) {
+fn format_workflow_lines(out: &mut String, wf: &WorkflowSummary, full_prompts: bool, indent: &str) {
     if !wf.models.is_empty() {
-        let items: Vec<String> = wf
-            .models
-            .iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect();
+        let items: Vec<String> = wf.models.iter().map(|(k, v)| format!("{k}={v}")).collect();
         let _ = writeln!(out, "{indent}models: {}", items.join(", "));
     }
     if !wf.loras.is_empty() {
@@ -588,7 +590,11 @@ fn format_history_run(
     }
     let _ = writeln!(out, "{header}");
 
-    if let Some(ts) = run.ended_ms.or(run.started_ms).and_then(format_timestamp_ms) {
+    if let Some(ts) = run
+        .ended_ms
+        .or(run.started_ms)
+        .and_then(format_timestamp_ms)
+    {
         let mut meta = format!("  time: {ts}");
         if run.workflow.node_count > 0 {
             let _ = write!(meta, "  nodes: {}", run.workflow.node_count);
@@ -638,7 +644,11 @@ fn format_history_run(
             } else {
                 format!("{}/{}", item.subfolder, item.filename)
             };
-            let _ = writeln!(out, "    - {display_name} [node {}, type={}]", item.node_id, item.typ);
+            let _ = writeln!(
+                out,
+                "    - {display_name} [node {}, type={}]",
+                item.node_id, item.typ
+            );
             let _ = writeln!(out, "      view: {url}");
         }
     }
@@ -674,7 +684,9 @@ pub(super) async fn run_history(args: &ComfyUiArgs, ctx: &ToolContext) -> Result
         let parsed: Value = serde_json::from_str(&text)
             .with_context(|| format!("Invalid JSON from ComfyUI /history/{pid}"))?;
         let Some(entry) = parsed.get(pid) else {
-            return Ok(format!("No ComfyUI history entry found for prompt_id '{pid}'."));
+            return Ok(format!(
+                "No ComfyUI history entry found for prompt_id '{pid}'."
+            ));
         };
         let run = parse_history_entry(pid, entry);
         let mut out = String::new();
@@ -712,8 +724,8 @@ pub(super) async fn run_history(args: &ComfyUiArgs, ctx: &ToolContext) -> Result
     if raw_json {
         return Ok(text);
     }
-    let parsed: Value = serde_json::from_str(&text)
-        .context("Invalid JSON from ComfyUI /history")?;
+    let parsed: Value =
+        serde_json::from_str(&text).context("Invalid JSON from ComfyUI /history")?;
 
     let mut runs = parse_history_map(&parsed);
     if runs.is_empty() {
@@ -723,11 +735,7 @@ pub(super) async fn run_history(args: &ComfyUiArgs, ctx: &ToolContext) -> Result
 
     let full_prompts = runs.len() == 1 || include_raw;
     let mut out = String::new();
-    let _ = writeln!(
-        out,
-        "ComfyUI recent runs (showing {} newest):",
-        runs.len()
-    );
+    let _ = writeln!(out, "ComfyUI recent runs (showing {} newest):", runs.len());
     for (idx, run) in runs.iter().enumerate() {
         out.push('\n');
         format_history_run(&mut out, &base, run, full_prompts, Some(idx + 1));
@@ -755,10 +763,7 @@ fn format_queue_items(out: &mut String, label: &str, items: &[Value]) {
     }
     for (idx, item) in items.iter().enumerate() {
         let qnum = item.get(0).and_then(Value::as_i64);
-        let pid = item
-            .get(1)
-            .and_then(Value::as_str)
-            .unwrap_or("<unknown>");
+        let pid = item.get(1).and_then(Value::as_str).unwrap_or("<unknown>");
         let mut header = format!("  {}. prompt_id={pid}", idx + 1);
         if let Some(n) = qnum {
             let _ = write!(header, " (#{n})");
@@ -818,8 +823,7 @@ pub(super) async fn run_queue(args: &ComfyUiArgs, ctx: &ToolContext) -> Result<S
     if !status.is_success() {
         bail!("ComfyUI /queue returned HTTP {status}: {text}");
     }
-    let parsed: Value =
-        serde_json::from_str(&text).context("Invalid JSON from ComfyUI /queue")?;
+    let parsed: Value = serde_json::from_str(&text).context("Invalid JSON from ComfyUI /queue")?;
     Ok(format_queue_response(&parsed))
 }
 
@@ -1007,12 +1011,7 @@ fn dedup_alias_folders(folders: &mut Vec<(String, Vec<String>)>) {
     });
 }
 
-fn append_folder_model_list(
-    out: &mut String,
-    folder: &str,
-    items: &[String],
-    limit: usize,
-) {
+fn append_folder_model_list(out: &mut String, folder: &str, items: &[String], limit: usize) {
     let total = items.len();
     let _ = writeln!(out, "### {folder} ({total})");
     for item in items.iter().take(limit) {
@@ -1324,7 +1323,9 @@ async fn fetch_models_for_scope(
                 if let Some(found) = server_folders
                     .iter()
                     .find(|sf| sf.eq_ignore_ascii_case(want))
-                    && !picked.iter().any(|p: &String| p.eq_ignore_ascii_case(found))
+                    && !picked
+                        .iter()
+                        .any(|p: &String| p.eq_ignore_ascii_case(found))
                 {
                     picked.push(found.clone());
                 }
@@ -1419,7 +1420,9 @@ pub(super) fn format_scoped_models(
                 return if query.is_empty() {
                     format!("No models found in ComfyUI folder '{folder_filter}'.")
                 } else {
-                    format!("No models in ComfyUI folder '{folder_filter}' matched query '{query}'.")
+                    format!(
+                        "No models in ComfyUI folder '{folder_filter}' matched query '{query}'."
+                    )
                 };
             }
             let mut out = String::new();
@@ -1733,18 +1736,14 @@ pub(in crate::tools) async fn list_models_for_scope(
         .unwrap_or(DEFAULT_MODELS_LIMIT)
         .clamp(1, MAX_MODELS_LIMIT);
 
-    let fetched = fetch_models_for_scope(&client, &base, request_secs, req.scope, req.folder).await?;
+    let fetched =
+        fetch_models_for_scope(&client, &base, request_secs, req.scope, req.folder).await?;
     let prefixes = req.scope.resolved_prefixes(&ctx.config.comfyui);
 
     let audio_diag = if req.scope == ModelScope::Audio {
         Some(
-            fetch_audio_diagnostics(
-                &client,
-                &base,
-                request_secs,
-                fetched.object_info.as_ref(),
-            )
-            .await,
+            fetch_audio_diagnostics(&client, &base, request_secs, fetched.object_info.as_ref())
+                .await,
         )
     } else {
         None
@@ -1850,7 +1849,11 @@ pub(super) fn format_system_stats(stats: &Value) -> String {
                 let typ = dev.get("type").and_then(Value::as_str).unwrap_or("");
                 let idx = dev.get("index").and_then(Value::as_u64);
                 let mut label = name.to_string();
-                if !typ.is_empty() && !name.to_ascii_lowercase().contains(&typ.to_ascii_lowercase()) {
+                if !typ.is_empty()
+                    && !name
+                        .to_ascii_lowercase()
+                        .contains(&typ.to_ascii_lowercase())
+                {
                     if let Some(i) = idx {
                         let _ = write!(label, " ({typ}:{i})");
                     } else {

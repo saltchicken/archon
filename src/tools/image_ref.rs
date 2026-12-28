@@ -92,11 +92,7 @@ pub(in crate::tools) fn resolve_empty_selector(
     fallback: EmptyFallback,
     ctx: &ToolContext,
 ) -> Result<ResolvedImage> {
-    if let Some(entry) = ctx
-        .attachments
-        .as_ref()
-        .and_then(|r| r.latest_attachment())
-    {
+    if let Some(entry) = ctx.attachments.as_ref().and_then(|r| r.latest_attachment()) {
         return Ok(from_entry(entry));
     }
 
@@ -195,9 +191,7 @@ pub(in crate::tools) fn resolve_session_selector(
 
     if lower == "last_generated" {
         return Some(latest_generated_in_session(ctx).ok_or_else(|| {
-            anyhow::anyhow!(
-                "No previously generated image found in this session for `{trimmed}`."
-            )
+            anyhow::anyhow!("No previously generated image found in this session for `{trimmed}`.")
         }));
     }
 
@@ -308,11 +302,7 @@ fn is_single_normal_filename(raw: &str) -> bool {
 /// `video_output_dir`, or system temp dir) against Archon's read-root exclusion
 /// rules so sensitive files (e.g. `.env`, keys) placed in those directories are
 /// always rejected.
-fn validate_media_dir_match(
-    canon: PathBuf,
-    base_dir: &Path,
-    ctx: &ToolContext,
-) -> Result<PathBuf> {
+fn validate_media_dir_match(canon: PathBuf, base_dir: &Path, ctx: &ToolContext) -> Result<PathBuf> {
     if !canon.is_file() {
         bail!("Image is not a file: {}", canon.display());
     }

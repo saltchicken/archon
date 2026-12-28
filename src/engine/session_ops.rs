@@ -114,12 +114,7 @@ impl CoreEngine {
             .list_attachments()
             .into_iter()
             .filter(|entry| {
-                !is_image_visible_to_model(
-                    entry.id,
-                    &entry.name,
-                    &self.session.messages,
-                    max_turns,
-                )
+                !is_image_visible_to_model(entry.id, &entry.name, &self.session.messages, max_turns)
             })
             .map(|entry| entry.id)
             .collect();
@@ -417,11 +412,8 @@ impl CoreEngine {
 
             let pinned_pages = sessions.load_pinned_pages(&data.id);
             let registry_records = sessions.load_image_registry(&data.id);
-            let _ = staging.restore_from_registry(
-                &registry_records,
-                &all_image_names,
-                &sent_image_ids,
-            );
+            let _ =
+                staging.restore_from_registry(&registry_records, &all_image_names, &sent_image_ids);
             let attachments_rev = staging.revision();
             let attachments = staging.list_attachments();
             let plan_tasks: Vec<PlanTaskItem> =
@@ -620,11 +612,8 @@ impl CoreEngine {
                 })
                 .collect();
             staging.set_session_id(Some(new_session_id_for_reg));
-            let _ = staging.restore_from_registry(
-                &filtered_records,
-                &all_image_names,
-                &sent_image_ids,
-            );
+            let _ =
+                staging.restore_from_registry(&filtered_records, &all_image_names, &sent_image_ids);
             let list = staging.list_attachments();
             let blobs: Vec<(u64, Vec<u8>)> = list
                 .iter()
@@ -992,7 +981,10 @@ mod tests {
 
         let collected = engine.collect_unsent_images().await;
         assert_eq!(collected.image_ids, Some(vec![2]));
-        assert_eq!(collected.image_names, Some(vec!["Krea2_00002_.png".to_string()]));
+        assert_eq!(
+            collected.image_names,
+            Some(vec!["Krea2_00002_.png".to_string()])
+        );
         assert!(
             collected.blobs.is_empty(),
             "external images queued into prompt tray must not duplicate bytes into SQLite blobs"
@@ -1100,6 +1092,9 @@ mod tests {
 
         let entry = engine.attachments.get_by_id(1).unwrap();
         assert!(entry.is_external);
-        assert!(entry.sent, "sent external image must retain sent=true after reload");
+        assert!(
+            entry.sent,
+            "sent external image must retain sent=true after reload"
+        );
     }
 }

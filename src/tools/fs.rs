@@ -150,11 +150,7 @@ struct TransferPaths {
     dst_root: PathBuf,
 }
 
-fn validate_transfer_paths(
-    args: &FsArgs,
-    ctx: &ToolContext,
-    verb: &str,
-) -> Result<TransferPaths> {
+fn validate_transfer_paths(args: &FsArgs, ctx: &ToolContext, verb: &str) -> Result<TransferPaths> {
     let is_copy = matches!(args.action, FsAction::Copy);
     let (src_root, src) = if is_copy {
         ctx.resolve_readable_path_with_root(&args.path)?
@@ -380,7 +376,8 @@ impl BlockingTool for Tool {
                     max_depth,
                     ctx.max_output_size,
                     |path| {
-                        let rel = diff_paths(path, &base_root).unwrap_or_else(|| path.to_path_buf());
+                        let rel =
+                            diff_paths(path, &base_root).unwrap_or_else(|| path.to_path_buf());
                         if path.is_dir() && neg_exclude_ancestors.is_match(&rel) {
                             return true;
                         }

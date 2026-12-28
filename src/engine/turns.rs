@@ -923,10 +923,8 @@ fn hydrate_messages_for_turn(
         return msgs;
     }
 
-    let keep_from_idx = crate::attachments::inline_window_start_index(
-        &image_msg_indices,
-        max_inline_image_turns,
-    );
+    let keep_from_idx =
+        crate::attachments::inline_window_start_index(&image_msg_indices, max_inline_image_turns);
 
     for idx in image_msg_indices {
         let refs: Vec<(Option<u64>, Option<String>)> =
@@ -967,8 +965,9 @@ fn hydrate_messages_for_turn(
                     match maybe_name.as_deref() {
                         Some(name) => stub_lines
                             .push(format!("  - #{id} {name} (removed from session catalog)")),
-                        None => stub_lines
-                            .push(format!("  - #{id} (removed from session catalog)")),
+                        None => {
+                            stub_lines.push(format!("  - #{id} (removed from session catalog)"))
+                        }
                     }
                 } else if let Some(name) = maybe_name.as_deref() {
                     stub_lines.push(format!("  - {name}"));
@@ -1454,7 +1453,10 @@ mod tests {
             "expected skill model override preflight error"
         );
         assert!(
-            engine.attachments.get_by_id(1).is_some_and(|e| e.queued_for_prompt && !e.sent),
+            engine
+                .attachments
+                .get_by_id(1)
+                .is_some_and(|e| e.queued_for_prompt && !e.sent),
             "failed skill model override must not mark unsent images as sent"
         );
         let collected = engine.collect_unsent_images().await;
@@ -1475,7 +1477,11 @@ mod tests {
         let img1_path = tmp.path().join("img1.jpg");
         let img2_path = tmp.path().join("img2.jpg");
         let img3_path = tmp.path().join("img3.jpg");
-        for (p, w, h) in [(&img1_path, 320, 240), (&img2_path, 1600, 800), (&img3_path, 400, 300)] {
+        for (p, w, h) in [
+            (&img1_path, 320, 240),
+            (&img2_path, 1600, 800),
+            (&img3_path, 400, 300),
+        ] {
             image::ImageBuffer::from_fn(w, h, |x, y| {
                 image::Rgb([(x % 256) as u8, (y % 256) as u8, 100])
             })

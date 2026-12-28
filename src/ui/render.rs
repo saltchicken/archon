@@ -1,6 +1,8 @@
 use super::{
     ActiveModal, CodeCopyButton, ForkButton, KnowledgeFoldButton, Link, LinkTarget, MsgUiState,
-    PreserveButton, StyledMessage, TuiApp, commands::matching_unified_slash_triggers, images,
+    PreserveButton, StyledMessage, TuiApp,
+    commands::matching_unified_slash_triggers,
+    images,
     markdown::{
         RenderedMarkdown, extract_code_block_from, is_opening_code_fence,
         render_markdown_with_links, spans_display_width,
@@ -515,9 +517,8 @@ impl TuiApp {
                     .into_iter()
                     .take(6)
                     .collect();
-                (!matches.is_empty()).then(|| {
-                    format!(" Prompt — Tools (+CTX): {} ", matches.join(" │ "))
-                })
+                (!matches.is_empty())
+                    .then(|| format!(" Prompt — Tools (+CTX): {} ", matches.join(" │ ")))
             } else {
                 let matches: Vec<String> = matching_unified_slash_triggers(rest)
                     .into_iter()
@@ -682,8 +683,7 @@ impl TuiApp {
                 lines.push(line.clone());
             }
 
-            while img_cursor < styled_media.len()
-                && styled_media[img_cursor].line_idx < content_idx
+            while img_cursor < styled_media.len() && styled_media[img_cursor].line_idx < content_idx
             {
                 img_cursor += 1;
             }
@@ -880,7 +880,10 @@ impl TuiApp {
         None
     }
 
-    pub(super) fn build_state_config_lines(&self, max_width: usize) -> (String, Vec<Line<'static>>) {
+    pub(super) fn build_state_config_lines(
+        &self,
+        max_width: usize,
+    ) -> (String, Vec<Line<'static>>) {
         let config_title = " Config (^B) ".to_string();
 
         let pct = (self.used_tokens as f64 / f64::from(self.num_ctx.max(1))) * 100.0;
@@ -1952,7 +1955,10 @@ mod tests {
         let hint = app
             .prompt_hint_title()
             .expect("expected prompt hint for `/state `");
-        assert!(hint.contains("/state [config | tools [@skill] | pinned | images]"), "{hint}");
+        assert!(
+            hint.contains("/state [config | tools [@skill] | pinned | images]"),
+            "{hint}"
+        );
 
         // Wide modal width preserves long workspace paths and model names (no 22/14-char clipping).
         let (cfg_title, cfg_lines) = app.build_state_config_lines(80);
@@ -1971,7 +1977,10 @@ mod tests {
             cfg_text.contains("/tmp/a-much-longer-workspace-directory-name"),
             "{cfg_text}"
         );
-        assert!(cfg_text.contains("claude-sonnet-4-5-20250929"), "{cfg_text}");
+        assert!(
+            cfg_text.contains("claude-sonnet-4-5-20250929"),
+            "{cfg_text}"
+        );
 
         // `/state tools @code` preview sets the active skill in the Tools panel title with (^T).
         app.state_tools_skill = Some("coder".into());
@@ -2035,7 +2044,11 @@ mod tests {
 
         // Scroll is clamped to the valid range for Pinned (not left unclamped at 999),
         // and the footer displays the scroll hint when overflowing.
-        assert!(app.state_scroll > 0 && app.state_scroll < 20, "scroll={}", app.state_scroll);
+        assert!(
+            app.state_scroll > 0 && app.state_scroll < 20,
+            "scroll={}",
+            app.state_scroll
+        );
         let buf_text: String = terminal
             .backend()
             .buffer()
@@ -2045,7 +2058,10 @@ mod tests {
             .collect();
         assert!(buf_text.contains("Pinned Pages (20)"), "{buf_text}");
         assert!(buf_text.contains("[↑/↓] Scroll"), "{buf_text}");
-        assert!(!buf_text.contains("State (^B)"), "empty header box should be gone");
+        assert!(
+            !buf_text.contains("State (^B)"),
+            "empty header box should be gone"
+        );
 
         // `^T` toggles tools live without closing the modal.
         let before_tools = app.enable_tools;
@@ -2296,7 +2312,10 @@ mod tests {
             vid.display().to_string().replace(' ', "%20")
         );
         app.handle_term_event(Event::Paste(uri));
-        match cmd_rx.try_recv().expect("expected ImportFile on video drop") {
+        match cmd_rx
+            .try_recv()
+            .expect("expected ImportFile on video drop")
+        {
             EngineCommand::ImportFile(p) => assert_eq!(p, vid),
             other => panic!("unexpected command: {other:?}"),
         }

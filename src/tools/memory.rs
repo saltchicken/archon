@@ -54,7 +54,10 @@ fn collect_input_items(args: &MemoryArgs) -> Vec<String> {
     Memory::new(raw, true).items
 }
 
-fn preview_mutation_at(args: &MemoryArgs, mem_path: &Path) -> Result<(String, String, String, Memory)> {
+fn preview_mutation_at(
+    args: &MemoryArgs,
+    mem_path: &Path,
+) -> Result<(String, String, String, Memory)> {
     let display = format_tilde_path(mem_path);
     let (original, mut mem) = load_memory_file(mem_path)?;
 
@@ -146,8 +149,7 @@ impl ToolMeta for Tool {
         "list", "read", "add", "remove", "set", "clear", "enable", "disable",
     ];
     const DEFAULT_ACTION: Option<&'static str> = Some("list");
-    const PARAM_HINT: &'static str =
-        "<list|read|add|remove|set|clear|enable|disable> [item]";
+    const PARAM_HINT: &'static str = "<list|read|add|remove|set|clear|enable|disable> [item]";
     const SHORT_SUMMARY: &'static str = "Read or update persistent user memory.";
     const NUDGE_ON_RECOVERY_BY_DEFAULT: bool = false;
     type Args = MemoryArgs;

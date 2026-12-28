@@ -389,7 +389,9 @@ mod tests {
             inspect::validate_path_segment(" diffusion_models ", "folder").unwrap(),
             "diffusion_models"
         );
-        for bad in ["", " ", ".", "..", "a/b", "a\\b", "a?b=1", "a#b", "a%2fb", "a b"] {
+        for bad in [
+            "", " ", ".", "..", "a/b", "a\\b", "a?b=1", "a#b", "a%2fb", "a b",
+        ] {
             assert!(
                 inspect::validate_path_segment(bad, "test").is_err(),
                 "expected '{bad}' to be rejected"
@@ -421,7 +423,10 @@ mod tests {
         assert_eq!(krea.sampling.sampler_name.as_deref(), Some("euler"));
         assert_eq!(krea.dimensions.width, Some(1024));
         assert_eq!(krea.dimensions.height, Some(1024));
-        assert_eq!(krea.input_media, vec![("image".into(), "ref_input.png".into())]);
+        assert_eq!(
+            krea.input_media,
+            vec![("image".into(), "ref_input.png".into())]
+        );
 
         let vid = inspect::summarize_workflow_graph(&sample_minimax_graph());
         assert_eq!(vid.sampling.seed, Some(9999));
@@ -604,7 +609,10 @@ mod tests {
 
         let hist_one = hist_payload.clone();
         let app = Router::new()
-            .route("/api/history", get(move || async move { Json(hist_payload) }))
+            .route(
+                "/api/history",
+                get(move || async move { Json(hist_payload) }),
+            )
             .route(
                 "/api/history/{id}",
                 get(move |AxumPath(id): AxumPath<String>| async move {
@@ -615,7 +623,10 @@ mod tests {
                     }
                 }),
             )
-            .route("/api/queue", get(move || async move { Json(queue_payload) }))
+            .route(
+                "/api/queue",
+                get(move || async move { Json(queue_payload) }),
+            )
             .route(
                 "/api/system_stats",
                 get(move || async move { Json(stats_payload) }),
@@ -645,9 +656,13 @@ mod tests {
         let ctx = test_ctx(&base_url, tmp.path());
 
         // 1. history list
-        let args: ComfyUiArgs = serde_json::from_value(json!({ "action": "history", "limit": 1 })).unwrap();
+        let args: ComfyUiArgs =
+            serde_json::from_value(json!({ "action": "history", "limit": 1 })).unwrap();
         let out = Tool::execute(args, &ctx).await.unwrap();
-        assert!(out.contains("prompt_id=run-001 (#10) — status=success (3.20s)"), "got: {out}");
+        assert!(
+            out.contains("prompt_id=run-001 (#10) — status=success (3.20s)"),
+            "got: {out}"
+        );
         assert!(out.contains("Krea2_00001_.png"), "got: {out}");
         assert!(out.contains("seed=424242"), "got: {out}");
 
@@ -681,7 +696,10 @@ mod tests {
         // 4. queue
         let args: ComfyUiArgs = serde_json::from_value(json!({ "action": "queue" })).unwrap();
         let out = Tool::execute(args, &ctx).await.unwrap();
-        assert!(out.contains("ComfyUI queue (1 running, 1 pending)"), "got: {out}");
+        assert!(
+            out.contains("ComfyUI queue (1 running, 1 pending)"),
+            "got: {out}"
+        );
         assert!(out.contains("prompt_id=run-002 (#11)"), "got: {out}");
         assert!(out.contains("prompt_id=run-003 (#12)"), "got: {out}");
 
@@ -833,11 +851,23 @@ mod tests {
         assert!(out.contains("### krea2/ (4)"), "got:\n{out}");
         assert!(out.contains("### moss_image/ (1)"), "got:\n{out}");
         assert!(out.contains("krea2/darkbrush.safetensors"), "got:\n{out}");
-        assert!(!out.contains("minimax_h3/"), "video leaked into image:\n{out}");
+        assert!(
+            !out.contains("minimax_h3/"),
+            "video leaked into image:\n{out}"
+        );
         assert!(!out.contains("yue2/"), "audio leaked into image:\n{out}");
-        assert!(!out.contains("misc_experiment.gguf"), "unassigned leaked:\n{out}");
-        assert!(!out.contains("unet ("), "duplicate unet alias leaked:\n{out}");
-        assert!(out.contains("outside configured image prefixes hidden"), "got:\n{out}");
+        assert!(
+            !out.contains("misc_experiment.gguf"),
+            "unassigned leaked:\n{out}"
+        );
+        assert!(
+            !out.contains("unet ("),
+            "duplicate unet alias leaked:\n{out}"
+        );
+        assert!(
+            out.contains("outside configured image prefixes hidden"),
+            "got:\n{out}"
+        );
 
         // 2. Video scope: only minimax_h3/ models, no image/audio models.
         let args: ComfyUiArgs =
@@ -854,16 +884,37 @@ mod tests {
             serde_json::from_value(json!({ "action": "models", "scope": "audio" })).unwrap();
         let out = Tool::execute(args, &ctx).await.unwrap();
         assert!(out.contains("### yue2/ (2)"), "got:\n{out}");
-        assert!(out.contains("yue2/yue2_3b_int8_convrot.safetensors"), "got:\n{out}");
-        assert!(out.contains("yue2/ar_lora_inst_v3abc.safetensors"), "got:\n{out}");
+        assert!(
+            out.contains("yue2/yue2_3b_int8_convrot.safetensors"),
+            "got:\n{out}"
+        );
+        assert!(
+            out.contains("yue2/ar_lora_inst_v3abc.safetensors"),
+            "got:\n{out}"
+        );
         assert!(out.contains("### audio_encoders (1)"), "got:\n{out}");
         assert!(out.contains("sheetsage2_bf16.safetensors"), "got:\n{out}");
-        assert!(out.contains("### YuE2Options.checkpoint (2)"), "got:\n{out}");
-        assert!(out.contains("checkpoints/yue2/yue2_3b_bf16.safetensors"), "got:\n{out}");
-        assert!(!out.contains("checkpoints/sdxl/other.safetensors"), "non-audio ckpt leaked:\n{out}");
-        assert!(out.contains("Detected audio nodes: YuE2GenerateMusic, YuE2LoRA, YuE2Options"), "got:\n{out}");
+        assert!(
+            out.contains("### YuE2Options.checkpoint (2)"),
+            "got:\n{out}"
+        );
+        assert!(
+            out.contains("checkpoints/yue2/yue2_3b_bf16.safetensors"),
+            "got:\n{out}"
+        );
+        assert!(
+            !out.contains("checkpoints/sdxl/other.safetensors"),
+            "non-audio ckpt leaked:\n{out}"
+        );
+        assert!(
+            out.contains("Detected audio nodes: YuE2GenerateMusic, YuE2LoRA, YuE2Options"),
+            "got:\n{out}"
+        );
         assert!(!out.contains("krea2/"), "image leaked into audio:\n{out}");
-        assert!(!out.contains("minimax_h3/"), "video leaked into audio:\n{out}");
+        assert!(
+            !out.contains("minimax_h3/"),
+            "video leaked into audio:\n{out}"
+        );
 
         // 4. Unassigned scope: shows only models outside all configured prefixes
         //    (excluding inherently-audio `audio_encoders`).
@@ -874,9 +925,15 @@ mod tests {
         assert!(out.contains("orphan_style.safetensors"), "got:\n{out}");
         assert!(out.contains("sdxl_base.safetensors"), "got:\n{out}");
         assert!(!out.contains("krea2/"), "assigned image leaked:\n{out}");
-        assert!(!out.contains("minimax_h3/"), "assigned video leaked:\n{out}");
+        assert!(
+            !out.contains("minimax_h3/"),
+            "assigned video leaked:\n{out}"
+        );
         assert!(!out.contains("yue2/"), "assigned audio leaked:\n{out}");
-        assert!(!out.contains("sheetsage2_bf16.safetensors"), "audio_encoder leaked:\n{out}");
+        assert!(
+            !out.contains("sheetsage2_bf16.safetensors"),
+            "audio_encoder leaked:\n{out}"
+        );
 
         // 5. Header label reflects scope cleanly.
         assert_eq!(
@@ -975,10 +1032,9 @@ mod tests {
         assert!(Tool::execute(bad_free, &ctx).await.is_err());
 
         // 2. interrupt a pending-only prompt_id (must NOT call /interrupt)
-        let args: ComfyUiArgs = serde_json::from_value(
-            json!({ "action": "interrupt", "prompt_id": "pending-pid" }),
-        )
-        .unwrap();
+        let args: ComfyUiArgs =
+            serde_json::from_value(json!({ "action": "interrupt", "prompt_id": "pending-pid" }))
+                .unwrap();
         let out = Tool::execute(args, &ctx).await.unwrap();
         assert!(out.contains("pending-pid"), "got: {out}");
         assert!(!interrupted.load(Ordering::SeqCst));
@@ -989,22 +1045,43 @@ mod tests {
         )
         .unwrap();
         let out = Tool::execute(args, &ctx).await.unwrap();
-        assert!(out.contains("interrupted active run prompt_id=active-pid"), "got: {out}");
-        assert!(out.contains("cleared all remaining pending queue items"), "got: {out}");
+        assert!(
+            out.contains("interrupted active run prompt_id=active-pid"),
+            "got: {out}"
+        );
+        assert!(
+            out.contains("cleared all remaining pending queue items"),
+            "got: {out}"
+        );
         assert!(interrupted.load(Ordering::SeqCst));
         let posts = queue_posts.lock().await;
-        assert!(posts.iter().any(|p| p == &json!({ "delete": ["active-pid"] })));
+        assert!(
+            posts
+                .iter()
+                .any(|p| p == &json!({ "delete": ["active-pid"] }))
+        );
         assert!(posts.iter().any(|p| p == &json!({ "clear": true })));
 
         // 4. fetch_output downloads image to images/ and video to videos/
         let args: ComfyUiArgs =
             serde_json::from_value(json!({ "action": "fetch_output" })).unwrap();
         let out = Tool::execute(args, &ctx).await.unwrap();
-        assert!(out.contains("Fetched 2 output(s) from ComfyUI run prompt_id=fetch-pid"), "got: {out}");
+        assert!(
+            out.contains("Fetched 2 output(s) from ComfyUI run prompt_id=fetch-pid"),
+            "got: {out}"
+        );
         let expected_img = tmp.path().join("images").join("fetched_img.png");
         let expected_vid = tmp.path().join("videos").join("fetched_clip.mp4");
-        assert!(expected_img.is_file(), "expected image at {}", expected_img.display());
-        assert!(expected_vid.is_file(), "expected video at {}", expected_vid.display());
+        assert!(
+            expected_img.is_file(),
+            "expected image at {}",
+            expected_img.display()
+        );
+        assert!(
+            expected_vid.is_file(),
+            "expected video at {}",
+            expected_vid.display()
+        );
         assert_eq!(
             client::last_generated_image("comfyui-test-session").as_deref(),
             Some(expected_img.as_path())
@@ -1015,7 +1092,9 @@ mod tests {
 
     #[tokio::test]
     async fn interrupt_cancels_matching_background_tasks_without_hooks() {
-        use crate::engine::{BackgroundTaskEvent, BackgroundTaskSpawner, BackgroundTaskSpec, cancel_hook};
+        use crate::engine::{
+            BackgroundTaskEvent, BackgroundTaskSpawner, BackgroundTaskSpec, cancel_hook,
+        };
         use std::sync::{
             Arc,
             atomic::{AtomicBool, Ordering},
@@ -1067,17 +1146,25 @@ mod tests {
         let other_srv_id = spawn_tracked(&other_base, "pending-pid", None);
         let unrelated_id = spawn_tracked(&base_parsed, "other-pid", None);
 
-        let args: ComfyUiArgs = serde_json::from_value(
-            json!({ "action": "interrupt", "prompt_id": "pending-pid" }),
-        )
-        .unwrap();
+        let args: ComfyUiArgs =
+            serde_json::from_value(json!({ "action": "interrupt", "prompt_id": "pending-pid" }))
+                .unwrap();
         let out = Tool::execute(args, &ctx).await.unwrap();
         assert!(
-            out.contains(&format!("cancelled Archon background task(s): {pending_id}")),
+            out.contains(&format!(
+                "cancelled Archon background task(s): {pending_id}"
+            )),
             "got: {out}"
         );
         let remaining: Vec<String> = spawner.snapshot().into_iter().map(|t| t.id).collect();
-        assert_eq!(remaining, vec![active_id.clone(), other_srv_id.clone(), unrelated_id.clone()]);
+        assert_eq!(
+            remaining,
+            vec![
+                active_id.clone(),
+                other_srv_id.clone(),
+                unrelated_id.clone()
+            ]
+        );
 
         // 2. Interrupt with no prompt_id + clear_queue cancels active + pending on this server,
         //    leaving the other-server task and unrelated task running.

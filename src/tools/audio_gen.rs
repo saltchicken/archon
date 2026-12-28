@@ -152,9 +152,9 @@ impl AudioGenBackend {
                 Ok(Self::Stock)
             }
             "yue2_comfy" | "yue2-comfyui" | "yue2_comfyui" => Ok(Self::YuE2Comfy),
-            other => bail!(
-                "Invalid `backend`: '{other}'. Expected `auto`, `stock`, or `yue2_comfy`."
-            ),
+            other => {
+                bail!("Invalid `backend`: '{other}'. Expected `auto`, `stock`, or `yue2_comfy`.")
+            }
         }
     }
 }
@@ -631,9 +631,7 @@ fn resolve_yue2_loras(args: &AudioGenArgs) -> Result<Vec<ResolvedYuE2Lora>> {
     let has_list = !args.loras.is_empty();
 
     if has_named && has_list {
-        bail!(
-            "Specify either `loras` or `ar_lora`/`nar_lora` for `audio_gen`, not both."
-        );
+        bail!("Specify either `loras` or `ar_lora`/`nar_lora` for `audio_gen`, not both.");
     }
 
     if !has_named && !has_list {
@@ -840,12 +838,8 @@ fn resolve_common_music_params(
         bail!("Invalid `steps`: 0. Expected at least 1 step.");
     }
     let cfg = validate_finite_range("cfg", args.cfg.unwrap_or(DEFAULT_CFG), 0.0, 100.0)?;
-    let denoise = validate_finite_range(
-        "denoise",
-        args.denoise.unwrap_or(DEFAULT_DENOISE),
-        0.0,
-        1.0,
-    )?;
+    let denoise =
+        validate_finite_range("denoise", args.denoise.unwrap_or(DEFAULT_DENOISE), 0.0, 1.0)?;
     let format = AudioFormat::parse(&args.format, &args.quality)?;
     let trimmed_ckpt = args.checkpoint_name.trim();
     let explicit_checkpoint = (!trimmed_ckpt.is_empty()).then(|| trimmed_ckpt.to_string());
@@ -1494,7 +1488,11 @@ fn format_music_queued(p: &ResolvedMusic) -> String {
     if !p.loras.is_empty() {
         let _ = writeln!(out, "  loras: {}", format_lora_summary(&p.loras));
     }
-    let _ = writeln!(out, "  abc_source: {}", describe_abc_source(&p.abc_source, p.mode));
+    let _ = writeln!(
+        out,
+        "  abc_source: {}",
+        describe_abc_source(&p.abc_source, p.mode)
+    );
     match p.backend {
         AudioGenBackend::Stock => {
             let _ = writeln!(
@@ -1581,7 +1579,11 @@ fn format_music_result(
     if !p.loras.is_empty() {
         let _ = writeln!(out, "  loras: {}", format_lora_summary(&p.loras));
     }
-    let _ = writeln!(out, "  abc_source: {}", describe_abc_source(&p.abc_source, p.mode));
+    let _ = writeln!(
+        out,
+        "  abc_source: {}",
+        describe_abc_source(&p.abc_source, p.mode)
+    );
     let display_seed = match p.backend {
         AudioGenBackend::Stock => p.seed,
         AudioGenBackend::YuE2Comfy => p.seed & YUE2_SEED_MAX,
@@ -1654,16 +1656,19 @@ fn finalize_music_poll(
             })
             .collect();
         if matched.is_empty() {
-            poll.media.iter().map(|m| SavedMedia {
-                node_id: m.node_id.clone(),
-                filename: m.filename.clone(),
-                subfolder: m.subfolder.clone(),
-                typ: m.typ.clone(),
-                local_path: m.local_path.clone(),
-                download_error: m.download_error.clone(),
-                metadata: m.metadata.clone(),
-                registry_id: m.registry_id,
-            }).collect()
+            poll.media
+                .iter()
+                .map(|m| SavedMedia {
+                    node_id: m.node_id.clone(),
+                    filename: m.filename.clone(),
+                    subfolder: m.subfolder.clone(),
+                    typ: m.typ.clone(),
+                    local_path: m.local_path.clone(),
+                    download_error: m.download_error.clone(),
+                    metadata: m.metadata.clone(),
+                    registry_id: m.registry_id,
+                })
+                .collect()
         } else {
             matched
         }
@@ -1728,9 +1733,7 @@ fn finalize_music_poll(
         p,
         &audios,
         duration_secs,
-        saved_abc_path
-            .as_deref()
-            .zip(generated_abc.as_deref()),
+        saved_abc_path.as_deref().zip(generated_abc.as_deref()),
         abc_save_error.as_deref(),
     ))
 }
@@ -2076,11 +2079,11 @@ pub struct Tool;
 impl ToolMeta for Tool {
     const NAME: &'static str = "audio_gen";
     const DESCRIPTION: &'static str = "Generate music and covers via a local or remote ComfyUI server using YuE2 and SheetSage2 (configured under `[comfyui]` in config). Actions: `cover` (generate a new cover/arrangement from a reference `audio` file — transcribed via SheetSage2 with the resulting `.abc` score automatically saved alongside the output audio — OR directly from a previously transcribed `.abc` file via `abc_file=` [accepts local paths, bare filenames in `audio_output_dir`, or session selectors `last_abc` / `abc:N`] or inline `abc=`, skipping SheetSage2 completely; requires `style=`, optional `lyrics=` — leave empty for instrumental; default `mode=\"melody\"`, `format=\"flac\"`), `txt2music` (generate original music from `style=` and optional `lyrics=`; uses `YuE2GenerateABC` CoT planning with `mode=\"full\"` by default and saves the generated `.abc` sidecar, or pass `generate_abc=false` for direct off-mode), `transcribe` (run SheetSage2 on a reference `audio=` file and save the `.abc` score locally without generating audio, defaulting to synchronous execution so the `.abc` can be inspected, edited, and reused with `cover abc_file=...`), `list_models` (list installed audio models, LoRAs, `audio_encoders`, `YuE2Options.checkpoint` labels, and detected YuE2/SheetSage2 nodes from ComfyUI, strictly scoped to `[comfyui.model_prefixes].audio`; optionally filter with `folder=` and `query=`). Pass `ar_lora=`/`ar_lora_strength=` and/or `nar_lora=`/`nar_lora_strength=` (or `loras=[{name, ar?, nar?, strength?}]`) — or `backend=\"yue2_comfy\"` — to route through `pytraveler/YuE2-ComfyUI` (`YuE2LoRA` + `YuE2Options` + `YuE2GenerateSong`), which supports both ComfyUI-layout and m-a-p-layout YuE2 LoRAs including `vae2llm`/`llm2vae` replacements. In interactive sessions, `cover` and `txt2music` submit immediately and poll/download asynchronously in the background (pass `wait=true` to block until completion). Use `/jobs` to inspect or cancel Archon background tasks, or `comfyui` (`queue`, `history`, `interrupt`) to inspect/control ComfyUI directly.";
-    const SUBACTIONS: &'static [&'static str] = &["cover", "txt2music", "transcribe", "list_models"];
+    const SUBACTIONS: &'static [&'static str] =
+        &["cover", "txt2music", "transcribe", "list_models"];
     const DEFAULT_ACTION: Option<&'static str> = None;
     const PARAM_HINT: &'static str = "<cover|txt2music|transcribe|list_models> [style=...] [lyrics=...] [audio=...] [abc_file=...|abc=...] [mode=melody|full] [generate_abc=true|false] [backend=auto|stock|yue2_comfy] [ar_lora=...] [nar_lora=...] [ar_lora_strength=1.0] [nar_lora_strength=1.0] [loras=[...]] [format=flac|mp3|opus] [quality=V0|128k|320k] [output=...] [seed=..] [steps=32] [max_duration=360]";
-    const SHORT_SUMMARY: &'static str =
-        "Generate music and covers via ComfyUI YuE2 + SheetSage2 (cover from audio or .abc, txt2music, transcribe).";
+    const SHORT_SUMMARY: &'static str = "Generate music and covers via ComfyUI YuE2 + SheetSage2 (cover from audio or .abc, txt2music, transcribe).";
     type Args = AudioGenArgs;
 
     fn positional_keys(
@@ -2161,7 +2164,11 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    fn test_ctx(root: &Path, audio_output_dir: Option<&Path>, session_id: Option<&str>) -> ToolContext {
+    fn test_ctx(
+        root: &Path,
+        audio_output_dir: Option<&Path>,
+        session_id: Option<&str>,
+    ) -> ToolContext {
         let mut cfg = Config::default();
         cfg.app.http_allow_private = true;
         cfg.comfyui.allow_private = true;
@@ -2354,7 +2361,8 @@ mod tests {
         // Must NOT instantiate LoadAudio, AudioEncoderLoader, or SheetSage2AudioToABC.
         for forbidden in ["LoadAudio", "AudioEncoderLoader", "SheetSage2AudioToABC"] {
             assert!(
-                !obj.values().any(|v| v["class_type"].as_str() == Some(forbidden)),
+                !obj.values()
+                    .any(|v| v["class_type"].as_str() == Some(forbidden)),
                 "unexpected node {forbidden} in ABC-direct cover graph"
             );
         }
@@ -2510,77 +2518,80 @@ mod tests {
                     let path = parts.next().unwrap_or("");
                     let body = &buf[header_end..];
 
-                    let (status, content_type, resp_body): (&str, &str, Vec<u8>) =
-                        if method == "POST" && path == "/api/upload/image" {
-                            let body_str = String::from_utf8_lossy(body);
-                            let fname = body_str
-                                .split("filename=\"")
-                                .nth(1)
-                                .and_then(|s| s.split('"').next())
-                                .unwrap_or("uploaded.mp3")
-                                .to_string();
-                            uploaded.lock().unwrap().push(fname.clone());
-                            (
-                                "200 OK",
-                                "application/json",
-                                json!({ "name": fname, "subfolder": "", "type": "input" })
-                                    .to_string()
-                                    .into_bytes(),
-                            )
-                        } else if method == "POST" && path == "/api/prompt" {
-                            let parsed: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
-                            let prompt_graph = parsed["prompt"].clone();
-                            let pid = format!("pid-{seq}");
-                            captured.lock().unwrap().push(json!({
-                                "prompt_id": pid,
-                                "graph": prompt_graph,
-                            }));
-                            (
-                                "200 OK",
-                                "application/json",
-                                json!({ "prompt_id": format!("pid-{seq}") })
-                                    .to_string()
-                                    .into_bytes(),
-                            )
-                        } else if method == "GET" && path.starts_with("/api/history/") {
-                            let pid = path.trim_start_matches("/api/history/");
-                            let graph_opt = captured
-                                .lock()
-                                .unwrap()
-                                .iter()
-                                .find(|e| e["prompt_id"].as_str() == Some(pid))
-                                .map(|e| e["graph"].clone());
+                    let (status, content_type, resp_body): (&str, &str, Vec<u8>) = if method
+                        == "POST"
+                        && path == "/api/upload/image"
+                    {
+                        let body_str = String::from_utf8_lossy(body);
+                        let fname = body_str
+                            .split("filename=\"")
+                            .nth(1)
+                            .and_then(|s| s.split('"').next())
+                            .unwrap_or("uploaded.mp3")
+                            .to_string();
+                        uploaded.lock().unwrap().push(fname.clone());
+                        (
+                            "200 OK",
+                            "application/json",
+                            json!({ "name": fname, "subfolder": "", "type": "input" })
+                                .to_string()
+                                .into_bytes(),
+                        )
+                    } else if method == "POST" && path == "/api/prompt" {
+                        let parsed: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+                        let prompt_graph = parsed["prompt"].clone();
+                        let pid = format!("pid-{seq}");
+                        captured.lock().unwrap().push(json!({
+                            "prompt_id": pid,
+                            "graph": prompt_graph,
+                        }));
+                        (
+                            "200 OK",
+                            "application/json",
+                            json!({ "prompt_id": format!("pid-{seq}") })
+                                .to_string()
+                                .into_bytes(),
+                        )
+                    } else if method == "GET" && path.starts_with("/api/history/") {
+                        let pid = path.trim_start_matches("/api/history/");
+                        let graph_opt = captured
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .find(|e| e["prompt_id"].as_str() == Some(pid))
+                            .map(|e| e["graph"].clone());
 
-                            let mut outputs = serde_json::Map::new();
-                            if let Some(graph) = graph_opt.and_then(|g| g.as_object().cloned()) {
-                                for (nid, node) in &graph {
-                                    match node["class_type"].as_str() {
-                                        Some("PreviewAny") => {
-                                            // Distinguish ABC preview vs seconds preview by source node class.
-                                            let src_id = node["inputs"]["source"]
-                                                .as_array()
-                                                .and_then(|a| a.first())
-                                                .and_then(Value::as_str);
-                                            let src_ct = src_id
-                                                .and_then(|sid| graph.get(sid))
-                                                .and_then(|n| n["class_type"].as_str());
-                                            if matches!(
-                                                src_ct,
-                                                Some("SheetSage2AudioToABC" | "YuE2GenerateABC" | "YuE2GenerateSong")
-                                            ) {
-                                                outputs.insert(nid.clone(), json!({ "text": [abc] }));
-                                            } else {
-                                                outputs.insert(
-                                                    nid.clone(),
-                                                    json!({ "text": ["106.52"] }),
-                                                );
-                                            }
+                        let mut outputs = serde_json::Map::new();
+                        if let Some(graph) = graph_opt.and_then(|g| g.as_object().cloned()) {
+                            for (nid, node) in &graph {
+                                match node["class_type"].as_str() {
+                                    Some("PreviewAny") => {
+                                        // Distinguish ABC preview vs seconds preview by source node class.
+                                        let src_id = node["inputs"]["source"]
+                                            .as_array()
+                                            .and_then(|a| a.first())
+                                            .and_then(Value::as_str);
+                                        let src_ct = src_id
+                                            .and_then(|sid| graph.get(sid))
+                                            .and_then(|n| n["class_type"].as_str());
+                                        if matches!(
+                                            src_ct,
+                                            Some(
+                                                "SheetSage2AudioToABC"
+                                                    | "YuE2GenerateABC"
+                                                    | "YuE2GenerateSong"
+                                            )
+                                        ) {
+                                            outputs.insert(nid.clone(), json!({ "text": [abc] }));
+                                        } else {
+                                            outputs
+                                                .insert(nid.clone(), json!({ "text": ["106.52"] }));
                                         }
-                                        Some("SaveAudioAdvanced") => {
-                                            let fmt = node["inputs"]["format"]
-                                                .as_str()
-                                                .unwrap_or("flac");
-                                            outputs.insert(
+                                    }
+                                    Some("SaveAudioAdvanced") => {
+                                        let fmt =
+                                            node["inputs"]["format"].as_str().unwrap_or("flac");
+                                        outputs.insert(
                                                 nid.clone(),
                                                 json!({
                                                     "audio": [{
@@ -2590,51 +2601,47 @@ mod tests {
                                                     }]
                                                 }),
                                             );
-                                        }
-                                        _ => {}
                                     }
+                                    _ => {}
                                 }
                             }
-                            let hist = json!({
-                                pid: {
-                                    "status": { "status_str": "success", "completed": true },
-                                    "outputs": outputs
+                        }
+                        let hist = json!({
+                            pid: {
+                                "status": { "status_str": "success", "completed": true },
+                                "outputs": outputs
+                            }
+                        });
+                        ("200 OK", "application/json", hist.to_string().into_bytes())
+                    } else if method == "GET" && path.starts_with("/api/view") {
+                        (
+                            "200 OK",
+                            "application/octet-stream",
+                            b"fLaC-fake-audio".to_vec(),
+                        )
+                    } else if method == "GET" && path == "/api/object_info" {
+                        let info = json!({
+                            "CheckpointLoaderSimple": {
+                                "input": {
+                                    "required": {
+                                        "ckpt_name": [["yue2/yue2_3b_int8_convrot.safetensors"]]
+                                    }
                                 }
-                            });
-                            (
-                                "200 OK",
-                                "application/json",
-                                hist.to_string().into_bytes(),
-                            )
-                        } else if method == "GET" && path.starts_with("/api/view") {
-                            ("200 OK", "application/octet-stream", b"fLaC-fake-audio".to_vec())
-                        } else if method == "GET" && path == "/api/object_info" {
-                            let info = json!({
-                                "CheckpointLoaderSimple": {
-                                    "input": {
-                                        "required": {
-                                            "ckpt_name": [["yue2/yue2_3b_int8_convrot.safetensors"]]
-                                        }
+                            },
+                            "AudioEncoderLoader": {
+                                "input": {
+                                    "required": {
+                                        "audio_encoder_name": [["sheetsage2_bf16.safetensors"]]
                                     }
-                                },
-                                "AudioEncoderLoader": {
-                                    "input": {
-                                        "required": {
-                                            "audio_encoder_name": [["sheetsage2_bf16.safetensors"]]
-                                        }
-                                    }
-                                },
-                                "YuE2GenerateMusic": {},
-                                "SheetSage2AudioToABC": {}
-                            });
-                            (
-                                "200 OK",
-                                "application/json",
-                                info.to_string().into_bytes(),
-                            )
-                        } else {
-                            ("404 Not Found", "text/plain", b"not found".to_vec())
-                        };
+                                }
+                            },
+                            "YuE2GenerateMusic": {},
+                            "SheetSage2AudioToABC": {}
+                        });
+                        ("200 OK", "application/json", info.to_string().into_bytes())
+                    } else {
+                        ("404 Not Found", "text/plain", b"not found".to_vec())
+                    };
 
                     let header = format!(
                         "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -2686,7 +2693,10 @@ mod tests {
 
         let saved_audio = last_generated_audio_file("sess-audio-e2e").unwrap();
         assert!(saved_audio.is_file());
-        assert_eq!(saved_audio.extension().and_then(|e| e.to_str()), Some("flac"));
+        assert_eq!(
+            saved_audio.extension().and_then(|e| e.to_str()),
+            Some("flac")
+        );
 
         let saved_abc = last_generated_abc_file("sess-audio-e2e").unwrap();
         assert!(saved_abc.is_file());
@@ -2751,7 +2761,10 @@ mod tests {
         }))
         .unwrap();
         let out1 = Tool::execute(t1, &ctx).await.unwrap();
-        assert!(out1.contains("SheetSage2 transcription complete:"), "got:\n{out1}");
+        assert!(
+            out1.contains("SheetSage2 transcription complete:"),
+            "got:\n{out1}"
+        );
         assert!(out1.contains("key=Cm"), "got:\n{out1}");
         let abc1 = audio_out.join("theme.abc");
         assert!(abc1.is_file());
@@ -2809,7 +2822,10 @@ mod tests {
         .unwrap();
         let out = Tool::execute(args, &ctx).await.unwrap();
         assert!(out.contains("### yue2/ (1)"), "got:\n{out}");
-        assert!(out.contains("yue2/yue2_3b_int8_convrot.safetensors"), "got:\n{out}");
+        assert!(
+            out.contains("yue2/yue2_3b_int8_convrot.safetensors"),
+            "got:\n{out}"
+        );
         assert!(out.contains("### audio_encoders (1)"), "got:\n{out}");
         assert!(out.contains("sheetsage2_bf16.safetensors"), "got:\n{out}");
         assert!(
@@ -2848,7 +2864,10 @@ mod tests {
             "audio": "a.mp3"
         }))
         .unwrap();
-        let err = Tool::execute(wrong_action, &ctx).await.unwrap_err().to_string();
+        let err = Tool::execute(wrong_action, &ctx)
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("audio_gen cover"), "got: {err}");
 
         // transcribe with .abc file fails fast.
@@ -2898,9 +2917,15 @@ mod tests {
         };
 
         // Must NOT instantiate stock checkpoint/sampler nodes.
-        for forbidden in ["CheckpointLoaderSimple", "YuE2GenerateABC", "YuE2GenerateMusic", "KSampler"] {
+        for forbidden in [
+            "CheckpointLoaderSimple",
+            "YuE2GenerateABC",
+            "YuE2GenerateMusic",
+            "KSampler",
+        ] {
             assert!(
-                !obj.values().any(|v| v["class_type"].as_str() == Some(forbidden)),
+                !obj.values()
+                    .any(|v| v["class_type"].as_str() == Some(forbidden)),
                 "unexpected stock node {forbidden} in yue2_comfy graph"
             );
         }
@@ -2913,7 +2938,8 @@ mod tests {
         assert_eq!(opts["inputs"]["checkpoint"], "auto");
 
         let (lora_id, lora) = find_node("YuE2LoRA");
-        let rows: Vec<Value> = serde_json::from_str(lora["inputs"]["loras"].as_str().unwrap()).unwrap();
+        let rows: Vec<Value> =
+            serde_json::from_str(lora["inputs"]["loras"].as_str().unwrap()).unwrap();
         assert_eq!(
             rows,
             vec![
@@ -3037,7 +3063,11 @@ mod tests {
         );
         let audio_cover_built = build_yue2_music_graph(&audio_cover_params);
         let ac_obj = audio_cover_built.graph.as_object().unwrap();
-        let ac_preview = audio_cover_built.nodes.preview_abc_node_id.as_ref().unwrap();
+        let ac_preview = audio_cover_built
+            .nodes
+            .preview_abc_node_id
+            .as_ref()
+            .unwrap();
         let ac_song = ac_obj
             .values()
             .find(|v| v["class_type"].as_str() == Some("YuE2GenerateSong"))
@@ -3119,11 +3149,26 @@ mod tests {
         .unwrap();
         let out = Tool::execute(args, &ctx).await.unwrap();
         assert!(out.contains("### YuE2Options.checkpoint"), "got:\n{out}");
-        assert!(out.contains("checkpoints/yue2/yue2_3b_bf16.safetensors"), "got:\n{out}");
-        assert!(!out.contains("checkpoints/sdxl/other.safetensors"), "non-audio ckpt leaked:\n{out}");
-        assert!(!out.contains("sdxl/other.safetensors"), "non-audio ckpt leaked:\n{out}");
-        assert!(!out.contains("melody"), "unexpected cot enum in list_models:\n{out}");
-        assert!(!out.contains("legacy"), "unexpected vae enum in list_models:\n{out}");
+        assert!(
+            out.contains("checkpoints/yue2/yue2_3b_bf16.safetensors"),
+            "got:\n{out}"
+        );
+        assert!(
+            !out.contains("checkpoints/sdxl/other.safetensors"),
+            "non-audio ckpt leaked:\n{out}"
+        );
+        assert!(
+            !out.contains("sdxl/other.safetensors"),
+            "non-audio ckpt leaked:\n{out}"
+        );
+        assert!(
+            !out.contains("melody"),
+            "unexpected cot enum in list_models:\n{out}"
+        );
+        assert!(
+            !out.contains("legacy"),
+            "unexpected vae enum in list_models:\n{out}"
+        );
         assert!(
             out.contains("Detected audio nodes: YuE2LoRA, YuE2Options, YuE2GenerateSong"),
             "got:\n{out}"
@@ -3159,8 +3204,14 @@ mod tests {
 
         let out = Tool::execute(args, &ctx).await.unwrap();
         assert!(out.contains("backend: yue2_comfy"), "got:\n{out}");
-        assert!(out.contains("yue2/ar_lora_inst_v3abc.safetensors (ar=1, nar=0)"), "got:\n{out}");
-        assert!(out.contains("yue2/nar_lora_joint_v4.safetensors (ar=0, nar=1)"), "got:\n{out}");
+        assert!(
+            out.contains("yue2/ar_lora_inst_v3abc.safetensors (ar=1, nar=0)"),
+            "got:\n{out}"
+        );
+        assert!(
+            out.contains("yue2/nar_lora_joint_v4.safetensors (ar=0, nar=1)"),
+            "got:\n{out}"
+        );
         assert!(out.contains("abc_file=\"last_abc\""), "got:\n{out}");
 
         let saved_abc = last_generated_abc_file("sess-yue2-comfy-e2e").unwrap();

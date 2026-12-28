@@ -2,13 +2,13 @@
 //! input-media resolution, and background job helpers used by `image_gen`,
 //! `video_gen`, and `audio_gen`.
 
+use crate::config::{ComfyUiSettings, same_origin_url};
+use crate::engine::{BackgroundTaskSpec, EngineEvent, cancel_hook};
 use crate::tools::{
     ToolContext,
     executor::progress::TOOL_PROGRESS_TX,
     executor::utils::http::{SsrfPolicy, build_pinned_client_with_headers, validate_public_url},
 };
-use crate::config::{ComfyUiSettings, same_origin_url};
-use crate::engine::{BackgroundTaskSpec, EngineEvent, cancel_hook};
 use anyhow::{Context, Result, bail};
 use reqwest::header::{self, HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Client, Url};
@@ -410,7 +410,10 @@ pub(in crate::tools) struct ComfyTimeouts {
 }
 
 impl ComfyTimeouts {
-    pub(in crate::tools) fn for_images(timeout_secs: Option<u64>, settings: &ComfyUiSettings) -> Self {
+    pub(in crate::tools) fn for_images(
+        timeout_secs: Option<u64>,
+        settings: &ComfyUiSettings,
+    ) -> Self {
         let request_secs = settings.resolved_request_timeout_secs();
         let poll_secs = timeout_secs
             .filter(|&t| t > 0)
@@ -423,7 +426,10 @@ impl ComfyTimeouts {
         }
     }
 
-    pub(in crate::tools) fn for_videos(timeout_secs: Option<u64>, settings: &ComfyUiSettings) -> Self {
+    pub(in crate::tools) fn for_videos(
+        timeout_secs: Option<u64>,
+        settings: &ComfyUiSettings,
+    ) -> Self {
         let request_secs = settings.resolved_request_timeout_secs();
         let poll_secs = timeout_secs
             .filter(|&t| t > 0)
@@ -437,7 +443,10 @@ impl ComfyTimeouts {
         }
     }
 
-    pub(in crate::tools) fn for_audio(timeout_secs: Option<u64>, settings: &ComfyUiSettings) -> Self {
+    pub(in crate::tools) fn for_audio(
+        timeout_secs: Option<u64>,
+        settings: &ComfyUiSettings,
+    ) -> Self {
         let request_secs = settings.resolved_request_timeout_secs();
         let poll_secs = timeout_secs
             .filter(|&t| t > 0)
@@ -454,7 +463,10 @@ impl ComfyTimeouts {
 
 /// Resolve the ComfyUI server base URL from an optional per-call override or
 /// `[comfyui] server_url` in config.
-pub(in crate::tools) fn resolve_server_url<'a>(arg_url: &'a str, settings: &'a ComfyUiSettings) -> &'a str {
+pub(in crate::tools) fn resolve_server_url<'a>(
+    arg_url: &'a str,
+    settings: &'a ComfyUiSettings,
+) -> &'a str {
     let trimmed = arg_url.trim();
     if trimmed.is_empty() {
         settings.resolved_server_url()
@@ -520,7 +532,10 @@ fn comfy_ssrf_policy(ctx: &ToolContext, is_configured_origin: bool) -> SsrfPolic
 }
 
 /// Resolve the ComfyUI base URL and build an SSRF-checked, IP-pinned client.
-pub(in crate::tools) async fn build_client(server_url: &str, ctx: &ToolContext) -> Result<(Client, Url)> {
+pub(in crate::tools) async fn build_client(
+    server_url: &str,
+    ctx: &ToolContext,
+) -> Result<(Client, Url)> {
     let settings = &ctx.config.comfyui;
     let base_raw = resolve_server_url(server_url, settings);
     let mut base = Url::parse(base_raw)
@@ -1257,7 +1272,9 @@ pub(in crate::tools) struct LastGeneratedVideo {
     pub fps: Option<f64>,
 }
 
-fn video_attachment_to_last_generated(v: crate::video_registry::VideoAttachment) -> LastGeneratedVideo {
+fn video_attachment_to_last_generated(
+    v: crate::video_registry::VideoAttachment,
+) -> LastGeneratedVideo {
     LastGeneratedVideo {
         video_path: (!v.path.as_os_str().is_empty()).then_some(v.path),
         last_frame_path: v.last_frame_path,
@@ -1268,7 +1285,10 @@ fn video_attachment_to_last_generated(v: crate::video_registry::VideoAttachment)
 }
 
 #[cfg(test)]
-pub(in crate::tools) fn record_generated_video(session_id: Option<&str>, entry: LastGeneratedVideo) {
+pub(in crate::tools) fn record_generated_video(
+    session_id: Option<&str>,
+    entry: LastGeneratedVideo,
+) {
     let _ = crate::video_registry::register_generated_video(
         session_id,
         entry.video_path,
@@ -1317,10 +1337,7 @@ pub(in crate::tools) fn last_edited_video_file(session_id: &str) -> Option<PathB
 }
 
 pub(in crate::tools) fn session_edited_video_files(session_id: &str) -> Vec<PathBuf> {
-    crate::video_registry::video_files_by_kind(
-        session_id,
-        crate::video_registry::VideoKind::Edited,
-    )
+    crate::video_registry::video_files_by_kind(session_id, crate::video_registry::VideoKind::Edited)
 }
 
 pub(in crate::tools) fn last_attached_video_file(session_id: &str) -> Option<PathBuf> {
@@ -1534,7 +1551,10 @@ pub(in crate::tools) fn canonical_if_under_root(path: &Path, root: &Path) -> Opt
 /// Check whether `path` is an existing file under either the configured image
 /// output directory or the system temp dir (for backward compatibility with
 /// images generated before the `output_dir` config was introduced).
-pub(in crate::tools) fn canonical_if_under_image_dirs(path: &Path, output_dir: &Path) -> Option<PathBuf> {
+pub(in crate::tools) fn canonical_if_under_image_dirs(
+    path: &Path,
+    output_dir: &Path,
+) -> Option<PathBuf> {
     if let Some(canon) = canonical_if_under_root(path, output_dir) {
         return Some(canon);
     }
@@ -1697,9 +1717,7 @@ fn resolve_session_video_token(trimmed: &str, ctx: &ToolContext) -> Option<Resul
         });
     }
 
-    if lower == "last_attached_video"
-        || lower == "attached_video"
-        || lower == "attached_video:last"
+    if lower == "last_attached_video" || lower == "attached_video" || lower == "attached_video:last"
     {
         return Some(
             ctx.session_id
@@ -2061,7 +2079,9 @@ pub(in crate::tools) fn resolve_input_video_or_server(
 ) -> Result<InputImageSource> {
     let trimmed = raw_video.trim();
     if trimmed.is_empty() {
-        bail!("Empty entry in `ref_videos`. Pass a video path, ComfyUI filename, or `last_video` / `video:N`.");
+        bail!(
+            "Empty entry in `ref_videos`. Pass a video path, ComfyUI filename, or `last_video` / `video:N`."
+        );
     }
     if let Some(resolved) = resolve_session_video_token(trimmed, ctx) {
         return resolved.map(InputImageSource::LocalUpload);
@@ -2080,7 +2100,9 @@ pub(in crate::tools) fn resolve_input_audio_or_server(
 ) -> Result<InputImageSource> {
     let trimmed = raw_audio.trim();
     if trimmed.is_empty() {
-        bail!("Empty audio reference. Pass an audio/video path, ComfyUI filename, or `last_audio` / `audio:N` / `last_video` / `video:N`.");
+        bail!(
+            "Empty audio reference. Pass an audio/video path, ComfyUI filename, or `last_audio` / `audio:N` / `last_video` / `video:N`."
+        );
     }
     if let Some(resolved) = resolve_session_audio_token(trimmed, ctx) {
         return resolved.map(InputImageSource::LocalUpload);
@@ -2101,7 +2123,9 @@ pub(in crate::tools) fn resolve_input_abc_file(
 ) -> Result<PathBuf> {
     let trimmed = raw_abc.trim();
     if trimmed.is_empty() {
-        bail!("Empty `abc_file`. Pass a local `.abc` path or a session selector like `last_abc` / `abc:1`.");
+        bail!(
+            "Empty `abc_file`. Pass a local `.abc` path or a session selector like `last_abc` / `abc:1`."
+        );
     }
     if let Some(resolved) = resolve_session_abc_token(trimmed, ctx) {
         return resolved;
@@ -2124,7 +2148,11 @@ pub(in crate::tools) fn view_url(base: &Url, filename: &str, subfolder: &str, ty
     let mut url = match api_url(base, "view") {
         Ok(u) => u,
         Err(_) => {
-            let sep = if base.as_str().ends_with('/') { "" } else { "/" };
+            let sep = if base.as_str().ends_with('/') {
+                ""
+            } else {
+                "/"
+            };
             return format!("{base}{sep}api/view?filename={filename}&type={typ}");
         }
     };
@@ -2242,7 +2270,10 @@ pub(in crate::tools) fn str_or_default(raw: &str, default: &str) -> String {
 /// Resolve a multi-LoRA `loras` array into ordered [`ResolvedLora`] entries,
 /// skipping blank names and applying `default_strength` where omitted. Shared by
 /// `image_gen` and `video_gen` (their single-LoRA fallbacks differ and stay local).
-pub(in crate::tools) fn resolve_lora_specs(loras: &[LoraSpec], default_strength: f64) -> Vec<ResolvedLora> {
+pub(in crate::tools) fn resolve_lora_specs(
+    loras: &[LoraSpec],
+    default_strength: f64,
+) -> Vec<ResolvedLora> {
     loras
         .iter()
         .filter(|l| !l.name.trim().is_empty())

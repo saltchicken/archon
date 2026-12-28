@@ -76,14 +76,12 @@ pub(in crate::tools) fn parse_ffprobe_rate(raw: &str) -> Option<f64> {
         }
         return None;
     }
-    s.parse::<f64>()
-        .ok()
-        .filter(|&v| v.is_finite() && v > 0.0)
+    s.parse::<f64>().ok().filter(|&v| v.is_finite() && v > 0.0)
 }
 
 pub(in crate::tools) fn parse_ffprobe_json(raw: &str) -> Result<VideoProbeInfo> {
-    let parsed: Value = serde_json::from_str(raw)
-        .with_context(|| "Failed to parse JSON output from ffprobe")?;
+    let parsed: Value =
+        serde_json::from_str(raw).with_context(|| "Failed to parse JSON output from ffprobe")?;
     let streams = parsed
         .get("streams")
         .and_then(Value::as_array)
@@ -262,7 +260,8 @@ pub(crate) async fn probe_video(
         "-show_streams".to_string(),
         path.to_string_lossy().into_owned(),
     ];
-    let output = run_media_process("ffprobe", &args, timeout_secs, tool_label, action_label).await?;
+    let output =
+        run_media_process("ffprobe", &args, timeout_secs, tool_label, action_label).await?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     parse_ffprobe_json(&stdout)
 }
@@ -285,7 +284,8 @@ pub(in crate::tools) async fn count_video_frames(
         "csv=p=0".to_string(),
         path.to_string_lossy().into_owned(),
     ];
-    let output = run_media_process("ffprobe", &args, timeout_secs, tool_label, action_label).await?;
+    let output =
+        run_media_process("ffprobe", &args, timeout_secs, tool_label, action_label).await?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     stdout
         .trim()

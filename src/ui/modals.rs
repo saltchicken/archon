@@ -697,12 +697,10 @@ impl TuiApp {
             hint_line("[⏎/y] Cancel generation   [Esc/n] Keep going"),
         ];
 
-        let widget = Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .block(
-                chat_block(" ⚠ Confirm Cancel ")
-                    .border_style(Style::default().fg(theme::BORDER_MODAL_WARN)),
-            );
+        let widget = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
+            chat_block(" ⚠ Confirm Cancel ")
+                .border_style(Style::default().fg(theme::BORDER_MODAL_WARN)),
+        );
         render_modal(f, 50, 22, widget);
     }
 
@@ -933,10 +931,7 @@ impl TuiApp {
                     ImageVisibility::Visible { .. } => ("visible", theme::BORDER_MODAL_ACCENT),
                     ImageVisibility::Ref { .. } => ("ref", theme::MODAL_MUTED),
                 };
-                let lineage = a
-                    .parent_id
-                    .map(|p| format!(" ← #{p}"))
-                    .unwrap_or_default();
+                let lineage = a.parent_id.map(|p| format!(" ← #{p}")).unwrap_or_default();
                 let id_str = format!("{prefix}#{} ", a.id);
                 let status_str = format!("[{status_label}] ");
                 let kind_str = format!("[{}] ", a.kind.as_str());
@@ -954,13 +949,11 @@ impl TuiApp {
                     Span::styled(id_str, base_style),
                     Span::styled(
                         status_str,
-                        Style::default()
-                            .fg(status_color)
-                            .add_modifier(if is_sel {
-                                Modifier::BOLD
-                            } else {
-                                Modifier::empty()
-                            }),
+                        Style::default().fg(status_color).add_modifier(if is_sel {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        }),
                     ),
                     Span::styled(format!("{kind_str}{short_name}{lineage}"), base_style),
                 ])
@@ -1074,7 +1067,10 @@ impl TuiApp {
                         .add_modifier(Modifier::BOLD),
                 )),
                 Line::from(Span::styled(
-                    format!(" {}", truncate_str(&format!("{status_desc}{lineage_part}"), meta_w)),
+                    format!(
+                        " {}",
+                        truncate_str(&format!("{status_desc}{lineage_part}"), meta_w)
+                    ),
                     Style::default().fg(status_color),
                 )),
                 Line::from(Span::styled(

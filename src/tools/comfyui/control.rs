@@ -120,7 +120,9 @@ pub(super) async fn run_interrupt(args: &ComfyUiArgs, ctx: &ToolContext) -> Resu
             let text = del_resp.text().await.unwrap_or_default();
             bail!("ComfyUI /queue delete returned HTTP {status}: {text}");
         }
-        notes.push(format!("requested pending queue removal for prompt_id={pid}"));
+        notes.push(format!(
+            "requested pending queue removal for prompt_id={pid}"
+        ));
 
         // 2. Only send /interrupt if this prompt_id is actively executing so we
         //    never interrupt an unrelated generation. Also snapshot pending IDs

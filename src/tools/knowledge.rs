@@ -3338,8 +3338,6 @@ fn chunk_markdown(raw: &str, chunk_chars: usize, chunk_overlap: usize) -> Vec<Ch
 // Formatting & Execution Helpers
 // ---------------------------------------------------------------------------
 
-
-
 fn is_http_url(target: &str) -> bool {
     let lower = target.to_ascii_lowercase();
     lower.starts_with("http://") || lower.starts_with("https://")
@@ -3446,13 +3444,7 @@ fn format_source_list(sources: &[SourceSummary]) -> String {
         let _ = writeln!(
             out,
             "- {} | [{}{meta_tag}] \"{}\" ({} {}, {}) — {}",
-            s.id,
-            s.collection,
-            s.title,
-            s.chunk_count,
-            chunk_word,
-            s.updated_at,
-            s.locator
+            s.id, s.collection, s.title, s.chunk_count, chunk_word, s.updated_at, s.locator
         );
     }
     out.trim_end().to_string()
@@ -4286,7 +4278,8 @@ impl ToolMeta for Tool {
     const SUBACTIONS: &'static [&'static str] =
         &["query", "get", "add", "update", "ingest", "list", "remove"];
     const DEFAULT_ACTION: Option<&'static str> = Some("list");
-    const PARAM_HINT: &'static str = "<query|get|add|update|ingest|list|remove> [args...] [collection=...]";
+    const PARAM_HINT: &'static str =
+        "<query|get|add|update|ingest|list|remove> [args...] [collection=...]";
     const SHORT_SUMMARY: &'static str = "Search, read (`get`), add, update, ingest, list, or remove local knowledge via SQLite FTS5 BM25 (use `query` directly for lookups).";
     const NUDGE_ON_RECOVERY_BY_DEFAULT: bool = false;
     type Args = KnowledgeArgs;
@@ -5429,8 +5422,7 @@ SSRF checks run before requests.
         // Missing DB must return None without creating directories or files.
         assert!(format_tool_load_brief(&settings, "image_gen").is_none());
         assert!(
-            format_tool_error_hints(&settings, "image_gen", "ComfyUI flux krea2 cfg")
-                .is_none()
+            format_tool_error_hints(&settings, "image_gen", "ComfyUI flux krea2 cfg").is_none()
         );
         assert!(!missing_db.exists());
         assert!(!missing_db.parent().unwrap().exists());
@@ -5502,7 +5494,7 @@ SSRF checks run before requests.
         // 2. Error hints match strong multi-token or technical-token errors.
         let hint = format_tool_error_hints(
             &ctx.config.knowledge,
-                        "image_gen",
+            "image_gen",
             "Error: ComfyUI rejected flux-krea2 workflow due to bad cfg",
         )
         .unwrap();
@@ -5513,7 +5505,7 @@ SSRF checks run before requests.
         // Strong technical identifier (E0308) matches across multi-collection binding for cargo.
         let cargo_hint = format_tool_error_hints(
             &ctx.config.knowledge,
-                        "cargo",
+            "cargo",
             "error[E0308]: mismatched types in rendering widget",
         )
         .unwrap();
@@ -5522,7 +5514,7 @@ SSRF checks run before requests.
         // Weak single generic word overlap (only "steps" matches out of unrelated words) is rejected.
         let noise = format_tool_error_hints(
             &ctx.config.knowledge,
-                        "image_gen",
+            "image_gen",
             "Error: network socket closed while verifying authentication steps",
         );
         assert!(
@@ -5533,7 +5525,7 @@ SSRF checks run before requests.
         // Unbound collection is never queried for another tool.
         let cross_tool = format_tool_error_hints(
             &ctx.config.knowledge,
-                        "cargo",
+            "cargo",
             "ComfyUI flux-krea2 cfg error",
         );
         assert!(cross_tool.is_none());
@@ -5763,7 +5755,7 @@ SSRF checks run before requests.
         // Error hint lookup ranks the `lesson` above bulk `doc` entries matching the same tokens.
         let hint = format_tool_error_hints(
             &ctx.config.knowledge,
-                        "cargo",
+            "cargo",
             "error[E0308]: draw_text font_size mismatch",
         )
         .unwrap();
@@ -5859,11 +5851,7 @@ SSRF checks run before requests.
         // 1. `format_tool_use_brief` inlines the pinned playbook excerpt and returns its source ID,
         //    while keeping non-pinned lessons titles-only.
         let brief = format_tool_use_brief(&ctx.config.knowledge, "image_gen").unwrap();
-        assert!(
-            brief
-                .text
-                .contains("[pinned] \"image_gen Playbook\"")
-        );
+        assert!(brief.text.contains("[pinned] \"image_gen Playbook\""));
         assert!(
             brief
                 .text
@@ -5871,11 +5859,7 @@ SSRF checks run before requests.
             "expected pinned body to be inlined, got:\n{}",
             brief.text
         );
-        assert!(
-            brief
-                .text
-                .contains("[lesson] \"Krea2 Turbo Recipe\"")
-        );
+        assert!(brief.text.contains("[lesson] \"Krea2 Turbo Recipe\""));
         assert!(
             !brief.text.contains("(id:") && !brief.text.contains("id: \""),
             "working-knowledge brief should not include source IDs:\n{}",
@@ -5925,13 +5909,8 @@ SSRF checks run before requests.
             "action": "krea2_turbo",
             "prompt": "a moody portrait in neon rain"
         });
-        let hints = format_tool_use_hints(
-            &ctx.config.knowledge,
-                        "image_gen",
-            &args,
-            &excluded,
-        )
-        .unwrap();
+        let hints =
+            format_tool_use_hints(&ctx.config.knowledge, "image_gen", &args, &excluded).unwrap();
         assert!(
             hints
                 .text
@@ -5943,13 +5922,7 @@ SSRF checks run before requests.
         // Re-running with that source ID excluded deduplicates cleanly.
         excluded.extend(hints.source_ids.iter().cloned());
         assert!(
-            format_tool_use_hints(
-                &ctx.config.knowledge,
-                                "image_gen",
-                &args,
-                &excluded
-            )
-            .is_none()
+            format_tool_use_hints(&ctx.config.knowledge, "image_gen", &args, &excluded).is_none()
         );
 
         // Giant argument blobs (> MAX_ARG_STRING_BYTES) are skipped safely.
@@ -5959,7 +5932,7 @@ SSRF checks run before requests.
         assert!(
             format_tool_use_hints(
                 &ctx.config.knowledge,
-                                "image_gen",
+                "image_gen",
                 &huge_args,
                 &HashSet::new()
             )
@@ -5974,8 +5947,7 @@ SSRF checks run before requests.
             .unwrap()
             .lookup_on_use = false;
         assert!(
-            format_tool_use_hints(&no_arg_lookup, "image_gen", &args, &HashSet::new())
-                .is_none()
+            format_tool_use_hints(&no_arg_lookup, "image_gen", &args, &HashSet::new()).is_none()
         );
 
         // 5. `format_tool_use_nudge` formats general-learning nudge and respects `nudge_on_use`.
@@ -6042,7 +6014,7 @@ SSRF checks run before requests.
         let kontext_args = serde_json::json!({ "action": "flux_kontext_pro" });
         let kontext_hints = format_tool_use_hints(
             &small_chunk_ctx.config.knowledge,
-                        "image_gen",
+            "image_gen",
             &kontext_args,
             &excluded_pinned,
         )
@@ -6330,9 +6302,8 @@ Fix line C.";
         .await
         .unwrap();
 
-        let brief =
-            format_tool_load_brief_with_budget(&ctx.config.knowledge, "image_gen", 1024)
-                .expect("oversized brief should still render outline");
+        let brief = format_tool_load_brief_with_budget(&ctx.config.knowledge, "image_gen", 1024)
+            .expect("oversized brief should still render outline");
         assert!(
             brief.text.contains("Outline:"),
             "expected Markdown outline fallback:\n{}",
@@ -6362,7 +6333,7 @@ Fix line C.";
         tight_settings.max_pinned_brief_bytes = 1024;
         let tight_batch = surface_briefs_for_loaded_tools(
             &tight_settings,
-                        &["image_gen".to_string()],
+            &["image_gen".to_string()],
             None,
             32_768,
             &HashSet::new(),
@@ -6376,7 +6347,7 @@ Fix line C.";
         generous_settings.max_pinned_brief_bytes = 32_768;
         let full_batch = surface_briefs_for_loaded_tools(
             &generous_settings,
-                        &["image_gen".to_string()],
+            &["image_gen".to_string()],
             None,
             32_768,
             &HashSet::new(),
@@ -6427,7 +6398,7 @@ Fix line C.";
         // Generous output budget: first tool inlines the shared playbook, second tool dedups it.
         let batch = surface_briefs_for_loaded_tools(
             &ctx.config.knowledge,
-                        &tools,
+            &tools,
             Some(16_384),
             16_384,
             &HashSet::new(),
@@ -6443,9 +6414,9 @@ Fix line C.";
             batch.text
         );
         assert!(
-            batch
-                .text
-                .contains("knowledge(action: \"get\", collection: \"media\", title: \"Media Playbook\")"),
+            batch.text.contains(
+                "knowledge(action: \"get\", collection: \"media\", title: \"Media Playbook\")"
+            ),
             "already-inlined pointer should reference collection + title:\n{}",
             batch.text
         );
@@ -6459,7 +6430,7 @@ Fix line C.";
         // without marking the source ID as inlined.
         let titles_only = surface_briefs_for_loaded_tools(
             &ctx.config.knowledge,
-                        &["image_gen".to_string()],
+            &["image_gen".to_string()],
             Some(16_384),
             360,
             &HashSet::new(),

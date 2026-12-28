@@ -689,11 +689,12 @@ impl AsyncTool for Tool {
                 // without a temp-file round-trip or re-encoding. The engine's
                 // revision check automatically emits `AttachmentsUpdated`.
                 if let Some(registry) = ctx.attachments.clone() {
-                    let entry = tokio::task::spawn_blocking(move || {
-                        registry.stage_screenshot_bytes(&png)
-                    })
-                    .await
-                    .map_err(|e| anyhow::anyhow!("Screenshot staging task panicked: {e}"))??;
+                    let entry =
+                        tokio::task::spawn_blocking(move || registry.stage_screenshot_bytes(&png))
+                            .await
+                            .map_err(|e| {
+                                anyhow::anyhow!("Screenshot staging task panicked: {e}")
+                            })??;
                     return Ok(format!(
                         "Captured screenshot #{} ({}x{}, {byte_len} bytes) as a ref-only session image — inspect with `image_analyze(\"#{}\")` or reference `#{}` in image tools.\n  image: {}",
                         entry.id,

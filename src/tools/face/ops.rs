@@ -410,16 +410,36 @@ pub fn blur_faces(
 
 /// Tiny 5×7 monochrome bitmap glyphs for digits `0`–`9` (used for index tags).
 const DIGIT_GLYPHS: [[u8; 7]; 10] = [
-    [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110], // 0
-    [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110], // 1
-    [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111], // 2
-    [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110], // 3
-    [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010], // 4
-    [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110], // 5
-    [0b01110, 0b10000, 0b11110, 0b10001, 0b10001, 0b10001, 0b01110], // 6
-    [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000], // 7
-    [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110], // 8
-    [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00001, 0b01110], // 9
+    [
+        0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110,
+    ], // 0
+    [
+        0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+    ], // 1
+    [
+        0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111,
+    ], // 2
+    [
+        0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110,
+    ], // 3
+    [
+        0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010,
+    ], // 4
+    [
+        0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110,
+    ], // 5
+    [
+        0b01110, 0b10000, 0b11110, 0b10001, 0b10001, 0b10001, 0b01110,
+    ], // 6
+    [
+        0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000,
+    ], // 7
+    [
+        0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110,
+    ], // 8
+    [
+        0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00001, 0b01110,
+    ], // 9
 ];
 
 fn fill_rect(img: &mut RgbaImage, x: i32, y: i32, w: i32, h: i32, color: Rgba<u8>) {
@@ -635,10 +655,7 @@ pub struct IdentityCluster {
 ///
 /// Returned clusters are ordered deterministically by size descending, then
 /// mean intra-cluster similarity descending, then earliest member label.
-pub fn cluster_face_embeddings(
-    items: &[ClusterFaceItem],
-    threshold: f32,
-) -> Vec<IdentityCluster> {
+pub fn cluster_face_embeddings(items: &[ClusterFaceItem], threshold: f32) -> Vec<IdentityCluster> {
     let n = items.len();
     if n == 0 {
         return Vec::new();
@@ -671,9 +688,7 @@ pub fn cluster_face_embeddings(
                     continue;
                 }
                 let s = cl_sim[i * n + j];
-                if s >= threshold
-                    && best_pair.is_none_or(|(_, _, bs)| s > bs)
-                {
+                if s >= threshold && best_pair.is_none_or(|(_, _, bs)| s > bs) {
                     best_pair = Some((i, j, s));
                 }
             }

@@ -24,7 +24,7 @@ use std::{
 };
 
 /// Upper bound on downloaded ONNX model size (320 MiB; covers `w600k_r50.onnx` at ~166 MiB).
-const MAX_MODEL_DOWNLOAD_BYTES: usize = 320 * 1024 * 1024;
+pub(crate) const MAX_MODEL_DOWNLOAD_BYTES: usize = 320 * 1024 * 1024;
 const MODEL_DOWNLOAD_TIMEOUT_SECS: u64 = 300;
 
 #[derive(Debug, Clone, Copy)]
@@ -46,16 +46,12 @@ const KNOWN_DETECTOR_MODELS: &[KnownDetectorModel] = &[
     },
     KnownDetectorModel {
         filename: "det_2.5g.onnx",
-        urls: &[
-            "https://huggingface.co/immich-app/buffalo_m/resolve/main/detection/model.onnx",
-        ],
+        urls: &["https://huggingface.co/immich-app/buffalo_m/resolve/main/detection/model.onnx"],
         sha256: "041f73f47371333d1d17a6fee6c8ab4e6aecabefe398ff32cca4e2d5eaee0af9",
     },
     KnownDetectorModel {
         filename: "det_500m.onnx",
-        urls: &[
-            "https://huggingface.co/immich-app/buffalo_s/resolve/main/detection/model.onnx",
-        ],
+        urls: &["https://huggingface.co/immich-app/buffalo_s/resolve/main/detection/model.onnx"],
         sha256: "5e4447f50245bbd7966bd6c0fa52938c61474a04ec7def48753668a9d8b4ea3a",
     },
 ];
@@ -92,11 +88,14 @@ fn download_lock() -> &'static tokio::sync::Mutex<()> {
 }
 
 /// Download an ONNX model from the first succeeding URL in `urls`, verify its
-/// SHA-256 digest, and atomically move it into `dest`.
+/// SHA-256 digest, and atomically move it into `dest`. `max_bytes` bounds the
+/// accepted remote/downloaded size (callers pass their own cap; face models use
+/// [`MAX_MODEL_DOWNLOAD_BYTES`]).
 pub(crate) async fn download_and_verify_model(
     urls: &[&str],
     expected_sha256: &str,
     dest: &Path,
+    max_bytes: usize,
 ) -> Result<()> {
     if urls.is_empty() {
         bail!("No download URLs configured for '{}'.", dest.display());
@@ -104,9 +103,8 @@ pub(crate) async fn download_and_verify_model(
     if let Some(parent) = dest.parent()
         && !parent.as_os_str().is_empty()
     {
-        fs::create_dir_all(parent).with_context(|| {
-            format!("Cannot create face model directory '{}'", parent.display())
-        })?;
+        fs::create_dir_all(parent)
+            .with_context(|| format!("Cannot create model directory '{}'", parent.display()))?;
     }
 
     let client = reqwest::Client::builder()
@@ -118,7 +116,7 @@ pub(crate) async fn download_and_verify_model(
 
     let mut errors: Vec<String> = Vec::new();
     for &url in urls {
-        match fetch_and_verify_single(&client, url, expected_sha256, dest).await {
+        match fetch_and_verify_single(&client, url, expected_sha256, dest, max_bytes).await {
             Ok(()) => return Ok(()),
             Err(e) => {
                 tracing::warn!(url, error = %e, "Face model download attempt failed");
@@ -127,7 +125,10 @@ pub(crate) async fn download_and_verify_model(
         }
     }
 
-    bail!("All download sources failed:\n  - {}", errors.join("\n  - "))
+    bail!(
+        "All download sources failed:\n  - {}",
+        errors.join("\n  - ")
+    )
 }
 
 async fn fetch_and_verify_single(
@@ -135,6 +136,7 @@ async fn fetch_and_verify_single(
     url: &str,
     expected_sha256: &str,
     dest: &Path,
+    max_bytes: usize,
 ) -> Result<()> {
     let resp = client
         .get(url)
@@ -146,11 +148,9 @@ async fn fetch_and_verify_single(
         bail!("HTTP {status}");
     }
     if let Some(len) = resp.content_length()
-        && len as usize > MAX_MODEL_DOWNLOAD_BYTES
+        && len as usize > max_bytes
     {
-        bail!(
-            "Remote file size ({len} bytes) exceeds maximum allowed ({MAX_MODEL_DOWNLOAD_BYTES} bytes)"
-        );
+        bail!("Remote file size ({len} bytes) exceeds maximum allowed ({max_bytes} bytes)");
     }
 
     let bytes = resp
@@ -160,9 +160,9 @@ async fn fetch_and_verify_single(
     if bytes.is_empty() {
         bail!("Downloaded file was empty");
     }
-    if bytes.len() > MAX_MODEL_DOWNLOAD_BYTES {
+    if bytes.len() > max_bytes {
         bail!(
-            "Downloaded size ({} bytes) exceeds maximum allowed ({MAX_MODEL_DOWNLOAD_BYTES} bytes)",
+            "Downloaded size ({} bytes) exceeds maximum allowed ({max_bytes} bytes)",
             bytes.len()
         );
     }
@@ -188,7 +188,10 @@ async fn fetch_and_verify_single(
     if let Err(e) = fs::write(&tmp_path, &bytes) {
         let _ = fs::remove_file(&tmp_path);
         return Err(e).with_context(|| {
-            format!("Failed writing temporary model file '{}'", tmp_path.display())
+            format!(
+                "Failed writing temporary model file '{}'",
+                tmp_path.display()
+            )
         });
     }
     if let Err(e) = fs::rename(&tmp_path, dest) {
@@ -242,7 +245,14 @@ pub async fn ensure_detector_model(settings: &FaceSettings) -> Result<PathBuf> {
         dest = %model_path.display(),
         "Auto-downloading SCRFD face detector model"
     );
-    if let Err(e) = download_and_verify_model(spec.urls, spec.sha256, &model_path).await {
+    if let Err(e) = download_and_verify_model(
+        spec.urls,
+        spec.sha256,
+        &model_path,
+        MAX_MODEL_DOWNLOAD_BYTES,
+    )
+    .await
+    {
         bail!(
             "SCRFD face detector model not found at '{}' and automatic download failed: {e}\n{}",
             model_path.display(),

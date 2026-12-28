@@ -1414,7 +1414,10 @@ mod tests {
 
     #[test]
     fn append_image_catalog_stub_preserves_session_image_handles_in_checkpoint() {
-        assert_eq!(append_image_catalog_stub("Summary body", None), "Summary body");
+        assert_eq!(
+            append_image_catalog_stub("Summary body", None),
+            "Summary body"
+        );
         assert_eq!(
             append_image_catalog_stub("Summary body", Some("   ")),
             "Summary body"

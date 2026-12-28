@@ -1078,7 +1078,9 @@ async fn run_edit(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
     }
 
     let parent_image_id = match &sources[0] {
-        InputImageSource::LocalUpload(p) => ctx.attachments.as_deref().and_then(|r| r.id_for_path(p)),
+        InputImageSource::LocalUpload(p) => {
+            ctx.attachments.as_deref().and_then(|r| r.id_for_path(p))
+        }
         InputImageSource::ServerFilename(_) => None,
     };
 
@@ -1188,7 +1190,9 @@ async fn run_img2img(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
     // instead of an SSRF/DNS failure.
     let source = resolve_input_image(&args.image, ctx).await?;
     let parent_image_id = match &source {
-        InputImageSource::LocalUpload(p) => ctx.attachments.as_deref().and_then(|r| r.id_for_path(p)),
+        InputImageSource::LocalUpload(p) => {
+            ctx.attachments.as_deref().and_then(|r| r.id_for_path(p))
+        }
         InputImageSource::ServerFilename(_) => None,
     };
 
@@ -1411,8 +1415,7 @@ impl ToolMeta for Tool {
     const SUBACTIONS: &'static [&'static str] = &["edit", "txt2img", "img2img", "list_models"];
     const DEFAULT_ACTION: Option<&'static str> = None;
     const PARAM_HINT: &'static str = "<edit|txt2img|img2img|list_models> [preset=krea2|moss_image] [prompt=...] [image=...] [reference_images=[...]] [folder=loras] [query=...] [width=..] [height=..] [aspect_ratio=16:9] [seed=..] [steps=..] [cfg=..] [denoise=..] [slg=true|false] [negative_prompt=..] [lora=.. | loras=[{name,strength,trigger},...]]";
-    const SHORT_SUMMARY: &'static str =
-        "Generate or edit images via ComfyUI (edit, txt2img, img2img, list_models; presets: krea2, moss_image).";
+    const SHORT_SUMMARY: &'static str = "Generate or edit images via ComfyUI (edit, txt2img, img2img, list_models; presets: krea2, moss_image).";
     type Args = ImageGenArgs;
 
     fn positional_keys(
@@ -1920,11 +1923,15 @@ mod tests {
         // `build_client` produces after path normalization.
         let base = Url::parse("http://host:8188/comfyui/").unwrap();
         assert_eq!(
-            crate::tools::comfyui::api_url(&base, "prompt").unwrap().as_str(),
+            crate::tools::comfyui::api_url(&base, "prompt")
+                .unwrap()
+                .as_str(),
             "http://host:8188/comfyui/api/prompt"
         );
         assert_eq!(
-            crate::tools::comfyui::api_url(&base, "history/abc123").unwrap().as_str(),
+            crate::tools::comfyui::api_url(&base, "history/abc123")
+                .unwrap()
+                .as_str(),
             "http://host:8188/comfyui/api/history/abc123"
         );
 
@@ -1932,7 +1939,9 @@ mod tests {
         // why build_client normalizes. Verify the broken case for documentation.
         let no_slash = Url::parse("http://host:8188/comfyui").unwrap();
         assert_eq!(
-            crate::tools::comfyui::api_url(&no_slash, "prompt").unwrap().as_str(),
+            crate::tools::comfyui::api_url(&no_slash, "prompt")
+                .unwrap()
+                .as_str(),
             "http://host:8188/api/prompt", // wrong! last segment replaced
         );
     }
@@ -5246,13 +5255,9 @@ mod tests {
         let ws = tempfile::tempdir().unwrap();
         let out_dir = tempfile::tempdir().unwrap();
         let wide_png = ws.path().join("wide.png");
-        image::RgbImage::new(1600, 900)
-            .save(&wide_png)
-            .unwrap();
+        image::RgbImage::new(1600, 900).save(&wide_png).unwrap();
         let exact_png = ws.path().join("exact.png");
-        image::RgbImage::new(1200, 1600)
-            .save(&exact_png)
-            .unwrap();
+        image::RgbImage::new(1200, 1600).save(&exact_png).unwrap();
 
         let mut cfg = crate::config::Config::default();
         cfg.comfyui.server_url = format!("http://{addr}");
@@ -5306,7 +5311,10 @@ mod tests {
         .unwrap();
         let out_exact = Tool::execute(args_exact, &ctx).await.unwrap();
         assert!(out_exact.contains("size: 1200x1600"), "got:\n{out_exact}");
-        assert!(!out_exact.contains("note:"), "unexpected note:\n{out_exact}");
+        assert!(
+            !out_exact.contains("note:"),
+            "unexpected note:\n{out_exact}"
+        );
         let g1 = captured.lock().unwrap()[1].clone();
         assert!(
             !g1.as_object()

@@ -571,7 +571,8 @@ impl TuiApp {
         match code {
             KeyCode::Esc => self.modal = ActiveModal::None,
             KeyCode::Enter => {
-                let paths = crate::video_registry::parse_file_paths_from_text(&self.file_path_input);
+                let paths =
+                    crate::video_registry::parse_file_paths_from_text(&self.file_path_input);
                 for path in paths {
                     let _ = self.cmd_tx.send(EngineCommand::ImportFile(path));
                 }
@@ -996,9 +997,8 @@ impl TuiApp {
                 &self.messages,
                 self.config.app.max_inline_image_turns,
             ) {
-                self.state_status_msg = Some(format!(
-                    "Cannot remove #{id} while visible to the model"
-                ));
+                self.state_status_msg =
+                    Some(format!("Cannot remove #{id} while visible to the model"));
                 return;
             }
             self.state_status_msg = Some(format!("Removed #{id}"));

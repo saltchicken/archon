@@ -1,5 +1,6 @@
 pub(crate) mod ask_user;
 mod audio_gen;
+pub(crate) mod birefnet;
 pub(crate) mod browser;
 mod cargo;
 mod clipboard;
@@ -741,7 +742,10 @@ impl ToolContext {
 
     /// Resolves an existing path that may be mutated (under CWD or `app.write_roots`),
     /// returning `(matched_write_root, canonical_path)`.
-    pub fn resolve_existing_writable_path_with_root(&self, raw: &str) -> Result<(PathBuf, PathBuf)> {
+    pub fn resolve_existing_writable_path_with_root(
+        &self,
+        raw: &str,
+    ) -> Result<(PathBuf, PathBuf)> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             bail!("Security violation: path cannot be empty");
@@ -877,8 +881,15 @@ impl ToolContext {
     /// tools (`git`, `cargo`, `lua`, `process_runner`). Defaults to CWD when
     /// omitted or `"."`. Validates against `write_roots` when `require_write`
     /// is true, or `read_roots` (which includes `write_roots`) otherwise.
-    pub fn resolve_command_dir(&self, raw_dir: Option<&str>, require_write: bool) -> Result<PathBuf> {
-        let Some(trimmed) = raw_dir.map(str::trim).filter(|s| !s.is_empty() && *s != ".") else {
+    pub fn resolve_command_dir(
+        &self,
+        raw_dir: Option<&str>,
+        require_write: bool,
+    ) -> Result<PathBuf> {
+        let Some(trimmed) = raw_dir
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != ".")
+        else {
             return Ok(self.root.clone());
         };
         let canon = if require_write {
@@ -2280,9 +2291,7 @@ mod tests {
                 std::fs::create_dir_all(parent).unwrap();
             }
             std::fs::write(&p, "sensitive").unwrap();
-            let err = ctx
-                .resolve_readable_path(p.to_str().unwrap())
-                .unwrap_err();
+            let err = ctx.resolve_readable_path(p.to_str().unwrap()).unwrap_err();
             assert!(
                 err.to_string().contains("excluded pattern"),
                 "expected {rel} to be blocked, got: {err}"
@@ -2327,7 +2336,8 @@ mod tests {
         .unwrap();
         assert!(create_res.contains("Successfully created"), "{create_res}");
         assert_eq!(
-            ctx.resolve_readable_path(new_file.to_str().unwrap()).unwrap(),
+            ctx.resolve_readable_path(new_file.to_str().unwrap())
+                .unwrap(),
             new_file
         );
 
@@ -2341,7 +2351,10 @@ mod tests {
             &ctx,
         )
         .unwrap();
-        assert_eq!(std::fs::read_to_string(&new_file).unwrap(), "hello archon\n");
+        assert_eq!(
+            std::fs::read_to_string(&new_file).unwrap(),
+            "hello archon\n"
+        );
 
         assert!(
             super::edit_file::Tool::execute(
@@ -2402,7 +2415,10 @@ mod tests {
             &ctx,
         )
         .unwrap();
-        assert_eq!(std::fs::read_to_string(&copied).unwrap(), "reference data\n");
+        assert_eq!(
+            std::fs::read_to_string(&copied).unwrap(),
+            "reference data\n"
+        );
 
         assert!(
             super::fs::Tool::execute(
@@ -2463,7 +2479,10 @@ mod tests {
                 .unwrap(),
             ro
         );
-        assert!(ctx.resolve_command_dir(Some(ro.to_str().unwrap()), true).is_err());
+        assert!(
+            ctx.resolve_command_dir(Some(ro.to_str().unwrap()), true)
+                .is_err()
+        );
         assert_eq!(
             ctx.resolve_command_dir(Some(rw.to_str().unwrap()), true)
                 .unwrap(),
@@ -2508,7 +2527,10 @@ mod tests {
             .resolve_writable_path(&base.path().join("new.txt").to_string_lossy(), false)
             .unwrap_err()
             .to_string();
-        assert!(wmsg.contains("`app.write_roots`"), "unexpected error: {wmsg}");
+        assert!(
+            wmsg.contains("`app.write_roots`"),
+            "unexpected error: {wmsg}"
+        );
         assert!(wmsg.contains("missing-root"), "unexpected error: {wmsg}");
 
         // `search`: the same path must get the same actionable hint instead of
@@ -3261,7 +3283,7 @@ mod tests {
             knowledge::KnowledgeArgs {
                 action: knowledge::KnowledgeAction::Add,
                 collection: Some("cargo-notes".into()),
-                                content: Some("Always run fmt before clippy.".into()),
+                content: Some("Always run fmt before clippy.".into()),
                 title: Some("Cargo Verification Order".into()),
                 ..Default::default()
             },
@@ -3507,7 +3529,7 @@ mod tests {
             knowledge::KnowledgeArgs {
                 action: knowledge::KnowledgeAction::Add,
                 collection: Some("coder".into()),
-                                kind: Some(knowledge::KnowledgeKind::Lesson),
+                kind: Some(knowledge::KnowledgeKind::Lesson),
                 content: Some("When skill_fixture_missing fails, run generator first.".into()),
                 title: Some("skill_fixture_missing fix".into()),
                 ..Default::default()
@@ -3626,7 +3648,7 @@ mod tests {
                 knowledge::KnowledgeArgs {
                     action: knowledge::KnowledgeAction::Add,
                     collection: Some(col.into()),
-                                        title: Some(title.into()),
+                    title: Some(title.into()),
                     content: Some(body),
                     pinned: Some(true),
                     ..Default::default()
@@ -3703,7 +3725,7 @@ mod tests {
             knowledge::KnowledgeArgs {
                 action: knowledge::KnowledgeAction::Add,
                 collection: Some("shared".into()),
-                                title: Some("Shared Playbook".into()),
+                title: Some("Shared Playbook".into()),
                 content: Some("UNIQUE_SHARED_BODY_MARKER: always verify before pushing.".into()),
                 pinned: Some(true),
                 ..Default::default()

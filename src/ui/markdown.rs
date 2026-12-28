@@ -2838,7 +2838,12 @@ mod tests {
         for ext in [".flac", ".mp3", ".opus", ".wav", ".ogg", ".m4a", ".aac"] {
             let path = format!("/tmp/YuE2_cover_00001{ext}");
             let rendered = render_markdown_with_links(&format!("  audio: {path}"), &opts);
-            assert_eq!(rendered.links.len(), 1, "ext={ext} got: {:?}", rendered.links);
+            assert_eq!(
+                rendered.links.len(),
+                1,
+                "ext={ext} got: {:?}",
+                rendered.links
+            );
             assert_eq!(rendered.links[0].target, LinkTarget::LocalFile(path));
             assert!(
                 rendered.media.is_empty(),

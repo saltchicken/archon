@@ -525,11 +525,16 @@ impl TuiApp {
                         .map(|p| crate::config::format_tilde_path(&p))
                         .unwrap_or_else(|_| "unknown".into())
                 });
-            self.push_local_message("/cd", format!("Current directory: {current}\nUsage: /cd <path>"));
+            self.push_local_message(
+                "/cd",
+                format!("Current directory: {current}\nUsage: /cd <path>"),
+            );
             return;
         }
 
-        let _ = self.cmd_tx.send(EngineCommand::ChangeDir(target.to_string()));
+        let _ = self
+            .cmd_tx
+            .send(EngineCommand::ChangeDir(target.to_string()));
     }
 
     fn handle_plan_slash_command(&mut self, raw_prompt: &str, args: &str) {
@@ -568,10 +573,7 @@ impl TuiApp {
             );
             for v in &self.video_attachments {
                 let queued = if v.queued_for_prompt { " [queued]" } else { "" };
-                let lineage = v
-                    .parent_id
-                    .map(|p| format!(" ← v#{p}"))
-                    .unwrap_or_default();
+                let lineage = v.parent_id.map(|p| format!(" ← v#{p}")).unwrap_or_default();
                 let meta = v.meta.format_compact();
                 let meta_part = if meta.is_empty() {
                     String::new()
@@ -598,10 +600,7 @@ impl TuiApp {
             .or_else(|| trimmed.strip_prefix("OPEN "))
             .map(str::trim)
             .unwrap_or(trimmed);
-        let id_str = target_tok
-            .strip_prefix('@')
-            .unwrap_or(target_tok)
-            .trim();
+        let id_str = target_tok.strip_prefix('@').unwrap_or(target_tok).trim();
         let parsed_id = id_str
             .strip_prefix("v#")
             .or_else(|| id_str.strip_prefix("V#"))
@@ -927,8 +926,6 @@ impl TuiApp {
     }
 }
 
-
-
 #[derive(Debug, PartialEq, Eq)]
 enum PinSlashAction {
     ToggleSession,
@@ -1081,8 +1078,7 @@ fn parse_pin_slash_args(args: &str) -> Result<PinSlashAction, String> {
 /// Supports `--replace` in any position and quoted paths containing spaces
 /// (delegating tokenization to [`split_pin_args`], which handles quoting).
 fn parse_plan_slash_args(args: &str) -> Result<(PlanSource, bool), String> {
-    let usage =
-        "Usage: /plan [list|add|update|remove|clear ...] | [import] <file.md|clipboard> [--replace]";
+    let usage = "Usage: /plan [list|add|update|remove|clear ...] | [import] <file.md|clipboard> [--replace]";
     let mut replace = false;
     let mut source: Option<PlanSource> = None;
 
@@ -1486,7 +1482,11 @@ mod tests {
             app.state_scroll = 4;
             app.text_area = create_text_area_with(input);
             assert!(!app.submit_prompt());
-            assert_eq!(app.modal, ActiveModal::State, "modal not opened for `{input}`");
+            assert_eq!(
+                app.modal,
+                ActiveModal::State,
+                "modal not opened for `{input}`"
+            );
             assert_eq!(app.state_panel, panel, "wrong panel for `{input}`");
             assert_eq!(app.state_scroll, 0, "scroll not reset for `{input}`");
             assert_eq!(app.state_tools_skill, None);
@@ -1508,13 +1508,21 @@ mod tests {
 
         // Unknown panels, unknown skills, and unexpected extra args emit a usage error,
         // scroll to bottom so the error is visible, and do not open the modal.
-        for bad in ["/state bogus", "/state config extra", "/state tools bogus", "/state tools @nope"] {
+        for bad in [
+            "/state bogus",
+            "/state config extra",
+            "/state tools bogus",
+            "/state tools @nope",
+        ] {
             app.modal = ActiveModal::None;
             app.follow_tail = false;
             app.text_area = create_text_area_with(bad);
             assert!(!app.submit_prompt());
             assert_eq!(app.modal, ActiveModal::None, "modal opened for `{bad}`");
-            assert!(app.follow_tail, "expected scroll_to_bottom on error for `{bad}`");
+            assert!(
+                app.follow_tail,
+                "expected scroll_to_bottom on error for `{bad}`"
+            );
             assert!(
                 app.messages
                     .last()
@@ -1801,7 +1809,11 @@ mod tests {
         use std::path::PathBuf;
 
         let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut app = TuiApp::new("qwen3.8:27b".into(), crate::config::Config::default(), cmd_tx);
+        let mut app = TuiApp::new(
+            "qwen3.8:27b".into(),
+            crate::config::Config::default(),
+            cmd_tx,
+        );
 
         // Autocomplete finds `/videos`.
         assert!(matching_unified_slash_triggers("vid").contains(&"/videos".to_string()));
@@ -1855,18 +1867,30 @@ mod tests {
         app.submit_prompt();
         let list_msg = app.messages.last().unwrap();
         assert_eq!(list_msg.role, "local");
-        assert!(list_msg.content.contains("Session videos (2)"), "{}", list_msg.content);
         assert!(
-            list_msg.content.contains("v#1 [attached] [queued] raw.mp4 (1920x1080, 29.97fps, 4.20s)"),
+            list_msg.content.contains("Session videos (2)"),
             "{}",
             list_msg.content
         );
         assert!(
-            list_msg.content.contains("v#2 [edited] raw_24fps.mp4 ← v#1 (1920x1080, 24.00fps, 4.20s)"),
+            list_msg
+                .content
+                .contains("v#1 [attached] [queued] raw.mp4 (1920x1080, 29.97fps, 4.20s)"),
             "{}",
             list_msg.content
         );
-        assert!(list_msg.content.contains("video: /tmp/raw_24fps.mp4"), "{}", list_msg.content);
+        assert!(
+            list_msg
+                .content
+                .contains("v#2 [edited] raw_24fps.mp4 ← v#1 (1920x1080, 24.00fps, 4.20s)"),
+            "{}",
+            list_msg.content
+        );
+        assert!(
+            list_msg.content.contains("video: /tmp/raw_24fps.mp4"),
+            "{}",
+            list_msg.content
+        );
 
         // Unknown handle / bad syntax produce clean local errors.
         app.text_area = create_text_area_with("/videos v#99");
@@ -1877,6 +1901,12 @@ mod tests {
         app.text_area = create_text_area_with("/videos bogus");
         app.submit_prompt();
         assert_eq!(app.messages.last().unwrap().role, "error");
-        assert!(app.messages.last().unwrap().content.contains("Usage: /videos"));
+        assert!(
+            app.messages
+                .last()
+                .unwrap()
+                .content
+                .contains("Usage: /videos")
+        );
     }
 }

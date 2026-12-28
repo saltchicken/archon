@@ -388,7 +388,8 @@ impl AsyncTool for Tool {
         let mut encoded = tokio::task::spawn_blocking(move || -> Result<Vec<EncodedImage>> {
             let mut items = Vec::with_capacity(selectors.len());
             for sel in &selectors {
-                let resolved = resolve_local_image(sel, &ctx_clone, EmptyFallback::LatestAttachment)?;
+                let resolved =
+                    resolve_local_image(sel, &ctx_clone, EmptyFallback::LatestAttachment)?;
                 let mut item = encode_image_for_vision(&resolved.path, max_dim)?;
                 item.registry_id = resolved.registry_id;
                 items.push(item);

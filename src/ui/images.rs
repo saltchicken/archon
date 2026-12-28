@@ -454,7 +454,12 @@ impl InlineImageCache {
     ///
     /// Returns `true` if the image was rendered, or `false` if the file is
     /// missing, oversized, or unreadable.
-    pub(super) fn render_modal_preview(&mut self, path: &Path, area: Rect, buf: &mut Buffer) -> bool {
+    pub(super) fn render_modal_preview(
+        &mut self,
+        path: &Path,
+        area: Rect,
+        buf: &mut Buffer,
+    ) -> bool {
         if area.width == 0 || area.height == 0 {
             return false;
         }

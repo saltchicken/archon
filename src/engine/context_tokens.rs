@@ -223,10 +223,8 @@ fn estimate_messages_tokens_with_options(
     let mut extra_stub_tokens: u64 = 0;
 
     let image_msg_indices = crate::attachments::image_bearing_message_indices(messages);
-    let keep_from_idx = crate::attachments::inline_window_start_index(
-        &image_msg_indices,
-        max_inline_image_turns,
-    );
+    let keep_from_idx =
+        crate::attachments::inline_window_start_index(&image_msg_indices, max_inline_image_turns);
 
     for (idx, m) in messages.iter().enumerate() {
         match m.role.as_str() {
@@ -291,9 +289,9 @@ fn estimate_messages_tokens_with_options(
                                 let dims = image_dims_by_id
                                     .and_then(|map| map.get(&id).copied())
                                     .or_else(|| {
-                                        names
-                                            .and_then(|n| n.get(i))
-                                            .and_then(|name| image_dims.and_then(|m| m.get(name).copied()))
+                                        names.and_then(|n| n.get(i)).and_then(|name| {
+                                            image_dims.and_then(|m| m.get(name).copied())
+                                        })
                                     });
                                 let img_tok = dims.map_or(ESTIMATED_TOKENS_PER_IMAGE, |d| {
                                     estimate_image_tokens_for_dims(d, vision_max_dim)

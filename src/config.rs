@@ -109,6 +109,7 @@ pub struct Config {
     pub browser: BrowserSettings,
     pub comfyui: ComfyUiSettings,
     pub face: FaceSettings,
+    pub birefnet: BiRefNetSettings,
     pub knowledge: KnowledgeSettings,
     #[serde(skip)]
     pub knowledge_collections: Vec<crate::tools::knowledge::KnowledgeCollectionEntry>,
@@ -239,28 +240,19 @@ impl ComfyModelPrefixes {
     /// Resolved prefix list for `image` models (`image_gen list_models`,
     /// `comfyui models scope=image`).
     pub fn resolved_image(&self) -> Vec<String> {
-        Self::normalize(
-            self.image.as_deref(),
-            DEFAULT_COMFYUI_IMAGE_MODEL_PREFIXES,
-        )
+        Self::normalize(self.image.as_deref(), DEFAULT_COMFYUI_IMAGE_MODEL_PREFIXES)
     }
 
     /// Resolved prefix list for `video` models (`video_gen list_models`,
     /// `video_gen ref2vid` auto-discovery, `comfyui models scope=video`).
     pub fn resolved_video(&self) -> Vec<String> {
-        Self::normalize(
-            self.video.as_deref(),
-            DEFAULT_COMFYUI_VIDEO_MODEL_PREFIXES,
-        )
+        Self::normalize(self.video.as_deref(), DEFAULT_COMFYUI_VIDEO_MODEL_PREFIXES)
     }
 
     /// Resolved prefix list for `audio` models (`audio_gen list_models`,
     /// `comfyui models scope=audio`).
     pub fn resolved_audio(&self) -> Vec<String> {
-        Self::normalize(
-            self.audio.as_deref(),
-            DEFAULT_COMFYUI_AUDIO_MODEL_PREFIXES,
-        )
+        Self::normalize(self.audio.as_deref(), DEFAULT_COMFYUI_AUDIO_MODEL_PREFIXES)
     }
 
     /// Deduplicated union of all configured/default modality prefixes.
@@ -933,6 +925,73 @@ impl FaceSettings {
         };
         let clamped = s.clamp(128, 2048);
         ((clamped + 16) / 32 * 32).max(128)
+    }
+
+    pub fn effective_threads(&self) -> usize {
+        self.threads.unwrap_or(4).clamp(1, 64)
+    }
+}
+
+/// Default directory for local BiRefNet segmentation ONNX models.
+pub const DEFAULT_BIREFNET_MODEL_DIR: &str = "~/.local/share/archon/models/birefnet";
+/// Default BiRefNet ONNX filename inside `birefnet.model_dir`
+/// (official transformers.js export of `ZhengPeng7/BiRefNet`, ~973 MB).
+pub const DEFAULT_BIREFNET_MODEL: &str = "birefnet-general.onnx";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BiRefNetSettings {
+    /// Directory storing the BiRefNet ONNX model for `image_ops` background
+    /// removal (tilde expanded).
+    pub model_dir: String,
+    /// BiRefNet ONNX filename (relative to `model_dir`) or absolute/tilde path.
+    /// Defaults to `"birefnet-general.onnx"` (from `onnx-community/BiRefNet-ONNX`).
+    pub model: String,
+    /// Automatically download the known BiRefNet ONNX model on first use when
+    /// missing. Default is `true`.
+    pub auto_download: bool,
+    /// Optional intra-op CPU thread count for ONNX Runtime (`None` = default 4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threads: Option<usize>,
+}
+
+impl Default for BiRefNetSettings {
+    fn default() -> Self {
+        Self {
+            model_dir: DEFAULT_BIREFNET_MODEL_DIR.into(),
+            model: DEFAULT_BIREFNET_MODEL.into(),
+            auto_download: true,
+            threads: None,
+        }
+    }
+}
+
+impl BiRefNetSettings {
+    /// Resolves `model_dir` (expanding `~`, falling back to `DEFAULT_BIREFNET_MODEL_DIR`).
+    pub fn resolved_model_dir(&self) -> PathBuf {
+        let dir = self.model_dir.trim();
+        if dir.is_empty() {
+            expand_tilde(DEFAULT_BIREFNET_MODEL_DIR)
+        } else {
+            expand_tilde(dir)
+        }
+    }
+
+    /// Resolves the BiRefNet ONNX path (expanding `~`; relative filenames are
+    /// joined under `model_dir`).
+    pub fn resolved_model_path(&self) -> PathBuf {
+        let model = self.model.trim();
+        let raw = if model.is_empty() {
+            DEFAULT_BIREFNET_MODEL
+        } else {
+            model
+        };
+        let expanded = expand_tilde(raw);
+        if expanded.is_absolute() {
+            expanded
+        } else {
+            self.resolved_model_dir().join(expanded)
+        }
     }
 
     pub fn effective_threads(&self) -> usize {
@@ -1779,6 +1838,7 @@ impl Default for Config {
             browser: BrowserSettings::default(),
             comfyui: ComfyUiSettings::default(),
             face: FaceSettings::default(),
+            birefnet: BiRefNetSettings::default(),
             knowledge: KnowledgeSettings::default(),
             knowledge_collections: Vec::new(),
             tool_playbooks: BTreeMap::new(),
@@ -2245,8 +2305,8 @@ impl Config {
             let _ = save_memory_file(&mem_path, &Memory::default());
         }
 
-        let canon_cwd = dunce::canonicalize(cwd.as_ref())
-            .unwrap_or_else(|_| cwd.as_ref().to_path_buf());
+        let canon_cwd =
+            dunce::canonicalize(cwd.as_ref()).unwrap_or_else(|_| cwd.as_ref().to_path_buf());
         let canon_cwd_str = canon_cwd.to_string_lossy().into_owned();
 
         let mut profile_err: Option<String> = None;

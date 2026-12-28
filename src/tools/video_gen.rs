@@ -20,10 +20,9 @@ use super::{
         format_list_models_label, format_prompt_label, format_prompt_label_str, format_saved_media,
         has_image_extension, insert_lanczos_center_scale, is_last_video_selector,
         last_generated_video, last_generated_video_entry_for_path, list_models_for_scope,
-        parse_aspect_ratio, probe_input_image_dims, random_seed,
-        resolve_input_audio_or_server, resolve_input_image, resolve_input_video_or_server,
-        resolve_lora_specs, resolve_video_output_dir, snap_dim, str_or_default,
-        submit_with_bg_support, upload_source,
+        parse_aspect_ratio, probe_input_image_dims, random_seed, resolve_input_audio_or_server,
+        resolve_input_image, resolve_input_video_or_server, resolve_lora_specs,
+        resolve_video_output_dir, snap_dim, str_or_default, submit_with_bg_support, upload_source,
     },
     video_media::{VideoProbeInfo, probe_video},
 };
@@ -42,7 +41,8 @@ const DEFAULT_CLIP: &str = "minimax_h3/qwen3vl_32b_minimax_h3_nvfp4_awq.safetens
 const DEFAULT_CLIP_TYPE: &str = "minimax";
 const DEFAULT_VIDEO_VAE: &str = "minimax_h3/minimax_h3_video_vae_int8_convrot.safetensors";
 const DEFAULT_AUDIO_VAE: &str = "minimax_h3/minimax_h3_audio_vae_fp32.safetensors";
-const DEFAULT_TURBO_LORA: &str = "minimax_h3/minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors";
+const DEFAULT_TURBO_LORA: &str =
+    "minimax_h3/minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors";
 const DEFAULT_TURBO_STRENGTH: f64 = 1.0;
 const DEFAULT_LORA_STRENGTH: f64 = 1.0;
 const DEFAULT_STEPS: u32 = 20;
@@ -1058,13 +1058,14 @@ async fn run_img2vid(args: &VideoGenArgs, ctx: &ToolContext) -> Result<String> {
     // Continuing from a previously generated `"last_video"` preserves that
     // clip's exact dimensions and fps unless the caller explicitly overrode them.
     // External input images never dictate output video dimensions.
-    let parent_video_path =
-        if let Some(prev) = matched_last_video(args, first_source.as_ref(), last_source.as_ref(), ctx) {
-            inherit_last_video_settings(args, &mut params, &prev)?;
-            prev.video_path
-        } else {
-            None
-        };
+    let parent_video_path = if let Some(prev) =
+        matched_last_video(args, first_source.as_ref(), last_source.as_ref(), ctx)
+    {
+        inherit_last_video_settings(args, &mut params, &prev)?;
+        prev.video_path
+    } else {
+        None
+    };
 
     let timeouts = ComfyTimeouts::for_videos(args.timeout_secs, &ctx.config.comfyui);
     let (client, base) = build_client(&args.server_url, ctx).await?;
@@ -1187,9 +1188,8 @@ fn resolve_ref_image_size(raw: &str) -> Result<String> {
 /// Pick the best `ref2va` UNET filename from a ComfyUI `/object_info/UNETLoader`
 /// model list, honoring `[comfyui.model_prefixes].video` when configured.
 fn pick_ref2va_unet(unets: &[String], prefixes: &[String]) -> Option<String> {
-    let matches_prefix = |name: &str| {
-        prefixes.is_empty() || prefixes.iter().any(|p| name.starts_with(p.as_str()))
-    };
+    let matches_prefix =
+        |name: &str| prefixes.is_empty() || prefixes.iter().any(|p| name.starts_with(p.as_str()));
     let is_ref2va = |name: &str| {
         let lower = name.to_ascii_lowercase();
         lower.contains("ref2va") || lower.contains("ref2v")
@@ -1249,7 +1249,9 @@ async fn resolve_ref_unet(
         .timeout(Duration::from_secs(timeouts.request_secs))
         .send()
         .await
-        .with_context(|| "Failed to GET ComfyUI /object_info/UNETLoader for ref2va auto-discovery")?;
+        .with_context(
+            || "Failed to GET ComfyUI /object_info/UNETLoader for ref2va auto-discovery",
+        )?;
     let status = resp.status();
     let text = resp
         .text()
@@ -1792,8 +1794,7 @@ async fn run_ref2vid(args: &VideoGenArgs, ctx: &ToolContext) -> Result<String> {
         // Skip wiring `ref_video_audio` if ffprobe confirmed the local video
         // has no audio stream so `<Audio j>` numbering stays accurate.
         let include_audio = want_video_audio && probe.as_ref().is_none_or(|p| p.has_audio);
-        let server_filename =
-            upload_source(&client, &base, src, timeouts.download_secs).await?;
+        let server_filename = upload_source(&client, &base, src, timeouts.download_secs).await?;
         uploaded_videos.push(RefVideoSlot {
             server_filename,
             include_audio,
@@ -2000,15 +2001,11 @@ pub struct Tool;
 impl ToolMeta for Tool {
     const NAME: &'static str = "video_gen";
     const DESCRIPTION: &'static str = "Generate videos with native stereo audio via a local or remote ComfyUI server using MiniMax H3 (configured under `[comfyui]` in config). For all local `ffmpeg`/`ffprobe` operations (`info`, `retime` to 24fps, `trim`, `resize`, `crop`, `extract_frame`, `stitch`, etc.), use `video_ops`. Output resolution and aspect ratio are always predetermined (shorter side fixed at 768px, multiple of 32: default 1376x768 for ~16:9 landscape, or pass `aspect_ratio=\"3:4\"` / `width=768, height=1024` for 3:4 portrait) — external input images never dictate output dimensions. Every `txt2vid`, `img2vid`, and `ref2vid` run also captures a lossless PNG of the video's final frame so it can be inspected (e.g. with `image_analyze`) or used directly to continue the video. Actions: `txt2vid` (text-to-video with audio, t2va; default 1376x768, 5s @ 24fps), `img2vid` (first-frame and/or last-frame image-to-video with audio, fl2va; pass `first_frame=` and/or `last_frame=` — accepts local paths, ComfyUI filenames, or session selectors `attachment`, `attachment:1`, `last_generated`, `last_video` / `last_video:last_frame`; passing `last_video` continues from the previous video's captured final frame while preserving its exact dimensions and fps unless overridden; omitting both uses the latest TUI attachment or last generated image; keyframes are scaled to the predetermined canvas via Lanczos-3 + center-crop without skewing, or bypassed on exact dimension match), `ref2vid` (Full-Reference mode, ref2va via `MiniMaxH3ReferenceToVideo`; accepts up to 9 `ref_images` [`<Picture 1..9>`, passed uncropped with `ref_image_size=\"match\"` or `\"max\"`], up to 3 `ref_videos` [`<Video 1..3>`, 2–15s @ 24fps — use `video_ops retime`/`trim` first if needed; `include_video_audio=true` by default pairs each soundtrack as `<Audio j>`], and up to 3 standalone `ref_audios` [`<Audio j>` after video soundtracks]; auto-discovers a `*ref2va*` UNET from ComfyUI or uses `[comfyui] ref_unet_name` / `unet_name=`; use the 6-section Full-Reference prompt format from the `video_gen` knowledge collection's Full-Reference Mode Prompt Guide), `list_models` (list installed video models and LoRAs from ComfyUI, strictly scoped to `[comfyui.model_prefixes].video` and grouped by model family prefix; optionally filter with `folder=` and `query=`). Set `turbo=true` to enable the 8-step turbo LoRA (default `false`, 20 steps), and stack additional LoRAs via `lora_name` or `loras=[...]`. In interactive sessions, generation submits immediately and polls/downloads asynchronously in the background (pass `wait=true` to block until completion). Use `/jobs` to inspect or cancel Archon background tasks, or `comfyui` (`queue`, `history`, `interrupt`) to inspect/control ComfyUI directly.";
-    const SUBACTIONS: &'static [&'static str] = &[
-        "txt2vid",
-        "img2vid",
-        "ref2vid",
-        "list_models",
-    ];
+    const SUBACTIONS: &'static [&'static str] = &["txt2vid", "img2vid", "ref2vid", "list_models"];
     const DEFAULT_ACTION: Option<&'static str> = None;
     const PARAM_HINT: &'static str = "<txt2vid|img2vid|ref2vid|list_models> [prompt=...] [first_frame=...] [last_frame=...] [ref_images=[...]] [ref_videos=[...]] [ref_audios=[...]] [include_video_audio=true] [ref_image_size=match|max] [duration=5.0] [width=..] [height=..] [aspect_ratio=16:9]";
-    const SHORT_SUMMARY: &'static str = "Generate videos with native audio via ComfyUI MiniMax H3 (txt2vid, img2vid, ref2vid).";
+    const SHORT_SUMMARY: &'static str =
+        "Generate videos with native audio via ComfyUI MiniMax H3 (txt2vid, img2vid, ref2vid).";
     type Args = VideoGenArgs;
 
     fn positional_keys(
@@ -2678,11 +2675,20 @@ mod tests {
         .unwrap();
         let out = Tool::execute(args, &ctx).await.unwrap();
         assert!(out.contains("### minimax_h3/ (2)"), "got:\n{out}");
-        assert!(out.contains("minimax_h3/video_model.safetensors"), "got:\n{out}");
-        assert!(out.contains("minimax_h3/turbo_lora.safetensors"), "got:\n{out}");
+        assert!(
+            out.contains("minimax_h3/video_model.safetensors"),
+            "got:\n{out}"
+        );
+        assert!(
+            out.contains("minimax_h3/turbo_lora.safetensors"),
+            "got:\n{out}"
+        );
         assert!(!out.contains("krea2/"), "image leaked:\n{out}");
         assert!(!out.contains("yue2/"), "audio leaked:\n{out}");
-        assert!(out.contains("outside configured video prefixes hidden"), "got:\n{out}");
+        assert!(
+            out.contains("outside configured video prefixes hidden"),
+            "got:\n{out}"
+        );
 
         handle.abort();
     }
@@ -3368,9 +3374,8 @@ mod tests {
         );
 
         // Returns None when only fl2va / non-ref models are installed.
-        let fl_only = vec![
-            "minimax_h3/minimax_h3_fl2va_pruned_int8_convrot.safetensors".to_string(),
-        ];
+        let fl_only =
+            vec!["minimax_h3/minimax_h3_fl2va_pruned_int8_convrot.safetensors".to_string()];
         assert_eq!(pick_ref2va_unet(&fl_only, &[]), None);
     }
 
@@ -3458,8 +3463,14 @@ mod tests {
         // Verify ordinal reference mapping matches MiniMaxH3ReferenceToVideo's order.
         let mut binding_text = String::new();
         format_ref_bindings(&mut binding_text, &resolved);
-        assert!(binding_text.contains("<Picture 1>: char.png"), "{binding_text}");
-        assert!(binding_text.contains("<Picture 2>: scene.png"), "{binding_text}");
+        assert!(
+            binding_text.contains("<Picture 1>: char.png"),
+            "{binding_text}"
+        );
+        assert!(
+            binding_text.contains("<Picture 2>: scene.png"),
+            "{binding_text}"
+        );
         assert!(
             binding_text.contains("<Video 1>: clip1.mp4 (soundtrack -> <Audio 1>)"),
             "{binding_text}"
@@ -3468,7 +3479,10 @@ mod tests {
             binding_text.contains("<Video 2>: silent_cam.mp4 (video only)"),
             "{binding_text}"
         );
-        assert!(binding_text.contains("<Audio 2>: voice.wav"), "{binding_text}");
+        assert!(
+            binding_text.contains("<Audio 2>: voice.wav"),
+            "{binding_text}"
+        );
     }
 
     #[tokio::test]
@@ -3727,7 +3741,10 @@ mod tests {
         {
             let graphs = submitted_graphs.lock().unwrap();
             let g1 = graphs[0].as_object().unwrap();
-            let unet = g1.values().find(|v| v["class_type"] == "UNETLoader").unwrap();
+            let unet = g1
+                .values()
+                .find(|v| v["class_type"] == "UNETLoader")
+                .unwrap();
             assert_eq!(
                 unet["inputs"]["unet_name"],
                 "minimax_h3/10Eros_Max_raw_v1.0_ref2va_int8.safetensors"
@@ -3752,7 +3769,12 @@ mod tests {
         let rec = last_generated_video("sess-ref2vid-e2e").unwrap();
         assert_eq!(
             rec.last_frame_path.as_deref(),
-            Some(out_dir.path().join("MiniMax_H3_ref_lastframe_00001_.png").as_path())
+            Some(
+                out_dir
+                    .path()
+                    .join("MiniMax_H3_ref_lastframe_00001_.png")
+                    .as_path()
+            )
         );
 
         // Run 2: configured `[comfyui] ref_unet_name` takes precedence over auto-discovery,
@@ -3768,12 +3790,18 @@ mod tests {
         }))
         .unwrap();
         let out2 = run_ref2vid(&args2, &ctx).await.unwrap();
-        assert!(out2.contains("minimax_h3/custom_ref2va.safetensors"), "{out2}");
+        assert!(
+            out2.contains("minimax_h3/custom_ref2va.safetensors"),
+            "{out2}"
+        );
         assert!(out2.contains("(video only)"), "{out2}");
         {
             let graphs = submitted_graphs.lock().unwrap();
             let g2 = graphs[1].as_object().unwrap();
-            let unet = g2.values().find(|v| v["class_type"] == "UNETLoader").unwrap();
+            let unet = g2
+                .values()
+                .find(|v| v["class_type"] == "UNETLoader")
+                .unwrap();
             assert_eq!(
                 unet["inputs"]["unet_name"],
                 "minimax_h3/custom_ref2va.safetensors"
@@ -3809,7 +3837,10 @@ mod tests {
             ])
             .status()
             .unwrap();
-        assert!(status.success(), "failed to synthesize external portrait clip");
+        assert!(
+            status.success(),
+            "failed to synthesize external portrait clip"
+        );
         let args3: VideoGenArgs = serde_json::from_value(json!({
             "action": "ref2vid",
             "prompt": "Follow motion from external portrait clip.",
@@ -3898,7 +3929,9 @@ mod tests {
         let ctx = test_video_ctx(Some("sess-vid-predetermined"), None, out_dir.path());
 
         let portrait_png = out_dir.path().join("portrait_1200x1600.png");
-        image::RgbImage::new(1200, 1600).save(&portrait_png).unwrap();
+        image::RgbImage::new(1200, 1600)
+            .save(&portrait_png)
+            .unwrap();
         let exact_portrait_png = out_dir.path().join("exact_768x1024.png");
         image::RgbImage::new(768, 1024)
             .save(&exact_portrait_png)
@@ -3947,7 +3980,10 @@ mod tests {
         .unwrap();
         let out_exact = run_img2vid(&args_exact, &ctx).await.unwrap();
         assert!(out_exact.contains("size: 768x1024"), "{out_exact}");
-        assert!(!out_exact.contains("note:"), "unexpected note:\n{out_exact}");
+        assert!(
+            !out_exact.contains("note:"),
+            "unexpected note:\n{out_exact}"
+        );
         {
             let g1 = captured.lock().unwrap()[1].clone();
             assert!(

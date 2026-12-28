@@ -8,7 +8,8 @@
 use super::{
     align::align_arcface_112,
     detector::{
-        FaceDetection, KnownDetectorModel, download_and_verify_model, with_shared_ort_env,
+        FaceDetection, KnownDetectorModel, MAX_MODEL_DOWNLOAD_BYTES, download_and_verify_model,
+        with_shared_ort_env,
     },
 };
 use crate::config::FaceSettings;
@@ -45,9 +46,7 @@ const KNOWN_RECOGNIZER_MODELS: &[KnownDetectorModel] = &[
     },
     KnownDetectorModel {
         filename: "w600k_mbf.onnx",
-        urls: &[
-            "https://huggingface.co/immich-app/buffalo_s/resolve/main/recognition/model.onnx",
-        ],
+        urls: &["https://huggingface.co/immich-app/buffalo_s/resolve/main/recognition/model.onnx"],
         sha256: "9cc6e4a75f0e2bf0b1aed94578f144d15175f357bdc05e815e5c4a02b319eb4f",
     },
 ];
@@ -121,7 +120,14 @@ pub async fn ensure_recognizer_model(settings: &FaceSettings) -> Result<PathBuf>
         dest = %model_path.display(),
         "Auto-downloading ArcFace face recognition model"
     );
-    if let Err(e) = download_and_verify_model(spec.urls, spec.sha256, &model_path).await {
+    if let Err(e) = download_and_verify_model(
+        spec.urls,
+        spec.sha256,
+        &model_path,
+        MAX_MODEL_DOWNLOAD_BYTES,
+    )
+    .await
+    {
         bail!(
             "ArcFace recognition model not found at '{}' and automatic download failed: {e}\n{}",
             model_path.display(),

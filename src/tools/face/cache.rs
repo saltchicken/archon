@@ -198,7 +198,11 @@ fn pack_faces(faces: &[EmbeddedFace]) -> (Vec<FaceMetaEntry>, Vec<u8>) {
 }
 
 fn unpack_faces(metas: &[FaceMetaEntry], blob: &[u8]) -> Option<Vec<EmbeddedFace>> {
-    let expected_bytes: usize = metas.iter().map(|m| m.embed_dim).sum::<usize>().checked_mul(4)?;
+    let expected_bytes: usize = metas
+        .iter()
+        .map(|m| m.embed_dim)
+        .sum::<usize>()
+        .checked_mul(4)?;
     if blob.len() != expected_bytes {
         return None;
     }
@@ -252,8 +256,8 @@ pub(crate) fn detect_and_embed_file(
     detect_opts: DetectOptions,
     cache: Option<&EmbeddingCache>,
 ) -> Result<(Vec<EmbeddedFace>, bool)> {
-    let bytes = fs::read(path)
-        .with_context(|| format!("Cannot read image file '{}'", path.display()))?;
+    let bytes =
+        fs::read(path).with_context(|| format!("Cannot read image file '{}'", path.display()))?;
     let file_hash = sha256_hex(&bytes);
     let key = CacheKey::from_file_hash(file_hash, settings, detect_opts);
 

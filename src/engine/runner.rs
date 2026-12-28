@@ -154,12 +154,10 @@ impl CoreEngine {
         self.inflight.tools.pending_tools.clear();
         self.inflight.tools.pending_truncated = None;
         for name in unresolved_names {
-            self.session
-                .messages
-                .push(ChatMessage {
-                    is_declined: true,
-                    ..ChatMessage::new_tool(name, message, false, false)
-                });
+            self.session.messages.push(ChatMessage {
+                is_declined: true,
+                ..ChatMessage::new_tool(name, message, false, false)
+            });
         }
         count
     }
@@ -1149,12 +1147,7 @@ impl CoreEngine {
             }
             self.session.messages.push(ChatMessage {
                 is_declined: true,
-                ..ChatMessage::new_tool(
-                    call.function.name,
-                    internal_out,
-                    false,
-                    false,
-                )
+                ..ChatMessage::new_tool(call.function.name, internal_out, false, false)
             });
             self.save_and_emit_chat(Vec::new()).await;
             self.emit_estimated_token_usage();

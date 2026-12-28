@@ -2,8 +2,7 @@ use crate::tools::knowledge::sha256_hex;
 use anyhow::{Context, Result, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use image::{
-    DynamicImage, ImageBuffer, ImageFormat, Rgba, codecs::jpeg::JpegEncoder,
-    imageops::FilterType,
+    DynamicImage, ImageBuffer, ImageFormat, Rgba, codecs::jpeg::JpegEncoder, imageops::FilterType,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -716,9 +715,9 @@ impl SessionImageRegistry {
             .rev()
             .find(|e| {
                 e.path == path
-                    || canon
-                        .as_deref()
-                        .is_some_and(|c| e.path == c || dunce::canonicalize(&e.path).ok().as_deref() == Some(c))
+                    || canon.as_deref().is_some_and(|c| {
+                        e.path == c || dunce::canonicalize(&e.path).ok().as_deref() == Some(c)
+                    })
             })
             .map(|e| e.id)
     }
@@ -1134,16 +1133,16 @@ impl SessionImageRegistry {
 
         // Build deterministic ordering for legacy rows (`seq_id == 0`) using
         // their first appearance in chat messages, then row order.
-        let msg_rank: HashMap<&str, usize> = message_image_order
-            .iter()
-            .enumerate()
-            .fold(HashMap::new(), |mut acc, (idx, name)| {
-                acc.entry(name.as_str()).or_insert(idx);
-                acc
-            });
+        let msg_rank: HashMap<&str, usize> =
+            message_image_order
+                .iter()
+                .enumerate()
+                .fold(HashMap::new(), |mut acc, (idx, name)| {
+                    acc.entry(name.as_str()).or_insert(idx);
+                    acc
+                });
 
-        let mut indexed: Vec<(usize, &PersistedImageRecord)> =
-            records.iter().enumerate().collect();
+        let mut indexed: Vec<(usize, &PersistedImageRecord)> = records.iter().enumerate().collect();
         indexed.sort_by_key(|(orig_idx, rec)| {
             if rec.seq_id > 0 {
                 (0u8, rec.seq_id, *orig_idx)
@@ -1493,7 +1492,13 @@ mod tests {
                 width: 10,
                 height: 10,
                 sha256: "def".into(),
-                external_path: Some(src_dir.path().join("missing.png").to_string_lossy().into_owned()),
+                external_path: Some(
+                    src_dir
+                        .path()
+                        .join("missing.png")
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
                 parent_id: None,
             },
         ];
@@ -1510,7 +1515,9 @@ mod tests {
         assert!(list[1].is_external);
 
         // Next newly staged image continues cleanly from max_id + 1 (3).
-        let next = staging.stage_screenshot_bytes(&fs::read(&png_path).unwrap()).unwrap();
+        let next = staging
+            .stage_screenshot_bytes(&fs::read(&png_path).unwrap())
+            .unwrap();
         assert_eq!(next.id, 3);
     }
 
@@ -1584,9 +1591,11 @@ mod tests {
         let staging = SessionImageRegistry::new().unwrap();
         let src_dir = tempfile::tempdir().unwrap();
         let big_jpg = src_dir.path().join("big.jpg");
-        ImageBuffer::from_fn(1600, 800, |x, y| Rgb([(x % 256) as u8, (y % 256) as u8, 64]))
-            .save_with_format(&big_jpg, ImageFormat::Jpeg)
-            .unwrap();
+        ImageBuffer::from_fn(1600, 800, |x, y| {
+            Rgb([(x % 256) as u8, (y % 256) as u8, 64])
+        })
+        .save_with_format(&big_jpg, ImageFormat::Jpeg)
+        .unwrap();
         let bytes = fs::read(&big_jpg).unwrap();
 
         let rendition = encode_image_bytes_for_vision(&bytes, 800).unwrap();
@@ -1632,7 +1641,10 @@ mod tests {
         let s2 = staging.stage_screenshot_bytes(&bytes).unwrap();
         assert_eq!(s2.id, 2);
         assert!(!s2.queued_for_prompt);
-        assert!(staging.get_by_id(1).is_some(), "sent screenshot #1 must survive");
+        assert!(
+            staging.get_by_id(1).is_some(),
+            "sent screenshot #1 must survive"
+        );
         assert!(s1.path.exists());
 
         // Taking screenshot #3 evicts unsent/unqueued #2 while still keeping #1.

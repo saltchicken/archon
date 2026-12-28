@@ -11,10 +11,7 @@ use super::{
     AsyncTool, ToolContext, ToolMeta,
     executor::{
         approval,
-        utils::{
-            http::SsrfPolicy,
-            path::validate_relative_path,
-        },
+        utils::{http::SsrfPolicy, path::validate_relative_path},
     },
     parse_args, workspace_root_from_config,
 };
@@ -239,7 +236,10 @@ fn resolve_workdir(
                 bail!("'cwd' is not a directory: '{raw}'");
             }
             let rel = pathdiff::diff_paths(&canon, &canon_root)
-                .filter(|p| !p.components().any(|c| matches!(c, std::path::Component::ParentDir)))
+                .filter(|p| {
+                    !p.components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                })
                 .map(|p| p.to_string_lossy().into_owned())
                 .filter(|s| !s.is_empty() && s != ".");
             Ok((canon, rel))
@@ -673,8 +673,12 @@ impl ToolMeta for Tool {
 impl AsyncTool for Tool {
     async fn execute(args: Self::Args, ctx: &ToolContext) -> Result<String> {
         let extra_write_roots = ctx.extra_write_roots();
-        let plan =
-            build_plan_with_roots(&args, &ctx.root, &extra_write_roots, &ctx.config.process_runner)?;
+        let plan = build_plan_with_roots(
+            &args,
+            &ctx.root,
+            &extra_write_roots,
+            &ctx.config.process_runner,
+        )?;
         match plan.action {
             ProcessRunnerAction::Run => execute_run(&plan, ctx).await,
             ProcessRunnerAction::Spawn => {

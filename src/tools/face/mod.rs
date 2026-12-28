@@ -24,9 +24,7 @@ pub(crate) mod ops;
 use self::{
     cache::{EmbeddingCache, detect_and_embed_file, open_optional_cache},
     detector::{DetectOptions, FaceDetection, detect_faces, ensure_detector_model},
-    embedder::{
-        EmbeddedFace, centroid_embedding, ensure_recognizer_model,
-    },
+    embedder::{EmbeddedFace, centroid_embedding, ensure_recognizer_model},
     ops::{
         BlurMode, CandidateMatch, ClusterFaceItem, FaceSelector, PortraitCropParams,
         annotate_faces, best_face_match, blur_faces, cluster_face_embeddings, crop_face,
@@ -527,7 +525,10 @@ fn execute_with_detections(
         }
 
         FaceAction::Compare | FaceAction::Rank | FaceAction::Cluster => {
-            bail!("Action {:?} requires ArcFace recognition dispatch.", args.action);
+            bail!(
+                "Action {:?} requires ArcFace recognition dispatch.",
+                args.action
+            );
         }
     }
 }
@@ -602,8 +603,8 @@ fn collect_images_recursive(
     out: &mut Vec<PathBuf>,
 ) -> Result<()> {
     let mut entries: Vec<PathBuf> = Vec::new();
-    for entry in fs::read_dir(dir)
-        .with_context(|| format!("Cannot read directory '{}'", dir.display()))?
+    for entry in
+        fs::read_dir(dir).with_context(|| format!("Cannot read directory '{}'", dir.display()))?
     {
         let Ok(entry) = entry else {
             continue;
@@ -771,7 +772,11 @@ fn format_compare_report(
                 } else {
                     diff_n += 1;
                 }
-                let tag = if is_match { "[MATCH]    " } else { "[DIFFERENT]" };
+                let tag = if is_match {
+                    "[MATCH]    "
+                } else {
+                    "[DIFFERENT]"
+                };
                 let _ = writeln!(
                     s,
                     "  {tag} {sim:>6.3}  {} (face[{idx}]/{}, det={det:.2})",
@@ -805,7 +810,9 @@ fn format_rank_report(
     truncated_from: Option<usize>,
 ) -> String {
     matches.sort_by(|a, b| match (a.best_match, b.best_match) {
-        (Some((_, sa, _)), Some((_, sb, _))) => sb.total_cmp(&sa).then_with(|| a.label.cmp(&b.label)),
+        (Some((_, sa, _)), Some((_, sb, _))) => {
+            sb.total_cmp(&sa).then_with(|| a.label.cmp(&b.label))
+        }
         (Some(_), None) => std::cmp::Ordering::Less,
         (None, Some(_)) => std::cmp::Ordering::Greater,
         (None, None) => a.label.cmp(&b.label),
@@ -889,7 +896,10 @@ fn format_rank_report(
         matches.len()
     );
     if hidden_by_filter > 0 {
-        let _ = write!(summary, "; {hidden_by_filter} hidden by min_similarity filter");
+        let _ = write!(
+            summary,
+            "; {hidden_by_filter} hidden by min_similarity filter"
+        );
     }
     let _ = writeln!(s, "{summary}");
     s
@@ -939,7 +949,10 @@ fn format_cluster_report(
         for m in &cl.members {
             let item = &items[m.item_index];
             let face_tag = if item.face_count_in_image > 1 {
-                format!(" (face[{}]/{}, det={:.2})", item.face_index, item.face_count_in_image, item.score)
+                format!(
+                    " (face[{}]/{}, det={:.2})",
+                    item.face_index, item.face_count_in_image, item.score
+                )
             } else {
                 format!(" (det={:.2})", item.score)
             };
@@ -957,7 +970,10 @@ fn format_cluster_report(
             if let Some(m) = cl.members.first() {
                 let item = &items[m.item_index];
                 let face_tag = if item.face_count_in_image > 1 {
-                    format!(" (face[{}]/{}, det={:.2})", item.face_index, item.face_count_in_image, item.score)
+                    format!(
+                        " (face[{}]/{}, det={:.2})",
+                        item.face_index, item.face_count_in_image, item.score
+                    )
                 } else {
                     format!(" (det={:.2})", item.score)
                 };
@@ -989,7 +1005,9 @@ fn execute_compare(args: &FaceArgs, ctx: &ToolContext) -> Result<String> {
         }
     }
     if target_raw.is_empty() {
-        bail!("`compare` requires `compare_image` and/or `images` to compare against the reference.");
+        bail!(
+            "`compare` requires `compare_image` and/or `images` to compare against the reference."
+        );
     }
 
     let mut target_paths = Vec::with_capacity(target_raw.len());
@@ -1353,7 +1371,8 @@ mod tests {
     #[test]
     fn preprocess_scrfd_top_left_pads_and_normalizes_rgb() {
         // 200x100 landscape -> resized to 640x320 at top-left; bottom half zero-padded.
-        let img = DynamicImage::ImageRgb8(ImageBuffer::from_pixel(200, 100, image::Rgb([255, 127, 0])));
+        let img =
+            DynamicImage::ImageRgb8(ImageBuffer::from_pixel(200, 100, image::Rgb([255, 127, 0])));
         let prep = preprocess_scrfd(&img, 640);
         assert_eq!(prep.input_size, 640);
         assert!((prep.scale_x - 3.2).abs() < 1e-4);
@@ -1386,9 +1405,8 @@ mod tests {
         // Distances in stride units (stride=32): left=1, top=1, right=2, bottom=2
         // -> det box [128, 96, 224, 192] -> orig box [256, 192, 448, 384]
         bboxes[idx0 * 4..idx0 * 4 + 4].copy_from_slice(&[1.0, 1.0, 2.0, 2.0]);
-        kps[idx0 * 10..idx0 * 10 + 10].copy_from_slice(&[
-            -0.5, -0.25, 0.5, -0.25, 0.0, 0.0, -0.4, 0.5, 0.4, 0.5,
-        ]);
+        kps[idx0 * 10..idx0 * 10 + 10]
+            .copy_from_slice(&[-0.5, -0.25, 0.5, -0.25, 0.0, 0.0, -0.4, 0.5, 0.4, 0.5]);
 
         // Duplicate lower-score overlapping anchor at same cell (anchor 1) -> must be suppressed by NMS.
         let idx1 = idx0 + 1;
@@ -1396,9 +1414,18 @@ mod tests {
         bboxes[idx1 * 4..idx1 * 4 + 4].copy_from_slice(&[1.0, 1.0, 2.0, 2.0]);
 
         let tensors = vec![
-            RawOutputTensor { dims: vec![rows, 1], data: scores },
-            RawOutputTensor { dims: vec![rows, 4], data: bboxes },
-            RawOutputTensor { dims: vec![rows, 10], data: kps },
+            RawOutputTensor {
+                dims: vec![rows, 1],
+                data: scores,
+            },
+            RawOutputTensor {
+                dims: vec![rows, 4],
+                data: bboxes,
+            },
+            RawOutputTensor {
+                dims: vec![rows, 10],
+                data: kps,
+            },
         ];
 
         let dets = decode_scrfd_outputs(&tensors, 640, 0.5, 0.5, 1280, 1280, 0.5, 0.4).unwrap();
@@ -1417,9 +1444,21 @@ mod tests {
 
     #[test]
     fn nms_keeps_disjoint_and_suppresses_overlapping() {
-        let a = FaceDetection { bbox: [0.0, 0.0, 100.0, 100.0], score: 0.9, landmarks: None };
-        let b = FaceDetection { bbox: [5.0, 5.0, 105.0, 105.0], score: 0.8, landmarks: None };
-        let c = FaceDetection { bbox: [200.0, 200.0, 300.0, 300.0], score: 0.7, landmarks: None };
+        let a = FaceDetection {
+            bbox: [0.0, 0.0, 100.0, 100.0],
+            score: 0.9,
+            landmarks: None,
+        };
+        let b = FaceDetection {
+            bbox: [5.0, 5.0, 105.0, 105.0],
+            score: 0.8,
+            landmarks: None,
+        };
+        let c = FaceDetection {
+            bbox: [200.0, 200.0, 300.0, 300.0],
+            score: 0.7,
+            landmarks: None,
+        };
         assert!(bbox_iou(a.bbox, b.bbox) > 0.7);
         assert_eq!(bbox_iou(a.bbox, c.bbox), 0.0);
 
@@ -1438,7 +1477,10 @@ mod tests {
         let sin = theta.sin() * scale;
         let mut src = [[0.0_f32; 2]; 5];
         for (i, p) in ARCFACE_REF_112.iter().enumerate() {
-            src[i] = [cos * p[0] - sin * p[1] + 50.0, sin * p[0] + cos * p[1] + 30.0];
+            src[i] = [
+                cos * p[0] - sin * p[1] + 50.0,
+                sin * p[0] + cos * p[1] + 30.0,
+            ];
         }
 
         let sim = estimate_similarity_2d(&src, &ARCFACE_REF_112).unwrap();
@@ -1499,7 +1541,10 @@ mod tests {
         let out_crop = execute_with_detections(&crop_args, &src, &img, &faces, &ctx).unwrap();
         assert!(out_crop.contains("-> 150x200"), "{out_crop}");
         assert!(out_crop.contains("aligned"), "{out_crop}");
-        assert_eq!(image::image_dimensions(dir.path().join("cropped.png")).unwrap(), (150, 200));
+        assert_eq!(
+            image::image_dimensions(dir.path().join("cropped.png")).unwrap(),
+            (150, 200)
+        );
 
         // 3. Blur (pixelate)
         let mut blur_args = default_args(FaceAction::Blur);
@@ -1507,8 +1552,14 @@ mod tests {
         blur_args.strength = Some(10.0);
         blur_args.output = "redacted.png".into();
         let out_blur = execute_with_detections(&blur_args, &src, &img, &faces, &ctx).unwrap();
-        assert!(out_blur.contains("Redacted 1 face(s) (pixelate)"), "{out_blur}");
-        assert_eq!(image::image_dimensions(dir.path().join("redacted.png")).unwrap(), (400, 400));
+        assert!(
+            out_blur.contains("Redacted 1 face(s) (pixelate)"),
+            "{out_blur}"
+        );
+        assert_eq!(
+            image::image_dimensions(dir.path().join("redacted.png")).unwrap(),
+            (400, 400)
+        );
     }
 
     #[test]
@@ -1581,9 +1632,14 @@ mod tests {
         let ok_url = format!("http://{addr}/ok");
 
         // 1. Primary fails (500), fallback succeeds and matches SHA-256.
-        detector::download_and_verify_model(&[fail_url.as_str(), ok_url.as_str()], &valid_sha, &dest)
-            .await
-            .unwrap();
+        detector::download_and_verify_model(
+            &[fail_url.as_str(), ok_url.as_str()],
+            &valid_sha,
+            &dest,
+            detector::MAX_MODEL_DOWNLOAD_BYTES,
+        )
+        .await
+        .unwrap();
         assert_eq!(fs::read(&dest).unwrap(), payload);
 
         // 2. Wrong SHA-256 is rejected and does not create the destination file.
@@ -1592,6 +1648,7 @@ mod tests {
             &[ok_url.as_str()],
             "0000000000000000000000000000000000000000000000000000000000000000",
             &bad_dest,
+            detector::MAX_MODEL_DOWNLOAD_BYTES,
         )
         .await
         .unwrap_err();
@@ -1603,9 +1660,15 @@ mod tests {
 
     #[test]
     fn face_selector_parses_variants() {
-        assert_eq!(FaceSelector::parse("", false).unwrap(), FaceSelector::Largest);
+        assert_eq!(
+            FaceSelector::parse("", false).unwrap(),
+            FaceSelector::Largest
+        );
         assert_eq!(FaceSelector::parse("", true).unwrap(), FaceSelector::All);
-        assert_eq!(FaceSelector::parse("all", false).unwrap(), FaceSelector::All);
+        assert_eq!(
+            FaceSelector::parse("all", false).unwrap(),
+            FaceSelector::All
+        );
         assert_eq!(
             FaceSelector::parse("0, 2, 0", false).unwrap(),
             FaceSelector::Indices(vec![0, 2])
@@ -1681,7 +1744,9 @@ mod tests {
         assert!(out.contains("Redacted 1 face(s) (gaussian)"), "{out}");
 
         let before = img.to_rgba8();
-        let after = image::open(dir.path().join("blurred.png")).unwrap().to_rgba8();
+        let after = image::open(dir.path().join("blurred.png"))
+            .unwrap()
+            .to_rgba8();
         // Outside corner pixel untouched.
         assert_eq!(before.get_pixel(5, 5), after.get_pixel(5, 5));
         // Center of face region smoothed toward mid-gray (~130).
@@ -1701,11 +1766,7 @@ mod tests {
                 .resolved_recognizer_path()
                 .ends_with("w600k_r50.onnx")
         );
-        assert!(
-            defaults
-                .resolved_cache_db_path()
-                .ends_with("embeddings.db")
-        );
+        assert!(defaults.resolved_cache_db_path().ends_with("embeddings.db"));
         assert_eq!(defaults.effective_input_size(), 640);
         assert!((defaults.effective_similarity_threshold() - 0.40).abs() < 1e-6);
         assert!(defaults.cache_enabled);
@@ -1756,7 +1817,10 @@ mod tests {
         );
         let schema = crate::tools::tool_schema_by_name(Tool::NAME).unwrap();
         assert_eq!(schema["function"]["name"], "face");
-        assert!(crate::tools::is_tool_enabled(Tool::NAME, &Config::default()));
+        assert!(crate::tools::is_tool_enabled(
+            Tool::NAME,
+            &Config::default()
+        ));
         assert!(!crate::tools::is_core_tool(Tool::NAME, &Config::default()));
     }
 
@@ -1910,7 +1974,10 @@ mod tests {
             None,
         );
         assert!(ranked.contains("[REF]"), "{ranked}");
-        assert!(ranked.contains("1 hidden by min_similarity filter"), "{ranked}");
+        assert!(
+            ranked.contains("1 hidden by min_similarity filter"),
+            "{ranked}"
+        );
     }
 
     #[test]
@@ -1951,7 +2018,10 @@ mod tests {
             7,
             None,
         );
-        assert!(report.contains("2 multi-face cluster(s), 1 singleton(s), 1 no-face image(s)"), "{report}");
+        assert!(
+            report.contains("2 multi-face cluster(s), 1 singleton(s), 1 no-face image(s)"),
+            "{report}"
+        );
         assert!(report.contains("Cluster 1 (3 faces"), "{report}");
         assert!(report.contains("Singletons (1):"), "{report}");
         assert!(report.contains("charlie.png"), "{report}");

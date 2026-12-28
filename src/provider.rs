@@ -1812,11 +1812,7 @@ mod tests {
             &session_tools,
             &[],
         );
-        let empty_user = p_empty["messages"]
-            .as_array()
-            .unwrap()
-            .last()
-            .unwrap()["content"]
+        let empty_user = p_empty["messages"].as_array().unwrap().last().unwrap()["content"]
             .as_str()
             .unwrap();
         assert!(!empty_user.contains("<session_videos>"), "{empty_user}");
@@ -1830,15 +1826,14 @@ mod tests {
             &session_tools,
             &[],
         );
-        let with_user = p_with["messages"]
-            .as_array()
-            .unwrap()
-            .last()
-            .unwrap()["content"]
+        let with_user = p_with["messages"].as_array().unwrap().last().unwrap()["content"]
             .as_str()
             .unwrap();
         assert!(with_user.contains("<session_videos>"), "{with_user}");
-        assert!(with_user.contains("`v#1` [attached] `sample.mp4`"), "{with_user}");
+        assert!(
+            with_user.contains("`v#1` [attached] `sample.mp4`"),
+            "{with_user}"
+        );
         assert!(with_user.contains("30.00fps"), "{with_user}");
     }
 }

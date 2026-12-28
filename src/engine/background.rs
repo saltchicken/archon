@@ -399,9 +399,9 @@ impl BackgroundTaskSpawner {
         for (_, id) in matched {
             if let Some(task) = map.remove(&id) {
                 task.abort_handle.abort();
-                let _ = self
-                    .tx
-                    .send(BackgroundTaskEvent::Removed { id: task.id.clone() });
+                let _ = self.tx.send(BackgroundTaskEvent::Removed {
+                    id: task.id.clone(),
+                });
                 ids.push(task.id);
             }
         }
