@@ -35,7 +35,7 @@ pub(super) struct LineMedia {
     pub kind: InlineMediaKind,
 }
 
-/// Rendered markdown lines paired with their cached clickable URL/video link
+/// Rendered markdown lines paired with their cached clickable URL link
 /// regions and detected local inline media references.
 #[derive(Default, Clone)]
 pub(crate) struct RenderedMarkdown {
@@ -391,7 +391,6 @@ enum LinkKind {
     Url,
     Image,
     Video,
-    Audio,
 }
 
 /// True if `t` looks like a local media file reference ending in one of `exts`
@@ -419,13 +418,6 @@ fn is_image_ref(t: &str) -> bool {
 /// ending in a known video extension with a real filename stem).
 fn is_video_ref(t: &str) -> bool {
     const EXTS: [&str; 5] = [".mp4", ".mov", ".webm", ".m4v", ".mkv"];
-    is_media_ref(t, &EXTS)
-}
-
-/// True if `t` looks like a local audio file reference (a path or bare filename
-/// ending in a known audio extension with a real filename stem).
-fn is_audio_ref(t: &str) -> bool {
-    const EXTS: [&str; 7] = [".flac", ".mp3", ".opus", ".wav", ".ogg", ".m4a", ".aac"];
     is_media_ref(t, &EXTS)
 }
 
@@ -574,10 +566,10 @@ fn find_media_in_token(token: &str, pred: impl Fn(&str) -> bool) -> Option<(usiz
     (end > start && pred(&token[start..end])).then_some((start, end))
 }
 
-/// Find clickable references (URLs, local image refs, and local video file
-/// refs) in inline text, returning sorted non-overlapping `(start, end, kind)`
-/// byte ranges. Runs on prose and inline code spans (never on fenced code
-/// blocks, diffs, or raw tool parameter lines).
+/// Find clickable URLs and local inline media references (images and videos)
+/// in inline text, returning sorted non-overlapping `(start, end, kind)` byte
+/// ranges. Runs on prose and inline code spans (never on fenced code blocks,
+/// diffs, or raw tool parameter lines).
 fn find_link_ranges(text: &str) -> Vec<(usize, usize, LinkKind)> {
     let mut tokens: Vec<(usize, usize)> = Vec::new();
     let mut start = 0usize;
@@ -602,8 +594,6 @@ fn find_link_ranges(text: &str) -> Vec<(usize, usize, LinkKind)> {
             ranges.push((s + rel_s, s + rel_e, LinkKind::Image));
         } else if let Some((rel_s, rel_e)) = find_media_in_token(token, is_video_ref) {
             ranges.push((s + rel_s, s + rel_e, LinkKind::Video));
-        } else if let Some((rel_s, rel_e)) = find_media_in_token(token, is_audio_ref) {
-            ranges.push((s + rel_s, s + rel_e, LinkKind::Audio));
         }
     }
     ranges
@@ -662,10 +652,10 @@ pub(super) fn extract_image_refs(text: &str) -> Vec<String> {
     out
 }
 
-/// Re-style URL and local video substrings in an already-built span sequence
-/// and attach clickable [`LinkTarget`]s (for URLs and local video files) or
-/// embedded image paths (for local raster images) to each matching segment so
-/// targets survive line wrapping.
+/// Re-style URL substrings in an already-built span sequence and attach
+/// clickable [`LinkTarget`]s (for URLs) or embedded inline media paths (for
+/// local raster images and videos) to each matching segment so targets survive
+/// line wrapping.
 fn restyle_links(spans: Vec<Span<'static>>) -> Vec<StyledSegment> {
     let full: String = spans.iter().map(|s| s.content.as_ref()).collect();
     let ranges = find_link_ranges(&full);
@@ -707,31 +697,16 @@ fn restyle_links(spans: Vec<Span<'static>>) -> Vec<StyledSegment> {
                     push_merged_segment(&mut out, &full[s..e], link_style, Some(&target), None);
                 }
                 LinkKind::Video => {
-                    // Local video files remain clickable links that open in the OS
-                    // default handler (e.g. mpv) AND schedule an inline contact-sheet
-                    // frame-grid preview beneath the line.
-                    let link_style = span
-                        .style
-                        .fg(theme::HYPERLINK)
-                        .add_modifier(Modifier::UNDERLINED);
-                    let target = LinkTarget::LocalFile(full_target.to_string());
+                    // Local video files emit an inline contact-sheet frame-grid
+                    // preview beneath the line rather than acting as clickable
+                    // external-viewer links.
                     push_merged_segment(
                         &mut out,
                         &full[s..e],
-                        link_style,
-                        Some(&target),
+                        span.style,
+                        None,
                         Some((InlineMediaKind::Video, full_target)),
                     );
-                }
-                LinkKind::Audio => {
-                    // Local audio files are clickable links that open in the OS
-                    // default audio handler without emitting an inline visual grid.
-                    let link_style = span
-                        .style
-                        .fg(theme::HYPERLINK)
-                        .add_modifier(Modifier::UNDERLINED);
-                    let target = LinkTarget::LocalFile(full_target.to_string());
-                    push_merged_segment(&mut out, &full[s..e], link_style, Some(&target), None);
                 }
                 LinkKind::Image => {
                     // Local raster images are embedded inline in the conversation
@@ -2648,23 +2623,19 @@ mod tests {
     }
 
     #[test]
-    fn video_path_is_detected_as_clickable_link_and_inline_video_media() {
+    fn video_path_is_inline_video_media_without_clickable_link() {
         let opts = textwrap::Options::new(80);
         let rendered = render_markdown_with_links("video: /tmp/output/clip.mp4", &opts);
-        assert_eq!(rendered.links.len(), 1, "got: {:?}", rendered.links);
-        assert_eq!(
-            rendered.links[0].target,
-            LinkTarget::LocalFile("/tmp/output/clip.mp4".into())
-        );
-        // Styled as hyperlink (underlined + HYPERLINK fg).
+        assert!(rendered.links.is_empty(), "got: {:?}", rendered.links);
+        // Not styled as hyperlink (no HYPERLINK fg + UNDERLINED).
         assert!(
-            rendered.lines[0]
+            !rendered.lines[0]
                 .spans
                 .iter()
                 .any(|s| s.style.fg == Some(theme::HYPERLINK)
                     && s.style.add_modifier.contains(Modifier::UNDERLINED))
         );
-        // Also emits an inline video media placement for contact-sheet preview.
+        // Still emits an inline video media placement for contact-sheet preview.
         assert_eq!(
             rendered.media,
             vec![LineMedia {
@@ -2681,10 +2652,9 @@ mod tests {
         for ext in [".mp4", ".mov", ".webm", ".m4v", ".mkv"] {
             let path = format!("/tmp/test{}", ext);
             let rendered = render_markdown_with_links(&format!("video: {}", path), &opts);
-            assert_eq!(
-                rendered.links.len(),
-                1,
-                "expected link for {}, got {:?}",
+            assert!(
+                rendered.links.is_empty(),
+                "expected no link for {}, got {:?}",
                 path,
                 rendered.links
             );
@@ -2730,11 +2700,7 @@ mod tests {
     fn video_path_in_inline_code_is_detected() {
         let opts = textwrap::Options::new(80);
         let rendered = render_markdown_with_links("saved to `clip.mp4` in /tmp", &opts);
-        assert_eq!(rendered.links.len(), 1, "got: {:?}", rendered.links);
-        assert_eq!(
-            rendered.links[0].target,
-            LinkTarget::LocalFile("clip.mp4".into())
-        );
+        assert!(rendered.links.is_empty(), "got: {:?}", rendered.links);
         assert_eq!(
             rendered.media,
             vec![LineMedia {
@@ -2752,17 +2718,7 @@ mod tests {
             "See [clip](/tmp/clip.mp4), [watch video](out/demo.mp4)!, (/tmp/a.mov), **b.webm**, and foo)(bar.mkv.",
             &opts,
         );
-        let targets: Vec<&LinkTarget> = rendered.links.iter().map(|l| &l.target).collect();
-        assert_eq!(
-            targets,
-            vec![
-                &LinkTarget::LocalFile("/tmp/clip.mp4".into()),
-                &LinkTarget::LocalFile("out/demo.mp4".into()),
-                &LinkTarget::LocalFile("/tmp/a.mov".into()),
-                &LinkTarget::LocalFile("b.webm".into()),
-                &LinkTarget::LocalFile("foo)(bar.mkv".into()),
-            ]
-        );
+        assert!(rendered.links.is_empty(), "got: {:?}", rendered.links);
         let media_paths: Vec<&str> = rendered.media.iter().map(|m| m.raw_path.as_str()).collect();
         assert_eq!(
             media_paths,
@@ -2790,13 +2746,17 @@ mod tests {
             "- **File:** `~/.cache/archon/videos/MiniMax_H3_00046_.mp4`",
             &opts,
         );
-        assert_eq!(r1.links.len(), 1, "got: {:?}", r1.links);
+        assert!(r1.links.is_empty(), "got: {:?}", r1.links);
         assert_eq!(
-            r1.links[0].target,
-            LinkTarget::LocalFile("~/.cache/archon/videos/MiniMax_H3_00046_.mp4".into())
+            r1.media,
+            vec![LineMedia {
+                line_idx: 0,
+                raw_path: "~/.cache/archon/videos/MiniMax_H3_00046_.mp4".into(),
+                kind: InlineMediaKind::Video,
+            }]
         );
         assert!(
-            r1.lines[0]
+            !r1.lines[0]
                 .spans
                 .iter()
                 .any(|s| s.style.fg == Some(theme::HYPERLINK)
@@ -2805,26 +2765,32 @@ mod tests {
 
         // Unclosed strikethrough marker before an absolute path is still stripped.
         let r2 = render_markdown_with_links("~~/tmp/clip.mp4~~", &opts);
-        assert_eq!(r2.links.len(), 1, "got: {:?}", r2.links);
+        assert!(r2.links.is_empty(), "got: {:?}", r2.links);
         assert_eq!(
-            r2.links[0].target,
-            LinkTarget::LocalFile("/tmp/clip.mp4".into())
+            r2.media,
+            vec![LineMedia {
+                line_idx: 0,
+                raw_path: "/tmp/clip.mp4".into(),
+                kind: InlineMediaKind::Video,
+            }]
         );
 
-        // Indented video_gen tool output with underscores is styled as a hyperlink.
+        // Indented video_gen tool output with underscores is preserved for inline preview, not linked.
         let r3 = render_markdown_with_links(
             "  video: /home/saltchicken/.cache/archon/videos/MiniMax_H3_00046_.mp4",
             &opts,
         );
-        assert_eq!(r3.links.len(), 1, "got: {:?}", r3.links);
+        assert!(r3.links.is_empty(), "got: {:?}", r3.links);
         assert_eq!(
-            r3.links[0].target,
-            LinkTarget::LocalFile(
-                "/home/saltchicken/.cache/archon/videos/MiniMax_H3_00046_.mp4".into()
-            )
+            r3.media,
+            vec![LineMedia {
+                line_idx: 0,
+                raw_path: "/home/saltchicken/.cache/archon/videos/MiniMax_H3_00046_.mp4".into(),
+                kind: InlineMediaKind::Video,
+            }]
         );
         assert!(
-            r3.lines[0]
+            !r3.lines[0]
                 .spans
                 .iter()
                 .any(|s| s.style.fg == Some(theme::HYPERLINK)
@@ -2833,21 +2799,19 @@ mod tests {
     }
 
     #[test]
-    fn audio_extensions_detected_as_clickable_links_without_inline_media() {
+    fn audio_extensions_are_neither_links_nor_inline_media() {
         let opts = textwrap::Options::new(120);
         for ext in [".flac", ".mp3", ".opus", ".wav", ".ogg", ".m4a", ".aac"] {
             let path = format!("/tmp/YuE2_cover_00001{ext}");
             let rendered = render_markdown_with_links(&format!("  audio: {path}"), &opts);
-            assert_eq!(
-                rendered.links.len(),
-                1,
-                "ext={ext} got: {:?}",
+            assert!(
+                rendered.links.is_empty(),
+                "ext={ext} should not emit link, got: {:?}",
                 rendered.links
             );
-            assert_eq!(rendered.links[0].target, LinkTarget::LocalFile(path));
             assert!(
                 rendered.media.is_empty(),
-                "audio links should not schedule inline visual media"
+                "audio paths should not schedule inline visual media"
             );
         }
     }
@@ -2961,9 +2925,8 @@ mod tests {
         let vpath = "/home/user/projects/comfyui/output/MiniMax_H3_00042_.mp4";
         let rendered_vid = render_markdown_with_links(vpath, &opts);
         assert!(rendered_vid.lines.len() >= 2);
-        // Wrapped video path keeps clickable links on every wrapped line AND emits
-        // ONE LineMedia anchored to the last wrapped line.
-        assert_eq!(rendered_vid.links.len(), rendered_vid.lines.len());
+        // Wrapped video path emits NO clickable links and ONE LineMedia anchored to the last wrapped line.
+        assert!(rendered_vid.links.is_empty());
         assert_eq!(
             rendered_vid.media,
             vec![LineMedia {

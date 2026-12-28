@@ -568,7 +568,7 @@ impl TuiApp {
             }
             use std::fmt::Write as _;
             let mut out = format!(
-                "Session videos ({}) — click any preview/path or run `/videos v#N` to open in mpv:\n",
+                "Session videos ({}) — run `/videos v#N` to open in mpv:\n",
                 self.video_attachments.len()
             );
             for v in &self.video_attachments {

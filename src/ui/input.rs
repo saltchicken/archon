@@ -1,6 +1,6 @@
 use super::{
-    ActiveModal, ContextMenu, ContextMenuAction, LinkTarget, StatePanel, TuiApp,
-    markdown::InlineMediaKind, render::format_assistant_display,
+    ActiveModal, ContextMenu, ContextMenuAction, StatePanel, TuiApp,
+    render::format_assistant_display,
 };
 use crate::attachments::{copy_image_to_clipboard, copy_text_to_clipboard};
 use crate::engine::{EngineCommand, TruncatedToolAction};
@@ -195,13 +195,6 @@ impl TuiApp {
         let placement = self.embedded_media_at(x, y)?;
         self.inline_images
             .copyable_image_path(&placement.path, placement.kind)
-    }
-
-    /// Returns the local video path if the cursor is over an embedded video
-    /// contact-sheet preview.
-    fn embedded_video_at(&self, x: u16, y: u16) -> Option<std::path::PathBuf> {
-        let placement = self.embedded_media_at(x, y)?;
-        (placement.kind == InlineMediaKind::Video).then(|| placement.path.clone())
     }
 
     fn context_target_fork_idx(&self, x: u16, y: u16) -> Option<usize> {
@@ -455,11 +448,6 @@ impl TuiApp {
                     .find(|l| l.visual_y == visual_y && l.x_range.contains(&inner_x))
                 {
                     let target = link.target.clone();
-                    if let Err(e) = super::open::open_link(&target) {
-                        self.push_error_message(format!("Failed to open: {e}"));
-                    }
-                } else if let Some(video_path) = self.embedded_video_at(x, y) {
-                    let target = LinkTarget::LocalFile(video_path.to_string_lossy().into_owned());
                     if let Err(e) = super::open::open_link(&target) {
                         self.push_error_message(format!("Failed to open: {e}"));
                     }

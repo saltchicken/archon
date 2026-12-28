@@ -1,6 +1,6 @@
 use super::{
-    ActiveModal, CodeCopyButton, ForkButton, KnowledgeFoldButton, Link, LinkTarget, MsgUiState,
-    PreserveButton, StyledMessage, TuiApp,
+    ActiveModal, CodeCopyButton, ForkButton, KnowledgeFoldButton, Link, MsgUiState, PreserveButton,
+    StyledMessage, TuiApp,
     commands::matching_unified_slash_triggers,
     images,
     markdown::{
@@ -633,21 +633,10 @@ impl TuiApp {
                 && styled_links[link_cursor].line_idx == content_idx
             {
                 let link = &styled_links[link_cursor];
-                // Resolve local media file links (e.g. generated videos) to an
-                // absolute path against the workspace root / $HOME so the OS
-                // handler can open them regardless of the TUI's current CWD.
-                let target = match &link.target {
-                    LinkTarget::LocalFile(raw) => {
-                        images::resolve_local_media_path(raw, workspace_root)
-                            .map(|p| LinkTarget::LocalFile(p.to_string_lossy().into_owned()))
-                            .unwrap_or_else(|| link.target.clone())
-                    }
-                    other => other.clone(),
-                };
                 self.links.push(Link {
                     visual_y,
                     x_range: link.x_range.clone(),
-                    target,
+                    target: link.target.clone(),
                 });
                 link_cursor += 1;
             }
@@ -1625,7 +1614,7 @@ mod tests {
     }
 
     #[test]
-    fn render_message_block_resolves_local_video_file_links_against_workspace() {
+    fn render_message_block_does_not_emit_local_video_file_links() {
         let dir = tempfile::tempdir().unwrap();
         let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
         let mut app = TuiApp::new("test-model".into(), Config::default(), cmd_tx);
@@ -1648,51 +1637,12 @@ mod tests {
             dir.path(),
         );
 
-        assert_eq!(
-            app.links.len(),
-            3,
+        assert!(
+            app.links.is_empty(),
             "got: {:?}",
             app.links.iter().map(|l| &l.target).collect::<Vec<_>>()
         );
-        assert_eq!(
-            app.links[0].target,
-            LinkTarget::LocalFile(
-                dir.path()
-                    .join("out/clip.mp4")
-                    .to_string_lossy()
-                    .into_owned()
-            )
-        );
-        assert_eq!(
-            app.links[1].target,
-            LinkTarget::LocalFile("/tmp/abs.mov".into())
-        );
-        assert_eq!(
-            app.links[2].target,
-            LinkTarget::LocalFile(
-                dir.path()
-                    .join("nested/demo.webm")
-                    .to_string_lossy()
-                    .into_owned()
-            )
-        );
         assert!(app.embedded_images.is_empty());
-
-        // Collapsing the message suppresses local video links as well.
-        app.links.clear();
-        app.msg_states[0].collapsed = true;
-        let mut collapsed_lines = Vec::new();
-        app.render_message_block(
-            0,
-            vec![Span::raw("▸ ARCHON ")],
-            false,
-            &rendered,
-            &mut collapsed_lines,
-            false,
-            bounds,
-            dir.path(),
-        );
-        assert!(app.links.is_empty());
     }
 
     #[test]
@@ -1724,11 +1674,7 @@ mod tests {
             dir.path(),
         );
 
-        assert_eq!(app.links.len(), 1);
-        assert_eq!(
-            app.links[0].target,
-            LinkTarget::LocalFile(vid_path.to_string_lossy().into_owned())
-        );
+        assert!(app.links.is_empty());
         assert_eq!(app.embedded_images.len(), 1);
         assert_eq!(app.embedded_images[0].path, vid_path);
         assert_eq!(
@@ -1736,7 +1682,7 @@ mod tests {
             crate::ui::markdown::InlineMediaKind::Video
         );
 
-        // Disabling video previews keeps the clickable link but removes the embedded grid.
+        // Disabling video previews removes the embedded grid as well.
         app.links.clear();
         app.embedded_images.clear();
         app.inline_images
@@ -1755,7 +1701,7 @@ mod tests {
             bounds,
             dir.path(),
         );
-        assert_eq!(app.links.len(), 1);
+        assert!(app.links.is_empty());
         assert!(app.embedded_images.is_empty());
     }
 
