@@ -28,6 +28,7 @@ pub(super) enum SlashCommand {
     State,
     Tools,
     Unpin,
+    Videos,
 }
 
 impl SlashCommand {
@@ -50,6 +51,7 @@ impl SlashCommand {
         ("state", Self::State),
         ("tools", Self::Tools),
         ("unpin", Self::Unpin),
+        ("videos", Self::Videos),
     ];
 
     pub fn from_name(name: &str) -> Option<Self> {
@@ -546,6 +548,94 @@ impl TuiApp {
         }
     }
 
+    fn handle_videos_slash_command(&mut self, raw_prompt: &str, args: &str) {
+        self.record_prompt_and_clear(raw_prompt);
+        self.scroll_to_bottom();
+        let trimmed = args.trim();
+
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("list") {
+            if self.video_attachments.is_empty() {
+                self.push_local_message(
+                    "/videos",
+                    "No videos tracked in this session.\nAttach a video via drag-and-drop, Ctrl+V (copied file), or Ctrl+F, or create one with `video_ops` / `video_gen`.".to_string(),
+                );
+                return;
+            }
+            use std::fmt::Write as _;
+            let mut out = format!(
+                "Session videos ({}) — click any preview/path or run `/videos v#N` to open in mpv:\n",
+                self.video_attachments.len()
+            );
+            for v in &self.video_attachments {
+                let queued = if v.queued_for_prompt { " [queued]" } else { "" };
+                let lineage = v
+                    .parent_id
+                    .map(|p| format!(" ← v#{p}"))
+                    .unwrap_or_default();
+                let meta = v.meta.format_compact();
+                let meta_part = if meta.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({meta})")
+                };
+                let _ = writeln!(
+                    out,
+                    "\nv#{} [{}]{queued} {}{lineage}{meta_part}",
+                    v.id,
+                    v.kind.as_str(),
+                    v.name
+                );
+                if !v.path.as_os_str().is_empty() {
+                    let _ = writeln!(out, "  video: {}", v.path.display());
+                }
+            }
+            self.push_local_message("/videos", out.trim_end().to_string());
+            return;
+        }
+
+        let target_tok = trimmed
+            .strip_prefix("open ")
+            .or_else(|| trimmed.strip_prefix("OPEN "))
+            .map(str::trim)
+            .unwrap_or(trimmed);
+        let id_str = target_tok
+            .strip_prefix('@')
+            .unwrap_or(target_tok)
+            .trim();
+        let parsed_id = id_str
+            .strip_prefix("v#")
+            .or_else(|| id_str.strip_prefix("V#"))
+            .or_else(|| id_str.strip_prefix("video#"))
+            .or_else(|| id_str.strip_prefix("VIDEO#"))
+            .unwrap_or(id_str)
+            .parse::<u64>()
+            .ok()
+            .filter(|&n| n >= 1);
+
+        let Some(id) = parsed_id else {
+            self.push_error_message("Usage: /videos [list | v#N | open <v#N>]".into());
+            return;
+        };
+
+        let Some(entry) = self.video_attachments.iter().find(|v| v.id == id) else {
+            self.push_error_message(format!(
+                "Video `v#{id}` not found in this session. Run `/videos` to list tracked videos."
+            ));
+            return;
+        };
+        if entry.path.as_os_str().is_empty() || !entry.path.is_file() {
+            self.push_error_message(format!(
+                "Video `v#{id}` file is missing on disk: {}",
+                entry.path.display()
+            ));
+            return;
+        }
+        let target = super::LinkTarget::LocalFile(entry.path.to_string_lossy().into_owned());
+        if let Err(e) = super::open::open_link(&target) {
+            self.push_error_message(format!("Failed to open v#{id}: {e}"));
+        }
+    }
+
     fn handle_slash_command(&mut self, raw_prompt: &str, rest: &str) -> bool {
         let (cmd_token, args) = match rest.find(char::is_whitespace) {
             Some(idx) => (&rest[..idx], rest[idx..].trim()),
@@ -657,6 +747,10 @@ impl TuiApp {
                 self.state_image_idx = 0;
                 self.state_status_msg = None;
                 self.modal = ActiveModal::State;
+                false
+            }
+            Some(SlashCommand::Videos) => {
+                self.handle_videos_slash_command(raw_prompt, args);
                 false
             }
             Some(_) if !args.is_empty() => false,
@@ -1699,5 +1793,90 @@ mod tests {
         );
         assert_eq!(crate::tools::parse_slash_tool_prefix("///heading"), None);
         assert_eq!(crate::tools::parse_slash_tool_prefix("/ prose"), None);
+    }
+
+    #[test]
+    fn videos_slash_command_lists_session_videos_and_validates_handles() {
+        use crate::video_registry::{VideoAttachment, VideoKind, VideoMetadata};
+        use std::path::PathBuf;
+
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = TuiApp::new("qwen3.8:27b".into(), crate::config::Config::default(), cmd_tx);
+
+        // Autocomplete finds `/videos`.
+        assert!(matching_unified_slash_triggers("vid").contains(&"/videos".to_string()));
+
+        // Empty session prints helpful hint.
+        app.text_area = create_text_area_with("/videos");
+        app.submit_prompt();
+        let msg = app.messages.last().unwrap();
+        assert_eq!(msg.role, "local");
+        assert!(msg.content.contains("No videos tracked"), "{}", msg.content);
+
+        // Populated session lists handles, lineage, queued badge, metadata, and `video:` paths.
+        app.video_attachments = vec![
+            VideoAttachment {
+                id: 1,
+                path: PathBuf::from("/tmp/raw.mp4"),
+                name: "raw.mp4".into(),
+                kind: VideoKind::Attached,
+                parent_id: None,
+                last_frame_path: None,
+                meta: VideoMetadata {
+                    width: Some(1920),
+                    height: Some(1080),
+                    fps: Some(29.97),
+                    duration: Some(4.2),
+                    ..Default::default()
+                },
+                queued_for_prompt: true,
+                sent: false,
+            },
+            VideoAttachment {
+                id: 2,
+                path: PathBuf::from("/tmp/raw_24fps.mp4"),
+                name: "raw_24fps.mp4".into(),
+                kind: VideoKind::Edited,
+                parent_id: Some(1),
+                last_frame_path: None,
+                meta: VideoMetadata {
+                    width: Some(1920),
+                    height: Some(1080),
+                    fps: Some(24.0),
+                    duration: Some(4.2),
+                    ..Default::default()
+                },
+                queued_for_prompt: false,
+                sent: true,
+            },
+        ];
+
+        app.text_area = create_text_area_with("/videos");
+        app.submit_prompt();
+        let list_msg = app.messages.last().unwrap();
+        assert_eq!(list_msg.role, "local");
+        assert!(list_msg.content.contains("Session videos (2)"), "{}", list_msg.content);
+        assert!(
+            list_msg.content.contains("v#1 [attached] [queued] raw.mp4 (1920x1080, 29.97fps, 4.20s)"),
+            "{}",
+            list_msg.content
+        );
+        assert!(
+            list_msg.content.contains("v#2 [edited] raw_24fps.mp4 ← v#1 (1920x1080, 24.00fps, 4.20s)"),
+            "{}",
+            list_msg.content
+        );
+        assert!(list_msg.content.contains("video: /tmp/raw_24fps.mp4"), "{}", list_msg.content);
+
+        // Unknown handle / bad syntax produce clean local errors.
+        app.text_area = create_text_area_with("/videos v#99");
+        app.submit_prompt();
+        assert_eq!(app.messages.last().unwrap().role, "error");
+        assert!(app.messages.last().unwrap().content.contains("v#99"));
+
+        app.text_area = create_text_area_with("/videos bogus");
+        app.submit_prompt();
+        assert_eq!(app.messages.last().unwrap().role, "error");
+        assert!(app.messages.last().unwrap().content.contains("Usage: /videos"));
     }
 }

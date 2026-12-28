@@ -492,6 +492,9 @@ impl TuiApp {
                             " Prompt — /state [config | tools [@skill] | pinned | images] ".into(),
                         );
                     }
+                    if cmd.eq_ignore_ascii_case("videos") {
+                        return Some(" Prompt — /videos [list | v#N | open <v#N>] ".into());
+                    }
                 }
                 let base_name = cmd.split_once(':').map_or(cmd, |(n, _)| n);
                 return tools::canonical_tool_name(base_name).map(|canonical| {
