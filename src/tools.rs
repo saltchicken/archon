@@ -42,7 +42,7 @@ mod system;
 pub mod tasks;
 pub mod todo;
 mod video_gen;
-mod video_media;
+pub(crate) mod video_media;
 mod video_ops;
 
 pub use executor::approval::format_approval;

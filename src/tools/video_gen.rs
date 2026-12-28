@@ -20,7 +20,7 @@ use super::{
         format_list_models_label, format_prompt_label, format_prompt_label_str, format_saved_media,
         has_image_extension, insert_lanczos_center_scale, is_last_video_selector,
         last_generated_video, last_generated_video_entry_for_path, list_models_for_scope,
-        parse_aspect_ratio, probe_input_image_dims, random_seed, record_generated_video,
+        parse_aspect_ratio, probe_input_image_dims, random_seed,
         resolve_input_audio_or_server, resolve_input_image, resolve_input_video_or_server,
         resolve_lora_specs, resolve_video_output_dir, snap_dim, str_or_default,
         submit_with_bg_support, upload_source,
@@ -926,6 +926,7 @@ fn record_video_outputs(
     session_id: Option<&str>,
     attachments: Option<&crate::attachments::SessionImageRegistry>,
     params: &ResolvedVideo,
+    parent_video: Option<&Path>,
     videos: &[&SavedMedia],
     last_frames: &[&SavedMedia],
 ) -> Option<u64> {
@@ -965,14 +966,19 @@ fn record_video_outputs(
     };
     let fps = meta.and_then(|m| m.fps).or(Some(params.fps));
 
-    record_generated_video(
+    let _ = crate::video_registry::register_generated_video(
         session_id,
-        LastGeneratedVideo {
-            video_path,
-            last_frame_path,
+        video_path,
+        last_frame_path,
+        parent_video,
+        crate::video_registry::VideoMetadata {
             width,
             height,
             fps,
+            duration: Some(params.effective_duration),
+            frame_count: Some(u64::from(params.length)),
+            has_audio: Some(true),
+            is_vfr: false,
         },
     );
     registered_frame_id
@@ -1020,6 +1026,7 @@ async fn run_txt2vid(args: &VideoGenArgs, ctx: &ToolContext) -> Result<String> {
                 session_id.as_deref(),
                 attachments.as_deref(),
                 &params,
+                None,
                 &videos,
                 &last_frames,
             );
@@ -1051,9 +1058,13 @@ async fn run_img2vid(args: &VideoGenArgs, ctx: &ToolContext) -> Result<String> {
     // Continuing from a previously generated `"last_video"` preserves that
     // clip's exact dimensions and fps unless the caller explicitly overrode them.
     // External input images never dictate output video dimensions.
-    if let Some(prev) = matched_last_video(args, first_source.as_ref(), last_source.as_ref(), ctx) {
-        inherit_last_video_settings(args, &mut params, &prev)?;
-    }
+    let parent_video_path =
+        if let Some(prev) = matched_last_video(args, first_source.as_ref(), last_source.as_ref(), ctx) {
+            inherit_last_video_settings(args, &mut params, &prev)?;
+            prev.video_path
+        } else {
+            None
+        };
 
     let timeouts = ComfyTimeouts::for_videos(args.timeout_secs, &ctx.config.comfyui);
     let (client, base) = build_client(&args.server_url, ctx).await?;
@@ -1129,6 +1140,7 @@ async fn run_img2vid(args: &VideoGenArgs, ctx: &ToolContext) -> Result<String> {
                 session_id.as_deref(),
                 attachments.as_deref(),
                 &params,
+                parent_video_path.as_deref(),
                 &videos,
                 &last_frames,
             );
@@ -1722,6 +1734,10 @@ async fn run_ref2vid(args: &VideoGenArgs, ctx: &ToolContext) -> Result<String> {
 
     // Inherit dimensions & fps from the first reference video when the caller
     // did not specify explicit `width`/`height`/`aspect_ratio`/`fps`.
+    let first_ref_video_path = match video_sources.first() {
+        Some(InputImageSource::LocalUpload(p)) => Some(p.clone()),
+        _ => None,
+    };
     if let Some(InputImageSource::LocalUpload(first_vid_path)) = video_sources.first() {
         let recorded = ctx
             .session_id
@@ -1832,6 +1848,7 @@ async fn run_ref2vid(args: &VideoGenArgs, ctx: &ToolContext) -> Result<String> {
                 session_id.as_deref(),
                 attachments.as_deref(),
                 &resolved.base,
+                first_ref_video_path.as_deref(),
                 &videos,
                 &last_frames,
             );
@@ -2043,7 +2060,7 @@ mod tests {
     use crate::config::{ComfyUiSettings, Config};
     use crate::tools::comfyui::{
         MediaMetadata, extract_outputs, probe_local_image_dims, probe_server_image_dims,
-        read_image_dims_with_orientation,
+        read_image_dims_with_orientation, record_generated_video,
     };
     use std::path::{Path, PathBuf};
     use std::time::Duration;

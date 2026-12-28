@@ -303,6 +303,12 @@ impl Provider {
         {
             append_ephemeral_tail_block(&mut sanitized_messages, plan_block);
         }
+        if turn.enable_tools
+            && let Some(sid) = session_id
+            && let Some(videos_block) = crate::video_registry::format_session_videos_for_prompt(sid)
+        {
+            append_ephemeral_tail_block(&mut sanitized_messages, videos_block);
+        }
 
         match self {
             Self::Ollama => ollama::build_payload(
@@ -1765,5 +1771,74 @@ mod tests {
         assert_eq!(req_json["messages"][0]["role"], json!("system"));
         assert_eq!(req_json["messages"][1]["role"], json!("user"));
         assert_eq!(req_json["messages"][1]["images"], json!([jpg_b64]));
+    }
+
+    #[test]
+    fn build_turn_payload_injects_session_videos_catalog_only_when_present() {
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("sample.mp4");
+        std::fs::write(&clip, b"mp4").unwrap();
+        let sid_empty = format!("sess-prov-novids-{}", std::process::id());
+        let sid_with = format!("sess-prov-vids-{}", std::process::id());
+
+        let _ = crate::video_registry::attach_video(
+            &sid_with,
+            &clip,
+            crate::video_registry::VideoMetadata {
+                width: Some(1280),
+                height: Some(720),
+                fps: Some(30.0),
+                duration: Some(3.5),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let cfg = Config::default();
+        let turn = TurnConfig {
+            system_prompt: "base".into(),
+            num_ctx: 8192,
+            enable_tools: true,
+            skill: crate::engine::SkillState::default(),
+        };
+        let session_tools = crate::tools::SessionToolState::default();
+
+        let p_empty = Provider::Ollama.build_turn_payload(
+            "qwen3.8:27b",
+            &cfg,
+            vec![ChatMessage::new("user", "hi")],
+            &turn,
+            Some(&sid_empty),
+            &session_tools,
+            &[],
+        );
+        let empty_user = p_empty["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["content"]
+            .as_str()
+            .unwrap();
+        assert!(!empty_user.contains("<session_videos>"), "{empty_user}");
+
+        let p_with = Provider::Ollama.build_turn_payload(
+            "qwen3.8:27b",
+            &cfg,
+            vec![ChatMessage::new("user", "convert to 24fps")],
+            &turn,
+            Some(&sid_with),
+            &session_tools,
+            &[],
+        );
+        let with_user = p_with["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["content"]
+            .as_str()
+            .unwrap();
+        assert!(with_user.contains("<session_videos>"), "{with_user}");
+        assert!(with_user.contains("`v#1` [attached] `sample.mp4`"), "{with_user}");
+        assert!(with_user.contains("30.00fps"), "{with_user}");
     }
 }

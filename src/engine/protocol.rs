@@ -5,6 +5,7 @@ use crate::{
     session::{ChatMessage, PinnedPage, SessionSummary, ThoughtPart},
     skills::SkillDefinition,
     tools::{SessionToolState, ToolCall, ToolExecutionOutput, browser::CaptureMode},
+    video_registry::VideoAttachment,
 };
 use std::{collections::BTreeMap, path::PathBuf};
 
@@ -248,6 +249,7 @@ pub enum PlanUpdateKind {
 #[derive(Debug, Clone)]
 pub enum EngineEvent {
     AttachmentsUpdated(Vec<ImageAttachment>),
+    VideosUpdated(Vec<VideoAttachment>),
     ChatUpdated {
         session_id: String,
         session_title: String,

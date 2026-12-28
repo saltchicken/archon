@@ -2272,4 +2272,67 @@ mod tests {
             app.state_status_msg
         );
     }
+
+    #[test]
+    fn prompt_tray_displays_queued_videos_and_drag_drop_paste_emits_import_file() {
+        use crate::engine::{EngineCommand, EngineEvent};
+        use crate::video_registry::{VideoAttachment, VideoKind, VideoMetadata};
+        use crossterm::event::Event;
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let dir = tempfile::tempdir().unwrap();
+        let vid = dir.path().join("demo clip.mp4");
+        std::fs::write(&vid, b"mp4").unwrap();
+
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = TuiApp::new("qwen3.8:27b".into(), Config::default(), cmd_tx);
+
+        // Drag-and-drop paste in reading mode emits `EngineCommand::ImportFile`.
+        let uri = format!(
+            "file://{}\r\n",
+            vid.display().to_string().replace(' ', "%20")
+        );
+        app.handle_term_event(Event::Paste(uri));
+        match cmd_rx.try_recv().expect("expected ImportFile on video drop") {
+            EngineCommand::ImportFile(p) => assert_eq!(p, vid),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Receiving `VideosUpdated` with a queued video renders it in the prompt tray title.
+        app.handle_engine_event(EngineEvent::VideosUpdated(vec![VideoAttachment {
+            id: 1,
+            path: vid.clone(),
+            name: "demo clip.mp4".into(),
+            kind: VideoKind::Attached,
+            parent_id: None,
+            last_frame_path: None,
+            meta: VideoMetadata {
+                width: Some(1920),
+                height: Some(1080),
+                fps: Some(30.0),
+                duration: Some(4.0),
+                frame_count: Some(120),
+                has_audio: Some(true),
+                is_vfr: false,
+            },
+            queued_for_prompt: true,
+            sent: false,
+        }]));
+        app.modal = ActiveModal::Prompt;
+
+        let backend = TestBackend::new(110, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let buf_text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            buf_text.contains("Prompt — 1 video queued (v#1 demo clip.mp4 30fps)"),
+            "{buf_text}"
+        );
+    }
 }

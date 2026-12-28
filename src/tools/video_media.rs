@@ -18,7 +18,7 @@ pub(in crate::tools) const DEFAULT_FFMPEG_TIMEOUT_SECS: u64 = 180;
 
 /// Video & audio stream metadata probed from a local file via `ffprobe`.
 #[derive(Debug, Clone, PartialEq)]
-pub(in crate::tools) struct VideoProbeInfo {
+pub(crate) struct VideoProbeInfo {
     pub width: Option<u32>,
     pub height: Option<u32>,
     /// Effective frame rate (`avg_frame_rate` preferred, falling back to `r_frame_rate`).
@@ -48,6 +48,18 @@ impl VideoProbeInfo {
         let diff = (avg - r).abs();
         let max_rate = avg.max(r);
         diff > 0.5 && (max_rate > 0.0 && diff / max_rate > 0.02)
+    }
+
+    pub fn to_registry_metadata(&self) -> crate::video_registry::VideoMetadata {
+        crate::video_registry::VideoMetadata {
+            width: self.width,
+            height: self.height,
+            fps: self.fps,
+            duration: self.duration,
+            frame_count: self.frame_count,
+            has_audio: Some(self.has_audio),
+            is_vfr: self.is_vfr(),
+        }
     }
 }
 
@@ -235,7 +247,7 @@ pub(in crate::tools) async fn run_media_process(
     Ok(output)
 }
 
-pub(in crate::tools) async fn probe_video(
+pub(crate) async fn probe_video(
     path: &Path,
     timeout_secs: u64,
     tool_label: &str,

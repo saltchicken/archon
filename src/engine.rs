@@ -287,6 +287,7 @@ pub struct CoreEngine {
     client: Client,
     attachments: Arc<ImageStaging>,
     last_emitted_attachments_rev: u64,
+    last_emitted_videos_rev: u64,
     sessions: Arc<SessionManager>,
     session: ActiveSessionState,
     turn: TurnConfig,
@@ -332,6 +333,7 @@ impl CoreEngine {
             client,
             attachments,
             last_emitted_attachments_rev: 0,
+            last_emitted_videos_rev: 0,
             sessions,
             session,
             turn: TurnConfig {
@@ -758,13 +760,12 @@ impl CoreEngine {
     async fn dispatch_ui(&mut self, cmd: EngineCommand) {
         match cmd {
             EngineCommand::PasteClipboard => {
-                info!("Pasting image from clipboard");
-                self.update_attachments(crate::attachments::ImageStaging::paste_clipboard)
-                    .await;
+                info!("Pasting media from clipboard");
+                self.handle_paste_clipboard().await;
             }
             EngineCommand::ImportFile(path) => {
                 info!("Importing file: {}", path.display());
-                self.update_attachments(move |s| s.import_file(&path)).await;
+                self.handle_import_file(path).await;
             }
             EngineCommand::ClearImages => {
                 info!("Clearing removable session images");

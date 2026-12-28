@@ -15,6 +15,9 @@ impl TuiApp {
                     self.state_image_idx = self.state_image_idx.min(self.attachments.len() - 1);
                 }
             }
+            EngineEvent::VideosUpdated(list) => {
+                self.video_attachments = list;
+            }
             EngineEvent::ChatUpdated {
                 session_id,
                 is_fork,

@@ -38,6 +38,70 @@ impl CoreEngine {
             self.last_emitted_attachments_rev = observed_rev;
         }
         let _ = self.tx.send(EngineEvent::AttachmentsUpdated(vec![]));
+        let _ = crate::video_registry::clear_queued_videos(&self.session.id);
+        self.emit_videos_updated();
+    }
+
+    pub(super) fn emit_videos_updated(&mut self) {
+        self.last_emitted_videos_rev = crate::video_registry::revision(&self.session.id);
+        let list = crate::video_registry::list_session_videos(&self.session.id);
+        let _ = self.tx.send(EngineEvent::VideosUpdated(list));
+    }
+
+    pub(super) fn sync_videos_if_changed(&mut self) {
+        let rev = crate::video_registry::revision(&self.session.id);
+        if rev == self.last_emitted_videos_rev {
+            return;
+        }
+        self.emit_videos_updated();
+    }
+
+    pub(super) fn collect_queued_videos(&mut self) -> Vec<crate::video_registry::VideoAttachment> {
+        let drained = crate::video_registry::drain_queued_videos(&self.session.id);
+        if !drained.is_empty() {
+            self.emit_videos_updated();
+        }
+        drained
+    }
+
+    pub(super) async fn attach_local_video(&mut self, path: PathBuf) {
+        let meta = crate::tools::video_media::probe_video(&path, 5, "video_ops", "attach")
+            .await
+            .map(|p| p.to_registry_metadata())
+            .unwrap_or_default();
+        match crate::video_registry::attach_video(&self.session.id, &path, meta) {
+            Ok(_) => self.emit_videos_updated(),
+            Err(e) => {
+                warn!("Video attach failed for '{}': {e}", path.display());
+                self.emit_error(format!("Cannot attach video: {e}")).await;
+            }
+        }
+    }
+
+    pub(super) async fn handle_import_file(&mut self, path: PathBuf) {
+        if crate::video_registry::is_video_path(&path) {
+            self.attach_local_video(path).await;
+        } else {
+            self.update_attachments(move |s| s.import_file(&path)).await;
+        }
+    }
+
+    pub(super) async fn handle_paste_clipboard(&mut self) {
+        // Check Wayland `text/uri-list` first so copying a video or image file in
+        // a file manager attaches the real file (instead of failing or grabbing a
+        // thumbnail icon). Falls back to standard image clipboard paste otherwise.
+        let uri_paths =
+            tokio::task::spawn_blocking(crate::video_registry::read_wayland_clipboard_media_files)
+                .await
+                .unwrap_or_default();
+        if !uri_paths.is_empty() {
+            for p in uri_paths {
+                self.handle_import_file(p).await;
+            }
+            return;
+        }
+        self.update_attachments(crate::attachments::ImageStaging::paste_clipboard)
+            .await;
     }
 
     /// Clears all non-visible images from the session registry (queued unsent
@@ -59,6 +123,11 @@ impl CoreEngine {
             })
             .map(|entry| entry.id)
             .collect();
+
+        let cleared_videos = crate::video_registry::clear_queued_videos(&self.session.id);
+        if cleared_videos {
+            self.emit_videos_updated();
+        }
 
         if removable_ids.is_empty() {
             return;
@@ -107,10 +176,10 @@ impl CoreEngine {
         }
     }
 
-    /// Emits `EngineEvent::AttachmentsUpdated` if a tool or hook mutated
-    /// `ImageStaging` directly (e.g. `clipboard read_image`). No-op when
-    /// unchanged.
+    /// Emits `EngineEvent::AttachmentsUpdated` / `VideosUpdated` if a tool or
+    /// hook mutated either registry directly. No-op when unchanged.
     pub(super) async fn sync_attachments_if_changed(&mut self) {
+        self.sync_videos_if_changed();
         if self.attachments.revision() == self.last_emitted_attachments_rev {
             return;
         }
@@ -414,6 +483,7 @@ impl CoreEngine {
                 self.session.id = data.id;
                 self.attachments
                     .set_session_id(Some(self.session.id.clone()));
+                self.emit_videos_updated();
                 self.session.is_pinned = data.pinned;
                 self.turn.system_prompt = data.system_prompt;
 
@@ -569,6 +639,7 @@ impl CoreEngine {
 
         self.last_emitted_attachments_rev = attachments_rev;
         let _ = self.tx.send(EngineEvent::AttachmentsUpdated(attachments));
+        self.emit_videos_updated();
         let _ = self
             .tx
             .send(EngineEvent::SessionToolsUpdated(self.session.tools.clone()));
@@ -672,6 +743,7 @@ impl CoreEngine {
         self.session = ActiveSessionState::new();
         self.attachments
             .set_session_id(Some(self.session.id.clone()));
+        self.emit_videos_updated();
         self.reset_skill_and_sync_model_limits();
         self.refresh_knowledge_collections().await;
         let _ = self

@@ -260,6 +260,7 @@ pub struct TuiApp {
     pub(super) cmd_tx: UnboundedSender<EngineCommand>,
 
     pub(super) attachments: Vec<ImageAttachment>,
+    pub(super) video_attachments: Vec<crate::video_registry::VideoAttachment>,
     pub(super) pinned_pages: Vec<PinnedPage>,
     pub(super) messages: Vec<ChatMessage>,
     pub(super) queued_messages: Vec<ChatMessage>,
@@ -416,6 +417,7 @@ impl TuiApp {
             config,
             cmd_tx,
             attachments: Vec::new(),
+            video_attachments: Vec::new(),
             pinned_pages: Vec::new(),
             messages: Vec::new(),
             queued_messages: Vec::new(),
@@ -597,11 +599,23 @@ impl TuiApp {
                         self.memory_area.insert_str(text.replace('\r', ""));
                     }
                     ActiveModal::Prompt => {
-                        self.prompt_history_idx = None;
-                        self.text_area.insert_str(text.replace('\r', ""));
+                        let dropped = crate::video_registry::extract_dropped_media_paths(&text);
+                        if !dropped.is_empty() {
+                            for path in dropped {
+                                let _ = self.cmd_tx.send(EngineCommand::ImportFile(path));
+                            }
+                        } else {
+                            self.prompt_history_idx = None;
+                            self.text_area.insert_str(text.replace('\r', ""));
+                        }
                     }
-                    ActiveModal::None
-                    | ActiveModal::Sessions
+                    ActiveModal::None => {
+                        let dropped = crate::video_registry::extract_dropped_media_paths(&text);
+                        for path in dropped {
+                            let _ = self.cmd_tx.send(EngineCommand::ImportFile(path));
+                        }
+                    }
+                    ActiveModal::Sessions
                     | ActiveModal::ModelSelect
                     | ActiveModal::State
                     | ActiveModal::ConfirmCancel => {}

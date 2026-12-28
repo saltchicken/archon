@@ -1257,138 +1257,103 @@ pub(in crate::tools) struct LastGeneratedVideo {
     pub fps: Option<f64>,
 }
 
-static LAST_GENERATED_VIDEOS: OnceLock<Mutex<HashMap<String, Vec<LastGeneratedVideo>>>> =
-    OnceLock::new();
-const MAX_VIDEOS_PER_SESSION: usize = 32;
+fn video_attachment_to_last_generated(v: crate::video_registry::VideoAttachment) -> LastGeneratedVideo {
+    LastGeneratedVideo {
+        video_path: (!v.path.as_os_str().is_empty()).then_some(v.path),
+        last_frame_path: v.last_frame_path,
+        width: v.meta.width,
+        height: v.meta.height,
+        fps: v.meta.fps,
+    }
+}
 
+#[cfg(test)]
 pub(in crate::tools) fn record_generated_video(session_id: Option<&str>, entry: LastGeneratedVideo) {
-    let Some(sid) = session_id else {
-        return;
-    };
-    if entry.video_path.is_none() && entry.last_frame_path.is_none() {
-        return;
-    }
-    let map = LAST_GENERATED_VIDEOS.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(mut guard) = map.lock() {
-        if guard.len() >= MAX_TRACKED_SESSIONS && !guard.contains_key(sid) {
-            guard.clear();
-        }
-        let history = guard.entry(sid.to_string()).or_default();
-        if history.len() >= MAX_VIDEOS_PER_SESSION {
-            history.remove(0);
-        }
-        history.push(entry);
-    }
+    let _ = crate::video_registry::register_generated_video(
+        session_id,
+        entry.video_path,
+        entry.last_frame_path,
+        None,
+        crate::video_registry::VideoMetadata {
+            width: entry.width,
+            height: entry.height,
+            fps: entry.fps,
+            ..Default::default()
+        },
+    );
 }
 
 /// Return the most recent generated video in `session_id` that has an existing
 /// captured final-frame PNG (used by `"last_video"` image selectors).
 pub(in crate::tools) fn last_generated_video(session_id: &str) -> Option<LastGeneratedVideo> {
-    let map = LAST_GENERATED_VIDEOS.get()?;
-    let guard = map.lock().ok()?;
-    let history = guard.get(session_id)?;
-    history
-        .iter()
-        .rev()
-        .find(|e| e.last_frame_path.as_ref().is_some_and(|p| p.is_file()))
-        .cloned()
+    crate::video_registry::latest_with_last_frame(session_id)
+        .map(video_attachment_to_last_generated)
 }
 
 /// Return the local video file path for the most recently generated video in
 /// `session_id` (used by `"last_video"` selectors in `video_gen` / `video_ops`).
 pub(in crate::tools) fn last_generated_video_file(session_id: &str) -> Option<PathBuf> {
-    let map = LAST_GENERATED_VIDEOS.get()?;
-    let guard = map.lock().ok()?;
-    let history = guard.get(session_id)?;
-    history
-        .iter()
-        .rev()
-        .find_map(|e| e.video_path.as_ref().filter(|p| p.is_file()).cloned())
+    crate::video_registry::latest_by_kind(session_id, crate::video_registry::VideoKind::Generated)
+        .map(|v| v.path)
 }
-
-static LAST_EDITED_VIDEOS: OnceLock<Mutex<HashMap<String, Vec<PathBuf>>>> = OnceLock::new();
 
 /// Record a video produced by local `video_ops` transforms so subsequent
 /// `video_ops` or `video_gen ref2vid` calls can reference `"last_edited_video"`
 /// (or `"last_video"` when no generated video exists yet) without polluting
 /// `session_generated_video_files` used by auto-`stitch`.
+#[cfg(test)]
 pub(in crate::tools) fn record_edited_video_path(session_id: Option<&str>, path: PathBuf) {
-    let Some(sid) = session_id else {
-        return;
-    };
-    let map = LAST_EDITED_VIDEOS.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(mut guard) = map.lock() {
-        if guard.len() >= MAX_TRACKED_SESSIONS && !guard.contains_key(sid) {
-            guard.clear();
-        }
-        let history = guard.entry(sid.to_string()).or_default();
-        if history.len() >= MAX_VIDEOS_PER_SESSION {
-            history.remove(0);
-        }
-        history.push(path);
-    }
+    let _ = crate::video_registry::register_edited_video(
+        session_id,
+        path,
+        None,
+        crate::video_registry::VideoMetadata::default(),
+    );
 }
 
 pub(in crate::tools) fn last_edited_video_file(session_id: &str) -> Option<PathBuf> {
-    let map = LAST_EDITED_VIDEOS.get()?;
-    let guard = map.lock().ok()?;
-    let history = guard.get(session_id)?;
-    history.iter().rev().find(|p| p.is_file()).cloned()
+    crate::video_registry::latest_by_kind(session_id, crate::video_registry::VideoKind::Edited)
+        .map(|v| v.path)
 }
 
 pub(in crate::tools) fn session_edited_video_files(session_id: &str) -> Vec<PathBuf> {
-    let Some(map) = LAST_EDITED_VIDEOS.get() else {
-        return Vec::new();
-    };
-    let Ok(guard) = map.lock() else {
-        return Vec::new();
-    };
-    let Some(history) = guard.get(session_id) else {
-        return Vec::new();
-    };
-    history.iter().filter(|p| p.is_file()).cloned().collect()
+    crate::video_registry::video_files_by_kind(
+        session_id,
+        crate::video_registry::VideoKind::Edited,
+    )
+}
+
+pub(in crate::tools) fn last_attached_video_file(session_id: &str) -> Option<PathBuf> {
+    crate::video_registry::latest_by_kind(session_id, crate::video_registry::VideoKind::Attached)
+        .map(|v| v.path)
+}
+
+pub(in crate::tools) fn session_attached_video_files(session_id: &str) -> Vec<PathBuf> {
+    crate::video_registry::video_files_by_kind(
+        session_id,
+        crate::video_registry::VideoKind::Attached,
+    )
 }
 
 /// Return all existing generated video file paths recorded for `session_id` in
 /// chronological (oldest-first) order.
 pub(in crate::tools) fn session_generated_video_files(session_id: &str) -> Vec<PathBuf> {
-    let Some(map) = LAST_GENERATED_VIDEOS.get() else {
-        return Vec::new();
-    };
-    let Ok(guard) = map.lock() else {
-        return Vec::new();
-    };
-    let Some(history) = guard.get(session_id) else {
-        return Vec::new();
-    };
-    history
-        .iter()
-        .filter_map(|e| e.video_path.as_ref().filter(|p| p.is_file()).cloned())
-        .collect()
+    crate::video_registry::video_files_by_kind(
+        session_id,
+        crate::video_registry::VideoKind::Generated,
+    )
 }
 
 /// Look up the recorded [`LastGeneratedVideo`] metadata matching `video_path`
-/// in `session_id`, if any.
+/// in `session_id`, if any (strictly `VideoKind::Generated` so external or
+/// attached clips never dictate `ref2vid` canvas dimensions).
 pub(in crate::tools) fn last_generated_video_entry_for_path(
     session_id: &str,
     video_path: &Path,
 ) -> Option<LastGeneratedVideo> {
-    let map = LAST_GENERATED_VIDEOS.get()?;
-    let guard = map.lock().ok()?;
-    let history = guard.get(session_id)?;
-    let target_canon = dunce::canonicalize(video_path).ok();
-    history
-        .iter()
-        .rev()
-        .find(|e| {
-            e.video_path.as_deref().is_some_and(|p| {
-                p == video_path
-                    || target_canon
-                        .as_deref()
-                        .is_some_and(|tc| dunce::canonicalize(p).ok().as_deref() == Some(tc))
-            })
-        })
-        .cloned()
+    let entry = crate::video_registry::entry_for_path(session_id, video_path)?;
+    (entry.kind == crate::video_registry::VideoKind::Generated)
+        .then(|| video_attachment_to_last_generated(entry))
 }
 
 static LAST_GENERATED_AUDIOS: OnceLock<Mutex<HashMap<String, Vec<PathBuf>>>> = OnceLock::new();
@@ -1709,6 +1674,66 @@ fn resolve_session_video_token(trimmed: &str, ctx: &ToolContext) -> Option<Resul
     let token = trimmed.strip_prefix('@').unwrap_or(trimmed);
     let lower = token.to_ascii_lowercase();
 
+    // Direct handle selector: `v#N` or `video#N`.
+    if let Some(id_str) = lower
+        .strip_prefix("v#")
+        .or_else(|| lower.strip_prefix("video#"))
+    {
+        let parsed = id_str.parse::<u64>().ok().filter(|&n| n >= 1);
+        return Some(match parsed {
+            Some(id) => ctx
+                .session_id
+                .as_deref()
+                .and_then(|sid| crate::video_registry::get_by_id(sid, id))
+                .map(|v| v.path)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Video handle `{trimmed}` not found in this session (or file no longer exists)."
+                    )
+                }),
+            None => Err(anyhow::anyhow!(
+                "Invalid video handle `{trimmed}`. Use a 1-based handle like `v#1`, `v#2`."
+            )),
+        });
+    }
+
+    if lower == "last_attached_video"
+        || lower == "attached_video"
+        || lower == "attached_video:last"
+    {
+        return Some(
+            ctx.session_id
+                .as_deref()
+                .and_then(last_attached_video_file)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "No attached video found in this session for `{trimmed}`. Attach a video via drag-and-drop / Ctrl+V / Ctrl+F, or pass a local video path."
+                    )
+                }),
+        );
+    }
+
+    if let Some(idx_str) = lower.strip_prefix("attached_video:") {
+        let parsed = idx_str.parse::<usize>().ok().filter(|&n| n >= 1);
+        return Some(match parsed {
+            Some(n) => {
+                let videos = ctx
+                    .session_id
+                    .as_deref()
+                    .map(session_attached_video_files)
+                    .unwrap_or_default();
+                videos.into_iter().nth(n - 1).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Attached video selector `{trimmed}` not found (1-based index out of range; this session currently has fewer than {n} attached video(s))."
+                    )
+                })
+            }
+            None => Err(anyhow::anyhow!(
+                "Invalid attached video selector `{trimmed}`. Use `last_attached_video` or a 1-based index like `attached_video:1`."
+            )),
+        });
+    }
+
     if lower == "last_edited_video" || lower == "edited_video:last" {
         return Some(
             ctx.session_id
@@ -1747,10 +1772,14 @@ fn resolve_session_video_token(trimmed: &str, ctx: &ToolContext) -> Option<Resul
         return Some(
             ctx.session_id
                 .as_deref()
-                .and_then(|sid| last_generated_video_file(sid).or_else(|| last_edited_video_file(sid)))
+                .and_then(|sid| {
+                    last_generated_video_file(sid)
+                        .or_else(|| last_edited_video_file(sid))
+                        .or_else(|| last_attached_video_file(sid))
+                })
                 .ok_or_else(|| {
                     anyhow::anyhow!(
-                        "No previously generated or edited video found in this session. Generate a video with `video_gen` or process one with `video_ops` first, or pass a local video path."
+                        "No video found in this session. Attach a video, process one with `video_ops`, or generate one with `video_gen` first, or pass a local video path."
                     )
                 }),
         );
@@ -1772,7 +1801,7 @@ fn resolve_session_video_token(trimmed: &str, ctx: &ToolContext) -> Option<Resul
                 })
             }
             None => Err(anyhow::anyhow!(
-                "Invalid video selector `{trimmed}`. Use `last_video` (latest) or a 1-based index like `video:1`, `video:2` (oldest-first)."
+                "Invalid video selector `{trimmed}`. Use `v#N`, `last_video`, or a 1-based index like `video:1`, `video:2` (oldest-first)."
             )),
         });
     }
@@ -1934,6 +1963,25 @@ fn resolve_local_or_server_media(
             bail!("Not a supported {noun} file: {}", canon.display());
         }
         return Ok(InputImageSource::LocalUpload(canon));
+    }
+
+    // Explicitly user-attached (or session-tracked) videos are readable by
+    // `video_ops` and `video_gen` even if they reside outside `read_roots`.
+    if let Some(sid) = ctx.session_id.as_deref() {
+        let check_path = if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else {
+            ctx.root.join(candidate)
+        };
+        if check_path.is_file()
+            && crate::video_registry::is_session_allowed_video_path(sid, &check_path)
+        {
+            let canon = dunce::canonicalize(&check_path).unwrap_or(check_path);
+            if !has_ext(&canon) {
+                bail!("Not a supported {noun} file: {}", canon.display());
+            }
+            return Ok(InputImageSource::LocalUpload(canon));
+        }
     }
 
     match ctx.resolve_readable_path(expanded.as_ref()) {

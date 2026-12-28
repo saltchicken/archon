@@ -255,10 +255,10 @@ impl TuiApp {
 
     pub(super) fn draw_file_modal(&self, f: &mut Frame) {
         let widget = Paragraph::new(format!(
-            "Press ⏎ or drag-and-drop image path:\n\n> {}\n\n[⏎] Import\n[Esc] Cancel",
+            "Press ⏎ or drag-and-drop image/video path:\n\n> {}\n\n[⏎] Import\n[Esc] Cancel",
             sanitize_line(&self.file_path_input)
         ))
-        .block(chat_block(" Add Image File "));
+        .block(chat_block(" Add Image / Video File "));
         render_modal(f, 60, 20, widget);
     }
 
@@ -281,25 +281,70 @@ impl TuiApp {
                 titled_block(title).border_style(Style::default().fg(theme::BORDER_PROMPT_HINT)),
             );
         } else {
-            let queued_ids: Vec<String> = self
+            let queued_images: Vec<String> = self
                 .attachments
                 .iter()
                 .filter(|a| a.queued_for_prompt)
                 .map(|a| format!("#{}", a.id))
                 .collect();
-            let title = if queued_ids.is_empty() {
-                " Prompt ".to_string()
-            } else {
-                let noun = if queued_ids.len() == 1 {
-                    "image"
-                } else {
-                    "images"
-                };
-                format!(
-                    " Prompt — {} {noun} queued ({}) ",
-                    queued_ids.len(),
-                    queued_ids.join(", ")
-                )
+            let queued_videos: Vec<String> = self
+                .video_attachments
+                .iter()
+                .filter(|v| v.queued_for_prompt)
+                .map(|v| {
+                    let fps_tag = v
+                        .meta
+                        .fps
+                        .map(|f| format!(" {:.0}fps", f))
+                        .unwrap_or_default();
+                    format!("v#{} {}{fps_tag}", v.id, v.name)
+                })
+                .collect();
+            let title = match (queued_images.is_empty(), queued_videos.is_empty()) {
+                (true, true) => " Prompt ".to_string(),
+                (false, true) => {
+                    let noun = if queued_images.len() == 1 {
+                        "image"
+                    } else {
+                        "images"
+                    };
+                    format!(
+                        " Prompt — {} {noun} queued ({}) ",
+                        queued_images.len(),
+                        queued_images.join(", ")
+                    )
+                }
+                (true, false) => {
+                    let noun = if queued_videos.len() == 1 {
+                        "video"
+                    } else {
+                        "videos"
+                    };
+                    format!(
+                        " Prompt — {} {noun} queued ({}) ",
+                        queued_videos.len(),
+                        queued_videos.join(", ")
+                    )
+                }
+                (false, false) => {
+                    let inoun = if queued_images.len() == 1 {
+                        "image"
+                    } else {
+                        "images"
+                    };
+                    let vnoun = if queued_videos.len() == 1 {
+                        "video"
+                    } else {
+                        "videos"
+                    };
+                    format!(
+                        " Prompt — {} {inoun} ({}), {} {vnoun} ({}) queued ",
+                        queued_images.len(),
+                        queued_images.join(", "),
+                        queued_videos.len(),
+                        queued_videos.join(", "),
+                    )
+                }
             };
             self.text_area.set_block(
                 titled_block(title).border_style(Style::default().fg(theme::BORDER_PROMPT)),

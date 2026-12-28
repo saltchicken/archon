@@ -16,6 +16,22 @@ pub(super) struct QueuedInterjection {
     pub(super) turn: TurnConfig,
 }
 
+fn append_attached_videos_to_prompt(
+    prompt: String,
+    videos: &[crate::video_registry::VideoAttachment],
+) -> String {
+    if videos.is_empty() {
+        return prompt;
+    }
+    let block = crate::video_registry::format_attached_videos_for_user_message(videos);
+    let trimmed = prompt.trim();
+    if trimmed.is_empty() {
+        block
+    } else {
+        format!("{trimmed}\n\n{block}")
+    }
+}
+
 impl CoreEngine {
     pub(super) fn queued_ui_messages(&self) -> Vec<ChatMessage> {
         self.inflight
@@ -348,11 +364,13 @@ impl CoreEngine {
         // interjection so the active process finishes cleanly before reading it.
         if self.is_turn_active() {
             let collected = self.collect_unsent_images().await;
+            let queued_videos = self.collect_queued_videos();
+            let content = append_attached_videos_to_prompt(prompt, &queued_videos);
             let user_msg = ChatMessage {
                 images: None,
                 image_ids: collected.image_ids,
                 image_names: collected.image_names,
-                ..ChatMessage::new("user", prompt)
+                ..ChatMessage::new("user", content)
             };
             info!("Queuing user interjection while turn is active");
             self.inflight.queued_interjections.push(QueuedInterjection {
@@ -380,11 +398,13 @@ impl CoreEngine {
         }
 
         let collected = self.collect_unsent_images().await;
+        let queued_videos = self.collect_queued_videos();
+        let content = append_attached_videos_to_prompt(prompt, &queued_videos);
         let user_msg = ChatMessage {
             images: None,
             image_ids: collected.image_ids,
             image_names: collected.image_names,
-            ..ChatMessage::new("user", prompt)
+            ..ChatMessage::new("user", content)
         };
 
         self.drain_bg_completions_into_current_session();

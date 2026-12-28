@@ -7,7 +7,6 @@ use crate::engine::{EngineCommand, TruncatedToolAction};
 use crate::session::ChatMessage;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Position;
-use std::path::PathBuf;
 
 impl TuiApp {
     fn find_msg_at(&self, visual_y: usize) -> Option<(usize, usize)> {
@@ -572,11 +571,9 @@ impl TuiApp {
         match code {
             KeyCode::Esc => self.modal = ActiveModal::None,
             KeyCode::Enter => {
-                let cleaned = self.file_path_input.trim().trim_matches(['\'', '"']);
-                if !cleaned.is_empty() {
-                    let _ = self
-                        .cmd_tx
-                        .send(EngineCommand::ImportFile(PathBuf::from(cleaned)));
+                let paths = crate::video_registry::parse_file_paths_from_text(&self.file_path_input);
+                for path in paths {
+                    let _ = self.cmd_tx.send(EngineCommand::ImportFile(path));
                 }
                 self.file_path_input.clear();
                 self.modal = ActiveModal::None;

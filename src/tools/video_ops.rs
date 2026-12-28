@@ -17,9 +17,9 @@
 use super::{
     AsyncTool, ToolContext, ToolMeta,
     comfyui::{
-        canonical_if_under_root, record_edited_video_path, record_generated_audio_path,
-        record_generated_image_path, resolve_input_audio_local, resolve_input_video,
-        resolve_video_output_dir, session_generated_video_files,
+        canonical_if_under_root, record_generated_audio_path, record_generated_image_path,
+        resolve_input_audio_local, resolve_input_video, resolve_video_output_dir,
+        session_generated_video_files,
     },
     video_media::{
         DEFAULT_FFMPEG_TIMEOUT_SECS, VideoProbeInfo, count_video_frames, probe_video,
@@ -96,10 +96,10 @@ pub struct VideoOpsArgs {
     #[serde(default)]
     action: VideoOpsAction,
     /// Input video: a local path (workspace, configured video/audio output
-    /// directory, temp dir, or `read_roots`), a bare filename inside
-    /// `video_output_dir`, or a session selector (`"last_video"`, `"video:1"`,
-    /// `"last_edited_video"`, `"edited_video:1"`). Omitting defaults to
-    /// `"last_video"` (falling back to `"last_edited_video"`).
+    /// directory, temp dir, `read_roots`, or an attached session video), a bare
+    /// filename inside `video_output_dir`, or a session selector (`"v#1"`,
+    /// `"last_video"`, `"video:1"`, `"last_edited_video"`, `"last_attached_video"`).
+    /// Omitting defaults to `"last_video"`.
     #[serde(default)]
     video: String,
     /// Ordered list of 2+ input videos for `stitch` (paths, bare filenames, or
@@ -895,16 +895,33 @@ async fn finish_video_output(
     header: &str,
     details: &[String],
     out_path: &Path,
+    parent_path: Option<&Path>,
     timeout_secs: u64,
     action_label: &str,
     ctx: &ToolContext,
 ) -> String {
-    record_edited_video_path(ctx.session_id.as_deref(), out_path.to_path_buf());
     let out_probe = probe_video(out_path, timeout_secs.min(30), "video_ops", action_label)
         .await
         .ok();
+    let reg_meta = out_probe
+        .as_ref()
+        .map(VideoProbeInfo::to_registry_metadata)
+        .unwrap_or_default();
+    let recorded = crate::video_registry::register_edited_video(
+        ctx.session_id.as_deref(),
+        out_path.to_path_buf(),
+        parent_path,
+        reg_meta,
+    );
     let mut out = String::new();
-    let _ = writeln!(out, "{header}");
+    let handle_tag = recorded
+        .as_ref()
+        .map(|entry| match entry.parent_id {
+            Some(pid) => format!(" [v#{} <- v#{pid}]", entry.id),
+            None => format!(" [v#{}]", entry.id),
+        })
+        .unwrap_or_default();
+    let _ = writeln!(out, "{header}{handle_tag}");
     for line in details {
         let _ = writeln!(out, "  {line}");
     }
@@ -1976,6 +1993,7 @@ async fn run_retime(args: &VideoOpsArgs, ctx: &ToolContext) -> Result<String> {
         &format!("Retimed video to {target_fps:.2} fps CFR."),
         &details,
         &target.final_path,
+        Some(&input),
         timeout_secs,
         "retime",
         ctx,
@@ -2008,6 +2026,7 @@ async fn run_trim(args: &VideoOpsArgs, ctx: &ToolContext) -> Result<String> {
         "Trimmed video.",
         &details,
         &target.final_path,
+        Some(&input),
         timeout_secs,
         "trim",
         ctx,
@@ -2034,6 +2053,7 @@ async fn run_resize(args: &VideoOpsArgs, ctx: &ToolContext) -> Result<String> {
         &format!("Resized video to {tw}x{th}."),
         &details,
         &target.final_path,
+        Some(&input),
         timeout_secs,
         "resize",
         ctx,
@@ -2059,6 +2079,7 @@ async fn run_crop(args: &VideoOpsArgs, ctx: &ToolContext) -> Result<String> {
         &format!("Cropped video to {w}x{h} at ({x},{y})."),
         &details,
         &target.final_path,
+        Some(&input),
         timeout_secs,
         "crop",
         ctx,
@@ -2084,6 +2105,7 @@ async fn run_transform(args: &VideoOpsArgs, ctx: &ToolContext) -> Result<String>
         &format!("Transformed video ({desc})."),
         &details,
         &target.final_path,
+        Some(&input),
         timeout_secs,
         "transform",
         ctx,
@@ -2109,6 +2131,7 @@ async fn run_speed(args: &VideoOpsArgs, ctx: &ToolContext) -> Result<String> {
         &format!("Adjusted video speed to {factor:.2}x."),
         &details,
         &target.final_path,
+        Some(&input),
         timeout_secs,
         "speed",
         ctx,
@@ -2171,6 +2194,7 @@ async fn run_audio(args: &VideoOpsArgs, ctx: &ToolContext) -> Result<String> {
                 "Stripped audio stream from video.",
                 &details,
                 &target.final_path,
+                Some(&input),
                 timeout_secs,
                 "audio",
                 ctx,
@@ -2209,6 +2233,7 @@ async fn run_audio(args: &VideoOpsArgs, ctx: &ToolContext) -> Result<String> {
                 "Replaced video audio track.",
                 &details,
                 &target.final_path,
+                Some(&input),
                 timeout_secs,
                 "audio",
                 ctx,
@@ -2236,6 +2261,7 @@ async fn run_transcode(args: &VideoOpsArgs, ctx: &ToolContext) -> Result<String>
         &format!("Transcoded video to {}.", container.ext().to_uppercase()),
         &details,
         &target.final_path,
+        Some(&input),
         timeout_secs,
         "transcode",
         ctx,
@@ -2440,6 +2466,7 @@ async fn run_stitch(args: &VideoOpsArgs, ctx: &ToolContext) -> Result<String> {
         &format!("Stitched {} video(s) into a single MP4.", input_paths.len()),
         &details,
         &out_path,
+        input_paths.first().map(PathBuf::as_path),
         timeout_secs,
         "stitch",
         ctx,
@@ -2560,7 +2587,10 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
     use crate::config::{ComfyUiSettings, Config};
-    use crate::tools::comfyui::{LastGeneratedVideo, last_generated_audio_file, record_generated_video};
+    use crate::tools::comfyui::{
+        LastGeneratedVideo, last_generated_audio_file, record_edited_video_path,
+        record_generated_video,
+    };
     use crate::tools::{SessionToolState, ToolContext};
     use serde_json::json;
     use std::process::Stdio;
@@ -3170,5 +3200,45 @@ mod tests {
             .unwrap();
         assert!((ip_probe.fps.unwrap() - 24.0).abs() < 0.05);
         assert_eq!(ip_probe.frame_count, Some(24));
+    }
+
+    #[test]
+    fn resolve_video_handles_v_hash_and_session_attached_outside_read_roots() {
+        let ws_dir = tempfile::tempdir().unwrap();
+        let target_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        fs::create_dir_all(&target_dir).unwrap();
+        // Put `outside_dir` under `target/` rather than `/tmp` because `temp_dir`
+        // is always allowed by `resolve_local_or_server_media`.
+        let outside_dir = tempfile::tempdir_in(&target_dir).unwrap();
+        let ext_vid = outside_dir.path().join("external_drop.mp4");
+        fs::write(&ext_vid, b"mp4-outside").unwrap();
+
+        let sid = format!("sess-vops-outside-{}", std::process::id());
+        let ctx = test_ctx(Some(&sid), ws_dir.path());
+
+        // Before attaching, an outside path is rejected (outside workspace & read_roots).
+        assert!(resolve_input_video(&ext_vid.to_string_lossy(), &ctx).is_err());
+
+        // Attaching registers `v#1` and grants session-scoped read access to that exact file.
+        let attached = crate::video_registry::attach_video(
+            &sid,
+            &ext_vid,
+            crate::video_registry::VideoMetadata::default(),
+        )
+        .unwrap();
+        assert_eq!(attached.id, 1);
+        let canon = dunce::canonicalize(&ext_vid).unwrap();
+        assert_eq!(resolve_input_video("v#1", &ctx).unwrap(), canon);
+        assert_eq!(resolve_input_video("last_attached_video", &ctx).unwrap(), canon);
+        assert_eq!(resolve_input_video("last_video", &ctx).unwrap(), canon);
+        assert_eq!(
+            resolve_input_video(&ext_vid.to_string_lossy(), &ctx).unwrap(),
+            canon
+        );
+
+        // An unattached sibling in the same outside directory remains blocked.
+        let other = outside_dir.path().join("unattached.mp4");
+        fs::write(&other, b"mp4-blocked").unwrap();
+        assert!(resolve_input_video(&other.to_string_lossy(), &ctx).is_err());
     }
 }
