@@ -128,6 +128,7 @@ impl TuiApp {
             ActiveModal::Prompt => return self.text_area.lines().join("\n"),
             ActiveModal::State => return String::new(),
             ActiveModal::ConfirmCancel => return String::new(),
+            ActiveModal::Help => return String::new(),
             ActiveModal::None => {}
         }
 
@@ -379,6 +380,7 @@ impl TuiApp {
             // The prompt overlay is keyboard-driven; ignore pointer events so they
             // don't fall through to the chat-area hit-testing beneath it.
             ActiveModal::Prompt => return,
+            ActiveModal::Help => return,
             ActiveModal::State => {
                 match mouse.kind {
                     MouseEventKind::ScrollUp => {
@@ -509,6 +511,18 @@ impl TuiApp {
             return true;
         }
 
+        // Ctrl+/ toggles the hotkey & command reference from anywhere.
+        if ctrl && key.code == KeyCode::Char('/') {
+            self.context_menu = None;
+            self.modal = if self.modal == ActiveModal::Help {
+                ActiveModal::None
+            } else {
+                self.help_scroll = 0;
+                ActiveModal::Help
+            };
+            return false;
+        }
+
         if self.context_menu.is_some() {
             self.handle_context_menu_key(key.code);
             return false;
@@ -524,6 +538,7 @@ impl TuiApp {
             ActiveModal::Memory => self.handle_memory_key(key, ctrl, shift),
             ActiveModal::State => self.handle_state_key(key.code, ctrl),
             ActiveModal::ConfirmCancel => self.handle_confirm_cancel_key(key.code),
+            ActiveModal::Help => self.handle_help_key(key.code),
             ActiveModal::None => return self.handle_reading_mode_key(key, ctrl),
         }
         false
@@ -614,6 +629,28 @@ impl TuiApp {
                 if let Some(id) = self.selected_session_id() {
                     let _ = self.cmd_tx.send(EngineCommand::DeleteSession(id));
                 }
+            }
+            _ => {}
+        }
+    }
+
+    /// Help modal: close on Esc / `q` / `^B`, scroll with j/k/arrows/PgUp/PgDn.
+    fn handle_help_key(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('b') => {
+                self.modal = ActiveModal::None;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.help_scroll = self.help_scroll.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.help_scroll = self.help_scroll.saturating_add(1);
+            }
+            KeyCode::PageUp => {
+                self.help_scroll = self.help_scroll.saturating_sub(10);
+            }
+            KeyCode::PageDown => {
+                self.help_scroll = self.help_scroll.saturating_add(10);
             }
             _ => {}
         }

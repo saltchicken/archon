@@ -186,6 +186,7 @@ impl TuiApp {
             ActiveModal::Memory => rects.push(centered_rect(75, 60, screen)),
             ActiveModal::State => rects.push(centered_rect(72, 62, screen)),
             ActiveModal::ConfirmCancel => rects.push(centered_rect(50, 22, screen)),
+            ActiveModal::Help => rects.push(centered_rect(78, 72, screen)),
         }
         if let Some(ref menu) = self.context_menu {
             rects.push(menu.rect(screen));
@@ -1102,6 +1103,124 @@ impl TuiApp {
                 ))
             });
         f.render_widget(Paragraph::new(vec![footer]), chunks[1]);
+    }
+
+    /// Hotkey & slash-command reference modal (Ctrl+/ or `/help`).
+    pub(super) fn draw_help_modal(&mut self, f: &mut Frame) {
+        use super::commands::SlashCommand;
+
+        let area = centered_rect(78, 72, f.area());
+        f.render_widget(Clear, area);
+
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Fill(1), Constraint::Length(1)])
+            .split(area);
+
+        let accent = Style::default().fg(theme::BORDER_MODAL_ACCENT);
+        let block = chat_block(" Keyboard Shortcuts & Commands (^/) ").border_style(accent);
+        let inner_h = usize::from(block.inner(chunks[0]).height).max(1);
+
+        let section = |title: &'static str| {
+            Line::from(Span::styled(
+                title,
+                Style::default()
+                    .fg(theme::MODAL_SECTION_LABEL)
+                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+            ))
+        };
+        let entry = |keys: &str, desc: &'static str| {
+            Line::from(vec![
+                Span::styled(
+                    format!("  {keys:<14}"),
+                    Style::default()
+                        .fg(theme::MODAL_TITLE_ACCENT)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(desc),
+            ])
+        };
+
+        let mut lines = vec![Line::from("")];
+        lines.push(section(" Global "));
+        lines.extend([
+            entry("^Q", "Quit"),
+            entry("^/", "Toggle this help"),
+            entry("Tab", "Open the prompt overlay"),
+            entry("Esc", "Close modal / cancel generation"),
+            entry("PgUp/PgDn", "Scroll conversation"),
+            entry("Alt+↑/↓", "Scroll conversation (3 lines)"),
+            entry("⇧↑ / ⇧↓", "Jump to top / bottom"),
+            Line::from(""),
+        ]);
+        lines.push(section(" Prompt (while composing) "));
+        lines.extend([
+            entry("⏎", "Send message"),
+            entry("⇧⏎", "Insert newline"),
+            entry("↑/↓", "Prompt history"),
+            entry("Tab", "Complete command / tool"),
+            entry("^C", "Clear the prompt"),
+            Line::from(""),
+        ]);
+        lines.push(section(" Global shortcuts (also work in prompt) "));
+        lines.extend([
+            entry("^S", "Sessions browser"),
+            entry("^N", "Model selector"),
+            entry("^B", "State panel"),
+            entry("^P", "Persistent memory"),
+            entry("^T", "Toggle tools on/off"),
+            entry("^V", "Paste clipboard image"),
+            entry("^F", "Import image / video file"),
+            entry("^X", "Clear session images"),
+            entry("^R", "Reset chat"),
+            Line::from(""),
+        ]);
+        lines.push(section(" Tool approval modal "));
+        lines.extend([
+            entry("⏎", "Approve once"),
+            entry("^A", "Always approve (session)"),
+            entry("Esc", "Decline with feedback"),
+            entry("⇧Esc", "Cancel all pending"),
+            Line::from(""),
+        ]);
+        lines.push(section(" Truncated tool output modal "));
+        lines.extend([
+            entry("⏎", "Proceed truncated"),
+            entry("^F", "Proceed full"),
+            entry("^C", "Condense truncated"),
+            entry("^G", "Condense full"),
+            entry("Del/Esc", "Discard output"),
+            entry("Tab", "Fold / unfold preview"),
+            Line::from(""),
+        ]);
+        lines.push(section(" Slash commands "));
+        for (name, desc, _) in SlashCommand::ALL {
+            lines.push(entry(&format!("/{name}"), desc));
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "  Tool commands: /<tool>:<action> (e.g. /git:status) — see /tools.",
+            Style::default().fg(theme::MODAL_MUTED),
+        )));
+
+        let max_scroll = lines.len().saturating_sub(inner_h);
+        self.help_scroll = self.help_scroll.min(max_scroll);
+        let visible: Vec<Line<'static>> = lines
+            .into_iter()
+            .skip(self.help_scroll)
+            .take(inner_h)
+            .collect();
+        f.render_widget(Paragraph::new(visible).block(block), chunks[0]);
+
+        let scroll_hint = if max_scroll > 0 {
+            "   [↑/↓] Scroll"
+        } else {
+            ""
+        };
+        let footer_lines = vec![hint_line(format!(
+            " [Esc/q/^B] Close{scroll_hint}   /help reopens this reference"
+        ))];
+        f.render_widget(Paragraph::new(footer_lines), chunks[1]);
     }
 
     pub(super) fn draw_context_menu(&self, f: &mut Frame, menu: &super::ContextMenu) {

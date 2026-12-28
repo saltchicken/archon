@@ -846,6 +846,7 @@ impl TuiApp {
             ActiveModal::Memory => self.draw_memory_modal(f),
             ActiveModal::State => self.draw_state_modal(f),
             ActiveModal::ConfirmCancel => self.draw_confirm_cancel_modal(f),
+            ActiveModal::Help => self.draw_help_modal(f),
             ActiveModal::None => {}
         }
 
@@ -1944,6 +1945,47 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(tools_text.contains("[-@sk]"), "{tools_text}");
+    }
+
+    #[test]
+    fn ctrl_slash_toggles_help_modal_and_esc_closes_it() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let mut app = TuiApp::new("test-model".into(), Config::default(), cmd_tx);
+
+        // Ctrl+/ opens the help modal from reading mode.
+        app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::CONTROL));
+        assert_eq!(app.modal, ActiveModal::Help);
+
+        // Ctrl+/ again toggles it closed.
+        app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::CONTROL));
+        assert_eq!(app.modal, ActiveModal::None);
+
+        // It also works from inside another modal (e.g. State).
+        app.modal = ActiveModal::State;
+        app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::CONTROL));
+        assert_eq!(app.modal, ActiveModal::Help);
+
+        // Esc closes it.
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.modal, ActiveModal::None);
+
+        // The modal renders hotkeys and slash commands.
+        app.modal = ActiveModal::Help;
+        app.help_scroll = 999; // clamped to the bottom so command rows are visible
+        let backend = ratatui::backend::TestBackend::new(100, 40);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| app.draw_help_modal(f)).unwrap();
+        let buf_text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(buf_text.contains("Keyboard Shortcuts & Commands"), "{buf_text}");
+        assert!(buf_text.contains("/auto_approve_all"), "{buf_text}");
     }
 
     #[test]

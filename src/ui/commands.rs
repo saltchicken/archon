@@ -15,6 +15,7 @@ pub(super) enum SlashCommand {
     Compact,
     Exit,
     Fork,
+    Help,
     Images,
     Jobs,
     Knowledge,
@@ -32,41 +33,54 @@ pub(super) enum SlashCommand {
 }
 
 impl SlashCommand {
-    pub const ALL: &[(&str, Self)] = &[
-        ("auto_approve_all", Self::AutoApproveAll),
-        ("cd", Self::Cd),
-        ("compact", Self::Compact),
-        ("exit", Self::Exit),
-        ("fork", Self::Fork),
-        ("images", Self::Images),
-        ("jobs", Self::Jobs),
-        ("knowledge", Self::Knowledge),
-        ("memory", Self::Memory),
-        ("pin", Self::Pin),
-        ("pins", Self::Pins),
-        ("plan", Self::Plan),
-        ("rename", Self::Rename),
-        ("reset", Self::Reset),
-        ("run", Self::Run),
-        ("state", Self::State),
-        ("tools", Self::Tools),
-        ("unpin", Self::Unpin),
-        ("videos", Self::Videos),
+    pub const ALL: &[(&str, &str, Self)] = &[
+        (
+            "auto_approve_all",
+            "Approve all tool calls for this session",
+            Self::AutoApproveAll,
+        ),
+        ("cd", "Show or change the working directory", Self::Cd),
+        ("compact", "Compact conversation history (@skill [focus])", Self::Compact),
+        ("exit", "Quit Archon", Self::Exit),
+        ("fork", "Fork the conversation from the last message", Self::Fork),
+        (
+            "help",
+            "Show this hotkey & command reference",
+            Self::Help,
+        ),
+        ("images", "Open the session images panel", Self::Images),
+        ("jobs", "List background jobs", Self::Jobs),
+        ("knowledge", "Query or manage working knowledge", Self::Knowledge),
+        ("memory", "View or edit persistent memory", Self::Memory),
+        ("pin", "Pin a URL or message for context", Self::Pin),
+        ("pins", "List pinned pages", Self::Pins),
+        ("plan", "Manage the session task plan", Self::Plan),
+        ("rename", "Rename the current session", Self::Rename),
+        ("reset", "Reset the chat", Self::Reset),
+        (
+            "run",
+            "Run a shell command (-c to include output in context)",
+            Self::Run,
+        ),
+        ("state", "Open the state panel (config/tools/pinned)", Self::State),
+        ("tools", "List or toggle tools", Self::Tools),
+        ("unpin", "Unpin a pinned page", Self::Unpin),
+        ("videos", "List session videos", Self::Videos),
     ];
 
     pub fn from_name(name: &str) -> Option<Self> {
         Self::ALL
             .iter()
-            .find(|(cmd, _)| cmd.eq_ignore_ascii_case(name))
-            .map(|(_, variant)| *variant)
+            .find(|(cmd, _, _)| cmd.eq_ignore_ascii_case(name))
+            .map(|(_, _, variant)| *variant)
     }
 
     pub fn matching_triggers(prefix: &str) -> Vec<String> {
         let lower = prefix.to_ascii_lowercase();
         Self::ALL
             .iter()
-            .filter(|(cmd, _)| cmd.starts_with(&lower))
-            .map(|(cmd, _)| format!("/{cmd}"))
+            .filter(|(cmd, _, _)| cmd.starts_with(&lower))
+            .map(|(cmd, _, _)| format!("/{cmd}"))
             .collect()
     }
 }
@@ -750,6 +764,11 @@ impl TuiApp {
             }
             Some(SlashCommand::Videos) => {
                 self.handle_videos_slash_command(raw_prompt, args);
+                false
+            }
+            Some(SlashCommand::Help) => {
+                self.help_scroll = 0;
+                self.modal = ActiveModal::Help;
                 false
             }
             Some(_) if !args.is_empty() => false,

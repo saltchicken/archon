@@ -75,6 +75,8 @@ pub(super) enum ActiveModal {
     State,
     /// Confirmation prompt shown when Esc is pressed while generation is in flight.
     ConfirmCancel,
+    /// Hotkey & slash-command reference (opened via Ctrl+/ or `/help`).
+    Help,
 }
 
 pub(super) struct PendingTruncatedUi {
@@ -318,6 +320,7 @@ pub struct TuiApp {
 
     pub(super) state_panel: StatePanel,
     pub(super) state_scroll: usize,
+    pub(super) help_scroll: usize,
     pub(super) state_image_idx: usize,
     pub(super) state_status_msg: Option<String>,
     pub(super) state_tools_skill: Option<String>,
@@ -467,6 +470,7 @@ impl TuiApp {
             hovered_header_msg: None,
             state_panel: StatePanel::default(),
             state_scroll: 0,
+            help_scroll: 0,
             state_image_idx: 0,
             state_status_msg: None,
             state_tools_skill: None,
@@ -618,7 +622,8 @@ impl TuiApp {
                     ActiveModal::Sessions
                     | ActiveModal::ModelSelect
                     | ActiveModal::State
-                    | ActiveModal::ConfirmCancel => {}
+                    | ActiveModal::ConfirmCancel
+                    | ActiveModal::Help => {}
                 }
             }
             Event::FocusGained => {
