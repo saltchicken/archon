@@ -1567,7 +1567,7 @@ pub(in crate::tools) fn canonical_if_under_image_dirs(
 ///
 /// - When `raw_image` is empty: uses the most recent TUI attachment, falling
 ///   back to the most recently generated image in the current session.
-/// - When `raw_image` is a session selector (`#N`, `img:N`, `img:last`,
+/// - When `raw_image` is a session selector (`i#N`, `img:N`, `img:last`,
 ///   `attachment`, `attachment:N`, `attachment:last`, `last_generated`,
 ///   `last_edited`, `last_screenshot`, `last_video`, or `last_video:last_frame`,
 ///   with optional leading `@`): resolves directly from the session image
@@ -2358,7 +2358,7 @@ pub(in crate::tools) fn format_saved_media(
     for item in media {
         let handle_tag = item
             .registry_id
-            .map(|id| format!(" [#{id}]"))
+            .map(|id| format!(" [i#{id}]"))
             .unwrap_or_default();
         if let Some(local) = &item.local_path {
             let _ = writeln!(out, "  {noun}: {}{handle_tag}", local.display());

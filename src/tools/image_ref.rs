@@ -2,7 +2,7 @@
 //! `image_ops`, `face`, `image_analyze`, `video_gen`, and `clipboard`.
 //!
 //! Supported session selectors (case-insensitive, optional leading `@`):
-//! - `#N` / `img:N` / `image:N` — 1-based monotonic handle in
+//! - `i#N` / `img#N` / `image#N` / `img:N` / `image:N` — 1-based monotonic handle in
 //!   [`SessionImageRegistry`](crate::attachments::SessionImageRegistry) across
 //!   all kinds (pastes, imports, screenshots, generated, edited, video frames).
 //! - `img:last` / `image:last` — most recently registered image of any kind.
@@ -104,15 +104,15 @@ pub(in crate::tools) fn resolve_empty_selector(
 
     match fallback {
         EmptyFallback::LatestAttachment => bail!(
-            "No input image. Pass `image=<path>` (or a selector like `#1`, `attachment`, `last_generated`) or attach an image in the TUI first."
+            "No input image. Pass `image=<path>` (or a selector like `i#1`, `attachment`, `last_generated`) or attach an image in the TUI first."
         ),
         EmptyFallback::LatestAttachmentOrGenerated => bail!(
-            "No attached image found. Attach an image in the TUI first, pass `#N` / `last_generated` / `last_video`, or pass a local image path or a file already on the ComfyUI server."
+            "No attached image found. Attach an image in the TUI first, pass `i#N` / `last_generated` / `last_video`, or pass a local image path or a file already on the ComfyUI server."
         ),
     }
 }
 
-/// Resolve a session image selector token (`#N`, `img:N`, `image:N`, `img:last`,
+/// Resolve a session image selector token (`i#N`, `img:N`, `image:N`, `img:last`,
 /// `attachment`, `attachment:last`, `attachment:N`, `last_generated`,
 /// `last_edited`, `last_screenshot`, `last_video`, `last_video:last_frame`,
 /// with optional leading `@`).
@@ -126,13 +126,13 @@ pub(in crate::tools) fn resolve_session_selector(
     let token = trimmed.strip_prefix('@').unwrap_or(trimmed);
     let lower = token.to_ascii_lowercase();
 
-    // `#N` handle (only when every character after `#` is an ASCII digit so
-    // unusual filenames like `#notes.png` still fall through to local paths).
-    if let Some(rest) = token.strip_prefix('#')
-        && !rest.is_empty()
-        && rest.bytes().all(|b| b.is_ascii_digit())
+    // `i#N` / `img#N` / `image#N` handle (symmetric with `v#N` / `video#N`).
+    if let Some(rest) = lower
+        .strip_prefix("i#")
+        .or_else(|| lower.strip_prefix("img#"))
+        .or_else(|| lower.strip_prefix("image#"))
     {
-        return Some(resolve_handle_id(trimmed, rest, ctx));
+        return Some(resolve_handle_id(trimmed, rest.trim(), ctx));
     }
 
     // `img:last` / `image:last`
@@ -167,7 +167,7 @@ pub(in crate::tools) fn resolve_session_selector(
                 .map(from_entry)
                 .ok_or_else(|| {
                     anyhow::anyhow!(
-                        "No attached image found for `{trimmed}`. Attach an image in the TUI first, or pass a local path or `#N` / `last_generated`."
+                        "No attached image found for `{trimmed}`. Attach an image in the TUI first, or pass a local path or `i#N` / `last_generated`."
                     )
                 }),
         );
@@ -250,7 +250,7 @@ fn format_attachment_out_of_range(trimmed: &str, ctx: &ToolContext) -> anyhow::E
 
     if attachments.is_empty() {
         return anyhow::anyhow!(
-            "Attachment `{trimmed}` not found (no user attachments staged). Attach an image in the TUI first, or pass `#N` / `last_generated` / a local path."
+            "Attachment `{trimmed}` not found (no user attachments staged). Attach an image in the TUI first, or pass `i#N` / `last_generated` / a local path."
         );
     }
 
@@ -269,7 +269,7 @@ fn format_attachment_out_of_range(trimmed: &str, ctx: &ToolContext) -> anyhow::E
 fn resolve_handle_id(raw: &str, id_str: &str, ctx: &ToolContext) -> Result<ResolvedImage> {
     let id = id_str.parse::<u64>().ok().filter(|&n| n >= 1).ok_or_else(|| {
         anyhow::anyhow!(
-            "Invalid image selector `{raw}`. Use a 1-based handle like `#1` or `img:1` (or `img:last`)."
+            "Invalid image selector `{raw}`. Use a 1-based handle like `i#1` or `img:1` (or `img:last`)."
         )
     })?;
     let entry = ctx
@@ -278,7 +278,7 @@ fn resolve_handle_id(raw: &str, id_str: &str, ctx: &ToolContext) -> Result<Resol
         .and_then(|r| r.get_by_id(id))
         .ok_or_else(|| {
             anyhow::anyhow!(
-                "Image `{raw}` not found in this session's image registry. Inspect available images in `/state images`."
+                "Image `{raw}` not found in this session's image registry. Inspect available images in `/state media`."
             )
         })?;
     if entry.is_external && !entry.path.is_file() {
@@ -319,7 +319,7 @@ fn validate_media_dir_match(canon: PathBuf, base_dir: &Path, ctx: &ToolContext) 
 ///
 /// Accepts:
 /// - Empty string -> resolved per `empty_fallback`
-/// - Any session selector (`#N`, `img:N`, `img:last`, `attachment`,
+/// - Any session selector (`i#N`, `img:N`, `img:last`, `attachment`,
 ///   `attachment:N`, `last_generated`, `last_edited`, `last_screenshot`,
 ///   `last_video`)
 /// - Bare image filename present in `image_output_dir`, `video_output_dir`,
@@ -472,19 +472,28 @@ mod tests {
         let ctx = make_ctx(tmp.path(), Arc::clone(&reg));
 
         assert_eq!(
-            resolve_local_image("#1", &ctx, EmptyFallback::LatestAttachment).unwrap(),
+            resolve_local_image("i#1", &ctx, EmptyFallback::LatestAttachment).unwrap(),
             ResolvedImage {
                 path: p_att.clone(),
                 registry_id: Some(1)
             }
         );
         assert_eq!(
-            resolve_local_image("@#2", &ctx, EmptyFallback::LatestAttachment).unwrap(),
+            resolve_local_image("I#1", &ctx, EmptyFallback::LatestAttachment).unwrap(),
+            ResolvedImage {
+                path: p_att.clone(),
+                registry_id: Some(1)
+            }
+        );
+        assert_eq!(
+            resolve_local_image("@i#2", &ctx, EmptyFallback::LatestAttachment).unwrap(),
             ResolvedImage {
                 path: e_gen.path.clone(),
                 registry_id: Some(2)
             }
         );
+        // Hard cutover: bare `#1` is no longer a session image handle.
+        assert!(resolve_session_selector("#1", &ctx).is_none());
         assert_eq!(
             resolve_local_image("img:3", &ctx, EmptyFallback::LatestAttachment).unwrap(),
             ResolvedImage {
@@ -561,8 +570,9 @@ mod tests {
         assert!(err.contains("Use `attachment` for the latest."), "{err}");
 
         // Invalid / missing handles fail fast.
-        assert!(resolve_local_image("#0", &ctx, EmptyFallback::LatestAttachment).is_err());
-        assert!(resolve_local_image("#99", &ctx, EmptyFallback::LatestAttachment).is_err());
+        assert!(resolve_local_image("i#0", &ctx, EmptyFallback::LatestAttachment).is_err());
+        assert!(resolve_local_image("i#99", &ctx, EmptyFallback::LatestAttachment).is_err());
+        assert!(resolve_local_image("#1", &ctx, EmptyFallback::LatestAttachment).is_err());
         assert!(resolve_local_image("img:abc", &ctx, EmptyFallback::LatestAttachment).is_err());
     }
 

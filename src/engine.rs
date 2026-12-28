@@ -774,11 +774,11 @@ impl CoreEngine {
                 self.handle_clear_images().await;
             }
             EngineCommand::ToggleImageQueued(id) => {
-                info!("Toggling prompt queue for image #{id}");
+                info!("Toggling prompt queue for image i#{id}");
                 self.handle_toggle_image_queued(id).await;
             }
             EngineCommand::RemoveImage(id) => {
-                info!("Removing image #{id}");
+                info!("Removing image i#{id}");
                 self.handle_remove_image(id).await;
             }
             EngineCommand::ToggleVideoQueued(id) => {

@@ -52,7 +52,7 @@ pub struct ChatMessage {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub images: Option<Vec<String>>,
     /// Transient per-image labels populated during turn hydration alongside
-    /// `images` (e.g. `"#1 · paste · 1280x720"`). Never serialized to disk.
+    /// `images` (e.g. `"i#1 · paste · 1280x720"`). Never serialized to disk.
     #[serde(skip)]
     pub image_labels: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]

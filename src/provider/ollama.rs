@@ -543,14 +543,14 @@ mod tests {
     fn build_payload_appends_image_manifest_when_image_labels_present() {
         let single = vec![ChatMessage {
             images: Some(vec!["b64_a".into()]),
-            image_labels: Some(vec!["#1 · paste · paste_0001.png (640x480)".into()]),
+            image_labels: Some(vec!["i#1 · paste · paste_0001.png (640x480)".into()]),
             ..ChatMessage::new("user", "inspect this")
         }];
         let p_single = build_payload("m", &single, "", 4096, None, None);
         let content_single = p_single["messages"][0]["content"].as_str().unwrap();
         assert!(content_single.contains("inspect this"), "{content_single}");
         assert!(
-            content_single.contains("[Attached image: #1 · paste · paste_0001.png (640x480)]"),
+            content_single.contains("[Attached image: i#1 · paste · paste_0001.png (640x480)]"),
             "{content_single}"
         );
         assert_eq!(p_single["messages"][0]["images"], json!(["b64_a"]));
@@ -558,15 +558,15 @@ mod tests {
         let multi = vec![ChatMessage {
             images: Some(vec!["b64_a".into(), "b64_b".into()]),
             image_labels: Some(vec![
-                "#1 · paste · paste_0001.png (640x480)".into(),
-                "#2 · import · file_0002.png (800x600)".into(),
+                "i#1 · paste · paste_0001.png (640x480)".into(),
+                "i#2 · import · file_0002.png (800x600)".into(),
             ]),
             ..ChatMessage::new("user", "compare")
         }];
         let p_multi = build_payload("m", &multi, "", 4096, None, None);
         let content_multi = p_multi["messages"][0]["content"].as_str().unwrap();
         assert!(
-            content_multi.contains("[Attached images (in order):\n  1. #1 · paste · paste_0001.png (640x480)\n  2. #2 · import · file_0002.png (800x600)\n]"),
+            content_multi.contains("[Attached images (in order):\n  1. i#1 · paste · paste_0001.png (640x480)\n  2. i#2 · import · file_0002.png (800x600)\n]"),
             "{content_multi}"
         );
     }

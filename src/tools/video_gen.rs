@@ -1669,7 +1669,7 @@ fn format_ref_video_result(
     }
     if last_frames.iter().any(|item| item.local_path.is_some()) {
         let handle = last_frame_id
-            .map(|id| format!(", handle: #{id}"))
+            .map(|id| format!(", handle: i#{id}"))
             .unwrap_or_default();
         let _ = writeln!(
             out,
@@ -1984,7 +1984,7 @@ fn format_video_result(
     }
     if last_frames.iter().any(|item| item.local_path.is_some()) {
         let handle = last_frame_id
-            .map(|id| format!(", handle: #{id}"))
+            .map(|id| format!(", handle: i#{id}"))
             .unwrap_or_default();
         let _ = writeln!(
             out,

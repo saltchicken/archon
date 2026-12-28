@@ -120,7 +120,7 @@ fn coerce_positional_value(raw: &str) -> Value {
 }
 
 /// Resolve the image source for `copy_image` via the unified session image
-/// resolver (`#N`, `img:N`, `attachment`, `attachment:N`, `last_generated`,
+/// resolver (`i#N`, `img:N`, `attachment`, `attachment:N`, `last_generated`,
 /// `last_edited`, `last_screenshot`, `last_video`, or a local path).
 fn resolve_copy_source(raw: &str, ctx: &ToolContext) -> Result<PathBuf> {
     resolve_local_image(raw, ctx, EmptyFallback::LatestAttachment).map(|r| r.path)
@@ -139,7 +139,7 @@ fn do_read_text(max_chars: Option<usize>) -> Result<String> {
 fn do_read_image(ctx: &ToolContext) -> Result<String> {
     // Option A: capture into the active session registry as a ref-only image
     // (`queued_for_prompt = false`) so tools never hijack the user's prompt tray,
-    // while keeping the TUI inline preview (`image: <path>`) and `#N` handle.
+    // while keeping the TUI inline preview (`image: <path>`) and `i#N` handle.
     if let Some(staging) = ctx.attachments.as_ref() {
         let entry = staging.paste_clipboard_with_queued(false)?;
         let id = entry.id;
@@ -147,7 +147,7 @@ fn do_read_image(ctx: &ToolContext) -> Result<String> {
         let _ = write!(out, "image: {}", entry.path.display());
         let _ = writeln!(
             out,
-            "\nClipboard image (#{id}) captured as a ref-only session image — inspect with `image_analyze(\"#{id}\")` or reference `#{id}` in image tools."
+            "\nClipboard image (i#{id}) captured as a ref-only session image — inspect with `image_analyze(\"i#{id}\")` or reference `i#{id}` in image tools."
         );
         return Ok(out);
     }

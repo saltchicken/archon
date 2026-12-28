@@ -1137,9 +1137,9 @@ impl TuiApp {
                         let id = selected.id;
                         let will_queue = !selected.queued_for_prompt;
                         self.state_status_msg = Some(if will_queue {
-                            format!("Queued #{id} for next prompt")
+                            format!("Queued i#{id} for next prompt")
                         } else {
-                            format!("Removed #{id} from prompt queue")
+                            format!("Removed i#{id} from prompt queue")
                         });
                         let _ = self.cmd_tx.send(EngineCommand::ToggleImageQueued(id));
                     }
@@ -1160,7 +1160,7 @@ impl TuiApp {
                 let handle = if self.state_media_idx < img_count {
                     self.attachments
                         .get(self.state_media_idx)
-                        .map(|a| format!("#{}", a.id))
+                        .map(|a| format!("i#{}", a.id))
                 } else {
                     self.video_attachments
                         .get(self.state_media_idx - img_count)
@@ -1194,7 +1194,7 @@ impl TuiApp {
                         let id = selected.id;
                         match copy_image_to_clipboard(&selected.path) {
                             Ok(()) => {
-                                self.state_status_msg = Some(format!("Copied #{id} to clipboard"));
+                                self.state_status_msg = Some(format!("Copied i#{id} to clipboard"));
                             }
                             Err(e) => {
                                 self.state_status_msg = Some(format!("Copy failed: {e}"));
@@ -1232,7 +1232,7 @@ impl TuiApp {
                         let id = selected.id;
                         match super::open::open_image_file(&selected.path) {
                             Ok(()) => {
-                                self.state_status_msg = Some(format!("Opened #{id} in viewer"));
+                                self.state_status_msg = Some(format!("Opened i#{id} in viewer"));
                             }
                             Err(e) => {
                                 self.state_status_msg = Some(format!("Open failed: {e}"));
@@ -1273,10 +1273,10 @@ impl TuiApp {
                     self.config.app.max_inline_image_turns,
                 ) {
                     self.state_status_msg =
-                        Some(format!("Cannot remove #{id} while visible to the model"));
+                        Some(format!("Cannot remove i#{id} while visible to the model"));
                     return;
                 }
-                self.state_status_msg = Some(format!("Removed #{id}"));
+                self.state_status_msg = Some(format!("Removed i#{id}"));
                 let _ = self.cmd_tx.send(EngineCommand::RemoveImage(id));
             }
         } else if let Some(vid) = self.video_attachments.get(self.state_media_idx - img_count) {

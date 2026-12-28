@@ -216,7 +216,7 @@ impl ImageKind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageAttachment {
-    /// Monotonic 1-based handle within the session (`#1`, `#2`, ...).
+    /// Monotonic 1-based handle within the session (`i#1`, `i#2`, ...).
     pub id: u64,
     pub path: PathBuf,
     pub name: String,
@@ -224,7 +224,7 @@ pub struct ImageAttachment {
     pub mime: String,
     pub dimensions: (u32, u32),
     pub size_kb: u64,
-    /// Optional parent image handle (lineage, e.g. `#3` edited from `#1`).
+    /// Optional parent image handle (lineage, e.g. `i#3` edited from `i#1`).
     pub parent_id: Option<u64>,
     /// True when backed by an external durable path on disk rather than a
     /// staged file in the ephemeral `img_dir`.
@@ -871,23 +871,23 @@ impl SessionImageRegistry {
 
     /// Format a compact Markdown catalog stub of all images currently tracked in
     /// the session, used in compaction checkpoints so the model retains handle
-    /// awareness (`#1`, `#2`, ...) after earlier messages are summarized away.
+    /// awareness (`i#1`, `i#2`, ...) after earlier messages are summarized away.
     pub fn format_catalog_stub(&self) -> Option<String> {
         let entries = self.list_attachments();
         if entries.is_empty() {
             return None;
         }
         let mut out = String::from(
-            "### Session Images Still Available\nReference any of these by handle (`#N`) in `image_analyze`, `image_gen`, `image_ops`, `video_gen`, or `clipboard`:\n",
+            "### Session Images Still Available\nReference any of these by handle (`i#N`) in `image_analyze`, `image_gen`, `image_ops`, `video_gen`, or `clipboard`:\n",
         );
         for e in entries {
             let lineage = e
                 .parent_id
-                .map(|p| format!(" ← `#{p}`"))
+                .map(|p| format!(" ← `i#{p}`"))
                 .unwrap_or_default();
             let _ = writeln!(
                 out,
-                "- `#{}` [{}] `{}` ({}x{}){lineage}",
+                "- `i#{}` [{}] `{}` ({}x{}){lineage}",
                 e.id,
                 e.kind.as_str(),
                 e.name,
@@ -1614,9 +1614,9 @@ mod tests {
             .register_external(&big_jpg, ImageKind::Generated, Some(1))
             .unwrap();
         let stub = staging.format_catalog_stub().unwrap();
-        assert!(stub.contains("`#1` [import]"), "{stub}");
-        assert!(stub.contains("`#2` [generated]"), "{stub}");
-        assert!(stub.contains("← `#1`"), "{stub}");
+        assert!(stub.contains("`i#1` [import]"), "{stub}");
+        assert!(stub.contains("`i#2` [generated]"), "{stub}");
+        assert!(stub.contains("← `i#1`"), "{stub}");
     }
 
     #[test]

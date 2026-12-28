@@ -462,24 +462,10 @@ pub(super) fn compute_completion(
     let (tok_start, tok_end, _full_tok, tok_before_cursor) =
         token_at_cursor(current_line, cursor_col);
 
-    // Inline media mentions (`v#...` or `#...`) work anywhere in any line/mode,
-    // except inside `/pin` CSS selectors or when no media of that kind exists.
-    let in_pin_cmd = mode == PromptMode::Command
-        && lines
-            .first()
-            .and_then(|l| l.trim_start().strip_prefix('/'))
-            .and_then(|r| r.split_whitespace().next())
-            .is_some_and(|c| c.eq_ignore_ascii_case("pin"));
-
-    if !in_pin_cmd
-        && let Some(media_snap) = try_inline_media_completion(
-            mode,
-            cursor_row,
-            tok_start,
-            tok_end,
-            tok_before_cursor,
-            ctx,
-        )
+    // Inline media mentions (`i#...` or `v#...`) work anywhere in any line/mode
+    // when at least one session image or video exists.
+    if let Some(media_snap) =
+        try_inline_media_completion(mode, cursor_row, tok_start, tok_end, tok_before_cursor, ctx)
     {
         return media_snap;
     }
@@ -651,16 +637,22 @@ fn try_inline_media_completion(
         });
     }
 
-    // Image handle `#...` (digits only after `#` so `#heading` markdown stays untouched)
-    if let Some(rest) = tok_before.strip_prefix('#') {
-        if ctx.attachments.is_empty() || !rest.chars().all(|c| c.is_ascii_digit()) {
+    // Image handle `i#...` (symmetric with `v#...`; bare `#` stays free for issues/tasks/markdown)
+    if let Some(rest) = tok_before
+        .strip_prefix("i#")
+        .or_else(|| tok_before.strip_prefix("I#"))
+    {
+        if ctx.attachments.is_empty() {
             return None;
         }
         let mut candidates = Vec::new();
         for img in ctx.attachments {
-            let label = format!("#{}", img.id);
+            let label = format!("i#{}", img.id);
             let id_str = img.id.to_string();
-            let Some((score, idx)) = fuzzy_match(rest, &id_str) else {
+            let matched = fuzzy_match(rest, &id_str)
+                .map(|(sc, idx)| (sc + 50, offset_indices(idx, 2)))
+                .or_else(|| fuzzy_match(rest, &img.name).map(|(sc, _)| (sc, Vec::new())));
+            let Some((score, match_indices)) = matched else {
                 continue;
             };
             let (w, h) = img.dimensions;
@@ -682,7 +674,7 @@ fn try_inline_media_completion(
                 description: format!("{}{dims}{queued}", img.name),
                 shortcut: None,
                 detail: Some(format!("{} · {} KB", img.path.display(), img.size_kb)),
-                match_indices: offset_indices(idx, 1),
+                match_indices,
                 score,
                 submit_on_enter: false,
             });
@@ -2120,9 +2112,9 @@ mod tests {
             workspace_root: tmp.path(),
         };
 
-        let img_snap = compute_completion(&["Compare #".into()], 0, 9, &ctx);
+        let img_snap = compute_completion(&["Compare i#".into()], 0, 10, &ctx);
         assert_eq!(img_snap.candidates.len(), 1);
-        assert_eq!(img_snap.candidates[0].label, "#1");
+        assert_eq!(img_snap.candidates[0].label, "i#1");
         assert_eq!(img_snap.replace_start_col, 8);
 
         let vid_snap = compute_completion(&["Trim v#".into()], 0, 7, &ctx);
@@ -2130,9 +2122,17 @@ mod tests {
         assert_eq!(vid_snap.candidates[0].label, "v#2");
         assert_eq!(vid_snap.replace_start_col, 5);
 
-        // `#heading` is NOT an image handle.
-        let heading = compute_completion(&["#heading".into()], 0, 8, &ctx);
-        assert!(heading.candidates.is_empty());
+        // Bare `#1` and `#heading` do NOT trigger image completion (hard cutover to `i#`).
+        assert!(
+            compute_completion(&["Fix #1".into()], 0, 6, &ctx)
+                .candidates
+                .is_empty()
+        );
+        assert!(
+            compute_completion(&["#heading".into()], 0, 8, &ctx)
+                .candidates
+                .is_empty()
+        );
     }
 
     #[test]

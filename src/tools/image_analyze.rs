@@ -191,7 +191,7 @@ fn format_response(
             .map_or_else(|| item.path.display().to_string(), String::from);
         let handle = item
             .registry_id
-            .map(|id| format!(" #{id}"))
+            .map(|id| format!(" i#{id}"))
             .unwrap_or_default();
         let kb = (item.bytes_sent / 1024).max(1);
         if item.orig_dims == item.sent_dims {

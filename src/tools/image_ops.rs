@@ -161,7 +161,7 @@ pub struct ImageArgs {
 // ── Input resolution ─────────────────────────────────────────────────────────
 
 /// Resolve the input image to a readable local path via the unified session
-/// image resolver (`#N`, `img:N`, `attachment`, `attachment:N`,
+/// image resolver (`i#N`, `img:N`, `attachment`, `attachment:N`,
 /// `last_generated`, `last_edited`, `last_screenshot`, `last_video`, or local
 /// path).
 pub(super) fn resolve_input_image(raw: &str, ctx: &ToolContext) -> Result<PathBuf> {
@@ -563,7 +563,7 @@ fn finish(
     let (w, h) = out.dimensions();
     let handle_tag = registered
         .as_ref()
-        .map(|e| format!(" [#{}]", e.id))
+        .map(|e| format!(" [i#{}]", e.id))
         .unwrap_or_default();
     let mut s = String::new();
     let _ = writeln!(
@@ -1122,13 +1122,13 @@ mod tests {
         // Resize `#1` -> registers `#2` (Edited, parent_id = Some(1)).
         let resize_args: ImageArgs = serde_json::from_value(serde_json::json!({
             "action": "resize",
-            "image": "#1",
+            "image": "i#1",
             "width": 16,
             "height": 8
         }))
         .unwrap();
         let out1 = Tool::execute(resize_args, &ctx).unwrap();
-        assert!(out1.contains("[#2]"), "{out1}");
+        assert!(out1.contains("[i#2]"), "{out1}");
         let e2 = reg.get_by_id(2).unwrap();
         assert_eq!(e2.kind, crate::attachments::ImageKind::Edited);
         assert_eq!(e2.parent_id, Some(1));
@@ -1142,7 +1142,7 @@ mod tests {
         }))
         .unwrap();
         let out2 = Tool::execute(flip_args, &ctx).unwrap();
-        assert!(out2.contains("[#3]"), "{out2}");
+        assert!(out2.contains("[i#3]"), "{out2}");
         let e3 = reg.get_by_id(3).unwrap();
         assert_eq!(e3.kind, crate::attachments::ImageKind::Edited);
         assert_eq!(e3.parent_id, Some(2));

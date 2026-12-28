@@ -951,10 +951,10 @@ fn hydrate_messages_for_turn(
                 if let Some(entry) = entry {
                     let lineage = entry
                         .parent_id
-                        .map(|p| format!(" ← #{p}"))
+                        .map(|p| format!(" ← i#{p}"))
                         .unwrap_or_default();
                     stub_lines.push(format!(
-                        "  - #{} [{}] {} ({}x{}){lineage}",
+                        "  - i#{} [{}] {} ({}x{}){lineage}",
                         entry.id,
                         entry.kind.as_str(),
                         entry.name,
@@ -964,9 +964,9 @@ fn hydrate_messages_for_turn(
                 } else if let Some(id) = maybe_id {
                     match maybe_name.as_deref() {
                         Some(name) => stub_lines
-                            .push(format!("  - #{id} {name} (removed from session catalog)")),
+                            .push(format!("  - i#{id} {name} (removed from session catalog)")),
                         None => {
-                            stub_lines.push(format!("  - #{id} (removed from session catalog)"))
+                            stub_lines.push(format!("  - i#{id} (removed from session catalog)"))
                         }
                     }
                 } else if let Some(name) = maybe_name.as_deref() {
@@ -1024,11 +1024,11 @@ fn hydrate_messages_for_turn(
                 let label = if let Some(e) = entry.as_ref() {
                     let sent_dims =
                         crate::attachments::vision_target_dims(e.dimensions, vision_max_dim);
-                    let lineage = e.parent_id.map(|p| format!(" ← #{p}")).unwrap_or_default();
+                    let lineage = e.parent_id.map(|p| format!(" ← i#{p}")).unwrap_or_default();
                     if e.dimensions.0 > 0 && e.dimensions.1 > 0 {
                         if sent_dims != e.dimensions {
                             format!(
-                                "#{} · {} · {} ({}x{} → {}x{}){lineage}",
+                                "i#{} · {} · {} ({}x{} → {}x{}){lineage}",
                                 e.id,
                                 e.kind.as_str(),
                                 e.name,
@@ -1039,7 +1039,7 @@ fn hydrate_messages_for_turn(
                             )
                         } else {
                             format!(
-                                "#{} · {} · {} ({}x{}){lineage}",
+                                "i#{} · {} · {} ({}x{}){lineage}",
                                 e.id,
                                 e.kind.as_str(),
                                 e.name,
@@ -1048,12 +1048,12 @@ fn hydrate_messages_for_turn(
                             )
                         }
                     } else {
-                        format!("#{} · {} · {}{lineage}", e.id, e.kind.as_str(), e.name)
+                        format!("i#{} · {} · {}{lineage}", e.id, e.kind.as_str(), e.name)
                     }
                 } else if let Some(id) = maybe_id {
                     match maybe_name.as_deref() {
-                        Some(name) => format!("#{id} · {name}"),
-                        None => format!("#{id}"),
+                        Some(name) => format!("i#{id} · {name}"),
+                        None => format!("i#{id}"),
                     }
                 } else {
                     maybe_name.clone().unwrap_or_default()
@@ -1516,13 +1516,13 @@ mod tests {
         // Keep only the latest 2 image turns, downscaling >800px.
         let hydrated = hydrate_messages_for_turn(msgs.clone(), &sessions, "s1", &registry, 800, 2);
 
-        // Turn 0 is pruned: no raw image bytes, metadata stub appended with `#1` handle.
+        // Turn 0 is pruned: no raw image bytes, metadata stub appended with `i#1` handle.
         assert!(hydrated[0].images.is_none());
         assert!(hydrated[0].content.contains("First screenshot"));
-        assert!(hydrated[0].content.contains("#1 [import]"));
+        assert!(hydrated[0].content.contains("i#1 [import]"));
         assert!(hydrated[0].content.contains("320x240"));
 
-        // Turn 2 (1600x800) is hydrated & downscaled to 800x400 JPEG with `#2` label.
+        // Turn 2 (1600x800) is hydrated & downscaled to 800x400 JPEG with `i#2` label.
         let b64_2 = &hydrated[2].images.as_ref().unwrap()[0];
         assert!(b64_2.starts_with("/9j/"));
         let decoded_2 = image::load_from_memory(
@@ -1532,13 +1532,13 @@ mod tests {
         assert_eq!((decoded_2.width(), decoded_2.height()), (800, 400));
         let labels_2 = hydrated[2].image_labels.as_ref().unwrap();
         assert_eq!(labels_2.len(), 1);
-        assert!(labels_2[0].contains("#2"), "{labels_2:?}");
+        assert!(labels_2[0].contains("i#2"), "{labels_2:?}");
         assert!(labels_2[0].contains("1600x800 → 800x400"), "{labels_2:?}");
 
-        // Turn 4 (400x300) is hydrated verbatim with `#3` label.
+        // Turn 4 (400x300) is hydrated verbatim with `i#3` label.
         assert_eq!(hydrated[4].images.as_ref().map(Vec::len), Some(1));
         let labels_4 = hydrated[4].image_labels.as_ref().unwrap();
-        assert!(labels_4[0].contains("#3"), "{labels_4:?}");
+        assert!(labels_4[0].contains("i#3"), "{labels_4:?}");
         assert!(labels_4[0].contains("400x300"), "{labels_4:?}");
 
         // Unlimited (`max_inline_image_turns = 0`) hydrates all 3.

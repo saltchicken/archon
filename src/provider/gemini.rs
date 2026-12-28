@@ -680,8 +680,8 @@ mod tests {
         let msgs = vec![ChatMessage {
             images: Some(vec![png, jpg]),
             image_labels: Some(vec![
-                "#1 · paste · paste_0001.png (640x480)".into(),
-                "#2 · generated · out.png (1600x800 → 1280x640) ← #1".into(),
+                "i#1 · paste · paste_0001.png (640x480)".into(),
+                "i#2 · generated · out.png (1600x800 → 1280x640) ← i#1".into(),
             ]),
             ..ChatMessage::new("user", "compare these")
         }];
@@ -691,12 +691,12 @@ mod tests {
         assert_eq!(parts[0]["text"], json!("compare these"));
         assert_eq!(
             parts[1]["text"],
-            json!("[Image #1 · paste · paste_0001.png (640x480)]")
+            json!("[Image i#1 · paste · paste_0001.png (640x480)]")
         );
         assert_eq!(parts[2]["inlineData"]["mimeType"], json!("image/png"));
         assert_eq!(
             parts[3]["text"],
-            json!("[Image #2 · generated · out.png (1600x800 → 1280x640) ← #1]")
+            json!("[Image i#2 · generated · out.png (1600x800 → 1280x640) ← i#1]")
         );
         assert_eq!(parts[4]["inlineData"]["mimeType"], json!("image/jpeg"));
     }

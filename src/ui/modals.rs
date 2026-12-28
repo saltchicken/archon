@@ -416,7 +416,7 @@ impl TuiApp {
             .attachments
             .iter()
             .filter(|a| a.queued_for_prompt)
-            .map(|a| format!("#{}", a.id))
+            .map(|a| format!("i#{}", a.id))
             .collect();
         let queued_videos: Vec<String> = self
             .video_attachments
@@ -1465,8 +1465,8 @@ impl TuiApp {
                 ImageVisibility::Visible { .. } => ("visible", theme::BORDER_MODAL_ACCENT),
                 ImageVisibility::Ref { .. } => ("ref", theme::MODAL_MUTED),
             };
-            let lineage = a.parent_id.map(|p| format!(" ← #{p}")).unwrap_or_default();
-            let id_str = format!("{prefix}#{} ", a.id);
+            let lineage = a.parent_id.map(|p| format!(" ← i#{p}")).unwrap_or_default();
+            let id_str = format!("{prefix}i#{} ", a.id);
             let status_str = format!("[{status_label}] ");
             let kind_str = format!("[{}] ", a.kind.as_str());
             let fixed_w = id_str.chars().count()
@@ -1634,13 +1634,13 @@ impl TuiApp {
                 };
                 let lineage_part = selected
                     .parent_id
-                    .map(|p| format!(" · ← #{p}"))
+                    .map(|p| format!(" · ← i#{p}"))
                     .unwrap_or_default();
                 let display_path = crate::config::format_tilde_path(&selected.path);
                 let meta_lines = vec![
                     Line::from(Span::styled(
                         format!(
-                            " #{} · {} · {dims_part} ({}KB)",
+                            " i#{} · {} · {dims_part} ({}KB)",
                             selected.id,
                             selected.kind.as_str(),
                             selected.size_kb
@@ -1747,7 +1747,7 @@ impl TuiApp {
                         "   [d] Remove"
                     };
                     hint_line(format!(
-                        " [Tab/1-4] Tabs   [Space] Queue   [⏎] Insert #{}   [y] Copy   [o] Open{remove_hint}   [Esc] Close",
+                        " [Tab/1-4] Tabs   [Space] Queue   [⏎] Insert i#{}   [y] Copy   [o] Open{remove_hint}   [Esc] Close",
                         sel.id
                     ))
                 } else {
@@ -1822,8 +1822,8 @@ impl TuiApp {
                 "Shell command in workspace root — adds output to context (+CTX)",
             ),
             entry(
-                "#N / v#N",
-                "Inline image (#1) or video (v#1) mention anywhere in prompt",
+                "i#N / v#N",
+                "Inline image (i#1) or video (v#1) mention anywhere in prompt",
             ),
             Line::from(""),
         ]);

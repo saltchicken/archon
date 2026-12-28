@@ -213,7 +213,9 @@ impl CoreEngine {
                 self.config.app.max_inline_image_turns,
             )
         {
-            info!("Refusing to remove image #{id} while visible in the active conversation window");
+            info!(
+                "Refusing to remove image i#{id} while visible in the active conversation window"
+            );
             return;
         }
 

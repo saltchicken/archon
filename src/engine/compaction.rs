@@ -164,7 +164,7 @@ pub(super) fn should_auto_compact(
 }
 
 /// Appends a session image catalog stub to a compaction summary when images are
-/// still available in the session registry so the model retains `#N` handle
+/// still available in the session registry so the model retains `i#N` handle
 /// awareness after earlier turns are summarized away.
 pub(super) fn append_image_catalog_stub(summary: &str, catalog_stub: Option<&str>) -> String {
     let trimmed_summary = summary.trim();
@@ -1423,12 +1423,12 @@ mod tests {
             "Summary body"
         );
 
-        let stub = "### Session Images Still Available\n- `#1` [paste] `paste_0001.png` (640x480)";
+        let stub = "### Session Images Still Available\n- `i#1` [paste] `paste_0001.png` (640x480)";
         let merged = append_image_catalog_stub("Summary body", Some(stub));
         assert!(merged.starts_with("Summary body\n\n### Session Images Still Available"));
-        assert!(merged.contains("`#1` [paste]"));
+        assert!(merged.contains("`i#1` [paste]"));
 
         let msgs = build_compacted_messages(&merged, 10, None, &[]);
-        assert!(msgs[1].content.contains("`#1` [paste]"));
+        assert!(msgs[1].content.contains("`i#1` [paste]"));
     }
 }

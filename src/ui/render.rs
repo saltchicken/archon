@@ -92,7 +92,7 @@ fn is_message_header_line(line: &Line<'_>) -> bool {
 
 fn image_badge(m: &ChatMessage) -> String {
     if let Some(ids) = m.image_ids.as_ref().filter(|v| !v.is_empty()) {
-        let handles: Vec<String> = ids.iter().map(|id| format!("#{id}")).collect();
+        let handles: Vec<String> = ids.iter().map(|id| format!("i#{id}")).collect();
         return format!(" [{}]", handles.join(", "));
     }
     m.images
@@ -1982,9 +1982,9 @@ mod tests {
             .map(|c| c.symbol())
             .collect();
         assert!(buf_text.contains("Images (2, 1 queued)"), "{buf_text}");
-        assert!(buf_text.contains("#1 [queued] [paste]"), "{buf_text}");
-        assert!(buf_text.contains("#2 [ref] [generated]"), "{buf_text}");
-        assert!(buf_text.contains("← #1"), "{buf_text}");
+        assert!(buf_text.contains("i#1 [queued] [paste]"), "{buf_text}");
+        assert!(buf_text.contains("i#2 [ref] [generated]"), "{buf_text}");
+        assert!(buf_text.contains("← i#1"), "{buf_text}");
         assert!(buf_text.contains("16x16 (2KB)"), "{buf_text}");
         assert!(
             !buf_text.contains("(preview unavailable)"),
@@ -2004,7 +2004,7 @@ mod tests {
         assert!(
             app.state_status_msg
                 .as_deref()
-                .is_some_and(|s| s.contains("Queued #2"))
+                .is_some_and(|s| s.contains("Queued i#2"))
         );
 
         // `d` emits RemoveImage for selected #2.
@@ -2019,7 +2019,7 @@ mod tests {
         app.text_area.move_cursor(ratatui_textarea::CursorMove::End);
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(app.modal, ActiveModal::Prompt);
-        assert_eq!(app.text_area.lines().join("\n"), "Edit #2 ");
+        assert_eq!(app.text_area.lines().join("\n"), "Edit i#2 ");
 
         // Prompt modal displays queued-images badge in its title when typing normally.
         terminal.draw(|f| app.draw(f)).unwrap();
@@ -2031,7 +2031,7 @@ mod tests {
             .map(|c| c.symbol())
             .collect();
         assert!(
-            prompt_buf.contains("Prompt") && prompt_buf.contains("1 image queued (#1)"),
+            prompt_buf.contains("Prompt") && prompt_buf.contains("1 image queued (i#1)"),
             "{prompt_buf}"
         );
     }
@@ -2071,8 +2071,8 @@ mod tests {
             sent: true,
         }];
 
-        // Chat badge shows `[#1]` instead of `[+1 img]`.
-        assert_eq!(image_badge(&app.messages[0]), " [#1]");
+        // Chat badge shows `[i#1]` instead of `[+1 img]`.
+        assert_eq!(image_badge(&app.messages[0]), " [i#1]");
 
         app.modal = ActiveModal::State;
         app.state_panel = super::super::StatePanel::Media;
@@ -2088,7 +2088,7 @@ mod tests {
             .map(|c| c.symbol())
             .collect();
         assert!(buf_text.contains("Images (1, 1 visible)"), "{buf_text}");
-        assert!(buf_text.contains("#1 [visible] [paste]"), "{buf_text}");
+        assert!(buf_text.contains("i#1 [visible] [paste]"), "{buf_text}");
         assert!(buf_text.contains("visible to model (turn 1"), "{buf_text}");
         assert!(
             !buf_text.contains("[d] Remove"),
@@ -2104,7 +2104,7 @@ mod tests {
         assert!(
             app.state_status_msg
                 .as_deref()
-                .is_some_and(|s| s.contains("Cannot remove #1 while visible")),
+                .is_some_and(|s| s.contains("Cannot remove i#1 while visible")),
             "status message: {:?}",
             app.state_status_msg
         );

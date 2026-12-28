@@ -1501,7 +1501,7 @@ pub struct AppSettings {
     /// Maximum number of recent user turns whose raw inline image bytes are
     /// hydrated into each LLM request (default: `4`; `0` = unlimited). Older
     /// image-bearing turns stay intact in chat history/SQLite, while the wire
-    /// payload replaces their raw bytes with a compact `#N` metadata stub so
+    /// payload replaces their raw bytes with a compact `i#N` metadata stub so
     /// the model can still inspect or edit them via tools on demand.
     pub max_inline_image_turns: usize,
     /// Settings for the `subagent` tool (isolated agent loop).

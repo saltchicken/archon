@@ -696,7 +696,7 @@ impl AsyncTool for Tool {
                                 anyhow::anyhow!("Screenshot staging task panicked: {e}")
                             })??;
                     return Ok(format!(
-                        "Captured screenshot #{} ({}x{}, {byte_len} bytes) as a ref-only session image — inspect with `image_analyze(\"#{}\")` or reference `#{}` in image tools.\n  image: {}",
+                        "Captured screenshot i#{} ({}x{}, {byte_len} bytes) as a ref-only session image — inspect with `image_analyze(\"i#{}\")` or reference `i#{}` in image tools.\n  image: {}",
                         entry.id,
                         entry.dimensions.0,
                         entry.dimensions.1,

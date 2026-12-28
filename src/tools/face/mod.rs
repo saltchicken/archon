@@ -89,7 +89,7 @@ pub struct FaceArgs {
     action: FaceAction,
     /// Input image (or primary reference image for `compare`/`rank`): local path
     /// (workspace, configured image output dir, temp dir, or `read_roots`) or
-    /// session selector (`#N`, `attachment`, `attachment:N`, `last_generated`,
+    /// session selector (`i#N`, `attachment`, `attachment:N`, `last_generated`,
     /// `last_edited`, `last_video:last_frame`). Defaults to the latest attachment
     /// when omitted for `detect`/`crop`/`blur` (and for `compare`/`rank` when
     /// `reference_images` is also empty).
@@ -421,7 +421,7 @@ fn execute_with_detections(
                     resolve_output_path(&args.output, false, "face_detect", None, input, fmt, ctx)?;
                 save_rgba(&annotated, &out_path, fmt, args.quality)?;
                 let handle = register_edited(input, &out_path, ctx)
-                    .map(|id| format!(" [#{id}]"))
+                    .map(|id| format!(" [i#{id}]"))
                     .unwrap_or_default();
                 let size = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
                 let _ = writeln!(
@@ -468,7 +468,7 @@ fn execute_with_detections(
                 let rgba = cropped.to_rgba8();
                 save_rgba(&rgba, &out_path, fmt, args.quality)?;
                 let handle = register_edited(input, &out_path, ctx)
-                    .map(|id| format!(" [#{id}]"))
+                    .map(|id| format!(" [i#{id}]"))
                     .unwrap_or_default();
                 let size = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
                 let align_note = roll_deg
@@ -509,7 +509,7 @@ fn execute_with_detections(
             )?;
             save_rgba(&canvas, &out_path, fmt, args.quality)?;
             let handle = register_edited(input, &out_path, ctx)
-                .map(|id| format!(" [#{id}]"))
+                .map(|id| format!(" [i#{id}]"))
                 .unwrap_or_default();
             let size = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
             let mut s = String::new();
@@ -1529,7 +1529,7 @@ mod tests {
         assert!(out_detect.contains("Detected 1 face(s)"), "{out_detect}");
         assert!(out_detect.contains("score=0.940"), "{out_detect}");
         assert!(out_detect.contains("image:"), "{out_detect}");
-        assert!(out_detect.contains("[#2]"), "{out_detect}");
+        assert!(out_detect.contains("[i#2]"), "{out_detect}");
 
         // 2. Smart crop with aspect_ratio + resize + align
         let mut crop_args = default_args(FaceAction::Crop);
