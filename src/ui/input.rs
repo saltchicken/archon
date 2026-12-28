@@ -377,9 +377,26 @@ impl TuiApp {
                 }
                 return;
             }
-            // The prompt overlay is keyboard-driven; ignore pointer events so they
-            // don't fall through to the chat-area hit-testing beneath it.
-            ActiveModal::Prompt => return,
+            // Scroll wheel navigates the completion popover when open; other pointer
+            // events are absorbed so they don't fall through to chat hit-testing.
+            ActiveModal::Prompt => {
+                if self.is_completion_popup_open() {
+                    let count = self.prompt_completion.snapshot.candidates.len();
+                    match mouse.kind {
+                        MouseEventKind::ScrollUp if count > 0 => {
+                            self.prompt_completion.selected =
+                                self.prompt_completion.selected.saturating_sub(1);
+                        }
+                        MouseEventKind::ScrollDown
+                            if self.prompt_completion.selected + 1 < count =>
+                        {
+                            self.prompt_completion.selected += 1;
+                        }
+                        _ => {}
+                    }
+                }
+                return;
+            }
             ActiveModal::Help => return,
             ActiveModal::State => {
                 match mouse.kind {
@@ -979,6 +996,8 @@ impl TuiApp {
                     self.state_status_msg = None;
                     self.inline_images.clear_modal_preview();
                     self.modal = ActiveModal::Prompt;
+                    self.prompt_completion.dismissed = false;
+                    self.refresh_prompt_completion();
                 }
             }
             KeyCode::Char('y' | 'c') if !ctrl => {
@@ -1116,6 +1135,9 @@ impl TuiApp {
             // Tab opens the prompt overlay (works even mid-stream to allow interjections).
             KeyCode::Tab if !ctrl && !shift && !alt => {
                 self.modal = ActiveModal::Prompt;
+                self.refresh_skills_for_prompt();
+                self.prompt_completion.dismissed = false;
+                self.refresh_prompt_completion();
                 if self.prompt_history_idx.is_none() {
                     let _ = self.cmd_tx.send(EngineCommand::RefreshPromptHistory);
                 }
@@ -1135,9 +1157,14 @@ impl TuiApp {
     fn handle_prompt_modal_key(&mut self, key: KeyEvent, ctrl: bool, shift: bool) -> bool {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
 
-        // Escape closes the prompt (consistent with every other modal).
+        // Layered Escape: dismiss the completion popover first; a second Esc
+        // closes the prompt overlay.
         if key.code == KeyCode::Esc {
-            self.modal = ActiveModal::None;
+            if self.is_completion_popup_open() {
+                self.prompt_completion.dismissed = true;
+            } else {
+                self.modal = ActiveModal::None;
+            }
             return false;
         }
 
@@ -1147,17 +1174,73 @@ impl TuiApp {
         }
 
         match key.code {
+            KeyCode::BackTab => {
+                if self.is_completion_popup_open() {
+                    let count = self.prompt_completion.snapshot.candidates.len();
+                    if count > 0 {
+                        self.prompt_completion.selected = if self.prompt_completion.selected == 0 {
+                            count - 1
+                        } else {
+                            self.prompt_completion.selected - 1
+                        };
+                    }
+                }
+            }
             KeyCode::Tab if !ctrl && !shift && !alt => {
-                if !self.try_tab_complete_prompt() {
-                    self.prompt_history_idx = None;
-                    self.text_area.input(key);
+                if self.is_completion_popup_open() {
+                    let sel = self.prompt_completion.selected;
+                    self.accept_completion_candidate(sel, true);
+                } else {
+                    self.prompt_completion.dismissed = false;
+                    self.refresh_prompt_completion();
+                    let count = self.prompt_completion.snapshot.candidates.len();
+                    if count == 1 {
+                        self.accept_completion_candidate(0, true);
+                    } else if count == 0 {
+                        self.prompt_history_idx = None;
+                        self.text_area.input(key);
+                        self.refresh_prompt_completion();
+                    }
                 }
             }
             KeyCode::Enter if shift => {
                 self.prompt_history_idx = None;
                 self.text_area.insert_newline();
+                self.prompt_completion.dismissed = false;
+                self.refresh_prompt_completion();
             }
             KeyCode::Enter => {
+                if self.is_completion_popup_open() {
+                    let sel = self.prompt_completion.selected;
+                    if let Some(cand) = self.prompt_completion.snapshot.candidates.get(sel).cloned()
+                    {
+                        let row = self.prompt_completion.snapshot.replace_row;
+                        let start_col = self.prompt_completion.snapshot.replace_start_col;
+                        let end_col = self.prompt_completion.snapshot.replace_end_col;
+                        let cur_token = self
+                            .text_area
+                            .lines()
+                            .get(row)
+                            .map(|l| {
+                                let sb = super::completion::char_to_byte_idx(l, start_col);
+                                let eb = super::completion::char_to_byte_idx(l, end_col);
+                                &l[sb..eb]
+                            })
+                            .unwrap_or("");
+
+                        let already_exact = cur_token.eq_ignore_ascii_case(&cand.insert_text);
+                        if !already_exact {
+                            if cand.submit_on_enter {
+                                self.accept_completion_candidate(sel, false);
+                                // Fall through to submit immediately below.
+                            } else {
+                                self.accept_completion_candidate(sel, true);
+                                return false;
+                            }
+                        }
+                    }
+                }
+
                 let should_exit = self.submit_prompt();
                 // Return to reading mode unless a slash command opened another modal.
                 if !should_exit && self.modal == ActiveModal::Prompt {
@@ -1166,21 +1249,41 @@ impl TuiApp {
                 return should_exit;
             }
             KeyCode::Up if !ctrl && !shift => {
-                if self.is_prompt_empty() {
+                if self.is_completion_popup_open() {
+                    let count = self.prompt_completion.snapshot.candidates.len();
+                    if count > 0 {
+                        self.prompt_completion.selected = if self.prompt_completion.selected == 0 {
+                            count - 1
+                        } else {
+                            self.prompt_completion.selected - 1
+                        };
+                    }
+                } else if self.is_prompt_empty() {
                     if let Some(idx) = self.prompt_history.len().checked_sub(1) {
                         self.prompt_history_idx = Some(idx);
                         self.text_area = super::create_text_area_with(&self.prompt_history[idx]);
+                        self.prompt_completion.dismissed = true;
+                        self.refresh_prompt_completion();
                     }
                 } else if let Some(idx) = self.prompt_history_idx {
                     let prev_idx = idx.saturating_sub(1);
                     self.prompt_history_idx = Some(prev_idx);
                     self.text_area = super::create_text_area_with(&self.prompt_history[prev_idx]);
+                    self.prompt_completion.dismissed = true;
+                    self.refresh_prompt_completion();
                 } else {
                     self.text_area.input(key);
+                    self.refresh_prompt_completion();
                 }
             }
             KeyCode::Down if !ctrl && !shift => {
-                if !self.is_prompt_empty()
+                if self.is_completion_popup_open() {
+                    let count = self.prompt_completion.snapshot.candidates.len();
+                    if count > 0 {
+                        self.prompt_completion.selected =
+                            (self.prompt_completion.selected + 1) % count;
+                    }
+                } else if !self.is_prompt_empty()
                     && let Some(idx) = self.prompt_history_idx
                 {
                     if idx + 1 < self.prompt_history.len() {
@@ -1188,20 +1291,27 @@ impl TuiApp {
                         self.prompt_history_idx = Some(next_idx);
                         self.text_area =
                             super::create_text_area_with(&self.prompt_history[next_idx]);
+                        self.prompt_completion.dismissed = true;
+                        self.refresh_prompt_completion();
                     } else {
                         self.prompt_history_idx = None;
                         self.text_area = super::create_text_area();
+                        self.reset_prompt_completion();
                     }
                 } else {
                     self.text_area.input(key);
+                    self.refresh_prompt_completion();
                 }
             }
             KeyCode::Char('c') if ctrl => {
                 self.text_area = super::create_text_area();
+                self.reset_prompt_completion();
             }
             _ => {
                 self.prompt_history_idx = None;
                 self.text_area.input(key);
+                self.prompt_completion.dismissed = false;
+                self.refresh_prompt_completion();
             }
         }
         false

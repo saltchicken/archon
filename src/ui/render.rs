@@ -1811,7 +1811,10 @@ mod tests {
             .iter()
             .map(|c| c.symbol())
             .collect();
-        assert!(buf_text.contains("Keyboard Shortcuts & Commands"), "{buf_text}");
+        assert!(
+            buf_text.contains("Keyboard Shortcuts & Commands"),
+            "{buf_text}"
+        );
         assert!(buf_text.contains("/auto_approve_all"), "{buf_text}");
     }
 
@@ -2028,7 +2031,7 @@ mod tests {
             .map(|c| c.symbol())
             .collect();
         assert!(
-            prompt_buf.contains("Prompt — 1 image queued (#1)"),
+            prompt_buf.contains("Prompt") && prompt_buf.contains("1 image queued (#1)"),
             "{prompt_buf}"
         );
     }
@@ -2168,8 +2171,107 @@ mod tests {
             .map(|c| c.symbol())
             .collect();
         assert!(
-            buf_text.contains("Prompt — 1 video queued (v#1 demo clip.mp4 30fps)"),
+            buf_text.contains("Prompt")
+                && buf_text.contains("1 video queued (v#1 demo clip.mp4 30fps)"),
             "{buf_text}"
+        );
+    }
+
+    #[test]
+    fn prompt_popover_chains_completions_supports_layered_esc_and_auto_grows() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let mut app = TuiApp::new("test-model".into(), Config::default(), cmd_tx);
+        app.modal = ActiveModal::Prompt;
+
+        let backend = TestBackend::new(110, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        // Type `/st` -> completion popover appears with `/state` and shortcut `^B`.
+        for ch in ['/', 's', 't'] {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert!(app.is_completion_popup_open());
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let buf_text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(buf_text.contains("Command"), "{buf_text}");
+        assert!(buf_text.contains("/state"), "{buf_text}");
+        assert!(buf_text.contains("^B"), "{buf_text}");
+
+        // Tab accepts `/state ` and immediately chains into `/state` subcommands.
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.text_area.lines().join("\n"), "/state ");
+        assert!(app.is_completion_popup_open());
+        let sub_labels: Vec<&str> = app
+            .prompt_completion
+            .snapshot
+            .candidates
+            .iter()
+            .map(|c| c.label.as_str())
+            .collect();
+        assert!(sub_labels.contains(&"config"), "{sub_labels:?}");
+        assert!(sub_labels.contains(&"tools"), "{sub_labels:?}");
+
+        // First Esc dismisses the completion popover (staying in Prompt modal) and
+        // collapses to the 1-line Signature Bar.
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.modal, ActiveModal::Prompt);
+        assert!(!app.is_completion_popup_open());
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let sig_buf: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(sig_buf.contains("/state"), "{sig_buf}");
+        assert!(
+            sig_buf.contains("[config|tools|pinned|images]"),
+            "{sig_buf}"
+        );
+
+        // Second Esc closes the prompt overlay cleanly.
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.modal, ActiveModal::None);
+
+        // Re-open with Tab, clear, and verify `::` +CTX tool mode + auto-growing multiline height.
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.modal, ActiveModal::Prompt);
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        for ch in [':', ':', 'g', 'i', 't'] {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let tool_buf: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(tool_buf.contains("Tool (+CTX)"), "{tool_buf}");
+        assert!(tool_buf.contains("::git"), "{tool_buf}");
+
+        // Auto-grow check: multi-line prompt gets taller than single-line prompt.
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        let single_h =
+            app.active_overlay_rects(ratatui::layout::Rect::new(0, 0, 110, 30))[0].height;
+        for _ in 0..5 {
+            app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+        }
+        let multi_h = app.active_overlay_rects(ratatui::layout::Rect::new(0, 0, 110, 30))[0].height;
+        assert!(
+            multi_h > single_h,
+            "expected prompt box to auto-grow: single={single_h}, multi={multi_h}"
         );
     }
 }

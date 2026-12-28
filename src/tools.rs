@@ -53,7 +53,7 @@ pub use executor::groups::{
 };
 use executor::load_tools;
 pub use executor::utils::path::{canonicalize_workspace_dir, workspace_root_from_config};
-pub use manual::parse_manual_tool_call;
+pub use manual::{ToolArgSpec, parse_manual_tool_call, tool_arg_specs};
 
 pub const LOAD_TOOLS_NAME: &str = executor::load_tools::Tool::NAME;
 pub const ASK_USER_NAME: &str = ask_user::Tool::NAME;
@@ -1270,17 +1270,25 @@ pub fn format_call_summary(call: &ToolCall) -> String {
     }
 }
 
-pub fn parse_slash_tool_prefix(raw_prompt: &str) -> Option<(bool, &str)> {
+/// Parses a leading manual tool sigil (`:` for local, `::` for +CTX).
+///
+/// Rejects `:::`, leading whitespace, and non-identifier starts (e.g. `:)` or
+/// `:3`) so emoticons and ordinary prose pass through as normal prompts.
+pub fn parse_colon_tool_prefix(raw_prompt: &str) -> Option<(bool, &str)> {
     let trimmed = raw_prompt.trim();
-    if trimmed.starts_with("///") {
+    if trimmed.starts_with(":::") {
         return None;
     }
-    let (include_in_context, rest) = if let Some(r) = trimmed.strip_prefix("//") {
+    let (include_in_context, rest) = if let Some(r) = trimmed.strip_prefix("::") {
         (true, r)
     } else {
-        (false, trimmed.strip_prefix('/')?)
+        (false, trimmed.strip_prefix(':')?)
     };
-    if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+    if !rest
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+    {
         return None;
     }
     Some((include_in_context, rest))

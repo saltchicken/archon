@@ -1,4 +1,6 @@
+mod command_spec;
 mod commands;
+mod completion;
 mod events;
 mod images;
 mod input;
@@ -256,6 +258,16 @@ impl ContextMenu {
     }
 }
 
+#[derive(Debug, Default)]
+struct PromptCompletionState {
+    snapshot: completion::CompletionSnapshot,
+    selected: usize,
+    scroll: usize,
+    /// Set when the user explicitly dismisses the popover with Esc; cleared on
+    /// any subsequent edit, cursor change, or explicit Tab completion.
+    dismissed: bool,
+}
+
 pub struct TuiApp {
     pub(super) model: String,
     pub(super) config: Config,
@@ -292,6 +304,7 @@ pub struct TuiApp {
     pub(super) session_input_tokens: u64,
     pub(super) session_output_tokens: u64,
     pub(super) text_area: TextArea<'static>,
+    prompt_completion: PromptCompletionState,
     pub(super) prompt_history: Vec<String>,
     pub(super) prompt_history_idx: Option<usize>,
 
@@ -446,6 +459,7 @@ impl TuiApp {
             session_input_tokens: 0,
             session_output_tokens: 0,
             text_area: create_text_area(),
+            prompt_completion: PromptCompletionState::default(),
             prompt_history: Vec::new(),
             prompt_history_idx: None,
             chat_scroll: 0,
@@ -511,6 +525,106 @@ impl TuiApp {
             .map(std::path::PathBuf::from)
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| std::path::PathBuf::from("."))
+    }
+
+    pub(super) fn refresh_skills_for_prompt(&mut self) {
+        self.config.skills = crate::skills::discover_skills_with_groups(
+            &self.config.app.skills_dir,
+            &self.config.tool_groups,
+        );
+    }
+
+    pub(super) fn is_completion_popup_open(&self) -> bool {
+        !self.prompt_completion.dismissed && !self.prompt_completion.snapshot.candidates.is_empty()
+    }
+
+    pub(super) fn refresh_prompt_completion(&mut self) {
+        let prev_label = self
+            .prompt_completion
+            .snapshot
+            .candidates
+            .get(self.prompt_completion.selected)
+            .map(|c| c.label.clone());
+
+        let cursor = self.text_area.cursor();
+        let (row, col) = (cursor.0, cursor.1);
+        let ws = self.workspace_root();
+        let ctx = completion::CompletionContext {
+            config: &self.config,
+            attachments: &self.attachments,
+            video_attachments: &self.video_attachments,
+            pinned_pages: &self.pinned_pages,
+            background_tasks: &self.background_tasks,
+            workspace_root: &ws,
+        };
+        let snapshot = completion::compute_completion(self.text_area.lines(), row, col, &ctx);
+
+        let selected = prev_label
+            .and_then(|lbl| snapshot.candidates.iter().position(|c| c.label == lbl))
+            .unwrap_or(0)
+            .min(snapshot.candidates.len().saturating_sub(1));
+
+        self.prompt_completion.snapshot = snapshot;
+        self.prompt_completion.selected = selected;
+        if self.prompt_completion.scroll > selected {
+            self.prompt_completion.scroll = selected;
+        }
+        if self.prompt_completion.snapshot.candidates.is_empty() {
+            self.prompt_completion.scroll = 0;
+        }
+    }
+
+    pub(super) fn reset_prompt_completion(&mut self) {
+        self.prompt_completion = PromptCompletionState::default();
+    }
+
+    /// Replaces the active completion token span with `candidates[idx]` and
+    /// immediately refreshes completion so chained stages (e.g. `/state ` →
+    /// subcommands or `/cd src/` → subdirs) open seamlessly.
+    pub(super) fn accept_completion_candidate(
+        &mut self,
+        idx: usize,
+        allow_trailing_space: bool,
+    ) -> bool {
+        let Some(cand) = self.prompt_completion.snapshot.candidates.get(idx).cloned() else {
+            return false;
+        };
+        let row = self.prompt_completion.snapshot.replace_row;
+        let start_col = self.prompt_completion.snapshot.replace_start_col;
+        let end_col = self.prompt_completion.snapshot.replace_end_col;
+
+        let mut lines: Vec<String> = self.text_area.lines().to_vec();
+        let Some(target_line) = lines.get_mut(row) else {
+            return false;
+        };
+
+        let start_byte = completion::char_to_byte_idx(target_line, start_col);
+        let end_byte = completion::char_to_byte_idx(target_line, end_col);
+        let before = &target_line[..start_byte];
+        let after = &target_line[end_byte..];
+        let add_space =
+            allow_trailing_space && cand.append_space && !after.starts_with(char::is_whitespace);
+        let space = if add_space { " " } else { "" };
+        let new_col = start_col + cand.insert_text.chars().count() + usize::from(add_space);
+        *target_line = format!("{before}{}{space}{after}", cand.insert_text);
+
+        let mut ta = TextArea::from(lines);
+        ta.set_block(
+            titled_block(" Prompt ").border_style(Style::default().fg(theme::BORDER_PROMPT)),
+        );
+        ta.set_cursor_line_style(Style::default());
+        ta.set_cursor_style(cursor_style(true));
+        ta.set_wrap_mode(WrapMode::WordOrGlyph);
+        ta.move_cursor(CursorMove::Jump(
+            u16::try_from(row).unwrap_or(u16::MAX),
+            u16::try_from(new_col).unwrap_or(u16::MAX),
+        ));
+
+        self.text_area = ta;
+        self.prompt_history_idx = None;
+        self.prompt_completion.dismissed = false;
+        self.refresh_prompt_completion();
+        true
     }
 
     pub(super) fn chat_area_block<'a>(&self, title: impl Into<Line<'a>>) -> Block<'a> {
@@ -611,6 +725,8 @@ impl TuiApp {
                         } else {
                             self.prompt_history_idx = None;
                             self.text_area.insert_str(text.replace('\r', ""));
+                            self.prompt_completion.dismissed = false;
+                            self.refresh_prompt_completion();
                         }
                     }
                     ActiveModal::None => {

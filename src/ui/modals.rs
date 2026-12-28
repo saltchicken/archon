@@ -1,6 +1,9 @@
 use super::{
-    ActiveModal, SessionView, StatePanel, TuiApp, chat_block, create_memory_area,
-    render::sanitize_line, theme, titled_block,
+    ActiveModal, SessionView, StatePanel, TuiApp, chat_block,
+    completion::{CandidateKind, CompletionCandidate, PromptMode, SignatureHelp},
+    create_memory_area,
+    render::sanitize_line,
+    theme, titled_block,
 };
 use crate::config::{Memory, load_memory};
 use crate::engine::{EngineCommand, TruncatedToolAction};
@@ -8,10 +11,11 @@ use crate::session::{SessionSummary, truncate_str};
 use ratatui::{
     Frame,
     layout::{Constraint, Direction, Layout, Rect},
-    style::{Modifier, Style},
+    style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Widget, Wrap},
+    widgets::{Block, Borders, Clear, List, ListItem, Padding, Paragraph, Widget, Wrap},
 };
+use textwrap::core::display_width;
 
 fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
     let split = |dir, pct, rect| {
@@ -56,9 +60,80 @@ fn top_right_rect(
     Rect::new(x, y, width, height)
 }
 
-/// Centered rect for the toggleable prompt overlay.
-fn prompt_modal_rect(r: Rect) -> Rect {
-    centered_rect(80, 30, r)
+/// Maximum visible rows in the floating completion popover (excluding borders).
+const MAX_POPOVER_ITEMS: usize = 8;
+
+#[derive(Debug, Clone, Copy)]
+struct PromptLayout {
+    prompt_box: Rect,
+    footer: Rect,
+    popover: Option<Rect>,
+    signature_bar: Option<Rect>,
+    bounding: Rect,
+}
+
+fn prompt_mode_color(mode: PromptMode) -> Color {
+    match mode {
+        PromptMode::Normal => theme::BORDER_PROMPT,
+        PromptMode::Command => theme::BORDER_PROMPT_CMD,
+        PromptMode::ToolLocal => theme::BORDER_PROMPT_TOOL,
+        PromptMode::ToolContext => theme::BORDER_PROMPT_TOOL_CTX,
+        PromptMode::Skill => theme::BORDER_PROMPT_SKILL,
+        PromptMode::ShellLocal => theme::BORDER_PROMPT_SHELL,
+        PromptMode::ShellContext => theme::BORDER_PROMPT_SHELL_CTX,
+    }
+}
+
+fn candidate_badge_color(kind: CandidateKind) -> Color {
+    match kind {
+        CandidateKind::Command | CandidateKind::Subcommand => theme::COMPLETION_BADGE_CMD,
+        CandidateKind::Tool | CandidateKind::ToolAction => theme::COMPLETION_BADGE_TOOL,
+        CandidateKind::ToolCtx => theme::COMPLETION_BADGE_TOOL_CTX,
+        CandidateKind::Skill | CandidateKind::MultiStepSkill => theme::COMPLETION_BADGE_SKILL,
+        CandidateKind::Arg | CandidateKind::Choice | CandidateKind::Group => {
+            theme::COMPLETION_BADGE_ARG
+        }
+        CandidateKind::Image | CandidateKind::Video | CandidateKind::Path | CandidateKind::Dir => {
+            theme::COMPLETION_BADGE_MEDIA
+        }
+        CandidateKind::Model | CandidateKind::Job | CandidateKind::PinnedPage => theme::MODAL_HINT,
+    }
+}
+
+fn build_highlighted_label_spans(
+    label: &str,
+    match_indices: &[usize],
+    base_style: Style,
+    match_style: Style,
+    pad_to_width: usize,
+) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let mut buf = String::new();
+    let mut cur_matched = false;
+
+    for (idx, ch) in label.chars().enumerate() {
+        let is_match = match_indices.binary_search(&idx).is_ok();
+        if !buf.is_empty() && is_match != cur_matched {
+            spans.push(Span::styled(
+                std::mem::take(&mut buf),
+                if cur_matched { match_style } else { base_style },
+            ));
+        }
+        cur_matched = is_match;
+        buf.push(ch);
+    }
+    if !buf.is_empty() {
+        spans.push(Span::styled(
+            buf,
+            if cur_matched { match_style } else { base_style },
+        ));
+    }
+
+    let w = display_width(label);
+    if pad_to_width > w {
+        spans.push(Span::styled(" ".repeat(pad_to_width - w), base_style));
+    }
+    spans
 }
 
 fn render_modal_at<W: Widget>(f: &mut Frame, area: Rect, widget: W) {
@@ -168,7 +243,7 @@ impl TuiApp {
         let mut rects = Vec::new();
         match self.modal {
             ActiveModal::None => {}
-            ActiveModal::Prompt => rects.push(prompt_modal_rect(screen)),
+            ActiveModal::Prompt => rects.push(self.compute_prompt_layout(screen).bounding),
             ActiveModal::AddFile => rects.push(centered_rect(60, 20, screen)),
             ActiveModal::Sessions => rects.push(centered_rect(72, 62, screen)),
             ActiveModal::ToolApproval => rects.push(top_right_rect(55, 55, 72, 20, screen)),
@@ -263,20 +338,80 @@ impl TuiApp {
         render_modal(f, 60, 20, widget);
     }
 
-    /// Renders the toggleable prompt input as a bottom-anchored overlay.
-    pub(super) fn draw_prompt_modal(&mut self, f: &mut Frame) {
-        let area = prompt_modal_rect(f.area());
-        f.render_widget(Clear, area);
+    /// Computes bottom-anchored auto-growing geometry for the prompt card,
+    /// floating completion popover, optional collapsed signature bar, and footer.
+    fn compute_prompt_layout(&self, screen: Rect) -> PromptLayout {
+        let max_w = screen.width.saturating_sub(2).max(1);
+        let width = ((screen.width.saturating_mul(90)) / 100)
+            .max(44.min(max_w))
+            .min(max_w);
+        let x = screen.x + screen.width.saturating_sub(width) / 2;
 
-        let footer_lines = vec![hint_line(
-            " [⏎] Send   [⇧⏎] Newline   [↑/↓] History   [Tab] Complete   [Esc] Close",
-        )];
+        // Estimate wrapped visual lines inside the prompt text area.
+        let inner_w = usize::from(width.saturating_sub(4)).max(1);
+        let wrapped_lines: usize = self
+            .text_area
+            .lines()
+            .iter()
+            .map(|l| {
+                let w = display_width(l);
+                w.div_ceil(inner_w).max(1)
+            })
+            .sum::<usize>()
+            .max(1);
 
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Fill(1), Constraint::Length(1)])
-            .split(area);
+        let bottom_margin = u16::from(screen.height >= 12);
+        let max_inner_h = (screen.height / 3).max(3);
+        let inner_h = (wrapped_lines as u16).clamp(2, max_inner_h);
+        let max_box_h = screen.height.saturating_sub(bottom_margin + 1).max(3);
+        let box_h = (inner_h + 2).min(max_box_h);
+        let footer_h = u16::from(screen.height > box_h);
 
+        let footer_y = screen.y
+            + screen
+                .height
+                .saturating_sub(bottom_margin.saturating_add(footer_h));
+        let box_y = footer_y.saturating_sub(box_h);
+
+        let prompt_box = Rect::new(x, box_y, width, box_h);
+        let footer = Rect::new(x, footer_y, width, footer_h);
+
+        let avail_above = box_y.saturating_sub(screen.y);
+        let popup_open = self.is_completion_popup_open();
+
+        let (popover, signature_bar) = if popup_open && avail_above >= 3 {
+            let item_count = self.prompt_completion.snapshot.candidates.len();
+            let visible = item_count
+                .min(MAX_POPOVER_ITEMS)
+                .min(usize::from(avail_above.saturating_sub(2)))
+                .max(1);
+            let pop_h = visible as u16 + 2;
+            let pop_y = box_y.saturating_sub(pop_h);
+            (Some(Rect::new(x, pop_y, width, pop_h)), None)
+        } else if self.prompt_completion.snapshot.signature.is_some() && avail_above >= 1 {
+            let sig_y = box_y.saturating_sub(1);
+            (None, Some(Rect::new(x, sig_y, width, 1)))
+        } else {
+            (None, None)
+        };
+
+        let top_y = popover
+            .map(|r| r.y)
+            .or_else(|| signature_bar.map(|r| r.y))
+            .unwrap_or(prompt_box.y);
+        let bottom_y = footer.y.saturating_add(footer.height);
+        let bounding = Rect::new(x, top_y, width, bottom_y.saturating_sub(top_y));
+
+        PromptLayout {
+            prompt_box,
+            footer,
+            popover,
+            signature_bar,
+            bounding,
+        }
+    }
+
+    fn queued_attachments_badge(&self) -> Option<String> {
         let queued_images: Vec<String> = self
             .attachments
             .iter()
@@ -296,19 +431,19 @@ impl TuiApp {
                 format!("v#{} {}{fps_tag}", v.id, v.name)
             })
             .collect();
-        let title = match (queued_images.is_empty(), queued_videos.is_empty()) {
-            (true, true) => " Prompt ".to_string(),
+        match (queued_images.is_empty(), queued_videos.is_empty()) {
+            (true, true) => None,
             (false, true) => {
                 let noun = if queued_images.len() == 1 {
                     "image"
                 } else {
                     "images"
                 };
-                format!(
-                    " Prompt — {} {noun} queued ({}) ",
+                Some(format!(
+                    " {} {noun} queued ({}) ",
                     queued_images.len(),
                     queued_images.join(", ")
-                )
+                ))
             }
             (true, false) => {
                 let noun = if queued_videos.len() == 1 {
@@ -316,11 +451,11 @@ impl TuiApp {
                 } else {
                     "videos"
                 };
-                format!(
-                    " Prompt — {} {noun} queued ({}) ",
+                Some(format!(
+                    " {} {noun} queued ({}) ",
                     queued_videos.len(),
                     queued_videos.join(", ")
-                )
+                ))
             }
             (false, false) => {
                 let inoun = if queued_images.len() == 1 {
@@ -333,26 +468,288 @@ impl TuiApp {
                 } else {
                     "videos"
                 };
-                format!(
-                    " Prompt — {} {inoun} ({}), {} {vnoun} ({}) queued ",
+                Some(format!(
+                    " {} {inoun} ({}), {} {vnoun} ({}) queued ",
                     queued_images.len(),
                     queued_images.join(", "),
                     queued_videos.len(),
                     queued_videos.join(", "),
-                )
+                ))
             }
-        };
-        self.text_area.set_block(
-            titled_block(title).border_style(Style::default().fg(theme::BORDER_PROMPT)),
-        );
+        }
+    }
+
+    fn draw_completion_popover(&mut self, f: &mut Frame, area: Rect) {
+        f.render_widget(Clear, area);
+
+        let visible_rows = usize::from(area.height.saturating_sub(2)).max(1);
+        let total = self.prompt_completion.snapshot.candidates.len();
+        if total == 0 {
+            return;
+        }
+        let selected = self.prompt_completion.selected.min(total - 1);
+        self.prompt_completion.selected = selected;
+
+        if selected < self.prompt_completion.scroll {
+            self.prompt_completion.scroll = selected;
+        } else if selected >= self.prompt_completion.scroll + visible_rows {
+            self.prompt_completion.scroll = selected + 1 - visible_rows;
+        }
+        let scroll = self.prompt_completion.scroll;
+        let end = (scroll + visible_rows).min(total);
+
+        let title_left = format!(" {} ({total}) ", self.prompt_completion.snapshot.title);
+        let mut block = Block::default()
+            .borders(Borders::ALL)
+            .padding(Padding::horizontal(1))
+            .border_style(Style::default().fg(theme::COMPLETION_BORDER))
+            .title_top(Line::from(Span::styled(
+                title_left,
+                Style::default()
+                    .fg(theme::MODAL_TITLE_ACCENT)
+                    .add_modifier(Modifier::BOLD),
+            )));
+
+        if total > visible_rows {
+            block = block.title_top(
+                Line::from(Span::styled(
+                    format!(" {}–{} of {total} ", scroll + 1, end),
+                    Style::default().fg(theme::SIGNATURE_MUTED),
+                ))
+                .right_aligned(),
+            );
+        }
+
+        if let Some(detail) = self
+            .prompt_completion
+            .snapshot
+            .candidates
+            .get(selected)
+            .and_then(|c| c.detail.as_deref())
+        {
+            let max_detail = usize::from(area.width.saturating_sub(6)).max(10);
+            let shown = truncate_str(detail, max_detail);
+            block = block.title_bottom(Line::from(Span::styled(
+                format!(" {shown} "),
+                Style::default().fg(theme::COMPLETION_DETAIL),
+            )));
+        }
+
+        let inner_w = usize::from(block.inner(area).width).max(1);
+        let visible_slice: &[CompletionCandidate] =
+            &self.prompt_completion.snapshot.candidates[scroll..end];
+
+        let max_label_w = visible_slice
+            .iter()
+            .map(|c| display_width(&c.label))
+            .max()
+            .unwrap_or(8)
+            .clamp(10, (inner_w / 3).max(12));
+
+        let items: Vec<ListItem> = visible_slice
+            .iter()
+            .enumerate()
+            .map(|(offset, cand)| {
+                let is_sel = scroll + offset == selected;
+                let marker = if is_sel { "▸ " } else { "  " };
+                let marker_style = if is_sel {
+                    Style::default()
+                        .fg(theme::COMPLETION_SELECTED)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                };
+                let label_base = if is_sel {
+                    Style::default()
+                        .fg(theme::COMPLETION_SELECTED)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                };
+                let match_style = Style::default()
+                    .fg(theme::COMPLETION_MATCH)
+                    .add_modifier(Modifier::BOLD);
+
+                let badge_text = format!("[{:^5}]", cand.kind.badge());
+                let badge_style = Style::default().fg(candidate_badge_color(cand.kind));
+
+                let mut spans = Vec::new();
+                spans.push(Span::styled(marker, marker_style));
+
+                let display_label = truncate_str(&cand.label, max_label_w);
+                spans.extend(build_highlighted_label_spans(
+                    &display_label,
+                    &cand.match_indices,
+                    label_base,
+                    match_style,
+                    max_label_w,
+                ));
+                spans.push(Span::raw(" "));
+                spans.push(Span::styled(badge_text.clone(), badge_style));
+
+                let used_prefix = 2 + max_label_w + 1 + display_width(&badge_text);
+                let shortcut_text = cand
+                    .shortcut
+                    .as_deref()
+                    .map(|sc| format!("  {sc}"))
+                    .unwrap_or_default();
+                let shortcut_w = display_width(&shortcut_text);
+
+                if inner_w > used_prefix + 2 {
+                    let avail_for_desc = inner_w.saturating_sub(used_prefix + 2).saturating_sub(
+                        if inner_w > used_prefix + shortcut_w + 8 {
+                            shortcut_w
+                        } else {
+                            0
+                        },
+                    );
+                    if avail_for_desc > 0 && !cand.description.is_empty() {
+                        let desc = truncate_str(&cand.description, avail_for_desc);
+                        let desc_w = display_width(&desc);
+                        let desc_style = if is_sel {
+                            Style::default().fg(Color::White)
+                        } else {
+                            Style::default().fg(theme::COMPLETION_DESC)
+                        };
+                        spans.push(Span::raw("  "));
+                        spans.push(Span::styled(desc, desc_style));
+                        if !shortcut_text.is_empty() && inner_w > used_prefix + shortcut_w + 8 {
+                            let pad = avail_for_desc.saturating_sub(desc_w);
+                            if pad > 0 {
+                                spans.push(Span::raw(" ".repeat(pad)));
+                            }
+                            spans.push(Span::styled(
+                                shortcut_text,
+                                Style::default().fg(theme::MODAL_HINT),
+                            ));
+                        }
+                    } else if !shortcut_text.is_empty() && inner_w > used_prefix + shortcut_w + 2 {
+                        let pad = inner_w.saturating_sub(used_prefix + shortcut_w);
+                        spans.push(Span::raw(" ".repeat(pad)));
+                        spans.push(Span::styled(
+                            shortcut_text,
+                            Style::default().fg(theme::MODAL_HINT),
+                        ));
+                    }
+                }
+
+                ListItem::new(Line::from(spans))
+            })
+            .collect();
+
+        f.render_widget(List::new(items).block(block), area);
+    }
+
+    fn draw_signature_bar(&self, f: &mut Frame, area: Rect, sig: &SignatureHelp) {
+        f.render_widget(Clear, area);
+        let max_w = usize::from(area.width).max(1);
+
+        let mut spans = vec![Span::styled(
+            format!(" {}", sig.header),
+            Style::default()
+                .fg(prompt_mode_color(self.prompt_completion.snapshot.mode))
+                .add_modifier(Modifier::BOLD),
+        )];
+        let mut used = 1 + display_width(&sig.header);
+
+        if let Some(ref tag) = sig.mode_tag {
+            let tag_str = format!(" [{tag}]");
+            used += display_width(&tag_str);
+            spans.push(Span::styled(
+                tag_str,
+                Style::default().fg(theme::MODAL_HINT),
+            ));
+        }
+
+        for param in &sig.params {
+            let tok = format!(" {}", param.text);
+            let tok_w = display_width(&tok);
+            if used + tok_w >= max_w.saturating_sub(2) {
+                break;
+            }
+            used += tok_w;
+            let style = if param.active {
+                Style::default()
+                    .fg(theme::SIGNATURE_ACTIVE)
+                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+            } else if param.required {
+                Style::default().fg(Color::White)
+            } else {
+                Style::default().fg(theme::SIGNATURE_MUTED)
+            };
+            spans.push(Span::styled(tok, style));
+        }
+
+        if let Some(ref doc) = sig.active_doc {
+            let remaining = max_w.saturating_sub(used + 4);
+            if remaining >= 8 {
+                let shown = truncate_str(doc, remaining);
+                spans.push(Span::styled(
+                    format!("  — {shown}"),
+                    Style::default().fg(theme::COMPLETION_DETAIL),
+                ));
+            }
+        }
+
+        f.render_widget(Paragraph::new(Line::from(spans)), area);
+    }
+
+    /// Renders the toggleable prompt input as a bottom-anchored, auto-growing
+    /// card with floating completion popover and inline signature help.
+    pub(super) fn draw_prompt_modal(&mut self, f: &mut Frame) {
+        let layout = self.compute_prompt_layout(f.area());
+
+        if let Some(pop_area) = layout.popover {
+            self.draw_completion_popover(f, pop_area);
+        } else if let Some(sig_area) = layout.signature_bar
+            && let Some(sig) = self.prompt_completion.snapshot.signature.clone()
+        {
+            self.draw_signature_bar(f, sig_area, &sig);
+        }
+
+        f.render_widget(Clear, layout.prompt_box);
+        if layout.footer.height > 0 {
+            f.render_widget(Clear, layout.footer);
+        }
+
+        let mode = self.prompt_completion.snapshot.mode;
+        let border_color = prompt_mode_color(mode);
+        let left_title = Line::from(Span::styled(
+            format!(" {} ", mode.title_label()),
+            Style::default()
+                .fg(border_color)
+                .add_modifier(Modifier::BOLD),
+        ));
+
+        let mut block = titled_block(left_title).border_style(Style::default().fg(border_color));
+        if let Some(attach_badge) = self.queued_attachments_badge() {
+            block = block.title_top(
+                Line::from(Span::styled(
+                    attach_badge,
+                    Style::default().fg(theme::MODAL_HINT),
+                ))
+                .right_aligned(),
+            );
+        }
+        self.text_area.set_block(block);
 
         let prompt_cursor_visible =
             self.term_focused && self.modal == ActiveModal::Prompt && self.cursor_blink_on;
         self.text_area
             .set_cursor_style(super::cursor_style(prompt_cursor_visible));
 
-        f.render_widget(&self.text_area, chunks[0]);
-        f.render_widget(Paragraph::new(footer_lines), chunks[1]);
+        f.render_widget(&self.text_area, layout.prompt_box);
+
+        if layout.footer.height > 0 {
+            let footer_text = if layout.popover.is_some() {
+                " [Tab] Accept   [↑/↓] Select   [⏎] Confirm   [Esc] Dismiss"
+            } else if layout.footer.width >= 94 {
+                " [⏎] Send  [⇧⏎] Newline  [↑/↓] History  [Tab] Complete  /Cmd :Tool @Skill !Shell  [Esc] Close"
+            } else {
+                " [⏎] Send  [⇧⏎] Newline  [↑/↓] History  [Tab] Complete  [Esc] Close"
+            };
+            f.render_widget(Paragraph::new(vec![hint_line(footer_text)]), layout.footer);
+        }
     }
 
     pub(super) fn draw_sessions_modal(&self, f: &mut Frame) {
@@ -1099,9 +1496,9 @@ impl TuiApp {
         f.render_widget(Paragraph::new(vec![footer]), chunks[1]);
     }
 
-    /// Hotkey & slash-command reference modal (Ctrl+/ or `/help`).
+    /// Hotkey, sigil, & slash-command reference modal (Ctrl+/ or `/help`).
     pub(super) fn draw_help_modal(&mut self, f: &mut Frame) {
-        use super::commands::SlashCommand;
+        use super::command_spec::{COMMAND_SPECS, CommandCategory};
 
         let area = centered_rect(78, 72, f.area());
         f.render_widget(Clear, area);
@@ -1115,27 +1512,56 @@ impl TuiApp {
         let block = chat_block(" Keyboard Shortcuts & Commands (^/) ").border_style(accent);
         let inner_h = usize::from(block.inner(chunks[0]).height).max(1);
 
-        let section = |title: &'static str| {
+        let section = |title: &str| {
             Line::from(Span::styled(
-                title,
+                title.to_string(),
                 Style::default()
                     .fg(theme::MODAL_SECTION_LABEL)
                     .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
             ))
         };
-        let entry = |keys: &str, desc: &'static str| {
+        let entry = |keys: &str, desc: &str| {
             Line::from(vec![
                 Span::styled(
-                    format!("  {keys:<14}"),
+                    format!("  {keys:<18}"),
                     Style::default()
                         .fg(theme::MODAL_TITLE_ACCENT)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::raw(desc),
+                Span::raw(desc.to_string()),
             ])
         };
 
         let mut lines = vec![Line::from("")];
+        lines.push(section(" Input Sigils "));
+        lines.extend([
+            entry(
+                "/<cmd>",
+                "App command (palette, panels, session, workspace)",
+            ),
+            entry(
+                ":<tool>",
+                "Manual tool call — local only (e.g. :git status, :read_file src/main.rs)",
+            ),
+            entry(
+                "::<tool>",
+                "Manual tool call — adds output to model context (+CTX)",
+            ),
+            entry(
+                "@<skill>",
+                "Invoke a skill or multi-step workflow (e.g. @review)",
+            ),
+            entry("!<cmd>", "Shell command in workspace root — local only"),
+            entry(
+                "!!<cmd>",
+                "Shell command in workspace root — adds output to context (+CTX)",
+            ),
+            entry(
+                "#N / v#N",
+                "Inline image (#1) or video (v#1) mention anywhere in prompt",
+            ),
+            Line::from(""),
+        ]);
         lines.push(section(" Global "));
         lines.extend([
             entry("^Q", "Quit"),
@@ -1149,10 +1575,14 @@ impl TuiApp {
         ]);
         lines.push(section(" Prompt (while composing) "));
         lines.extend([
-            entry("⏎", "Send message"),
+            entry("⏎", "Send message (or confirm completion)"),
             entry("⇧⏎", "Insert newline"),
-            entry("↑/↓", "Prompt history"),
-            entry("Tab", "Complete command / tool"),
+            entry("Tab / ⇧Tab", "Accept completion / cycle popup"),
+            entry(
+                "↑/↓",
+                "Select completion (when popup open) or prompt history",
+            ),
+            entry("Esc", "Dismiss completion popup, then close prompt"),
             entry("^C", "Clear the prompt"),
             Line::from(""),
         ]);
@@ -1187,15 +1617,29 @@ impl TuiApp {
             entry("Tab", "Fold / unfold preview"),
             Line::from(""),
         ]);
-        lines.push(section(" Slash commands "));
-        for (name, desc, _) in SlashCommand::ALL {
-            lines.push(entry(&format!("/{name}"), desc));
+
+        for &cat in CommandCategory::ALL {
+            lines.push(section(&format!(" Commands — {} ", cat.label())));
+            for spec in COMMAND_SPECS.iter().filter(|s| s.category == cat) {
+                let mut spans = vec![
+                    Span::styled(
+                        format!("  /{:<17}", spec.name),
+                        Style::default()
+                            .fg(theme::MODAL_TITLE_ACCENT)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw(spec.summary),
+                ];
+                if let Some(sc) = spec.shortcut {
+                    spans.push(Span::styled(
+                        format!("  [{sc}]"),
+                        Style::default().fg(theme::MODAL_HINT),
+                    ));
+                }
+                lines.push(Line::from(spans));
+            }
+            lines.push(Line::from(""));
         }
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            "  Tool commands: /<tool>:<action> (e.g. /git:status) — see /tools.",
-            Style::default().fg(theme::MODAL_MUTED),
-        )));
 
         let max_scroll = lines.len().saturating_sub(inner_h);
         self.help_scroll = self.help_scroll.min(max_scroll);

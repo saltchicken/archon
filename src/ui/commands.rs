@@ -1,4 +1,8 @@
-use super::{ActiveModal, StatePanel, TuiApp, create_text_area, create_text_area_with};
+use super::{
+    ActiveModal, StatePanel, TuiApp,
+    command_spec::{SlashCommand, parse_slash_command_prefix},
+    create_text_area, create_text_area_with,
+};
 use crate::{
     config::{Memory, clean_memory_item, load_memory},
     engine::{EngineCommand, PlanSource, SessionKnowledgeAction, SessionToolsAction},
@@ -7,146 +11,6 @@ use crate::{
     tools::browser::CaptureMode,
 };
 use ratatui_textarea::CursorMove;
-
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
-pub(super) enum SlashCommand {
-    AutoApproveAll,
-    Cd,
-    Compact,
-    Exit,
-    Fork,
-    Help,
-    Images,
-    Jobs,
-    Knowledge,
-    Memory,
-    Pin,
-    Pins,
-    Plan,
-    Rename,
-    Reset,
-    Run,
-    State,
-    Tools,
-    Unpin,
-    Videos,
-}
-
-impl SlashCommand {
-    pub const ALL: &[(&str, &str, Self)] = &[
-        (
-            "auto_approve_all",
-            "Approve all tool calls for this session",
-            Self::AutoApproveAll,
-        ),
-        ("cd", "Show or change the working directory", Self::Cd),
-        ("compact", "Compact conversation history (@skill [focus])", Self::Compact),
-        ("exit", "Quit Archon", Self::Exit),
-        ("fork", "Fork the conversation from the last message", Self::Fork),
-        (
-            "help",
-            "Show this hotkey & command reference",
-            Self::Help,
-        ),
-        ("images", "Open the session images panel", Self::Images),
-        ("jobs", "List background jobs", Self::Jobs),
-        ("knowledge", "Query or manage working knowledge", Self::Knowledge),
-        ("memory", "View or edit persistent memory", Self::Memory),
-        ("pin", "Pin a URL or message for context", Self::Pin),
-        ("pins", "List pinned pages", Self::Pins),
-        ("plan", "Manage the session task plan", Self::Plan),
-        ("rename", "Rename the current session", Self::Rename),
-        ("reset", "Reset the chat", Self::Reset),
-        (
-            "run",
-            "Run a shell command (-c to include output in context)",
-            Self::Run,
-        ),
-        ("state", "Open the state panel (config/tools/pinned)", Self::State),
-        ("tools", "List or toggle tools", Self::Tools),
-        ("unpin", "Unpin a pinned page", Self::Unpin),
-        ("videos", "List session videos", Self::Videos),
-    ];
-
-    pub fn from_name(name: &str) -> Option<Self> {
-        Self::ALL
-            .iter()
-            .find(|(cmd, _, _)| cmd.eq_ignore_ascii_case(name))
-            .map(|(_, _, variant)| *variant)
-    }
-
-    pub fn matching_triggers(prefix: &str) -> Vec<String> {
-        let lower = prefix.to_ascii_lowercase();
-        Self::ALL
-            .iter()
-            .filter(|(cmd, _, _)| cmd.starts_with(&lower))
-            .map(|(cmd, _, _)| format!("/{cmd}"))
-            .collect()
-    }
-}
-
-pub(super) fn matching_unified_slash_triggers(prefix: &str) -> Vec<String> {
-    if prefix.contains(':') {
-        return crate::tools::matching_tool_triggers("/", prefix);
-    }
-    let mut matches = SlashCommand::matching_triggers(prefix);
-    matches.extend(crate::tools::matching_tool_triggers("/", prefix));
-    matches.sort();
-    matches.dedup();
-    matches
-}
-
-fn should_dispatch_knowledge_tool(args: &str) -> bool {
-    let trimmed = args.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    if trimmed.starts_with('{') {
-        return true;
-    }
-    let first = trimmed.split_whitespace().next().unwrap_or("");
-    matches!(
-        first.to_ascii_lowercase().as_str(),
-        "query" | "get" | "add" | "update" | "ingest" | "list" | "remove"
-    )
-}
-
-fn is_memory_tool_named_arg(token: &str) -> bool {
-    const KEYS: &[&str] = &[
-        "item=", "items=", "fact=", "text=", "content=", "facts=", "entries=", "action=",
-    ];
-    KEYS.iter().any(|prefix| token.starts_with(prefix))
-}
-
-fn should_dispatch_memory_tool(args: &str) -> bool {
-    let trimmed = args.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    if trimmed.starts_with('{') {
-        return true;
-    }
-    let mut parts = trimmed.split_whitespace();
-    let first = parts.next().unwrap_or("").to_ascii_lowercase();
-    match first.as_str() {
-        "list" | "read" | "get" => parts.next().is_none(),
-        "remove" | "delete" | "rm" => true,
-        "add" | "set" => parts.next().is_some_and(is_memory_tool_named_arg),
-        _ => false,
-    }
-}
-
-fn should_dispatch_plan_tool(args: &str) -> bool {
-    let trimmed = args.trim();
-    if trimmed.is_empty() || trimmed.starts_with('{') {
-        return true;
-    }
-    let first = trimmed.split_whitespace().next().unwrap_or("");
-    matches!(
-        first.to_ascii_lowercase().as_str(),
-        "list" | "add" | "update" | "remove" | "clear"
-    )
-}
 
 fn strip_plan_import_prefix(args: &str) -> &str {
     let trimmed = args.trim();
@@ -183,6 +47,7 @@ impl TuiApp {
             }
         }
         self.text_area = create_text_area();
+        self.reset_prompt_completion();
     }
 
     fn dispatch_shell_command(
@@ -219,53 +84,42 @@ impl TuiApp {
         });
     }
 
-    pub(super) fn try_tab_complete_prompt(&mut self) -> bool {
-        if self.text_area.lines().len() != 1 {
-            return false;
+    fn handle_model_slash_command(&mut self, raw_prompt: &str, args: &str) {
+        self.record_prompt_and_clear(raw_prompt);
+        let trimmed = args.trim();
+        if self.config.models.is_empty() {
+            self.scroll_to_bottom();
+            self.push_error_message(
+                "No model presets configured in config.toml (`[[models]]`).".into(),
+            );
+            return;
         }
-        let line = self.text_area.lines()[0].trim_start();
-        if line.is_empty() {
-            return false;
+        if trimmed.is_empty() {
+            if let Some(idx) = self.config.models.iter().position(|m| m.name == self.model) {
+                self.model_idx = idx;
+            }
+            self.modal = ActiveModal::ModelSelect;
+            return;
         }
-
-        if line.contains(char::is_whitespace) {
-            return false;
-        }
-
-        let completed = if !line.starts_with("///")
-            && let Some(tool_prefix) = line.strip_prefix("//")
+        if let Some(preset) = self
+            .config
+            .models
+            .iter()
+            .find(|m| m.name.eq_ignore_ascii_case(trimmed))
         {
-            crate::tools::matching_tool_triggers("//", tool_prefix)
-                .into_iter()
-                .next()
-                .map(|m| format!("{m} "))
-        } else if !line.starts_with("///")
-            && let Some(cmd_prefix) = line.strip_prefix('/')
-        {
-            matching_unified_slash_triggers(cmd_prefix)
-                .into_iter()
-                .next()
-                .map(|m| format!("{m} "))
-        } else if let Some(rest) = line.strip_prefix('@') {
-            self.config
-                .skills
-                .iter()
-                .find(|s| {
-                    !s.is_abstract
-                        && ((!s.command.is_empty() && s.command.starts_with(rest))
-                            || s.name.starts_with(rest))
-                })
-                .map(|s| format!("@{} ", s.trigger()))
+            let _ = self.cmd_tx.send(EngineCommand::SwitchModel {
+                model: preset.name.clone(),
+                num_ctx: preset.context,
+                max_tool_output_size: preset.max_tool_output_size,
+            });
+            self.scroll_to_bottom();
         } else {
-            None
-        };
-
-        if let Some(new_text) = completed {
-            self.prompt_history_idx = None;
-            self.text_area = create_text_area_with(&new_text);
-            true
-        } else {
-            false
+            self.scroll_to_bottom();
+            let available: Vec<&str> = self.config.models.iter().map(|m| m.name.as_str()).collect();
+            self.push_error_message(format!(
+                "Unknown model preset '{trimmed}'. Available: {}",
+                available.join(", ")
+            ));
         }
     }
 
@@ -654,18 +508,14 @@ impl TuiApp {
             Some(idx) => (&rest[..idx], rest[idx..].trim()),
             None => (rest, ""),
         };
-        if cmd_token.contains(':') && crate::tools::is_known_tool_token(cmd_token) {
-            self.dispatch_manual_tool(raw_prompt, rest, false);
-            return false;
-        }
         match SlashCommand::from_name(cmd_token) {
             Some(SlashCommand::Cd) => {
                 self.handle_cd_slash_command(raw_prompt, args);
                 false
             }
             Some(SlashCommand::Plan) => {
-                if should_dispatch_plan_tool(args) {
-                    self.dispatch_manual_tool(raw_prompt, rest, false);
+                if args.is_empty() || args.eq_ignore_ascii_case("list") {
+                    self.dispatch_manual_tool(raw_prompt, "plan list", false);
                 } else {
                     self.handle_plan_slash_command(raw_prompt, strip_plan_import_prefix(args));
                 }
@@ -676,11 +526,7 @@ impl TuiApp {
                 false
             }
             Some(SlashCommand::Knowledge) => {
-                if should_dispatch_knowledge_tool(args) {
-                    self.dispatch_manual_tool(raw_prompt, rest, false);
-                } else {
-                    self.handle_knowledge_slash_command(raw_prompt, args);
-                }
+                self.handle_knowledge_slash_command(raw_prompt, args);
                 false
             }
             Some(SlashCommand::AutoApproveAll) => {
@@ -700,11 +546,18 @@ impl TuiApp {
                 false
             }
             Some(SlashCommand::Memory) => {
-                if should_dispatch_memory_tool(args) {
-                    self.dispatch_manual_tool(raw_prompt, rest, false);
-                } else {
-                    self.handle_memory_slash_command(raw_prompt, args);
-                }
+                self.handle_memory_slash_command(raw_prompt, args);
+                false
+            }
+            Some(SlashCommand::Model) => {
+                self.handle_model_slash_command(raw_prompt, args);
+                false
+            }
+            Some(SlashCommand::Sessions) => {
+                self.record_prompt_and_clear(raw_prompt);
+                self.sessions_modal_just_opened = true;
+                let _ = self.cmd_tx.send(EngineCommand::RefreshSessions);
+                self.modal = ActiveModal::Sessions;
                 false
             }
             Some(SlashCommand::Compact) => {
@@ -767,6 +620,7 @@ impl TuiApp {
                 false
             }
             Some(SlashCommand::Help) => {
+                self.record_prompt_and_clear(raw_prompt);
                 self.help_scroll = 0;
                 self.modal = ActiveModal::Help;
                 false
@@ -797,13 +651,19 @@ impl TuiApp {
                 false
             }
             None => {
-                if crate::tools::is_known_tool_token(cmd_token) {
-                    self.dispatch_manual_tool(raw_prompt, rest, false);
-                } else if !cmd_token.is_empty() {
+                if !cmd_token.is_empty() {
                     self.record_prompt_and_clear(raw_prompt);
-                    self.push_error_message(format!(
-                        "Unknown command or tool '/{cmd_token}'. Type / for available commands and tools."
-                    ));
+                    let base = cmd_token.split_once(':').map_or(cmd_token, |(n, _)| n);
+                    let hint = if crate::tools::is_known_tool_token(base) {
+                        format!(
+                            "Unknown command '/{cmd_token}'. Use ':{cmd_token}' for local tool calls or '::{cmd_token}' to add output to context."
+                        )
+                    } else {
+                        format!(
+                            "Unknown command '/{cmd_token}'. Type / for app commands or : for manual tools."
+                        )
+                    };
+                    self.push_error_message(hint);
                 }
                 false
             }
@@ -825,27 +685,29 @@ impl TuiApp {
             return false;
         }
 
-        if raw_prompt == "/" || raw_prompt == "//" {
+        if matches!(raw_prompt.as_str(), "/" | ":" | "::") {
             return false;
         }
 
         if let Some((include_in_context, tool_input)) =
-            crate::tools::parse_slash_tool_prefix(&raw_prompt)
+            crate::tools::parse_colon_tool_prefix(&raw_prompt)
         {
-            if include_in_context {
-                let first_tok = tool_input.split_whitespace().next().unwrap_or("");
-                if crate::tools::is_known_tool_token(first_tok) {
-                    self.dispatch_manual_tool(&raw_prompt, tool_input, true);
-                } else {
-                    let base = first_tok.split_once(':').map_or(first_tok, |(n, _)| n);
-                    self.record_prompt_and_clear(&raw_prompt);
-                    self.push_error_message(format!(
-                        "Unknown tool '{base}' for // (add-to-context manual tool call)."
-                    ));
-                }
-                return false;
+            let first_tok = tool_input.split_whitespace().next().unwrap_or("");
+            if crate::tools::is_known_tool_token(first_tok) {
+                self.dispatch_manual_tool(&raw_prompt, tool_input, include_in_context);
+            } else {
+                let base = first_tok.split_once(':').map_or(first_tok, |(n, _)| n);
+                let sigil = if include_in_context { "::" } else { ":" };
+                self.record_prompt_and_clear(&raw_prompt);
+                self.push_error_message(format!(
+                    "Unknown tool '{base}' for {sigil}. Type {sigil} to browse available tools."
+                ));
             }
-            return self.handle_slash_command(&raw_prompt, tool_input);
+            return false;
+        }
+
+        if let Some(cmd_rest) = parse_slash_command_prefix(&raw_prompt) {
+            return self.handle_slash_command(&raw_prompt, cmd_rest);
         }
 
         let mut turn = self.current_turn_config();
@@ -904,6 +766,8 @@ impl TuiApp {
                 self.text_area.insert_str(format!("{separator}{trimmed}"));
             }
         }
+        self.prompt_completion.dismissed = false;
+        self.refresh_prompt_completion();
     }
 
     /// Handles an injected message from the IPC listener (e.g. `archon send`).
@@ -1097,7 +961,7 @@ fn parse_pin_slash_args(args: &str) -> Result<PinSlashAction, String> {
 /// Supports `--replace` in any position and quoted paths containing spaces
 /// (delegating tokenization to [`split_pin_args`], which handles quoting).
 fn parse_plan_slash_args(args: &str) -> Result<(PlanSource, bool), String> {
-    let usage = "Usage: /plan [list|add|update|remove|clear ...] | [import] <file.md|clipboard> [--replace]";
+    let usage = "Usage: /plan [import] <file.md|clipboard> [--replace]";
     let mut replace = false;
     let mut source: Option<PlanSource> = None;
 
@@ -1118,7 +982,7 @@ fn parse_plan_slash_args(args: &str) -> Result<(PlanSource, bool), String> {
 }
 
 fn parse_knowledge_slash_args(args: &str) -> Result<SessionKnowledgeAction, String> {
-    const USAGE: &str = "Usage: /knowledge [status | on | off | +<tool|archon>[=<col1,col2>] | -<tool|archon> | reload | reset | <query|get|add|update|ingest|list|remove> ...]";
+    const USAGE: &str = "Usage: /knowledge [status | on | off | +<tool|archon>[=<col1,col2>] | -<tool|archon> | reload | reset]";
     let trimmed = args.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("status") {
         return Ok(SessionKnowledgeAction::Status);
@@ -1301,7 +1165,7 @@ mod tests {
         assert_eq!(SlashCommand::from_name("cd"), Some(SlashCommand::Cd));
         assert_eq!(SlashCommand::from_name("CD"), Some(SlashCommand::Cd));
         assert_eq!(SlashCommand::from_name("workspace"), None);
-        assert!(SlashCommand::matching_triggers("cd").contains(&"/cd".to_string()));
+        assert!(SlashCommand::spec_by_name("cd").is_some());
     }
 
     fn next_action_cmd(
@@ -1598,7 +1462,7 @@ mod tests {
     }
 
     #[test]
-    fn unified_slash_dispatches_tools_double_slash_and_ignores_hash() {
+    fn colon_sigil_dispatches_manual_tools_separately_from_slash_commands() {
         let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut app = TuiApp::new(
             "test-model".into(),
@@ -1606,7 +1470,7 @@ mod tests {
             cmd_tx,
         );
 
-        app.text_area = create_text_area_with("/read_file src/main.rs");
+        app.text_area = create_text_area_with(":read_file src/main.rs");
         assert!(!app.submit_prompt());
         assert!(matches!(
             next_action_cmd(&mut cmd_rx),
@@ -1614,7 +1478,7 @@ mod tests {
                 if raw_input == "read_file src/main.rs"
         ));
 
-        app.text_area = create_text_area_with("//read_file src/main.rs");
+        app.text_area = create_text_area_with("::read_file src/main.rs");
         assert!(!app.submit_prompt());
         assert!(matches!(
             next_action_cmd(&mut cmd_rx),
@@ -1622,17 +1486,31 @@ mod tests {
                 if raw_input == "read_file src/main.rs"
         ));
 
-        // `#` is freed for Markdown headings and submits as a normal prompt.
-        app.text_area = create_text_area_with("#read_file src/main.rs");
-        assert!(!app.submit_prompt());
-        assert!(matches!(
-            next_action_cmd(&mut cmd_rx),
-            Ok(EngineCommand::SendPrompt { ref prompt, .. })
-                if prompt == "#read_file src/main.rs"
-        ));
+        // `#`, `//`, and `:)` pass through as normal prompts.
+        for prose in ["#read_file src/main.rs", "// code comment", ":) hello"] {
+            app.text_area = create_text_area_with(prose);
+            assert!(!app.submit_prompt());
+            assert!(
+                matches!(
+                    next_action_cmd(&mut cmd_rx),
+                    Ok(EngineCommand::SendPrompt { ref prompt, .. }) if prompt == prose
+                ),
+                "expected normal SendPrompt for `{prose}`"
+            );
+        }
 
-        // `//` rejects non-tool slash commands with an error.
-        app.text_area = create_text_area_with("//tools +git");
+        // `/` on a tool name suggests the new `:` / `::` sigil.
+        app.text_area = create_text_area_with("/read_file src/main.rs");
+        assert!(!app.submit_prompt());
+        assert!(next_action_cmd(&mut cmd_rx).is_err());
+        assert!(
+            app.messages
+                .last()
+                .is_some_and(|m| m.role == "error" && m.content.contains(":read_file"))
+        );
+
+        // `:` and `::` reject non-tool names with an error.
+        app.text_area = create_text_area_with("::tools +git");
         assert!(!app.submit_prompt());
         assert!(next_action_cmd(&mut cmd_rx).is_err());
         assert!(
@@ -1652,8 +1530,8 @@ mod tests {
                 .is_some_and(|m| m.role == "error" && m.content.contains("/not_a_real_cmd"))
         );
 
-        // Bare `/` and `//` do not submit to the model.
-        for bare in ["/", "//"] {
+        // Bare `/`, `:`, and `::` do not submit to the model.
+        for bare in ["/", ":", "::"] {
             app.text_area = create_text_area_with(bare);
             assert!(!app.submit_prompt());
             assert!(
@@ -1664,7 +1542,7 @@ mod tests {
     }
 
     #[test]
-    fn unified_slash_merges_knowledge_memory_and_plan() {
+    fn slash_commands_and_colon_tools_never_collide_on_knowledge_memory_plan() {
         let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut app = TuiApp::new(
             "test-model".into(),
@@ -1672,7 +1550,7 @@ mod tests {
             cmd_tx,
         );
 
-        // /knowledge: bare -> status, tool subactions -> RunManualTool, colon -> RunManualTool.
+        // `/knowledge` purely manages hooks; `:knowledge` / `::knowledge` invoke the tool.
         app.text_area = create_text_area_with("/knowledge");
         app.submit_prompt();
         assert!(matches!(
@@ -1682,57 +1560,33 @@ mod tests {
             ))
         ));
 
-        for (cmd, expected_action) in [
-            ("/knowledge list", "list"),
-            ("/knowledge query fts5", "query"),
-            ("/knowledge QUERY fts5", "query"),
-            ("/knowledge:get 123", "get"),
+        for (cmd, expected_action, expected_ctx) in [
+            (":knowledge list", "list", false),
+            (":knowledge query fts5", "query", false),
+            ("::knowledge query fts5", "query", true),
+            (":knowledge:get 123", "get", false),
         ] {
             app.text_area = create_text_area_with(cmd);
             app.submit_prompt();
             let Ok(EngineCommand::RunManualTool {
                 raw_input,
-                include_in_context: false,
+                include_in_context,
             }) = next_action_cmd(&mut cmd_rx)
             else {
                 panic!("expected RunManualTool for {cmd}");
             };
+            assert_eq!(include_in_context, expected_ctx);
             let (call, _) = crate::tools::parse_manual_tool_call(&raw_input)
                 .unwrap_or_else(|e| panic!("failed to parse `{cmd}`: {e}"));
             assert_eq!(call.function.arguments["action"], expected_action);
         }
 
-        // /memory: bare -> modal, tool subactions -> RunManualTool, //memory -> +CTX.
+        // `/memory` purely controls app persistent memory; `:memory` / `::memory` invoke the tool.
         app.text_area = create_text_area_with("/memory");
         app.submit_prompt();
         assert_eq!(app.modal, ActiveModal::Memory);
         assert!(next_action_cmd(&mut cmd_rx).is_err());
 
-        for (cmd, expected_action) in [
-            ("/memory list", "list"),
-            ("/memory LIST", "list"),
-            ("/memory remove 1", "remove"),
-            ("/memory set item=\"only fact\"", "set"),
-            ("/memory:set only fact", "set"),
-            ("/memory:add item=foo", "add"),
-            ("/memory add fact=bar", "add"),
-        ] {
-            app.text_area = create_text_area_with(cmd);
-            app.submit_prompt();
-            let Ok(EngineCommand::RunManualTool {
-                raw_input,
-                include_in_context: false,
-            }) = next_action_cmd(&mut cmd_rx)
-            else {
-                panic!("expected RunManualTool for {cmd}");
-            };
-            let (call, _) = crate::tools::parse_manual_tool_call(&raw_input)
-                .unwrap_or_else(|e| panic!("failed to parse `{cmd}`: {e}"));
-            assert_eq!(call.function.arguments["action"], expected_action);
-        }
-
-        // Freeform facts starting with "Set" / "Read" / "ADD" save via SetMemory
-        // instead of wiping memory or silently listing.
         for cmd in [
             "/memory Set default editor to helix",
             "/memory Read the README first",
@@ -1745,29 +1599,59 @@ mod tests {
                     next_action_cmd(&mut cmd_rx),
                     Ok(EngineCommand::SetMemory(_))
                 ),
-                "expected SetMemory for freeform `{cmd}`"
+                "expected SetMemory for `{cmd}`"
             );
         }
 
-        app.text_area = create_text_area_with("//memory list");
+        for (cmd, expected_action, expected_ctx) in [
+            (":memory list", "list", false),
+            (":memory remove 1", "remove", false),
+            (":memory:set only fact", "set", false),
+            ("::memory list", "list", true),
+        ] {
+            app.text_area = create_text_area_with(cmd);
+            app.submit_prompt();
+            let Ok(EngineCommand::RunManualTool {
+                raw_input,
+                include_in_context,
+            }) = next_action_cmd(&mut cmd_rx)
+            else {
+                panic!("expected RunManualTool for {cmd}");
+            };
+            assert_eq!(include_in_context, expected_ctx);
+            let (call, _) = crate::tools::parse_manual_tool_call(&raw_input)
+                .unwrap_or_else(|e| panic!("failed to parse `{cmd}`: {e}"));
+            assert_eq!(call.function.arguments["action"], expected_action);
+        }
+
+        // `/plan` shows/imports plan; `:plan` runs plan CRUD directly.
+        app.text_area = create_text_area_with("/plan");
         app.submit_prompt();
         assert!(matches!(
             next_action_cmd(&mut cmd_rx),
-            Ok(EngineCommand::RunManualTool {
-                include_in_context: true,
-                ..
-            })
+            Ok(EngineCommand::RunManualTool { ref raw_input, include_in_context: false })
+                if raw_input == "plan list"
         ));
 
-        // /plan: bare & CRUD -> RunManualTool (verifying parsed action end-to-end).
+        for cmd in ["/plan todo.md --replace", "/plan import todo.md --replace"] {
+            app.text_area = create_text_area_with(cmd);
+            app.submit_prompt();
+            assert!(
+                matches!(
+                    next_action_cmd(&mut cmd_rx),
+                    Ok(EngineCommand::ImportPlan { replace: true, .. })
+                ),
+                "expected ImportPlan for {cmd}"
+            );
+        }
+
         for (cmd, expected_action) in [
-            ("/plan", "list"),
-            ("/plan list", "list"),
-            ("/plan add \"step\"", "add"),
-            ("/plan remove 1", "remove"),
-            ("/plan update 1 \"renamed\"", "update"),
-            ("/plan clear", "clear"),
-            ("/plan:clear", "clear"),
+            (":plan list", "list"),
+            (":plan add \"step\"", "add"),
+            (":plan remove 1", "remove"),
+            (":plan update 1 \"renamed\"", "update"),
+            (":plan clear", "clear"),
+            (":plan:clear", "clear"),
         ] {
             app.text_area = create_text_area_with(cmd);
             app.submit_prompt();
@@ -1785,41 +1669,28 @@ mod tests {
                 "wrong parsed action for `{cmd}`"
             );
         }
-
-        for cmd in ["/plan todo.md --replace", "/plan import todo.md --replace"] {
-            app.text_area = create_text_area_with(cmd);
-            app.submit_prompt();
-            assert!(
-                matches!(
-                    next_action_cmd(&mut cmd_rx),
-                    Ok(EngineCommand::ImportPlan { replace: true, .. })
-                ),
-                "expected ImportPlan for {cmd}"
-            );
-        }
     }
 
     #[test]
-    fn unified_slash_completion_dedups_and_completes_subactions() {
-        let kn = matching_unified_slash_triggers("know");
-        assert_eq!(kn, vec!["/knowledge"]);
-
-        let lt = matching_unified_slash_triggers("load_t");
-        assert_eq!(lt, vec!["/load_tools"]);
-
-        let sub = matching_unified_slash_triggers("knowledge:qu");
-        assert_eq!(sub, vec!["/knowledge:query"]);
-
+    fn colon_and_slash_prefix_parsers_validate_cleanly() {
         assert_eq!(
-            crate::tools::parse_slash_tool_prefix("/read_file a.rs"),
+            crate::tools::parse_colon_tool_prefix(":read_file a.rs"),
             Some((false, "read_file a.rs"))
         );
         assert_eq!(
-            crate::tools::parse_slash_tool_prefix("//read_file a.rs"),
+            crate::tools::parse_colon_tool_prefix("::read_file a.rs"),
             Some((true, "read_file a.rs"))
         );
-        assert_eq!(crate::tools::parse_slash_tool_prefix("///heading"), None);
-        assert_eq!(crate::tools::parse_slash_tool_prefix("/ prose"), None);
+        assert_eq!(crate::tools::parse_colon_tool_prefix(":::heading"), None);
+        assert_eq!(crate::tools::parse_colon_tool_prefix(": prose"), None);
+        assert_eq!(crate::tools::parse_colon_tool_prefix(":) happy"), None);
+
+        assert_eq!(
+            parse_slash_command_prefix("/state config"),
+            Some("state config")
+        );
+        assert_eq!(parse_slash_command_prefix("// comment"), None);
+        assert_eq!(parse_slash_command_prefix("/ prose"), None);
     }
 
     #[test]
@@ -1834,8 +1705,11 @@ mod tests {
             cmd_tx,
         );
 
-        // Autocomplete finds `/videos`.
-        assert!(matching_unified_slash_triggers("vid").contains(&"/videos".to_string()));
+        // Command registry includes `/videos`.
+        assert_eq!(
+            SlashCommand::from_name("videos"),
+            Some(SlashCommand::Videos)
+        );
 
         // Empty session prints helpful hint.
         app.text_area = create_text_area_with("/videos");

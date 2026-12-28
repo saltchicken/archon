@@ -2,9 +2,30 @@ use ratatui::style::Color;
 
 // ─── Borders & Chrome ────────────────────────────────────────────────────────
 pub const BORDER_PROMPT: Color = Color::Cyan;
+pub const BORDER_PROMPT_CMD: Color = Color::LightCyan;
+pub const BORDER_PROMPT_TOOL: Color = Color::Yellow;
+pub const BORDER_PROMPT_TOOL_CTX: Color = Color::LightMagenta;
+pub const BORDER_PROMPT_SKILL: Color = Color::Green;
+pub const BORDER_PROMPT_SHELL: Color = Color::Blue;
+pub const BORDER_PROMPT_SHELL_CTX: Color = Color::LightRed;
 pub const BORDER_MODAL_ACCENT: Color = Color::Cyan;
 pub const BORDER_MODAL_WARN: Color = Color::Yellow;
 pub const BORDER_MODAL_DANGER: Color = Color::Red;
+
+// ─── Prompt Completion & Signature Bar ───────────────────────────────────────
+pub const COMPLETION_BORDER: Color = Color::Blue;
+pub const COMPLETION_MATCH: Color = Color::Yellow;
+pub const COMPLETION_SELECTED: Color = Color::LightCyan;
+pub const COMPLETION_BADGE_CMD: Color = Color::Cyan;
+pub const COMPLETION_BADGE_TOOL: Color = Color::Yellow;
+pub const COMPLETION_BADGE_TOOL_CTX: Color = Color::LightMagenta;
+pub const COMPLETION_BADGE_SKILL: Color = Color::Green;
+pub const COMPLETION_BADGE_ARG: Color = Color::Blue;
+pub const COMPLETION_BADGE_MEDIA: Color = Color::LightGreen;
+pub const COMPLETION_DESC: Color = Color::Gray;
+pub const COMPLETION_DETAIL: Color = Color::LightGreen;
+pub const SIGNATURE_ACTIVE: Color = Color::Yellow;
+pub const SIGNATURE_MUTED: Color = Color::Gray;
 
 // ─── Message Headers & Badges ────────────────────────────────────────────────
 pub const HEADER_USER: Color = Color::LightGreen;
