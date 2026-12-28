@@ -66,7 +66,6 @@ const MAX_POPOVER_ITEMS: usize = 8;
 #[derive(Debug, Clone, Copy)]
 struct PromptLayout {
     prompt_box: Rect,
-    footer: Rect,
     popover: Option<Rect>,
     signature_bar: Option<Rect>,
     bounding: Rect,
@@ -339,7 +338,7 @@ impl TuiApp {
     }
 
     /// Computes bottom-anchored auto-growing geometry for the prompt card,
-    /// floating completion popover, optional collapsed signature bar, and footer.
+    /// floating completion popover, and optional collapsed signature bar.
     fn compute_prompt_layout(&self, screen: Rect) -> PromptLayout {
         let max_w = screen.width.saturating_sub(2).max(1);
         let width = ((screen.width.saturating_mul(90)) / 100)
@@ -365,16 +364,11 @@ impl TuiApp {
         let inner_h = (wrapped_lines as u16).clamp(2, max_inner_h);
         let max_box_h = screen.height.saturating_sub(bottom_margin + 1).max(3);
         let box_h = (inner_h + 2).min(max_box_h);
-        let footer_h = u16::from(screen.height > box_h);
 
-        let footer_y = screen.y
-            + screen
-                .height
-                .saturating_sub(bottom_margin.saturating_add(footer_h));
+        let footer_y = screen.y + screen.height.saturating_sub(bottom_margin);
         let box_y = footer_y.saturating_sub(box_h);
 
         let prompt_box = Rect::new(x, box_y, width, box_h);
-        let footer = Rect::new(x, footer_y, width, footer_h);
 
         let avail_above = box_y.saturating_sub(screen.y);
         let popup_open = self.is_completion_popup_open();
@@ -399,12 +393,10 @@ impl TuiApp {
             .map(|r| r.y)
             .or_else(|| signature_bar.map(|r| r.y))
             .unwrap_or(prompt_box.y);
-        let bottom_y = footer.y.saturating_add(footer.height);
-        let bounding = Rect::new(x, top_y, width, bottom_y.saturating_sub(top_y));
+        let bounding = Rect::new(x, top_y, width, prompt_box.y + box_h - top_y);
 
         PromptLayout {
             prompt_box,
-            footer,
             popover,
             signature_bar,
             bounding,
@@ -708,9 +700,6 @@ impl TuiApp {
         }
 
         f.render_widget(Clear, layout.prompt_box);
-        if layout.footer.height > 0 {
-            f.render_widget(Clear, layout.footer);
-        }
 
         let mode = self.prompt_completion.snapshot.mode;
         let border_color = prompt_mode_color(mode);
@@ -781,18 +770,6 @@ impl TuiApp {
             }
         }
 
-        if layout.footer.height > 0 {
-            let footer_text = if layout.popover.is_some() {
-                " [Tab] Accept   [↑/↓] Select   [⏎] Confirm   [Esc] Dismiss"
-            } else if active_ghost.is_some() {
-                " [→] Accept suggestion   [Alt+→] Accept word   [⏎] Send   [Esc] Close"
-            } else if layout.footer.width >= 94 {
-                " [⏎] Send  [⇧⏎] Newline  [↑/↓] History  [Tab] Complete  /Cmd :Tool @Skill !Shell  [Esc] Close"
-            } else {
-                " [⏎] Send  [⇧⏎] Newline  [↑/↓] History  [Tab] Complete  [Esc] Close"
-            };
-            f.render_widget(Paragraph::new(vec![hint_line(footer_text)]), layout.footer);
-        }
     }
 
     pub(super) fn draw_sessions_modal(&self, f: &mut Frame) {

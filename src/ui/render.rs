@@ -2393,7 +2393,6 @@ mod tests {
             buf_text.contains("refactor the completion engine cleanly"),
             "expected inline ghost suggestion rendered: {buf_text}"
         );
-        assert!(buf_text.contains("[→] Accept suggestion"), "{buf_text}");
 
         // Alt+Right accepts just the next word (`or`).
         app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::ALT));
