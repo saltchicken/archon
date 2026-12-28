@@ -6,6 +6,7 @@
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub(super) enum SlashCommand {
+    Audio,
     AutoApproveAll,
     Cd,
     Compact,
@@ -79,6 +80,8 @@ pub(super) enum ArgKind {
     PinnedPage,
     /// Session video handle (`v#N`).
     VideoHandle,
+    /// Session audio handle (`a#N`).
+    AudioHandle,
     /// Free-form text (no dropdown; rendered in the signature bar).
     FreeText,
 }
@@ -655,6 +658,40 @@ pub(super) const COMMAND_SPECS: &[CommandSpec] = &[
             required: false,
             repeatable: false,
             description: "Session video handle to open directly",
+        }],
+        submit_on_enter: true,
+    },
+    CommandSpec {
+        command: SlashCommand::Audio,
+        name: "audio",
+        category: CommandCategory::Navigation,
+        summary: "List tracked session audio files or play one in the media viewer",
+        shortcut: None,
+        usage: "/audio [list | a#N | open <a#N>]",
+        subcommands: &[
+            SubcommandSpec {
+                name: "list",
+                summary: "List tracked session audio files with metadata",
+                args: &[],
+            },
+            SubcommandSpec {
+                name: "open",
+                summary: "Play a session audio file in the system viewer",
+                args: &[ArgSpec {
+                    name: "audio",
+                    kind: ArgKind::AudioHandle,
+                    required: true,
+                    repeatable: false,
+                    description: "Session audio handle (e.g. a#1)",
+                }],
+            },
+        ],
+        args: &[ArgSpec {
+            name: "a#N",
+            kind: ArgKind::AudioHandle,
+            required: false,
+            repeatable: false,
+            description: "Session audio handle to play directly",
         }],
         submit_on_enter: true,
     },

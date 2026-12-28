@@ -17,9 +17,8 @@
 use super::{
     AsyncTool, ToolContext, ToolMeta,
     comfyui::{
-        canonical_if_under_root, record_generated_audio_path, record_generated_image_path,
-        resolve_input_audio_local, resolve_input_video, resolve_video_output_dir,
-        session_generated_video_files,
+        canonical_if_under_root, record_generated_image_path, resolve_input_audio_local,
+        resolve_input_video, resolve_video_output_dir, session_generated_video_files,
     },
     video_media::{
         DEFAULT_FFMPEG_TIMEOUT_SECS, VideoProbeInfo, count_video_frames, probe_video,
@@ -2202,9 +2201,27 @@ async fn run_audio(args: &VideoOpsArgs, ctx: &ToolContext) -> Result<String> {
                     out_path.display()
                 );
             }
-            record_generated_audio_path(ctx.session_id.as_deref(), out_path.clone());
+            let audio_meta = probe_video(&out_path, 5, "video_ops", "audio")
+                .await
+                .map(|p| p.to_audio_registry_metadata())
+                .unwrap_or_else(|_| probe.to_audio_registry_metadata());
+            let recorded = crate::audio_registry::register_edited_audio(
+                ctx.session_id.as_deref(),
+                out_path.clone(),
+                None,
+                audio_meta,
+            );
             let mut out = String::new();
-            let _ = writeln!(out, "Extracted audio from {}.", input.display());
+            if let Some(entry) = recorded {
+                let _ = writeln!(
+                    out,
+                    "Extracted audio from {} (handle: a#{}).",
+                    input.display(),
+                    entry.id
+                );
+            } else {
+                let _ = writeln!(out, "Extracted audio from {}.", input.display());
+            }
             let _ = writeln!(out, "  format: {}", audio_fmt.ext());
             let _ = writeln!(out, "  size: {}", format_bytes(meta.len()));
             let _ = writeln!(out, "  audio: {}", out_path.display());
@@ -2631,7 +2648,7 @@ mod tests {
     use super::*;
     use crate::config::{ComfyUiSettings, Config};
     use crate::tools::comfyui::{
-        LastGeneratedVideo, last_generated_audio_file, record_edited_video_path,
+        LastGeneratedVideo, last_edited_audio_file, record_edited_video_path,
         record_generated_video,
     };
     use crate::tools::{SessionToolState, ToolContext};
@@ -3212,7 +3229,8 @@ mod tests {
         .unwrap();
         let ext_audio_out = Tool::execute(ext_audio_args, &ctx).await.unwrap();
         assert!(ext_audio_out.contains("audio: "), "{ext_audio_out}");
-        assert!(last_generated_audio_file("sess-vops-e2e").is_some());
+        assert!(ext_audio_out.contains("handle: a#"), "{ext_audio_out}");
+        assert!(last_edited_audio_file("sess-vops-e2e").is_some());
 
         let strip_args: VideoOpsArgs = serde_json::from_value(json!({
             "action": "audio",

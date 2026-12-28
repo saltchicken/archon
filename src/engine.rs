@@ -288,6 +288,7 @@ pub struct CoreEngine {
     attachments: Arc<ImageStaging>,
     last_emitted_attachments_rev: u64,
     last_emitted_videos_rev: u64,
+    last_emitted_audios_rev: u64,
     sessions: Arc<SessionManager>,
     session: ActiveSessionState,
     turn: TurnConfig,
@@ -334,6 +335,7 @@ impl CoreEngine {
             attachments,
             last_emitted_attachments_rev: 0,
             last_emitted_videos_rev: 0,
+            last_emitted_audios_rev: 0,
             sessions,
             session,
             turn: TurnConfig {
@@ -630,6 +632,8 @@ impl CoreEngine {
             | EngineCommand::RemoveImage(_)
             | EngineCommand::ToggleVideoQueued(_)
             | EngineCommand::RemoveVideo(_)
+            | EngineCommand::ToggleAudioQueued(_)
+            | EngineCommand::RemoveAudio(_)
             | EngineCommand::PinPage { .. }
             | EngineCommand::UnpinPage(_)
             | EngineCommand::ListPinnedPages
@@ -788,6 +792,14 @@ impl CoreEngine {
             EngineCommand::RemoveVideo(id) => {
                 info!("Removing video v#{id}");
                 self.handle_remove_video(id).await;
+            }
+            EngineCommand::ToggleAudioQueued(id) => {
+                info!("Toggling prompt queue for audio a#{id}");
+                self.handle_toggle_audio_queued(id).await;
+            }
+            EngineCommand::RemoveAudio(id) => {
+                info!("Removing audio a#{id}");
+                self.handle_remove_audio(id).await;
             }
             EngineCommand::PinPage {
                 url,

@@ -504,6 +504,88 @@ impl TuiApp {
         }
     }
 
+    fn handle_audio_slash_command(&mut self, raw_prompt: &str, args: &str) {
+        self.record_prompt_and_clear(raw_prompt);
+        self.scroll_to_bottom();
+        let trimmed = args.trim();
+
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("list") {
+            if self.audio_attachments.is_empty() {
+                self.push_local_message(
+                    "/audio",
+                    "No audio files tracked in this session.\nAttach an audio file via drag-and-drop, Ctrl+V (copied file), or Ctrl+F, extract one with `video_ops`, or generate one with `audio_gen`.".to_string(),
+                );
+                return;
+            }
+            use std::fmt::Write as _;
+            let mut out = format!(
+                "Session audio ({}) — run `/audio a#N` to play in mpv:\n",
+                self.audio_attachments.len()
+            );
+            for a in &self.audio_attachments {
+                let queued = if a.queued_for_prompt { " [queued]" } else { "" };
+                let lineage = a.parent_id.map(|p| format!(" ← a#{p}")).unwrap_or_default();
+                let meta = a.meta.format_compact();
+                let meta_part = if meta.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({meta})")
+                };
+                let _ = writeln!(
+                    out,
+                    "\na#{} [{}]{queued} {}{lineage}{meta_part}",
+                    a.id,
+                    a.kind.as_str(),
+                    a.name
+                );
+                if !a.path.as_os_str().is_empty() {
+                    let _ = writeln!(out, "  audio: {}", a.path.display());
+                }
+            }
+            self.push_local_message("/audio", out.trim_end().to_string());
+            return;
+        }
+
+        let target_tok = trimmed
+            .strip_prefix("open ")
+            .or_else(|| trimmed.strip_prefix("OPEN "))
+            .map(str::trim)
+            .unwrap_or(trimmed);
+        let id_str = target_tok.strip_prefix('@').unwrap_or(target_tok).trim();
+        let parsed_id = id_str
+            .strip_prefix("a#")
+            .or_else(|| id_str.strip_prefix("A#"))
+            .or_else(|| id_str.strip_prefix("audio#"))
+            .or_else(|| id_str.strip_prefix("AUDIO#"))
+            .unwrap_or(id_str)
+            .parse::<u64>()
+            .ok()
+            .filter(|&n| n >= 1);
+
+        let Some(id) = parsed_id else {
+            self.push_error_message("Usage: /audio [list | a#N | open <a#N>]".into());
+            return;
+        };
+
+        let Some(entry) = self.audio_attachments.iter().find(|a| a.id == id) else {
+            self.push_error_message(format!(
+                "Audio `a#{id}` not found in this session. Run `/audio` to list tracked audio files."
+            ));
+            return;
+        };
+        if entry.path.as_os_str().is_empty() || !entry.path.is_file() {
+            self.push_error_message(format!(
+                "Audio `a#{id}` file is missing on disk: {}",
+                entry.path.display()
+            ));
+            return;
+        }
+        let target = super::LinkTarget::LocalFile(entry.path.to_string_lossy().into_owned());
+        if let Err(e) = super::open::open_link(&target) {
+            self.push_error_message(format!("Failed to open a#{id}: {e}"));
+        }
+    }
+
     fn handle_slash_command(&mut self, raw_prompt: &str, rest: &str) -> bool {
         let (cmd_token, args) = match rest.find(char::is_whitespace) {
             Some(idx) => (&rest[..idx], rest[idx..].trim()),
@@ -615,6 +697,10 @@ impl TuiApp {
             }
             Some(SlashCommand::Videos) => {
                 self.handle_videos_slash_command(raw_prompt, args);
+                false
+            }
+            Some(SlashCommand::Audio) => {
+                self.handle_audio_slash_command(raw_prompt, args);
                 false
             }
             Some(SlashCommand::Help) => {
@@ -1800,6 +1886,111 @@ mod tests {
                 .unwrap()
                 .content
                 .contains("Usage: /videos")
+        );
+    }
+
+    #[test]
+    fn audio_slash_command_lists_session_audio_and_validates_handles() {
+        use crate::audio_registry::{AudioAttachment, AudioKind, AudioMetadata};
+        use std::path::PathBuf;
+
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = TuiApp::new(
+            "qwen3.8:27b".into(),
+            crate::config::Config::default(),
+            cmd_tx,
+        );
+
+        assert_eq!(SlashCommand::from_name("audio"), Some(SlashCommand::Audio));
+
+        app.text_area = create_text_area_with("/audio");
+        app.submit_prompt();
+        let msg = app.messages.last().unwrap();
+        assert_eq!(msg.role, "local");
+        assert!(
+            msg.content.contains("No audio files tracked"),
+            "{}",
+            msg.content
+        );
+
+        app.audio_attachments = vec![
+            AudioAttachment {
+                id: 1,
+                path: PathBuf::from("/tmp/demo.wav"),
+                name: "demo.wav".into(),
+                kind: AudioKind::Attached,
+                parent_id: None,
+                meta: AudioMetadata {
+                    duration: Some(12.5),
+                    sample_rate: Some(48_000),
+                    channels: Some(2),
+                    codec: Some("pcm_s16le".into()),
+                    bit_rate: None,
+                },
+                queued_for_prompt: true,
+                sent: false,
+            },
+            AudioAttachment {
+                id: 2,
+                path: PathBuf::from("/tmp/cover.flac"),
+                name: "cover.flac".into(),
+                kind: AudioKind::Generated,
+                parent_id: Some(1),
+                meta: AudioMetadata {
+                    duration: Some(30.0),
+                    sample_rate: Some(48_000),
+                    channels: Some(2),
+                    codec: Some("flac".into()),
+                    bit_rate: None,
+                },
+                queued_for_prompt: false,
+                sent: true,
+            },
+        ];
+
+        app.text_area = create_text_area_with("/audio");
+        app.submit_prompt();
+        let list_msg = app.messages.last().unwrap();
+        assert_eq!(list_msg.role, "local");
+        assert!(
+            list_msg.content.contains("Session audio (2)"),
+            "{}",
+            list_msg.content
+        );
+        assert!(
+            list_msg
+                .content
+                .contains("a#1 [attached] [queued] demo.wav (pcm_s16le, 48kHz, stereo, 12.50s)"),
+            "{}",
+            list_msg.content
+        );
+        assert!(
+            list_msg
+                .content
+                .contains("a#2 [generated] cover.flac ← a#1 (flac, 48kHz, stereo, 30.00s)"),
+            "{}",
+            list_msg.content
+        );
+        assert!(
+            list_msg.content.contains("audio: /tmp/cover.flac"),
+            "{}",
+            list_msg.content
+        );
+
+        app.text_area = create_text_area_with("/audio a#99");
+        app.submit_prompt();
+        assert_eq!(app.messages.last().unwrap().role, "error");
+        assert!(app.messages.last().unwrap().content.contains("a#99"));
+
+        app.text_area = create_text_area_with("/audio bogus");
+        app.submit_prompt();
+        assert_eq!(app.messages.last().unwrap().role, "error");
+        assert!(
+            app.messages
+                .last()
+                .unwrap()
+                .content
+                .contains("Usage: /audio")
         );
     }
 }

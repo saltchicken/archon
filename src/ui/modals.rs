@@ -92,9 +92,11 @@ fn candidate_badge_color(kind: CandidateKind) -> Color {
         CandidateKind::Arg | CandidateKind::Choice | CandidateKind::Group => {
             theme::COMPLETION_BADGE_ARG
         }
-        CandidateKind::Image | CandidateKind::Video | CandidateKind::Path | CandidateKind::Dir => {
-            theme::COMPLETION_BADGE_MEDIA
-        }
+        CandidateKind::Image
+        | CandidateKind::Video
+        | CandidateKind::Audio
+        | CandidateKind::Path
+        | CandidateKind::Dir => theme::COMPLETION_BADGE_MEDIA,
         CandidateKind::Model | CandidateKind::Job | CandidateKind::PinnedPage => theme::MODAL_HINT,
     }
 }
@@ -330,10 +332,10 @@ impl TuiApp {
 
     pub(super) fn draw_file_modal(&self, f: &mut Frame) {
         let widget = Paragraph::new(format!(
-            "Press ⏎ or drag-and-drop image/video path:\n\n> {}\n\n[⏎] Import\n[Esc] Cancel",
+            "Press ⏎ or drag-and-drop image/video/audio path:\n\n> {}\n\n[⏎] Import\n[Esc] Cancel",
             sanitize_line(&self.file_path_input)
         ))
-        .block(chat_block(" Add Image / Video File "));
+        .block(chat_block(" Add Media File "));
         render_modal(f, 60, 20, widget);
     }
 
@@ -423,50 +425,61 @@ impl TuiApp {
                 format!("v#{} {}{fps_tag}", v.id, v.name)
             })
             .collect();
-        match (queued_images.is_empty(), queued_videos.is_empty()) {
-            (true, true) => None,
-            (false, true) => {
-                let noun = if queued_images.len() == 1 {
-                    "image"
-                } else {
-                    "images"
-                };
-                Some(format!(
-                    " {} {noun} queued ({}) ",
-                    queued_images.len(),
-                    queued_images.join(", ")
-                ))
+        let queued_audios: Vec<String> = self
+            .audio_attachments
+            .iter()
+            .filter(|a| a.queued_for_prompt)
+            .map(|a| {
+                let dur_tag = a
+                    .meta
+                    .duration
+                    .map(|d| format!(" {d:.1}s"))
+                    .unwrap_or_default();
+                format!("a#{} {}{dur_tag}", a.id, a.name)
+            })
+            .collect();
+
+        let mut groups: Vec<(usize, &str, &str, String)> = Vec::new();
+        if !queued_images.is_empty() {
+            groups.push((
+                queued_images.len(),
+                "image",
+                "images",
+                queued_images.join(", "),
+            ));
+        }
+        if !queued_videos.is_empty() {
+            groups.push((
+                queued_videos.len(),
+                "video",
+                "videos",
+                queued_videos.join(", "),
+            ));
+        }
+        if !queued_audios.is_empty() {
+            groups.push((
+                queued_audios.len(),
+                "audio",
+                "audio",
+                queued_audios.join(", "),
+            ));
+        }
+        match groups.len() {
+            0 => None,
+            1 => {
+                let (n, singular, plural, list) = &groups[0];
+                let noun = if *n == 1 { singular } else { plural };
+                Some(format!(" {n} {noun} queued ({list}) "))
             }
-            (true, false) => {
-                let noun = if queued_videos.len() == 1 {
-                    "video"
-                } else {
-                    "videos"
-                };
-                Some(format!(
-                    " {} {noun} queued ({}) ",
-                    queued_videos.len(),
-                    queued_videos.join(", ")
-                ))
-            }
-            (false, false) => {
-                let inoun = if queued_images.len() == 1 {
-                    "image"
-                } else {
-                    "images"
-                };
-                let vnoun = if queued_videos.len() == 1 {
-                    "video"
-                } else {
-                    "videos"
-                };
-                Some(format!(
-                    " {} {inoun} ({}), {} {vnoun} ({}) queued ",
-                    queued_images.len(),
-                    queued_images.join(", "),
-                    queued_videos.len(),
-                    queued_videos.join(", "),
-                ))
+            _ => {
+                let parts: Vec<String> = groups
+                    .iter()
+                    .map(|(n, singular, plural, list)| {
+                        let noun = if *n == 1 { singular } else { plural };
+                        format!("{n} {noun} ({list})")
+                    })
+                    .collect();
+                Some(format!(" {} queued ", parts.join(", ")))
             }
         }
     }
@@ -769,7 +782,6 @@ impl TuiApp {
                 }
             }
         }
-
     }
 
     pub(super) fn draw_sessions_modal(&self, f: &mut Frame) {
@@ -1314,7 +1326,8 @@ impl TuiApp {
 
         let img_count = self.attachments.len();
         let vid_count = self.video_attachments.len();
-        let total = img_count + vid_count;
+        let aud_count = self.audio_attachments.len();
+        let total = img_count + vid_count + aud_count;
         let max_turns = self.config.app.max_inline_image_turns;
         let vision_max_dim = self.config.app.vision_max_dim;
 
@@ -1342,6 +1355,11 @@ impl TuiApp {
             .iter()
             .filter(|v| v.queued_for_prompt)
             .count();
+        let queued_auds = self
+            .audio_attachments
+            .iter()
+            .filter(|a| a.queued_for_prompt)
+            .count();
 
         let area = self.state_modal_rect(f.area());
         f.render_widget(Clear, area);
@@ -1358,7 +1376,7 @@ impl TuiApp {
         f.render_widget(Paragraph::new(self.build_state_tab_bar()), chunks[0]);
 
         let accent = Style::default().fg(theme::BORDER_MODAL_ACCENT);
-        let title = if vid_count == 0 {
+        let title = if vid_count == 0 && aud_count == 0 {
             let mut counts = vec![format!("{img_count}")];
             if queued_imgs > 0 {
                 counts.push(format!("{queued_imgs} queued"));
@@ -1367,25 +1385,41 @@ impl TuiApp {
                 counts.push(format!("{visible_imgs} visible"));
             }
             format!(" Media — Images ({}) ", counts.join(", "))
-        } else if img_count == 0 {
+        } else if img_count == 0 && aud_count == 0 {
             let mut counts = vec![format!("{vid_count}")];
             if queued_vids > 0 {
                 counts.push(format!("{queued_vids} queued"));
             }
             format!(" Media — Videos ({}) ", counts.join(", "))
+        } else if img_count == 0 && vid_count == 0 {
+            let mut counts = vec![format!("{aud_count}")];
+            if queued_auds > 0 {
+                counts.push(format!("{queued_auds} queued"));
+            }
+            format!(" Media — Audio ({}) ", counts.join(", "))
         } else {
-            let total_queued = queued_imgs + queued_vids;
+            let mut parts = Vec::new();
+            if img_count > 0 {
+                parts.push(format!("{img_count} img"));
+            }
+            if vid_count > 0 {
+                parts.push(format!("{vid_count} vid"));
+            }
+            if aud_count > 0 {
+                parts.push(format!("{aud_count} aud"));
+            }
+            let total_queued = queued_imgs + queued_vids + queued_auds;
             if total_queued > 0 {
-                format!(" Media ({img_count} img, {vid_count} vid · {total_queued} queued) ")
+                format!(" Media ({} · {total_queued} queued) ", parts.join(", "))
             } else {
-                format!(" Media ({img_count} img, {vid_count} vid) ")
+                format!(" Media ({}) ", parts.join(", "))
             }
         };
 
         if total == 0 {
             let block = chat_block(title).border_style(accent);
             let empty = vec![Line::from(Span::styled(
-                "No images or videos in session — press ^V to paste from clipboard or ^F to import a file.",
+                "No media in session — press ^V to paste from clipboard or ^F to import a file.",
                 Style::default().fg(theme::STATE_EMPTY_IMAGES),
             ))];
             f.render_widget(Paragraph::new(empty).block(block), chunks[1]);
@@ -1407,6 +1441,7 @@ impl TuiApp {
 
         self.state_media_idx = self.state_media_idx.min(total - 1);
         let selected_is_image = self.state_media_idx < img_count;
+        let selected_is_video = !selected_is_image && self.state_media_idx < img_count + vid_count;
 
         let outer_block = chat_block(title).border_style(accent);
         let outer_inner = outer_block.inner(chunks[1]);
@@ -1432,7 +1467,7 @@ impl TuiApp {
         let max_scroll = total.saturating_sub(list_h);
         self.state_scroll = self.state_scroll.min(max_scroll);
 
-        // Build unified list lines (images first, then videos).
+        // Build unified list lines (images, then videos, then audio).
         let mut all_lines: Vec<Line<'static>> = Vec::with_capacity(total);
         for (i, a) in self.attachments.iter().enumerate() {
             let is_sel = i == self.state_media_idx;
@@ -1494,6 +1529,45 @@ impl TuiApp {
                 v.name.clone()
             } else {
                 truncate_str(&v.name, avail_for_name.saturating_sub(3))
+            };
+            all_lines.push(Line::from(vec![
+                Span::styled(id_str, base_style),
+                Span::styled(
+                    status_str,
+                    Style::default().fg(status_color).add_modifier(if is_sel {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
+                ),
+                Span::styled(format!("{kind_str}{short_name}{lineage}"), base_style),
+            ]));
+        }
+
+        for (ai, a) in self.audio_attachments.iter().enumerate() {
+            let i = img_count + vid_count + ai;
+            let is_sel = i == self.state_media_idx;
+            let (prefix, base_style) = selection_style(is_sel, false);
+            let (status_label, status_color) = if a.queued_for_prompt {
+                ("queued", theme::STATUS_ENABLED)
+            } else if a.sent {
+                ("sent", theme::BORDER_MODAL_ACCENT)
+            } else {
+                ("audio", theme::MODAL_MUTED)
+            };
+            let lineage = a.parent_id.map(|p| format!(" ← a#{p}")).unwrap_or_default();
+            let id_str = format!("{prefix}a#{} ", a.id);
+            let status_str = format!("[{status_label}] ");
+            let kind_str = format!("[{}] ", a.kind.as_str());
+            let fixed_w = id_str.chars().count()
+                + status_str.chars().count()
+                + kind_str.chars().count()
+                + lineage.chars().count();
+            let avail_for_name = usize::from(list_area.width).saturating_sub(fixed_w + 1);
+            let short_name = if a.name.chars().count() <= avail_for_name {
+                a.name.clone()
+            } else {
+                truncate_str(&a.name, avail_for_name.saturating_sub(3))
             };
             all_lines.push(Line::from(vec![
                 Span::styled(id_str, base_style),
@@ -1639,7 +1713,7 @@ impl TuiApp {
                     )),
                 ];
                 f.render_widget(Paragraph::new(meta_lines), right_chunks[1]);
-            } else {
+            } else if selected_is_video {
                 let vid = self.video_attachments[self.state_media_idx - img_count].clone();
                 let preview_png = self
                     .inline_images
@@ -1701,6 +1775,114 @@ impl TuiApp {
                     )),
                 ];
                 f.render_widget(Paragraph::new(meta_lines), right_chunks[1]);
+            } else {
+                let aud =
+                    self.audio_attachments[self.state_media_idx - img_count - vid_count].clone();
+                self.inline_images.clear_modal_preview();
+                let mut preview_lines = vec![
+                    Line::from(Span::styled(
+                        "Audio track",
+                        Style::default()
+                            .fg(theme::MODAL_TITLE_ACCENT)
+                            .add_modifier(Modifier::BOLD),
+                    )),
+                    Line::from(Span::styled(
+                        truncate_str(&aud.name, meta_w),
+                        Style::default(),
+                    )),
+                    Line::from(""),
+                ];
+                if let Some(ref codec) = aud.meta.codec {
+                    preview_lines.push(Line::from(Span::styled(
+                        format!("Codec:       {codec}"),
+                        Style::default().fg(theme::MODAL_MUTED),
+                    )));
+                }
+                if let Some(sr) = aud.meta.sample_rate {
+                    let sr_label = if sr.is_multiple_of(1000) {
+                        format!("{} kHz", sr / 1000)
+                    } else {
+                        format!("{:.1} kHz", f64::from(sr) / 1000.0)
+                    };
+                    preview_lines.push(Line::from(Span::styled(
+                        format!("Sample rate: {sr_label}"),
+                        Style::default().fg(theme::MODAL_MUTED),
+                    )));
+                }
+                if let Some(ch) = aud.meta.channels {
+                    let ch_label = match ch {
+                        1 => "mono".to_string(),
+                        2 => "stereo".to_string(),
+                        n => format!("{n} channels"),
+                    };
+                    preview_lines.push(Line::from(Span::styled(
+                        format!("Channels:    {ch_label}"),
+                        Style::default().fg(theme::MODAL_MUTED),
+                    )));
+                }
+                if let Some(dur) = aud.meta.duration {
+                    preview_lines.push(Line::from(Span::styled(
+                        format!("Duration:    {dur:.2}s"),
+                        Style::default().fg(theme::MODAL_MUTED),
+                    )));
+                }
+                if let Some(br) = aud.meta.bit_rate {
+                    preview_lines.push(Line::from(Span::styled(
+                        format!("Bitrate:     {} kbps", br / 1000),
+                        Style::default().fg(theme::MODAL_MUTED),
+                    )));
+                }
+                preview_lines.push(Line::from(""));
+                preview_lines.push(Line::from(Span::styled(
+                    "(press [o] to play in mpv)",
+                    Style::default().fg(theme::MODAL_MUTED),
+                )));
+                f.render_widget(Paragraph::new(preview_lines), preview_box);
+
+                let meta_compact = aud.meta.format_compact();
+                let header_meta = if meta_compact.is_empty() {
+                    format!(" a#{} · {}", aud.id, aud.kind.as_str())
+                } else {
+                    format!(" a#{} · {} · {meta_compact}", aud.id, aud.kind.as_str())
+                };
+                let (status_desc, status_color) = if aud.queued_for_prompt {
+                    (
+                        "queued for next prompt (Space to unqueue)",
+                        theme::STATUS_ENABLED,
+                    )
+                } else if aud.sent {
+                    (
+                        "sent in session (Space to re-queue)",
+                        theme::BORDER_MODAL_ACCENT,
+                    )
+                } else {
+                    ("tracked in session (Space to queue)", theme::MODAL_MUTED)
+                };
+                let lineage_part = aud
+                    .parent_id
+                    .map(|p| format!(" · ← a#{p}"))
+                    .unwrap_or_default();
+                let display_path = crate::config::format_tilde_path(&aud.path);
+                let meta_lines = vec![
+                    Line::from(Span::styled(
+                        truncate_str(&header_meta, meta_w),
+                        Style::default()
+                            .fg(theme::MODAL_TITLE_ACCENT)
+                            .add_modifier(Modifier::BOLD),
+                    )),
+                    Line::from(Span::styled(
+                        format!(
+                            " {}",
+                            truncate_str(&format!("{status_desc}{lineage_part}"), meta_w)
+                        ),
+                        Style::default().fg(status_color),
+                    )),
+                    Line::from(Span::styled(
+                        format!(" {}", truncate_str(&display_path, meta_w)),
+                        Style::default().fg(theme::MODAL_MUTED),
+                    )),
+                ];
+                f.render_widget(Paragraph::new(meta_lines), right_chunks[1]);
             }
         }
 
@@ -1727,11 +1909,18 @@ impl TuiApp {
                         " [Tab/1-4] Tabs   [Space] Queue   [⏎] Insert i#{}   [y] Copy   [o] Open{remove_hint}   [Esc] Close",
                         sel.id
                     ))
-                } else {
+                } else if selected_is_video {
                     let vid = &self.video_attachments[self.state_media_idx - img_count];
                     hint_line(format!(
                         " [Tab/1-4] Tabs   [Space] Queue   [⏎] Insert v#{}   [o] Play   [d] Remove   [Esc] Close",
                         vid.id
+                    ))
+                } else {
+                    let aud =
+                        &self.audio_attachments[self.state_media_idx - img_count - vid_count];
+                    hint_line(format!(
+                        " [Tab/1-4] Tabs   [Space] Queue   [⏎] Insert a#{}   [y] Copy path   [o] Play   [d] Remove   [Esc] Close",
+                        aud.id
                     ))
                 }
             });
@@ -1799,8 +1988,8 @@ impl TuiApp {
                 "Shell command in workspace root — adds output to context (+CTX)",
             ),
             entry(
-                "i#N / v#N",
-                "Inline image (i#1) or video (v#1) mention anywhere in prompt",
+                "i#N / v#N / a#N",
+                "Inline image (i#1), video (v#1), or audio (a#1) mention anywhere in prompt",
             ),
             Line::from(""),
         ]);

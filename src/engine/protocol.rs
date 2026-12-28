@@ -1,6 +1,7 @@
 use super::BackgroundTaskSnapshot;
 use crate::{
     attachments::ImageAttachment,
+    audio_registry::AudioAttachment,
     config::Memory,
     session::{ChatMessage, PinnedPage, SessionSummary, ThoughtPart},
     skills::SkillDefinition,
@@ -137,6 +138,10 @@ pub enum EngineCommand {
     ToggleVideoQueued(u64),
     /// Remove a single video `v#id` from the session registry.
     RemoveVideo(u64),
+    /// Toggle whether session audio `a#id` is queued in the prompt attachment tray.
+    ToggleAudioQueued(u64),
+    /// Remove a single audio `a#id` from the session registry.
+    RemoveAudio(u64),
     SendPrompt {
         prompt: String,
         turn: TurnConfig,
@@ -254,6 +259,7 @@ pub enum PlanUpdateKind {
 pub enum EngineEvent {
     AttachmentsUpdated(Vec<ImageAttachment>),
     VideosUpdated(Vec<VideoAttachment>),
+    AudiosUpdated(Vec<AudioAttachment>),
     ChatUpdated {
         session_id: String,
         session_title: String,

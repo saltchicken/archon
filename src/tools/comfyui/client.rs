@@ -1373,45 +1373,49 @@ pub(in crate::tools) fn last_generated_video_entry_for_path(
         .then(|| video_attachment_to_last_generated(entry))
 }
 
-static LAST_GENERATED_AUDIOS: OnceLock<Mutex<HashMap<String, Vec<PathBuf>>>> = OnceLock::new();
 static LAST_GENERATED_ABCS: OnceLock<Mutex<HashMap<String, Vec<PathBuf>>>> = OnceLock::new();
 const MAX_AUDIOS_PER_SESSION: usize = 32;
 
 pub(in crate::tools) fn record_generated_audio_path(session_id: Option<&str>, path: PathBuf) {
-    let Some(sid) = session_id else {
-        return;
-    };
-    let map = LAST_GENERATED_AUDIOS.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(mut guard) = map.lock() {
-        if guard.len() >= MAX_TRACKED_SESSIONS && !guard.contains_key(sid) {
-            guard.clear();
-        }
-        let history = guard.entry(sid.to_string()).or_default();
-        if history.len() >= MAX_AUDIOS_PER_SESSION {
-            history.remove(0);
-        }
-        history.push(path);
-    }
+    let _ = crate::audio_registry::register_generated_audio(
+        session_id,
+        path,
+        None,
+        crate::audio_registry::AudioMetadata::default(),
+    );
 }
 
 pub(in crate::tools) fn last_generated_audio_file(session_id: &str) -> Option<PathBuf> {
-    let map = LAST_GENERATED_AUDIOS.get()?;
-    let guard = map.lock().ok()?;
-    let history = guard.get(session_id)?;
-    history.iter().rev().find(|p| p.is_file()).cloned()
+    crate::audio_registry::latest_by_kind(session_id, crate::audio_registry::AudioKind::Generated)
+        .map(|a| a.path)
 }
 
 pub(in crate::tools) fn session_generated_audio_files(session_id: &str) -> Vec<PathBuf> {
-    let Some(map) = LAST_GENERATED_AUDIOS.get() else {
-        return Vec::new();
-    };
-    let Ok(guard) = map.lock() else {
-        return Vec::new();
-    };
-    let Some(history) = guard.get(session_id) else {
-        return Vec::new();
-    };
-    history.iter().filter(|p| p.is_file()).cloned().collect()
+    crate::audio_registry::audio_files_by_kind(
+        session_id,
+        crate::audio_registry::AudioKind::Generated,
+    )
+}
+
+pub(in crate::tools) fn last_edited_audio_file(session_id: &str) -> Option<PathBuf> {
+    crate::audio_registry::latest_by_kind(session_id, crate::audio_registry::AudioKind::Edited)
+        .map(|a| a.path)
+}
+
+pub(in crate::tools) fn session_edited_audio_files(session_id: &str) -> Vec<PathBuf> {
+    crate::audio_registry::audio_files_by_kind(session_id, crate::audio_registry::AudioKind::Edited)
+}
+
+pub(in crate::tools) fn last_attached_audio_file(session_id: &str) -> Option<PathBuf> {
+    crate::audio_registry::latest_by_kind(session_id, crate::audio_registry::AudioKind::Attached)
+        .map(|a| a.path)
+}
+
+pub(in crate::tools) fn session_attached_audio_files(session_id: &str) -> Vec<PathBuf> {
+    crate::audio_registry::audio_files_by_kind(
+        session_id,
+        crate::audio_registry::AudioKind::Attached,
+    )
 }
 
 pub(in crate::tools) fn record_generated_abc_path(session_id: Option<&str>, path: PathBuf) {
@@ -1467,52 +1471,30 @@ pub(in crate::tools) enum InputImageSource {
 }
 
 pub(in crate::tools) fn has_image_extension(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| {
-            matches!(
-                ext.to_ascii_lowercase().as_str(),
-                "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" | "tif" | "tiff"
-            )
-        })
+    crate::external_files::is_image_path(path)
+        || path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("gif"))
 }
 
 pub(in crate::tools) fn has_video_extension(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| {
-            matches!(
-                ext.to_ascii_lowercase().as_str(),
-                "mp4" | "webm" | "mkv" | "mov" | "avi" | "m4v" | "gif"
-            )
-        })
+    crate::external_files::is_video_path(path)
 }
 
 /// Extensions accepted by ComfyUI's `LoadAudio` node (PyAV decodes both audio
 /// containers and audio tracks inside video containers).
 pub(in crate::tools) fn has_audio_extension(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| {
-            matches!(
-                ext.to_ascii_lowercase().as_str(),
-                "wav"
-                    | "mp3"
-                    | "flac"
-                    | "ogg"
-                    | "oga"
-                    | "opus"
-                    | "m4a"
-                    | "aac"
-                    | "wma"
-                    | "aiff"
-                    | "aif"
-                    | "mp4"
-                    | "webm"
-                    | "mkv"
-                    | "mov"
-            )
-        })
+    crate::external_files::is_audio_path(path)
+        || path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "mp4" | "webm" | "mkv" | "mov"
+                )
+            })
 }
 
 /// Extensions accepted for local ABC notation files (`.abc` and `.txt`).
@@ -1831,14 +1813,110 @@ fn resolve_session_audio_token(trimmed: &str, ctx: &ToolContext) -> Option<Resul
     let token = trimmed.strip_prefix('@').unwrap_or(trimmed);
     let lower = token.to_ascii_lowercase();
 
+    // Direct handle selector: `a#N` or `audio#N`.
+    if let Some(id_str) = lower
+        .strip_prefix("a#")
+        .or_else(|| lower.strip_prefix("audio#"))
+    {
+        let parsed = id_str.parse::<u64>().ok().filter(|&n| n >= 1);
+        return Some(match parsed {
+            Some(id) => ctx
+                .session_id
+                .as_deref()
+                .and_then(|sid| crate::audio_registry::get_by_id(sid, id))
+                .map(|a| a.path)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Audio handle `{trimmed}` not found in this session (or file no longer exists)."
+                    )
+                }),
+            None => Err(anyhow::anyhow!(
+                "Invalid audio handle `{trimmed}`. Use a 1-based handle like `a#1`, `a#2`."
+            )),
+        });
+    }
+
+    if lower == "last_attached_audio" || lower == "attached_audio" || lower == "attached_audio:last"
+    {
+        return Some(
+            ctx.session_id
+                .as_deref()
+                .and_then(last_attached_audio_file)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "No attached audio found in this session for `{trimmed}`. Attach audio via drag-and-drop / Ctrl+V / Ctrl+F, or pass a local audio path."
+                    )
+                }),
+        );
+    }
+
+    if let Some(idx_str) = lower.strip_prefix("attached_audio:") {
+        let parsed = idx_str.parse::<usize>().ok().filter(|&n| n >= 1);
+        return Some(match parsed {
+            Some(n) => {
+                let audios = ctx
+                    .session_id
+                    .as_deref()
+                    .map(session_attached_audio_files)
+                    .unwrap_or_default();
+                audios.into_iter().nth(n - 1).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Attached audio selector `{trimmed}` not found (1-based index out of range; this session currently has fewer than {n} attached audio file(s))."
+                    )
+                })
+            }
+            None => Err(anyhow::anyhow!(
+                "Invalid attached audio selector `{trimmed}`. Use `last_attached_audio` or a 1-based index like `attached_audio:1`."
+            )),
+        });
+    }
+
+    if lower == "last_edited_audio" || lower == "edited_audio:last" {
+        return Some(
+            ctx.session_id
+                .as_deref()
+                .and_then(last_edited_audio_file)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "No previously edited/extracted audio found in this session for `{trimmed}`. Extract audio with `video_ops` first, or pass a local audio path."
+                    )
+                }),
+        );
+    }
+
+    if let Some(idx_str) = lower.strip_prefix("edited_audio:") {
+        let parsed = idx_str.parse::<usize>().ok().filter(|&n| n >= 1);
+        return Some(match parsed {
+            Some(n) => {
+                let audios = ctx
+                    .session_id
+                    .as_deref()
+                    .map(session_edited_audio_files)
+                    .unwrap_or_default();
+                audios.into_iter().nth(n - 1).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Edited audio selector `{trimmed}` not found (1-based index out of range; this session currently has fewer than {n} edited audio file(s))."
+                    )
+                })
+            }
+            None => Err(anyhow::anyhow!(
+                "Invalid edited audio selector `{trimmed}`. Use `last_edited_audio` (latest) or a 1-based index like `edited_audio:1`, `edited_audio:2` (oldest-first)."
+            )),
+        });
+    }
+
     if lower == "last_audio" || lower == "audio:last" {
         return Some(
             ctx.session_id
                 .as_deref()
-                .and_then(last_generated_audio_file)
+                .and_then(|sid| {
+                    last_generated_audio_file(sid)
+                        .or_else(|| last_edited_audio_file(sid))
+                        .or_else(|| last_attached_audio_file(sid))
+                })
                 .ok_or_else(|| {
                     anyhow::anyhow!(
-                        "No previously generated audio found in this session for `{trimmed}`. Generate audio with `audio_gen` first, or pass a local audio path or ComfyUI server filename."
+                        "No audio found in this session for `{trimmed}`. Attach audio, extract it with `video_ops`, or generate audio with `audio_gen` first, or pass a local audio path or ComfyUI server filename."
                     )
                 }),
         );
@@ -1860,7 +1938,7 @@ fn resolve_session_audio_token(trimmed: &str, ctx: &ToolContext) -> Option<Resul
                 })
             }
             None => Err(anyhow::anyhow!(
-                "Invalid audio selector `{trimmed}`. Use `last_audio` (latest) or a 1-based index like `audio:1`, `audio:2` (oldest-first)."
+                "Invalid audio selector `{trimmed}`. Use `a#N`, `last_audio` (latest), or a 1-based index like `audio:1`, `audio:2` (oldest-first)."
             )),
         });
     }
@@ -1983,8 +2061,9 @@ fn resolve_local_or_server_media(
         return Ok(InputImageSource::LocalUpload(canon));
     }
 
-    // Explicitly user-attached (or session-tracked) videos are readable by
-    // `video_ops` and `video_gen` even if they reside outside `read_roots`.
+    // Explicitly user-attached (or session-tracked) external media files
+    // (videos or audio) are readable by media tools even when they reside
+    // outside `read_roots`.
     if let Some(sid) = ctx.session_id.as_deref() {
         let check_path = if candidate.is_absolute() {
             candidate.to_path_buf()
@@ -1992,7 +2071,7 @@ fn resolve_local_or_server_media(
             ctx.root.join(candidate)
         };
         if check_path.is_file()
-            && crate::video_registry::is_session_allowed_video_path(sid, &check_path)
+            && crate::external_files::is_session_allowed_media_path(sid, &check_path)
         {
             let canon = dunce::canonicalize(&check_path).unwrap_or(check_path);
             if !has_ext(&canon) {
@@ -2488,5 +2567,99 @@ mod tests {
         let note_r = reframe.crop_note.expect("expected reframe note");
         assert!(note_r.contains("uncropped to Qwen Image 2.1"), "{note_r}");
         assert!(note_r.contains("1200x1600"), "{note_r}");
+    }
+
+    #[test]
+    fn resolve_audio_supports_handles_attached_edited_and_session_allowlist() {
+        let ws = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let attached_path = outside.path().join("external_track.flac");
+        let edited_path = outside.path().join("extracted.wav");
+        let generated_path = outside.path().join("cover.mp3");
+        std::fs::write(&attached_path, b"flac").unwrap();
+        std::fs::write(&edited_path, b"wav").unwrap();
+        std::fs::write(&generated_path, b"mp3").unwrap();
+
+        let sid = format!("sess-aud-resolve-{}", std::process::id());
+        let ctx = ToolContext {
+            root: dunce::canonicalize(ws.path()).unwrap(),
+            max_output_size: 8192,
+            active_skill: None,
+            session_id: Some(sid.clone()),
+            session_tools: crate::tools::SessionToolState::default(),
+            config: crate::config::Config::default(),
+            attachments: None,
+            bg_tasks: None,
+        };
+
+        // Before attaching, the session allowlist does not include the file.
+        assert!(!crate::external_files::is_session_allowed_media_path(
+            &sid,
+            &attached_path
+        ));
+
+        // Attach external audio -> allowlisted and resolvable via `a#1`, `last_attached_audio`, and `last_audio`.
+        let a1 = crate::audio_registry::attach_audio(
+            &sid,
+            &attached_path,
+            crate::audio_registry::AudioMetadata::default(),
+        )
+        .unwrap();
+        assert_eq!(a1.id, 1);
+        assert!(crate::external_files::is_session_allowed_media_path(
+            &sid,
+            &attached_path
+        ));
+
+        let canon_attached = dunce::canonicalize(&attached_path).unwrap();
+        assert_eq!(
+            resolve_input_audio_local(&attached_path.to_string_lossy(), &ctx).unwrap(),
+            canon_attached
+        );
+        assert_eq!(
+            resolve_input_audio_local("a#1", &ctx).unwrap(),
+            canon_attached
+        );
+        assert_eq!(
+            resolve_input_audio_local("last_attached_audio", &ctx).unwrap(),
+            canon_attached
+        );
+        assert_eq!(
+            resolve_input_audio_local("last_audio", &ctx).unwrap(),
+            canon_attached
+        );
+
+        // Register edited audio -> `last_audio` now prefers edited over attached.
+        let _ = crate::audio_registry::register_edited_audio(
+            Some(&sid),
+            edited_path.clone(),
+            None,
+            crate::audio_registry::AudioMetadata::default(),
+        )
+        .unwrap();
+        let canon_edited = dunce::canonicalize(&edited_path).unwrap();
+        assert_eq!(
+            resolve_input_audio_local("last_edited_audio", &ctx).unwrap(),
+            canon_edited
+        );
+        assert_eq!(
+            resolve_input_audio_local("last_audio", &ctx).unwrap(),
+            canon_edited
+        );
+
+        // Register generated audio -> `last_audio` now prefers generated over edited.
+        let _ = crate::audio_registry::register_generated_audio(
+            Some(&sid),
+            generated_path.clone(),
+            Some(&attached_path),
+            crate::audio_registry::AudioMetadata::default(),
+        )
+        .unwrap();
+        let canon_gen = dunce::canonicalize(&generated_path).unwrap();
+        assert_eq!(
+            resolve_input_audio_local("last_audio", &ctx).unwrap(),
+            canon_gen
+        );
+        assert_eq!(resolve_input_audio_local("a#3", &ctx).unwrap(), canon_gen);
     }
 }

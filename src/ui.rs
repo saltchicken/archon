@@ -295,6 +295,7 @@ pub struct TuiApp {
 
     pub(super) attachments: Vec<ImageAttachment>,
     pub(super) video_attachments: Vec<crate::video_registry::VideoAttachment>,
+    pub(super) audio_attachments: Vec<crate::audio_registry::AudioAttachment>,
     pub(super) pinned_pages: Vec<PinnedPage>,
     pub(super) messages: Vec<ChatMessage>,
     pub(super) queued_messages: Vec<ChatMessage>,
@@ -455,6 +456,7 @@ impl TuiApp {
             cmd_tx,
             attachments: Vec::new(),
             video_attachments: Vec::new(),
+            audio_attachments: Vec::new(),
             pinned_pages: Vec::new(),
             messages: Vec::new(),
             queued_messages: Vec::new(),
@@ -550,7 +552,7 @@ impl TuiApp {
     }
 
     pub(super) fn total_media_count(&self) -> usize {
-        self.attachments.len() + self.video_attachments.len()
+        self.attachments.len() + self.video_attachments.len() + self.audio_attachments.len()
     }
 
     pub(super) fn switch_state_panel(&mut self, panel: StatePanel) {
@@ -617,6 +619,7 @@ impl TuiApp {
             config: &self.config,
             attachments: &self.attachments,
             video_attachments: &self.video_attachments,
+            audio_attachments: &self.audio_attachments,
             pinned_pages: &self.pinned_pages,
             background_tasks: &self.background_tasks,
             prompt_history: &self.prompt_history,
@@ -782,7 +785,7 @@ impl TuiApp {
                         self.memory_area.insert_str(text.replace('\r', ""));
                     }
                     ActiveModal::Prompt => {
-                        let dropped = crate::video_registry::extract_dropped_media_paths(&text);
+                        let dropped = crate::external_files::extract_dropped_media_paths(&text);
                         if !dropped.is_empty() {
                             for path in dropped {
                                 let _ = self.cmd_tx.send(EngineCommand::ImportFile(path));
@@ -795,7 +798,7 @@ impl TuiApp {
                         }
                     }
                     ActiveModal::None => {
-                        let dropped = crate::video_registry::extract_dropped_media_paths(&text);
+                        let dropped = crate::external_files::extract_dropped_media_paths(&text);
                         for path in dropped {
                             let _ = self.cmd_tx.send(EngineCommand::ImportFile(path));
                         }

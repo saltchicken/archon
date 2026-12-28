@@ -61,6 +61,16 @@ impl VideoProbeInfo {
             is_vfr: self.is_vfr(),
         }
     }
+
+    pub fn to_audio_registry_metadata(&self) -> crate::audio_registry::AudioMetadata {
+        crate::audio_registry::AudioMetadata {
+            duration: self.duration,
+            sample_rate: self.audio_sample_rate,
+            channels: self.audio_channels,
+            codec: self.audio_codec.clone(),
+            bit_rate: self.bit_rate,
+        }
+    }
 }
 
 pub(in crate::tools) fn parse_ffprobe_rate(raw: &str) -> Option<f64> {
@@ -125,7 +135,14 @@ pub(in crate::tools) fn parse_ffprobe_json(raw: &str) -> Result<VideoProbeInfo> 
         .and_then(|s| s.get("duration"))
         .and_then(Value::as_str)
         .and_then(|v| v.trim().parse::<f64>().ok())
-        .filter(|&d| d.is_finite() && d > 0.0);
+        .filter(|&d| d.is_finite() && d > 0.0)
+        .or_else(|| {
+            audio_stream
+                .and_then(|s| s.get("duration"))
+                .and_then(Value::as_str)
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .filter(|&d| d.is_finite() && d > 0.0)
+        });
     let format_obj = parsed.get("format");
     let format_dur = format_obj
         .and_then(|f| f.get("duration"))
@@ -146,6 +163,12 @@ pub(in crate::tools) fn parse_ffprobe_json(raw: &str) -> Result<VideoProbeInfo> 
         .and_then(|v| v.trim().parse::<u64>().ok())
         .or_else(|| {
             video_stream
+                .and_then(|s| s.get("bit_rate"))
+                .and_then(Value::as_str)
+                .and_then(|v| v.trim().parse::<u64>().ok())
+        })
+        .or_else(|| {
+            audio_stream
                 .and_then(|s| s.get("bit_rate"))
                 .and_then(Value::as_str)
                 .and_then(|v| v.trim().parse::<u64>().ok())

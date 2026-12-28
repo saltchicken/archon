@@ -309,6 +309,12 @@ impl Provider {
         {
             append_ephemeral_tail_block(&mut sanitized_messages, videos_block);
         }
+        if turn.enable_tools
+            && let Some(sid) = session_id
+            && let Some(audio_block) = crate::audio_registry::format_session_audio_for_prompt(sid)
+        {
+            append_ephemeral_tail_block(&mut sanitized_messages, audio_block);
+        }
 
         match self {
             Self::Ollama => ollama::build_payload(
@@ -1835,5 +1841,69 @@ mod tests {
             "{with_user}"
         );
         assert!(with_user.contains("30.00fps"), "{with_user}");
+    }
+
+    #[test]
+    fn build_turn_payload_injects_session_audio_catalog_only_when_present() {
+        let dir = tempfile::tempdir().unwrap();
+        let track = dir.path().join("theme.flac");
+        std::fs::write(&track, b"flac").unwrap();
+        let sid_empty = format!("sess-prov-noaud-{}", std::process::id());
+        let sid_with = format!("sess-prov-aud-{}", std::process::id());
+
+        let _ = crate::audio_registry::attach_audio(
+            &sid_with,
+            &track,
+            crate::audio_registry::AudioMetadata {
+                duration: Some(18.5),
+                sample_rate: Some(48_000),
+                channels: Some(2),
+                codec: Some("flac".into()),
+                bit_rate: None,
+            },
+        )
+        .unwrap();
+
+        let cfg = Config::default();
+        let turn = TurnConfig {
+            system_prompt: "base".into(),
+            num_ctx: 8192,
+            enable_tools: true,
+            skill: crate::engine::SkillState::default(),
+        };
+        let session_tools = crate::tools::SessionToolState::default();
+
+        let p_empty = Provider::Ollama.build_turn_payload(
+            "qwen3.8:27b",
+            &cfg,
+            vec![ChatMessage::new("user", "hi")],
+            &turn,
+            Some(&sid_empty),
+            &session_tools,
+            &[],
+        );
+        let empty_user = p_empty["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap();
+        assert!(!empty_user.contains("<session_audio>"), "{empty_user}");
+
+        let p_with = Provider::Ollama.build_turn_payload(
+            "qwen3.8:27b",
+            &cfg,
+            vec![ChatMessage::new("user", "transcribe this track")],
+            &turn,
+            Some(&sid_with),
+            &session_tools,
+            &[],
+        );
+        let with_user = p_with["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap();
+        assert!(with_user.contains("<session_audio>"), "{with_user}");
+        assert!(
+            with_user.contains("`a#1` [attached] `theme.flac`"),
+            "{with_user}"
+        );
+        assert!(with_user.contains("48kHz, stereo, 18.50s"), "{with_user}");
     }
 }

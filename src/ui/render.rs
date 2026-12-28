@@ -2405,4 +2405,82 @@ mod tests {
             "refactor the completion engine cleanly"
         );
     }
+
+    #[test]
+    fn state_media_and_prompt_tray_support_audio_attachments() {
+        use crate::audio_registry::{AudioAttachment, AudioKind, AudioMetadata};
+        use crate::engine::{EngineCommand, EngineEvent};
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use ratatui::{Terminal, backend::TestBackend};
+        use std::path::PathBuf;
+
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let mut app = TuiApp::new("test-model".into(), Config::default(), cmd_tx);
+
+        // AudiosUpdated populates the prompt tray badge when queued.
+        app.handle_engine_event(EngineEvent::AudiosUpdated(vec![AudioAttachment {
+            id: 1,
+            path: PathBuf::from("/tmp/song.flac"),
+            name: "song.flac".into(),
+            kind: AudioKind::Attached,
+            parent_id: None,
+            meta: AudioMetadata {
+                duration: Some(12.4),
+                sample_rate: Some(48_000),
+                channels: Some(2),
+                codec: Some("flac".into()),
+                bit_rate: Some(1_024_000),
+            },
+            queued_for_prompt: true,
+            sent: false,
+        }]));
+        app.modal = ActiveModal::Prompt;
+
+        let backend = TestBackend::new(110, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let prompt_buf: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            prompt_buf.contains("1 audio queued (a#1 song.flac 12.4s)"),
+            "{prompt_buf}"
+        );
+
+        // Open State -> Media panel and inspect audio entry + actions.
+        app.modal = ActiveModal::State;
+        app.state_panel = super::super::StatePanel::Media;
+        app.state_media_idx = 0;
+
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let media_buf: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(media_buf.contains("[4] Media (1)"), "{media_buf}");
+        assert!(media_buf.contains("a#1"), "{media_buf}");
+        assert!(media_buf.contains("song.flac"), "{media_buf}");
+        assert!(media_buf.contains("48 kHz"), "{media_buf}");
+
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        assert!(matches!(
+            cmd_rx.try_recv().unwrap(),
+            EngineCommand::ToggleAudioQueued(1)
+        ));
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert!(matches!(
+            cmd_rx.try_recv().unwrap(),
+            EngineCommand::RemoveAudio(1)
+        ));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.modal, ActiveModal::Prompt);
+        assert_eq!(app.text_area.lines().join("\n"), "a#1 ");
+    }
 }

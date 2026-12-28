@@ -27,9 +27,8 @@ use super::{
         ComfyTimeouts, InputImageSource, ModelScope, ModelsListRequest, PollResult, SavedMedia,
         SubmitSpec, build_client, format_list_models_label, format_prompt_label_str,
         format_saved_media, has_abc_extension, list_models_for_scope, random_seed,
-        record_generated_abc_path, record_generated_audio_path, resolve_audio_output_dir,
-        resolve_input_abc_file, resolve_input_audio_or_server, str_or_default,
-        submit_with_bg_support_full, upload_source,
+        record_generated_abc_path, resolve_audio_output_dir, resolve_input_abc_file,
+        resolve_input_audio_or_server, str_or_default, submit_with_bg_support_full, upload_source,
     },
 };
 use anyhow::{Context, Result, bail};
@@ -1688,15 +1687,39 @@ fn finalize_music_poll(
             .collect()
     };
 
-    for item in &audios {
-        if let Some(path) = item.local_path.as_ref() {
-            record_generated_audio_path(session_id, path.clone());
-        }
-    }
-
     let duration_secs = extract_node_text(&poll, nodes.preview_seconds_node_id.as_deref())
         .and_then(|s| s.trim().parse::<f64>().ok())
         .filter(|v| v.is_finite() && *v > 0.0);
+
+    let parent_audio_path = match &p.abc_source {
+        AbcSource::SheetSageAudio { display_source, .. } => {
+            let candidate = Path::new(display_source);
+            candidate.is_file().then_some(candidate)
+        }
+        _ => None,
+    };
+
+    let format_codec = match p.format {
+        AudioFormat::Flac => "flac",
+        AudioFormat::Mp3 { .. } => "mp3",
+        AudioFormat::Opus { .. } => "opus",
+    };
+
+    for item in &audios {
+        if let Some(path) = item.local_path.as_ref() {
+            let meta = crate::audio_registry::AudioMetadata {
+                duration: duration_secs,
+                codec: Some(format_codec.to_string()),
+                ..Default::default()
+            };
+            let _ = crate::audio_registry::register_generated_audio(
+                session_id,
+                path.clone(),
+                parent_audio_path,
+                meta,
+            );
+        }
+    }
 
     let generated_abc = extract_node_text(&poll, nodes.preview_abc_node_id.as_deref());
     let mut saved_abc_path: Option<PathBuf> = None;

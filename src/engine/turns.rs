@@ -16,20 +16,23 @@ pub(super) struct QueuedInterjection {
     pub(super) turn: TurnConfig,
 }
 
-fn append_attached_videos_to_prompt(
+fn append_attached_media_to_prompt(
     prompt: String,
     videos: &[crate::video_registry::VideoAttachment],
+    audios: &[crate::audio_registry::AudioAttachment],
 ) -> String {
-    if videos.is_empty() {
-        return prompt;
-    }
-    let block = crate::video_registry::format_attached_videos_for_user_message(videos);
+    let mut blocks = Vec::new();
     let trimmed = prompt.trim();
-    if trimmed.is_empty() {
-        block
-    } else {
-        format!("{trimmed}\n\n{block}")
+    if !trimmed.is_empty() {
+        blocks.push(trimmed.to_string());
     }
+    if !videos.is_empty() {
+        blocks.push(crate::video_registry::format_attached_videos_for_user_message(videos));
+    }
+    if !audios.is_empty() {
+        blocks.push(crate::audio_registry::format_attached_audios_for_user_message(audios));
+    }
+    blocks.join("\n\n")
 }
 
 impl CoreEngine {
@@ -365,7 +368,8 @@ impl CoreEngine {
         if self.is_turn_active() {
             let collected = self.collect_unsent_images().await;
             let queued_videos = self.collect_queued_videos();
-            let content = append_attached_videos_to_prompt(prompt, &queued_videos);
+            let queued_audios = self.collect_queued_audios();
+            let content = append_attached_media_to_prompt(prompt, &queued_videos, &queued_audios);
             let user_msg = ChatMessage {
                 images: None,
                 image_ids: collected.image_ids,
@@ -399,7 +403,8 @@ impl CoreEngine {
 
         let collected = self.collect_unsent_images().await;
         let queued_videos = self.collect_queued_videos();
-        let content = append_attached_videos_to_prompt(prompt, &queued_videos);
+        let queued_audios = self.collect_queued_audios();
+        let content = append_attached_media_to_prompt(prompt, &queued_videos, &queued_audios);
         let user_msg = ChatMessage {
             images: None,
             image_ids: collected.image_ids,

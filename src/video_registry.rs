@@ -5,15 +5,18 @@
 //! per-session handles (`v#1`, `v#2`, ...) with `parent_id` lineage and optional
 //! `ffprobe` metadata — without copying video bytes or persisting blobs.
 
+use crate::external_files::{
+    PathRegistryEntry, SessionRegistryStore, basename_of, canonicalize_or_keep,
+};
+pub use crate::external_files::{
+    extract_dropped_media_paths, is_image_path, is_video_path, parse_file_paths_from_text,
+    read_wayland_clipboard_media_files,
+};
 use anyhow::{Result, bail};
 use std::{
-    collections::HashMap,
     fmt::Write as _,
-    io::Read as _,
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
 };
-use wl_clipboard_rs::paste::{ClipboardType, MimeType, Seat, get_contents};
 
 const MAX_TRACKED_SESSIONS: usize = 64;
 const MAX_VIDEOS_PER_SESSION: usize = 64;
@@ -98,89 +101,38 @@ pub struct VideoAttachment {
     pub sent: bool,
 }
 
-#[derive(Debug, Default)]
-struct SessionVideoState {
-    next_id: u64,
-    revision: u64,
-    entries: Vec<VideoAttachment>,
-}
-
-impl SessionVideoState {
-    fn alloc_id(&mut self) -> u64 {
-        if self.next_id == 0 {
-            self.next_id = 1;
-        }
-        let id = self.next_id;
-        self.next_id += 1;
-        id
+impl PathRegistryEntry for VideoAttachment {
+    fn id(&self) -> u64 {
+        self.id
     }
 
-    fn bump(&mut self) {
-        self.revision = self.revision.wrapping_add(1);
+    fn path(&self) -> &Path {
+        &self.path
     }
 
-    fn push_bounded(&mut self, entry: VideoAttachment) {
-        if self.entries.len() >= MAX_VIDEOS_PER_SESSION {
-            self.entries.remove(0);
-        }
-        self.entries.push(entry);
-        self.bump();
+    fn queued_for_prompt(&self) -> bool {
+        self.queued_for_prompt
     }
-}
 
-static SESSION_VIDEOS: OnceLock<Mutex<HashMap<String, SessionVideoState>>> = OnceLock::new();
-
-fn store() -> &'static Mutex<HashMap<String, SessionVideoState>> {
-    SESSION_VIDEOS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn paths_match(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
+    fn set_queued_for_prompt(&mut self, queued: bool) {
+        self.queued_for_prompt = queued;
     }
-    match (dunce::canonicalize(a), dunce::canonicalize(b)) {
-        (Ok(ca), Ok(cb)) => ca == cb,
-        _ => false,
+
+    fn sent(&self) -> bool {
+        self.sent
+    }
+
+    fn set_sent(&mut self, sent: bool) {
+        self.sent = sent;
+    }
+
+    fn is_attached(&self) -> bool {
+        self.kind == VideoKind::Attached
     }
 }
 
-fn basename_of(path: &Path) -> String {
-    path.file_name()
-        .and_then(|n| n.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("video")
-        .to_string()
-}
-
-pub fn is_video_path(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| {
-            matches!(
-                ext.to_ascii_lowercase().as_str(),
-                "mp4" | "webm" | "mkv" | "mov" | "avi" | "m4v" | "gif"
-            )
-        })
-}
-
-pub fn is_image_path(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| {
-            matches!(
-                ext.to_ascii_lowercase().as_str(),
-                "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tif" | "tiff"
-            )
-        })
-}
-
-fn find_id_for_path(entries: &[VideoAttachment], path: &Path) -> Option<u64> {
-    entries
-        .iter()
-        .rev()
-        .find(|e| paths_match(&e.path, path))
-        .map(|e| e.id)
-}
+static SESSION_VIDEOS: SessionRegistryStore<VideoAttachment> =
+    SessionRegistryStore::new(MAX_TRACKED_SESSIONS, MAX_VIDEOS_PER_SESSION);
 
 /// Attach a local video file for the user's next prompt (path-only, zero copying).
 ///
@@ -200,41 +152,40 @@ pub fn attach_video(
     if !raw_path.is_file() {
         bail!("Video path is not a file: {}", raw_path.display());
     }
-    let path = dunce::canonicalize(raw_path).unwrap_or_else(|_| raw_path.to_path_buf());
-    let name = basename_of(&path);
+    let path = canonicalize_or_keep(raw_path);
+    let name = basename_of(&path, "video");
 
-    let mut guard = store()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if guard.len() >= MAX_TRACKED_SESSIONS && !guard.contains_key(session_id) {
-        guard.clear();
-    }
-    let state = guard.entry(session_id.to_string()).or_default();
-
-    if let Some(existing) = state.entries.iter_mut().rev().find(|e| e.path == path) {
-        existing.queued_for_prompt = true;
-        if meta.width.is_some() || meta.fps.is_some() || meta.duration.is_some() {
-            existing.meta = meta;
+    Ok(SESSION_VIDEOS.with_session_mut(session_id, |state| {
+        if let Some(existing) = state
+            .entries_mut()
+            .iter_mut()
+            .rev()
+            .find(|e| e.path == path)
+        {
+            existing.queued_for_prompt = true;
+            if meta.width.is_some() || meta.fps.is_some() || meta.duration.is_some() {
+                existing.meta = meta;
+            }
+            let cloned = existing.clone();
+            state.bump();
+            return cloned;
         }
-        let cloned = existing.clone();
-        state.bump();
-        return Ok(cloned);
-    }
 
-    let id = state.alloc_id();
-    let entry = VideoAttachment {
-        id,
-        path,
-        name,
-        kind: VideoKind::Attached,
-        parent_id: None,
-        last_frame_path: None,
-        meta,
-        queued_for_prompt: true,
-        sent: false,
-    };
-    state.push_bounded(entry.clone());
-    Ok(entry)
+        let id = state.alloc_id();
+        let entry = VideoAttachment {
+            id,
+            path,
+            name,
+            kind: VideoKind::Attached,
+            parent_id: None,
+            last_frame_path: None,
+            meta,
+            queued_for_prompt: true,
+            sent: false,
+        };
+        state.push_bounded(entry.clone(), SESSION_VIDEOS.max_per_session());
+        entry
+    }))
 }
 
 /// Register a video produced by local `video_ops` transforms with optional
@@ -246,31 +197,26 @@ pub fn register_edited_video(
     meta: VideoMetadata,
 ) -> Option<VideoAttachment> {
     let sid = session_id?;
-    let path = dunce::canonicalize(&raw_path).unwrap_or(raw_path);
-    let name = basename_of(&path);
+    let path = canonicalize_or_keep(&raw_path);
+    let name = basename_of(&path, "video");
 
-    let mut guard = store()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if guard.len() >= MAX_TRACKED_SESSIONS && !guard.contains_key(sid) {
-        guard.clear();
-    }
-    let state = guard.entry(sid.to_string()).or_default();
-    let parent_id = parent_path.and_then(|p| find_id_for_path(&state.entries, p));
-    let id = state.alloc_id();
-    let entry = VideoAttachment {
-        id,
-        path,
-        name,
-        kind: VideoKind::Edited,
-        parent_id,
-        last_frame_path: None,
-        meta,
-        queued_for_prompt: false,
-        sent: true,
-    };
-    state.push_bounded(entry.clone());
-    Some(entry)
+    Some(SESSION_VIDEOS.with_session_mut(sid, |state| {
+        let parent_id = parent_path.and_then(|p| state.find_id_for_path(p));
+        let id = state.alloc_id();
+        let entry = VideoAttachment {
+            id,
+            path,
+            name,
+            kind: VideoKind::Edited,
+            parent_id,
+            last_frame_path: None,
+            meta,
+            queued_for_prompt: false,
+            sent: true,
+        };
+        state.push_bounded(entry.clone(), SESSION_VIDEOS.max_per_session());
+        entry
+    }))
 }
 
 /// Register a video produced by `video_gen` (including optional lossless
@@ -287,222 +233,122 @@ pub fn register_generated_video(
         return None;
     }
     let path = raw_path
-        .map(|p| dunce::canonicalize(&p).unwrap_or(p))
+        .map(|p| canonicalize_or_keep(&p))
         .unwrap_or_default();
     let name = if path.as_os_str().is_empty() {
         last_frame_path
             .as_deref()
-            .map(basename_of)
+            .map(|p| basename_of(p, "video"))
             .unwrap_or_else(|| "video".to_string())
     } else {
-        basename_of(&path)
+        basename_of(&path, "video")
     };
 
-    let mut guard = store()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if guard.len() >= MAX_TRACKED_SESSIONS && !guard.contains_key(sid) {
-        guard.clear();
-    }
-    let state = guard.entry(sid.to_string()).or_default();
-    let parent_id = parent_path.and_then(|p| find_id_for_path(&state.entries, p));
-    let id = state.alloc_id();
-    let entry = VideoAttachment {
-        id,
-        path,
-        name,
-        kind: VideoKind::Generated,
-        parent_id,
-        last_frame_path,
-        meta,
-        queued_for_prompt: false,
-        sent: true,
-    };
-    state.push_bounded(entry.clone());
-    Some(entry)
+    Some(SESSION_VIDEOS.with_session_mut(sid, |state| {
+        let parent_id = parent_path.and_then(|p| state.find_id_for_path(p));
+        let id = state.alloc_id();
+        let entry = VideoAttachment {
+            id,
+            path,
+            name,
+            kind: VideoKind::Generated,
+            parent_id,
+            last_frame_path,
+            meta,
+            queued_for_prompt: false,
+            sent: true,
+        };
+        state.push_bounded(entry.clone(), SESSION_VIDEOS.max_per_session());
+        entry
+    }))
 }
 
 pub fn revision(session_id: &str) -> u64 {
-    let guard = store()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    guard.get(session_id).map_or(0, |s| s.revision)
+    SESSION_VIDEOS.revision(session_id)
 }
 
 pub fn list_session_videos(session_id: &str) -> Vec<VideoAttachment> {
-    let guard = store()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    guard
-        .get(session_id)
-        .map(|s| s.entries.clone())
-        .unwrap_or_default()
+    SESSION_VIDEOS.list(session_id)
 }
 
 /// Drain all videos queued for the user's next prompt, marking them sent.
 pub fn drain_queued_videos(session_id: &str) -> Vec<VideoAttachment> {
-    let mut guard = store()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(state) = guard.get_mut(session_id) else {
-        return Vec::new();
-    };
-    let mut drained = Vec::new();
-    for entry in &mut state.entries {
-        if entry.queued_for_prompt {
-            entry.queued_for_prompt = false;
-            entry.sent = true;
-            drained.push(entry.clone());
-        }
-    }
-    if !drained.is_empty() {
-        state.bump();
-    }
-    drained
+    SESSION_VIDEOS.drain_queued(session_id)
 }
 
 /// Clear all currently queued prompt videos (removing unsent `Attached` entries
 /// and un-queuing any re-queued sent entries). Returns `true` if anything changed.
 pub fn clear_queued_videos(session_id: &str) -> bool {
-    let mut guard = store()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(state) = guard.get_mut(session_id) else {
-        return false;
-    };
-    let mut changed = false;
-    state.entries.retain_mut(|e| {
-        if !e.queued_for_prompt {
-            return true;
-        }
-        changed = true;
-        if !e.sent && e.kind == VideoKind::Attached {
-            return false;
-        }
-        e.queued_for_prompt = false;
-        true
-    });
-    if changed {
-        state.bump();
-    }
-    changed
+    SESSION_VIDEOS.clear_queued(session_id)
 }
 
 /// Toggle whether session video `v#id` is queued for the next prompt.
 /// Returns `Some(new_queued_state)` if found.
 pub fn toggle_video_queued(session_id: &str, id: u64) -> Option<bool> {
-    let mut guard = store()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let state = guard.get_mut(session_id)?;
-    let entry = state.entries.iter_mut().find(|e| e.id == id)?;
-    entry.queued_for_prompt = !entry.queued_for_prompt;
-    let now = entry.queued_for_prompt;
-    state.bump();
-    Some(now)
+    SESSION_VIDEOS.toggle_queued(session_id, id)
 }
 
 /// Remove a tracked video `v#id` from the session registry (does not delete the
 /// source file on disk). Returns `true` if an entry was removed.
 pub fn remove_video(session_id: &str, id: u64) -> bool {
-    let mut guard = store()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(state) = guard.get_mut(session_id) else {
-        return false;
-    };
-    let before = state.entries.len();
-    state.entries.retain(|e| e.id != id);
-    let removed = state.entries.len() < before;
-    if removed {
-        state.bump();
-    }
-    removed
+    SESSION_VIDEOS.remove(session_id, id)
 }
 
 pub fn get_by_id(session_id: &str, id: u64) -> Option<VideoAttachment> {
-    let guard = store()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    guard
-        .get(session_id)?
-        .entries
-        .iter()
-        .find(|e| e.id == id && !e.path.as_os_str().is_empty() && e.path.is_file())
-        .cloned()
+    SESSION_VIDEOS.get_by_id(session_id, id)
 }
 
 pub fn latest_by_kind(session_id: &str, kind: VideoKind) -> Option<VideoAttachment> {
-    let guard = store()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    guard
-        .get(session_id)?
-        .entries
-        .iter()
-        .rev()
-        .find(|e| e.kind == kind && !e.path.as_os_str().is_empty() && e.path.is_file())
-        .cloned()
+    SESSION_VIDEOS
+        .with_session_ref(session_id, |state| {
+            state
+                .entries()
+                .iter()
+                .rev()
+                .find(|e| e.kind == kind && !e.path.as_os_str().is_empty() && e.path.is_file())
+                .cloned()
+        })
+        .flatten()
 }
 
 pub fn latest_with_last_frame(session_id: &str) -> Option<VideoAttachment> {
-    let guard = store()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    guard
-        .get(session_id)?
-        .entries
-        .iter()
-        .rev()
-        .find(|e| {
-            e.kind == VideoKind::Generated
-                && e.last_frame_path.as_ref().is_some_and(|p| p.is_file())
+    SESSION_VIDEOS
+        .with_session_ref(session_id, |state| {
+            state
+                .entries()
+                .iter()
+                .rev()
+                .find(|e| {
+                    e.kind == VideoKind::Generated
+                        && e.last_frame_path.as_ref().is_some_and(|p| p.is_file())
+                })
+                .cloned()
         })
-        .cloned()
+        .flatten()
 }
 
 pub fn video_files_by_kind(session_id: &str, kind: VideoKind) -> Vec<PathBuf> {
-    let guard = store()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(state) = guard.get(session_id) else {
-        return Vec::new();
-    };
-    state
-        .entries
-        .iter()
-        .filter(|e| e.kind == kind && !e.path.as_os_str().is_empty() && e.path.is_file())
-        .map(|e| e.path.clone())
-        .collect()
+    SESSION_VIDEOS
+        .with_session_ref(session_id, |state| {
+            state
+                .entries()
+                .iter()
+                .filter(|e| e.kind == kind && !e.path.as_os_str().is_empty() && e.path.is_file())
+                .map(|e| e.path.clone())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 pub fn entry_for_path(session_id: &str, path: &Path) -> Option<VideoAttachment> {
-    let guard = store()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let state = guard.get(session_id)?;
-    state
-        .entries
-        .iter()
-        .rev()
-        .find(|e| !e.path.as_os_str().is_empty() && paths_match(&e.path, path))
-        .cloned()
+    SESSION_VIDEOS.entry_for_path(session_id, path)
 }
 
 /// Returns `true` when `candidate` matches a video explicitly registered in
 /// `session_id` (e.g. a user-attached clip from `~/Downloads` or `~/Videos`),
 /// granting session-scoped read access for `video_ops` and `video_gen`.
 pub fn is_session_allowed_video_path(session_id: &str, candidate: &Path) -> bool {
-    let guard = store()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(state) = guard.get(session_id) else {
-        return false;
-    };
-    state
-        .entries
-        .iter()
-        .any(|e| !e.path.as_os_str().is_empty() && paths_match(&e.path, candidate))
+    SESSION_VIDEOS.is_allowed_path(session_id, candidate)
 }
 
 /// Format an ephemeral `<session_videos>` catalog block for the turn tail
@@ -558,177 +404,6 @@ pub fn format_attached_videos_for_user_message(videos: &[VideoAttachment]) -> St
         let _ = writeln!(out, "video: {}", v.path.display());
     }
     out.trim_end().to_string()
-}
-
-// ── File URI / drag-and-drop path parsing & Wayland clipboard URIs ───────────
-
-fn percent_decode(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3])
-            && let Ok(val) = u8::from_str_radix(hex_str, 16)
-        {
-            out.push(val);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn decode_file_uri(raw: &str) -> Option<PathBuf> {
-    let rest = raw
-        .strip_prefix("file://localhost")
-        .or_else(|| raw.strip_prefix("file://"))?;
-    if !rest.starts_with('/') {
-        return None;
-    }
-    Some(PathBuf::from(percent_decode(rest)))
-}
-
-fn split_shell_like_tokens(raw: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let mut cur = String::new();
-    let mut quote: Option<char> = None;
-    let mut chars = raw.chars().peekable();
-
-    while let Some(c) = chars.next() {
-        match quote {
-            Some(q) => {
-                if c == q {
-                    quote = None;
-                } else if q == '"'
-                    && c == '\\'
-                    && let Some(next) = chars.next()
-                {
-                    cur.push(next);
-                } else {
-                    cur.push(c);
-                }
-            }
-            None => match c {
-                '\'' | '"' => quote = Some(c),
-                '\\' => {
-                    if let Some(next) = chars.next() {
-                        cur.push(next);
-                    }
-                }
-                c if c.is_whitespace() => {
-                    if !cur.is_empty() {
-                        tokens.push(std::mem::take(&mut cur));
-                    }
-                }
-                _ => cur.push(c),
-            },
-        }
-    }
-    if !cur.is_empty() {
-        tokens.push(cur);
-    }
-    tokens
-}
-
-/// Parse one or more local file paths from terminal drag-and-drop paste text,
-/// `AddFile` modal input, or a `text/uri-list` payload.
-///
-/// Supports:
-/// - `file:///...` URIs (with `%20` percent-decoding, single or multi-line)
-/// - Shell-quoted paths (`'/path/with spaces/clip.mp4'`)
-/// - Backslash-escaped spaces (`/path/with\ spaces/clip.mp4`)
-/// - Tilde paths (`~/Videos/clip.mp4`)
-pub fn parse_file_paths_from_text(raw: &str) -> Vec<PathBuf> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Vec::new();
-    }
-
-    // Fast path: `text/uri-list` or newline-separated `file://` URIs.
-    if trimmed.lines().any(|l| l.trim().starts_with("file://")) {
-        let mut out = Vec::new();
-        for line in trimmed.lines() {
-            let l = line.trim();
-            if l.is_empty() || l.starts_with('#') {
-                continue;
-            }
-            if let Some(p) = decode_file_uri(l) {
-                out.push(p);
-            } else {
-                // Not a pure URI list — fall through to shell tokenization below.
-                out.clear();
-                break;
-            }
-        }
-        if !out.is_empty() {
-            return out;
-        }
-    }
-
-    // If a single line is an unquoted existing path containing spaces (e.g. typed
-    // into `AddFile`), preserve it intact before falling back to tokenization.
-    if !trimmed.contains('\n') && !trimmed.contains('\r') {
-        let unquoted = trimmed.trim_matches(['\'', '"']);
-        let expanded = shellexpand::tilde(unquoted);
-        let direct = PathBuf::from(expanded.as_ref());
-        if direct.is_file() {
-            return vec![direct];
-        }
-    }
-
-    split_shell_like_tokens(trimmed)
-        .into_iter()
-        .map(|tok| {
-            if let Some(uri_path) = decode_file_uri(&tok) {
-                uri_path
-            } else {
-                let expanded = shellexpand::tilde(&tok);
-                PathBuf::from(expanded.as_ref())
-            }
-        })
-        .collect()
-}
-
-/// If `raw` pasted text consists solely of one or more existing local image or
-/// video files (typical terminal drag-and-drop), return those paths.
-/// Returns empty `Vec` for ordinary text pastes so normal editing is unaffected.
-pub fn extract_dropped_media_paths(raw: &str) -> Vec<PathBuf> {
-    let paths = parse_file_paths_from_text(raw);
-    if paths.is_empty() {
-        return Vec::new();
-    }
-    if paths
-        .iter()
-        .all(|p| p.is_file() && (is_video_path(p) || is_image_path(p)))
-    {
-        paths
-    } else {
-        Vec::new()
-    }
-}
-
-/// Read copied file URIs from the Wayland clipboard (`text/uri-list`), returning
-/// any existing local image or video paths.
-pub fn read_wayland_clipboard_media_files() -> Vec<PathBuf> {
-    let Ok((mut pipe, _)) = get_contents(
-        ClipboardType::Regular,
-        Seat::Unspecified,
-        MimeType::Specific("text/uri-list"),
-    ) else {
-        return Vec::new();
-    };
-    let mut raw = String::new();
-    if pipe.read_to_string(&mut raw).is_err() || raw.trim().is_empty() {
-        return Vec::new();
-    }
-    parse_file_paths_from_text(&raw)
-        .into_iter()
-        .filter(|p| p.is_file() && (is_video_path(p) || is_image_path(p)))
-        .collect()
 }
 
 #[cfg(test)]

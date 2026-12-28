@@ -7,6 +7,7 @@
 use super::command_spec::{ArgKind, ArgSpec, COMMAND_SPECS, CommandSpec, SlashCommand};
 use crate::{
     attachments::ImageAttachment,
+    audio_registry::AudioAttachment,
     config::Config,
     engine::BackgroundTaskSnapshot,
     session::PinnedPage,
@@ -64,6 +65,7 @@ pub(super) enum CandidateKind {
     Group,
     Image,
     Video,
+    Audio,
     Model,
     Job,
     PinnedPage,
@@ -86,6 +88,7 @@ impl CandidateKind {
             Self::Group => "grp",
             Self::Image => "img",
             Self::Video => "vid",
+            Self::Audio => "aud",
             Self::Model => "mdl",
             Self::Job => "job",
             Self::PinnedPage => "pin",
@@ -146,6 +149,7 @@ pub(super) struct CompletionContext<'a> {
     pub config: &'a Config,
     pub attachments: &'a [ImageAttachment],
     pub video_attachments: &'a [VideoAttachment],
+    pub audio_attachments: &'a [AudioAttachment],
     pub pinned_pages: &'a [PinnedPage],
     pub background_tasks: &'a [BackgroundTaskSnapshot],
     pub prompt_history: &'a [String],
@@ -637,6 +641,57 @@ fn try_inline_media_completion(
         });
     }
 
+    // Audio handle `a#...` (symmetric with `i#...` and `v#...`)
+    if let Some(rest) = tok_before
+        .strip_prefix("a#")
+        .or_else(|| tok_before.strip_prefix("A#"))
+    {
+        if ctx.audio_attachments.is_empty() {
+            return None;
+        }
+        let mut candidates = Vec::new();
+        for a in ctx.audio_attachments {
+            let label = format!("a#{}", a.id);
+            let id_str = a.id.to_string();
+            let matched = fuzzy_match(rest, &id_str)
+                .map(|(sc, idx)| (sc + 50, offset_indices(idx, 2)))
+                .or_else(|| fuzzy_match(rest, &a.name).map(|(sc, _)| (sc, Vec::new())));
+            let Some((score, match_indices)) = matched else {
+                continue;
+            };
+            let meta = a.meta.format_compact();
+            let queued = if a.queued_for_prompt { " [queued]" } else { "" };
+            let desc = if meta.is_empty() {
+                format!("{}{queued}", a.name)
+            } else {
+                format!("{} ({meta}){queued}", a.name)
+            };
+            let detail = (!a.path.as_os_str().is_empty()).then(|| a.path.display().to_string());
+            candidates.push(CompletionCandidate {
+                label: label.clone(),
+                insert_text: label,
+                append_space: true,
+                kind: CandidateKind::Audio,
+                description: desc,
+                shortcut: None,
+                detail,
+                match_indices,
+                score,
+                submit_on_enter: false,
+            });
+        }
+        candidates.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.label.cmp(&b.label)));
+        return Some(CompletionSnapshot {
+            mode,
+            title: "Session Audio".into(),
+            replace_row: row,
+            replace_start_col: tok_start,
+            replace_end_col: tok_end,
+            candidates,
+            signature: None,
+        });
+    }
+
     // Image handle `i#...` (symmetric with `v#...`; bare `#` stays free for issues/tasks/markdown)
     if let Some(rest) = tok_before
         .strip_prefix("i#")
@@ -1088,6 +1143,42 @@ fn candidates_for_arg_kind(
                 }
             }
             (out, "Session Videos".into())
+        }
+        ArgKind::AudioHandle => {
+            let q = query
+                .strip_prefix("a#")
+                .or_else(|| query.strip_prefix("A#"))
+                .unwrap_or(query);
+            let mut out = Vec::new();
+            for a in ctx.audio_attachments {
+                let label = format!("a#{}", a.id);
+                let id_str = a.id.to_string();
+                let matched = fuzzy_match(q, &id_str)
+                    .map(|(sc, idx)| (sc + 30, offset_indices(idx, 2)))
+                    .or_else(|| fuzzy_match(q, &a.name).map(|(sc, _)| (sc, Vec::new())));
+                if let Some((score, indices)) = matched {
+                    let meta = a.meta.format_compact();
+                    let desc = if meta.is_empty() {
+                        a.name.clone()
+                    } else {
+                        format!("{} ({meta})", a.name)
+                    };
+                    out.push(CompletionCandidate {
+                        label: label.clone(),
+                        insert_text: label,
+                        append_space: false,
+                        kind: CandidateKind::Audio,
+                        description: desc,
+                        shortcut: None,
+                        detail: (!a.path.as_os_str().is_empty())
+                            .then(|| a.path.display().to_string()),
+                        match_indices: indices,
+                        score,
+                        submit_on_enter: false,
+                    });
+                }
+            }
+            (out, "Session Audio".into())
         }
         ArgKind::FreeText => (Vec::new(), String::new()),
     }
@@ -1896,6 +1987,7 @@ mod tests {
             config,
             attachments: &[],
             video_attachments: &[],
+            audio_attachments: &[],
             pinned_pages: &[],
             background_tasks: &[],
             prompt_history: &[],
@@ -2102,10 +2194,27 @@ mod tests {
             queued_for_prompt: false,
             sent: false,
         }];
+        let audios = vec![AudioAttachment {
+            id: 3,
+            path: PathBuf::from("/tmp/track.flac"),
+            name: "track.flac".into(),
+            kind: crate::audio_registry::AudioKind::Attached,
+            parent_id: None,
+            meta: crate::audio_registry::AudioMetadata {
+                duration: Some(15.0),
+                sample_rate: Some(48_000),
+                channels: Some(2),
+                codec: Some("flac".into()),
+                bit_rate: None,
+            },
+            queued_for_prompt: false,
+            sent: false,
+        }];
         let ctx = CompletionContext {
             config: &cfg,
             attachments: &imgs,
             video_attachments: &vids,
+            audio_attachments: &audios,
             pinned_pages: &[],
             background_tasks: &[],
             prompt_history: &[],
@@ -2121,6 +2230,11 @@ mod tests {
         assert_eq!(vid_snap.candidates.len(), 1);
         assert_eq!(vid_snap.candidates[0].label, "v#2");
         assert_eq!(vid_snap.replace_start_col, 5);
+
+        let aud_snap = compute_completion(&["Cover a#".into()], 0, 8, &ctx);
+        assert_eq!(aud_snap.candidates.len(), 1);
+        assert_eq!(aud_snap.candidates[0].label, "a#3");
+        assert_eq!(aud_snap.replace_start_col, 6);
 
         // Bare `#1` and `#heading` do NOT trigger image completion (hard cutover to `i#`).
         assert!(
@@ -2162,6 +2276,7 @@ mod tests {
             config: &cfg,
             attachments: &[],
             video_attachments: &[],
+            audio_attachments: &[],
             pinned_pages: &[],
             background_tasks: &[],
             prompt_history: &history,

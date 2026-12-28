@@ -608,7 +608,7 @@ impl TuiApp {
             KeyCode::Esc => self.modal = ActiveModal::None,
             KeyCode::Enter => {
                 let paths =
-                    crate::video_registry::parse_file_paths_from_text(&self.file_path_input);
+                    crate::external_files::parse_file_paths_from_text(&self.file_path_input);
                 for path in paths {
                     let _ = self.cmd_tx.send(EngineCommand::ImportFile(path));
                 }
@@ -1043,6 +1043,7 @@ impl TuiApp {
         };
 
         let img_count = self.attachments.len();
+        let vid_count = self.video_attachments.len();
         let total = self.total_media_count();
 
         match code {
@@ -1143,17 +1144,30 @@ impl TuiApp {
                         });
                         let _ = self.cmd_tx.send(EngineCommand::ToggleImageQueued(id));
                     }
-                } else if let Some(vid) =
-                    self.video_attachments.get(self.state_media_idx - img_count)
+                } else if self.state_media_idx < img_count + vid_count {
+                    if let Some(vid) = self.video_attachments.get(self.state_media_idx - img_count)
+                    {
+                        let id = vid.id;
+                        let will_queue = !vid.queued_for_prompt;
+                        self.state_status_msg = Some(if will_queue {
+                            format!("Queued v#{id} for next prompt")
+                        } else {
+                            format!("Removed v#{id} from prompt queue")
+                        });
+                        let _ = self.cmd_tx.send(EngineCommand::ToggleVideoQueued(id));
+                    }
+                } else if let Some(aud) = self
+                    .audio_attachments
+                    .get(self.state_media_idx - img_count - vid_count)
                 {
-                    let id = vid.id;
-                    let will_queue = !vid.queued_for_prompt;
+                    let id = aud.id;
+                    let will_queue = !aud.queued_for_prompt;
                     self.state_status_msg = Some(if will_queue {
-                        format!("Queued v#{id} for next prompt")
+                        format!("Queued a#{id} for next prompt")
                     } else {
-                        format!("Removed v#{id} from prompt queue")
+                        format!("Removed a#{id} from prompt queue")
                     });
-                    let _ = self.cmd_tx.send(EngineCommand::ToggleVideoQueued(id));
+                    let _ = self.cmd_tx.send(EngineCommand::ToggleAudioQueued(id));
                 }
             }
             KeyCode::Enter => {
@@ -1161,10 +1175,14 @@ impl TuiApp {
                     self.attachments
                         .get(self.state_media_idx)
                         .map(|a| format!("i#{}", a.id))
-                } else {
+                } else if self.state_media_idx < img_count + vid_count {
                     self.video_attachments
                         .get(self.state_media_idx - img_count)
                         .map(|v| format!("v#{}", v.id))
+                } else {
+                    self.audio_attachments
+                        .get(self.state_media_idx - img_count - vid_count)
+                        .map(|a| format!("a#{}", a.id))
                 };
                 if let Some(handle) = handle {
                     let cursor = self.text_area.cursor();
@@ -1201,27 +1219,42 @@ impl TuiApp {
                             }
                         }
                     }
-                } else if let Some(vid) =
-                    self.video_attachments.get(self.state_media_idx - img_count)
-                {
-                    let id = vid.id;
-                    let preview_path = self
-                        .inline_images
-                        .copyable_image_path(&vid.path, super::markdown::InlineMediaKind::Video)
-                        .or_else(|| vid.last_frame_path.clone());
-                    match preview_path {
-                        Some(p) => match copy_image_to_clipboard(&p) {
-                            Ok(()) => {
+                } else if self.state_media_idx < img_count + vid_count {
+                    if let Some(vid) = self.video_attachments.get(self.state_media_idx - img_count)
+                    {
+                        let id = vid.id;
+                        let preview_path = self
+                            .inline_images
+                            .copyable_image_path(&vid.path, super::markdown::InlineMediaKind::Video)
+                            .or_else(|| vid.last_frame_path.clone());
+                        match preview_path {
+                            Some(p) => match copy_image_to_clipboard(&p) {
+                                Ok(()) => {
+                                    self.state_status_msg =
+                                        Some(format!("Copied v#{id} preview to clipboard"));
+                                }
+                                Err(e) => {
+                                    self.state_status_msg = Some(format!("Copy failed: {e}"));
+                                }
+                            },
+                            None => {
                                 self.state_status_msg =
-                                    Some(format!("Copied v#{id} preview to clipboard"));
+                                    Some(format!("No raster preview available yet for v#{id}"));
                             }
-                            Err(e) => {
-                                self.state_status_msg = Some(format!("Copy failed: {e}"));
-                            }
-                        },
-                        None => {
+                        }
+                    }
+                } else if let Some(aud) = self
+                    .audio_attachments
+                    .get(self.state_media_idx - img_count - vid_count)
+                {
+                    let id = aud.id;
+                    match copy_text_to_clipboard(&aud.path.to_string_lossy()) {
+                        Ok(()) => {
                             self.state_status_msg =
-                                Some(format!("No raster preview available yet for v#{id}"));
+                                Some(format!("Copied a#{id} path to clipboard"));
+                        }
+                        Err(e) => {
+                            self.state_status_msg = Some(format!("Copy failed: {e}"));
                         }
                     }
                 }
@@ -1239,15 +1272,31 @@ impl TuiApp {
                             }
                         }
                     }
-                } else if let Some(vid) =
-                    self.video_attachments.get(self.state_media_idx - img_count)
+                } else if self.state_media_idx < img_count + vid_count {
+                    if let Some(vid) = self.video_attachments.get(self.state_media_idx - img_count)
+                    {
+                        let id = vid.id;
+                        let target =
+                            super::LinkTarget::LocalFile(vid.path.to_string_lossy().into_owned());
+                        match super::open::open_link(&target) {
+                            Ok(()) => {
+                                self.state_status_msg = Some(format!("Opened v#{id} in viewer"));
+                            }
+                            Err(e) => {
+                                self.state_status_msg = Some(format!("Open failed: {e}"));
+                            }
+                        }
+                    }
+                } else if let Some(aud) = self
+                    .audio_attachments
+                    .get(self.state_media_idx - img_count - vid_count)
                 {
-                    let id = vid.id;
+                    let id = aud.id;
                     let target =
-                        super::LinkTarget::LocalFile(vid.path.to_string_lossy().into_owned());
+                        super::LinkTarget::LocalFile(aud.path.to_string_lossy().into_owned());
                     match super::open::open_link(&target) {
                         Ok(()) => {
-                            self.state_status_msg = Some(format!("Opened v#{id} in viewer"));
+                            self.state_status_msg = Some(format!("Opened a#{id} in viewer"));
                         }
                         Err(e) => {
                             self.state_status_msg = Some(format!("Open failed: {e}"));
@@ -1263,6 +1312,7 @@ impl TuiApp {
 
     fn remove_selected_media(&mut self) {
         let img_count = self.attachments.len();
+        let vid_count = self.video_attachments.len();
         if self.state_media_idx < img_count {
             if let Some(selected) = self.attachments.get(self.state_media_idx) {
                 let id = selected.id;
@@ -1279,10 +1329,19 @@ impl TuiApp {
                 self.state_status_msg = Some(format!("Removed i#{id}"));
                 let _ = self.cmd_tx.send(EngineCommand::RemoveImage(id));
             }
-        } else if let Some(vid) = self.video_attachments.get(self.state_media_idx - img_count) {
-            let id = vid.id;
-            self.state_status_msg = Some(format!("Removed v#{id}"));
-            let _ = self.cmd_tx.send(EngineCommand::RemoveVideo(id));
+        } else if self.state_media_idx < img_count + vid_count {
+            if let Some(vid) = self.video_attachments.get(self.state_media_idx - img_count) {
+                let id = vid.id;
+                self.state_status_msg = Some(format!("Removed v#{id}"));
+                let _ = self.cmd_tx.send(EngineCommand::RemoveVideo(id));
+            }
+        } else if let Some(aud) = self
+            .audio_attachments
+            .get(self.state_media_idx - img_count - vid_count)
+        {
+            let id = aud.id;
+            self.state_status_msg = Some(format!("Removed a#{id}"));
+            let _ = self.cmd_tx.send(EngineCommand::RemoveAudio(id));
         }
     }
 

@@ -1,8 +1,10 @@
 pub mod attachments;
+pub mod audio_registry;
 pub mod cli;
 pub mod config;
 pub mod db;
 pub mod engine;
+pub mod external_files;
 pub mod ipc;
 pub mod logger;
 pub mod processes;
