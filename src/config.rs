@@ -935,8 +935,8 @@ impl FaceSettings {
 /// Default directory for local BiRefNet segmentation ONNX models.
 pub const DEFAULT_BIREFNET_MODEL_DIR: &str = "~/.local/share/archon/models/birefnet";
 /// Default BiRefNet ONNX filename inside `birefnet.model_dir`
-/// (official transformers.js export of `ZhengPeng7/BiRefNet`, ~973 MB).
-pub const DEFAULT_BIREFNET_MODEL: &str = "birefnet-general.onnx";
+/// (official fp32 ONNX export of `ZhengPeng7/BiRefNet-V2-DIS5K`, ~1.25 GB).
+pub const DEFAULT_BIREFNET_MODEL: &str = "birefnet-v2-dis5k.onnx";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -945,7 +945,7 @@ pub struct BiRefNetSettings {
     /// removal (tilde expanded).
     pub model_dir: String,
     /// BiRefNet ONNX filename (relative to `model_dir`) or absolute/tilde path.
-    /// Defaults to `"birefnet-general.onnx"` (from `onnx-community/BiRefNet-ONNX`).
+    /// Defaults to `"birefnet-v2-dis5k.onnx"` (from `ZhengPeng7/BiRefNet-V2-DIS5K`).
     pub model: String,
     /// Automatically download the known BiRefNet ONNX model on first use when
     /// missing. Default is `true`.

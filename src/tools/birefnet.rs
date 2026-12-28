@@ -1,17 +1,16 @@
 //! BiRefNet v2 binary segmentation (background removal) built on `ort`
 //! (ONNX Runtime, CPU).
 //!
-//! Wraps the official `onnx-community/BiRefNet-ONNX` export of
-//! `ZhengPeng7/BiRefNet` (BiRefNet-general): a 1024×1024-input dichotomous
-//! image segmentation model producing a soft foreground matte. Used by the
-//! `image_ops` tool's `background` action to remove (or replace) an image
-//! background.
+//! Wraps the official ONNX exports of the `ZhengPeng7/BiRefNet-V2-*` family
+//! (DINOv3-L backbone): 1024×1024-input dichotomous image segmentation models
+//! producing a soft foreground matte. Used by the `image_ops` tool's
+//! `background` action to remove (or replace) an image background.
 //!
 //! Preprocessing matches the HF `preprocessor_config.json`: squash-resize to
 //! 1024×1024 (bilinear), rescale to `[0, 1]`, then ImageNet normalization
 //! (`mean = [0.485, 0.456, 0.406]`, `std = [0.229, 0.224, 0.225]`). The raw
-//! model output is a logit map that must be sigmoid-activated before use as an
-//! alpha matte.
+//! model output (`output_image`, 1×1×1024×1024) is a logit map that must be
+//! sigmoid-activated before use as an alpha matte.
 
 use crate::config::BiRefNetSettings;
 use crate::tools::face::detector::{download_and_verify_model, with_shared_ort_env};
@@ -34,7 +33,7 @@ use std::{
 pub const BIREFNET_INPUT_SIZE: u32 = 1024;
 
 /// Upper bound on the downloaded ONNX model size (2 GiB; the fp32
-/// `birefnet-general.onnx` export is ~973 MB, well above the face models' cap).
+/// BiRefNet-V2 exports are ~1.25 GB, well above the face models' cap).
 const MAX_MODEL_DOWNLOAD_BYTES: usize = 2 * 1024 * 1024 * 1024;
 
 /// ImageNet normalization constants from the HF `preprocessor_config.json`.
@@ -49,11 +48,40 @@ struct KnownBiRefNetModel {
 }
 
 /// Verified BiRefNet ONNX models eligible for automatic on-demand download.
-const KNOWN_BIREFNET_MODELS: &[KnownBiRefNetModel] = &[KnownBiRefNetModel {
-    filename: "birefnet-general.onnx",
-    urls: &["https://huggingface.co/onnx-community/BiRefNet-ONNX/resolve/main/onnx/model.onnx"],
-    sha256: "58f621f00f5d756097615970a88a791584600dcf7c45b18a0a6267535a1ebd3c",
-}];
+///
+/// The v2 entries are the official fp32 `onnx/model.onnx` exports of the
+/// `ZhengPeng7/BiRefNet-V2-*` checkpoints (input `input_image`, output
+/// `output_image` logits, 1024×1024 fixed). The v1 entry is kept so existing
+/// `[birefnet] model = "birefnet-general.onnx"` configs keep auto-downloading.
+const KNOWN_BIREFNET_MODELS: &[KnownBiRefNetModel] = &[
+    KnownBiRefNetModel {
+        filename: "birefnet-v2-dis5k.onnx",
+        urls: &["https://huggingface.co/ZhengPeng7/BiRefNet-V2-DIS5K/resolve/main/onnx/model.onnx"],
+        sha256: "7d0e39e5daf93491f0266424908e6abd9ae1871bca5780459d347e2bea69576a",
+    },
+    KnownBiRefNetModel {
+        filename: "birefnet-v2-lite-dis5k.onnx",
+        urls: &[
+            "https://huggingface.co/ZhengPeng7/BiRefNet-V2_lite-DIS5K/resolve/main/onnx/model.onnx",
+        ],
+        sha256: "76ab71c2558d9cc77f53b63724edcd2bf7a42da8eeda48abc41b3332d42e8a52",
+    },
+    KnownBiRefNetModel {
+        filename: "birefnet-v2-cod.onnx",
+        urls: &["https://huggingface.co/ZhengPeng7/BiRefNet-V2-COD/resolve/main/onnx/model.onnx"],
+        sha256: "6e306bbdc008c4186ee2572944090b2c67e28d900fdd378a4ce29de5d7369c82",
+    },
+    KnownBiRefNetModel {
+        filename: "birefnet-v2-hrsod.onnx",
+        urls: &["https://huggingface.co/ZhengPeng7/BiRefNet-V2-HRSOD/resolve/main/onnx/model.onnx"],
+        sha256: "27119d5e03757077f18f040ca9c6c2597a611aea56f78d12845df4c0650765d0",
+    },
+    KnownBiRefNetModel {
+        filename: "birefnet-general.onnx",
+        urls: &["https://huggingface.co/onnx-community/BiRefNet-ONNX/resolve/main/onnx/model.onnx"],
+        sha256: "58f621f00f5d756097615970a88a791584600dcf7c45b18a0a6267535a1ebd3c",
+    },
+];
 
 fn lookup_known_model(model_path: &Path) -> Option<&'static KnownBiRefNetModel> {
     let fname = model_path.file_name()?.to_str()?;
@@ -76,7 +104,7 @@ fn manual_install_hint(model_path: &Path) -> String {
         "To install manually:\n  \
          mkdir -p \"{parent}\"\n  \
          curl -L --fail -o \"{dest}\" \"{url}\"\n\
-         Or point `[birefnet]` (`model_dir` / `model`) in ~/.config/archon/config.toml at an existing BiRefNet `.onnx` file (e.g. `birefnet-general.onnx` from `onnx-community/BiRefNet-ONNX`)."
+         Or point `[birefnet]` (`model_dir` / `model`) in ~/.config/archon/config.toml at an existing BiRefNet `.onnx` file (e.g. `birefnet-v2-dis5k.onnx` from `ZhengPeng7/BiRefNet-V2-DIS5K`)."
     )
 }
 
@@ -89,9 +117,10 @@ fn download_lock() -> &'static tokio::sync::Mutex<()> {
 /// Ensure the configured BiRefNet `.onnx` file exists on disk.
 ///
 /// If missing and `settings.auto_download` is enabled for a known model
-/// (`birefnet-general.onnx`), downloads and SHA-256 verifies it automatically
-/// on first use (~973 MB). Otherwise returns an error with exact manual
-/// download and `[birefnet]` config instructions.
+/// (see [`KNOWN_BIREFNET_MODELS`]), downloads and SHA-256 verifies it
+/// automatically on first use (~1.25 GB for the v2 fp32 exports). Otherwise
+/// returns an error with exact manual download and `[birefnet]` config
+/// instructions.
 pub async fn ensure_model(settings: &BiRefNetSettings) -> Result<PathBuf> {
     let model_path = settings.resolved_model_path();
     if model_path.is_file() {
@@ -101,7 +130,8 @@ pub async fn ensure_model(settings: &BiRefNetSettings) -> Result<PathBuf> {
     let Some(spec) = lookup_known_model(&model_path) else {
         bail!(
             "BiRefNet segmentation model not found at '{}'.\n\
-             Automatic download is only available for known models (`birefnet-general.onnx`).\n{}",
+             Automatic download is only available for known models (see `KNOWN_BIREFNET_MODELS`, \
+             e.g. `birefnet-v2-dis5k.onnx`).\n{}",
             model_path.display(),
             manual_install_hint(&model_path)
         );
@@ -123,7 +153,7 @@ pub async fn ensure_model(settings: &BiRefNetSettings) -> Result<PathBuf> {
     tracing::info!(
         model = spec.filename,
         dest = %model_path.display(),
-        "Auto-downloading BiRefNet segmentation model (~973 MB)"
+        "Auto-downloading BiRefNet segmentation model (~1.25 GB for v2 fp32)"
     );
     if let Err(e) = download_and_verify_model(
         spec.urls,
@@ -504,14 +534,18 @@ mod tests {
         assert!(msg2.contains("curl -L --fail"), "{msg2}");
     }
 
-    /// End-to-end segmentation test, gated on the ~973 MB model being present
+    /// End-to-end segmentation test, gated on the configured model being
+    /// present
     /// (skipped silently otherwise so CI/dev machines without the model still
     /// pass). Run once manually to populate `~/.local/share/archon/models/birefnet`.
     #[tokio::test]
     async fn compute_alpha_mask_end_to_end_when_model_present() {
         let settings = BiRefNetSettings::default();
         if !model_available(&settings) {
-            eprintln!("skipping: birefnet-general.onnx not downloaded");
+            eprintln!(
+                "skipping: {} not downloaded",
+                settings.resolved_model_path().display()
+            );
             return;
         }
 
@@ -523,7 +557,15 @@ mod tests {
                 Rgba([0, 0, 0, 255])
             }
         }));
-        let mask = compute_alpha_mask(&img, &settings, MaskOptions::default()).unwrap();
+        // Run through `spawn_blocking` like the production `image_ops` path:
+        // `ensure_model_sync` uses `Handle::block_on`, which panics when called
+        // directly from an async task on a current-thread runtime.
+        let mask = tokio::task::spawn_blocking(move || {
+            compute_alpha_mask(&img, &settings, MaskOptions::default())
+        })
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(mask.dimensions(), (64, 32));
 
         // The model must produce *some* differentiation between the halves;
