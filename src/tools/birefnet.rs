@@ -49,10 +49,9 @@ struct KnownBiRefNetModel {
 
 /// Verified BiRefNet ONNX models eligible for automatic on-demand download.
 ///
-/// The v2 entries are the official fp32 `onnx/model.onnx` exports of the
+/// These are the official fp32 `onnx/model.onnx` exports of the
 /// `ZhengPeng7/BiRefNet-V2-*` checkpoints (input `input_image`, output
-/// `output_image` logits, 1024×1024 fixed). The v1 entry is kept so existing
-/// `[birefnet] model = "birefnet-general.onnx"` configs keep auto-downloading.
+/// `output_image` logits, 1024×1024 fixed).
 const KNOWN_BIREFNET_MODELS: &[KnownBiRefNetModel] = &[
     KnownBiRefNetModel {
         filename: "birefnet-v2-dis5k.onnx",
@@ -75,11 +74,6 @@ const KNOWN_BIREFNET_MODELS: &[KnownBiRefNetModel] = &[
         filename: "birefnet-v2-hrsod.onnx",
         urls: &["https://huggingface.co/ZhengPeng7/BiRefNet-V2-HRSOD/resolve/main/onnx/model.onnx"],
         sha256: "27119d5e03757077f18f040ca9c6c2597a611aea56f78d12845df4c0650765d0",
-    },
-    KnownBiRefNetModel {
-        filename: "birefnet-general.onnx",
-        urls: &["https://huggingface.co/onnx-community/BiRefNet-ONNX/resolve/main/onnx/model.onnx"],
-        sha256: "58f621f00f5d756097615970a88a791584600dcf7c45b18a0a6267535a1ebd3c",
     },
 ];
 
