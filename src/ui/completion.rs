@@ -34,20 +34,6 @@ pub(super) enum PromptMode {
     ShellContext,
 }
 
-impl PromptMode {
-    pub const fn title_label(self) -> &'static str {
-        match self {
-            Self::Normal => "Prompt",
-            Self::Command => "Command",
-            Self::ToolLocal => "Tool (local)",
-            Self::ToolContext => "Tool (+CTX)",
-            Self::Skill => "Skill",
-            Self::ShellLocal => "Shell (local)",
-            Self::ShellContext => "Shell (+CTX)",
-        }
-    }
-}
-
 /// Visual kind badge displayed beside each completion candidate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CandidateKind {

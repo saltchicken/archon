@@ -716,15 +716,11 @@ impl TuiApp {
 
         let mode = self.prompt_completion.snapshot.mode;
         let border_color = prompt_mode_color(mode);
-        let title = Line::from(Span::styled(
-            format!(" {} ", mode.title_label()),
-            Style::default()
-                .fg(border_color)
-                .add_modifier(Modifier::BOLD),
-        ))
-        .right_aligned();
 
-        let mut block = titled_block(title).border_style(Style::default().fg(border_color));
+        let mut block = Block::default()
+            .borders(Borders::ALL)
+            .padding(Padding::horizontal(1))
+            .border_style(Style::default().fg(border_color));
         if let Some(attach_badge) = self.queued_attachments_badge() {
             block = block.title_top(
                 Line::from(Span::styled(
