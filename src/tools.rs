@@ -42,6 +42,8 @@ mod system;
 pub mod tasks;
 pub mod todo;
 mod video_gen;
+mod video_media;
+mod video_ops;
 
 pub use executor::approval::format_approval;
 pub use executor::groups::{
@@ -1769,6 +1771,7 @@ register_tools! {
     async: system,
     blocking: todo,
     async: video_gen,
+    async: video_ops,
 }
 
 #[derive(Debug, Clone)]

@@ -1704,6 +1704,7 @@ impl Default for AppSettings {
                 "comfyui:system_stats",
                 "image_gen:list_models",
                 "video_gen:list_models",
+                "video_ops:info",
                 "audio_gen:list_models",
                 "lua:lint",
                 "lua:fmt_check",

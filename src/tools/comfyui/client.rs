@@ -1246,8 +1246,8 @@ pub(in crate::tools) fn last_generated_image(session_id: &str) -> Option<PathBuf
 
 /// Metadata for a generated video in a session, including its optional lossless
 /// captured final-frame PNG and pixel dimensions so `video_gen` can continue
-/// directly from `"last_video"`, extract arbitrary frames, or stitch clips
-/// together without resolution drift.
+/// directly from `"last_video"` and `video_ops` can extract frames, stitch, or
+/// transform session clips without resolution drift.
 #[derive(Debug, Clone, PartialEq)]
 pub(in crate::tools) struct LastGeneratedVideo {
     pub video_path: Option<PathBuf>,
@@ -1295,7 +1295,7 @@ pub(in crate::tools) fn last_generated_video(session_id: &str) -> Option<LastGen
 }
 
 /// Return the local video file path for the most recently generated video in
-/// `session_id` (used by `extract_frame` / `stitch` `"last_video"` selectors).
+/// `session_id` (used by `"last_video"` selectors in `video_gen` / `video_ops`).
 pub(in crate::tools) fn last_generated_video_file(session_id: &str) -> Option<PathBuf> {
     let map = LAST_GENERATED_VIDEOS.get()?;
     let guard = map.lock().ok()?;
@@ -1304,6 +1304,49 @@ pub(in crate::tools) fn last_generated_video_file(session_id: &str) -> Option<Pa
         .iter()
         .rev()
         .find_map(|e| e.video_path.as_ref().filter(|p| p.is_file()).cloned())
+}
+
+static LAST_EDITED_VIDEOS: OnceLock<Mutex<HashMap<String, Vec<PathBuf>>>> = OnceLock::new();
+
+/// Record a video produced by local `video_ops` transforms so subsequent
+/// `video_ops` or `video_gen ref2vid` calls can reference `"last_edited_video"`
+/// (or `"last_video"` when no generated video exists yet) without polluting
+/// `session_generated_video_files` used by auto-`stitch`.
+pub(in crate::tools) fn record_edited_video_path(session_id: Option<&str>, path: PathBuf) {
+    let Some(sid) = session_id else {
+        return;
+    };
+    let map = LAST_EDITED_VIDEOS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut guard) = map.lock() {
+        if guard.len() >= MAX_TRACKED_SESSIONS && !guard.contains_key(sid) {
+            guard.clear();
+        }
+        let history = guard.entry(sid.to_string()).or_default();
+        if history.len() >= MAX_VIDEOS_PER_SESSION {
+            history.remove(0);
+        }
+        history.push(path);
+    }
+}
+
+pub(in crate::tools) fn last_edited_video_file(session_id: &str) -> Option<PathBuf> {
+    let map = LAST_EDITED_VIDEOS.get()?;
+    let guard = map.lock().ok()?;
+    let history = guard.get(session_id)?;
+    history.iter().rev().find(|p| p.is_file()).cloned()
+}
+
+pub(in crate::tools) fn session_edited_video_files(session_id: &str) -> Vec<PathBuf> {
+    let Some(map) = LAST_EDITED_VIDEOS.get() else {
+        return Vec::new();
+    };
+    let Ok(guard) = map.lock() else {
+        return Vec::new();
+    };
+    let Some(history) = guard.get(session_id) else {
+        return Vec::new();
+    };
+    history.iter().filter(|p| p.is_file()).cloned().collect()
 }
 
 /// Return all existing generated video file paths recorded for `session_id` in
@@ -1666,14 +1709,48 @@ fn resolve_session_video_token(trimmed: &str, ctx: &ToolContext) -> Option<Resul
     let token = trimmed.strip_prefix('@').unwrap_or(trimmed);
     let lower = token.to_ascii_lowercase();
 
+    if lower == "last_edited_video" || lower == "edited_video:last" {
+        return Some(
+            ctx.session_id
+                .as_deref()
+                .and_then(last_edited_video_file)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "No previously edited video found in this session for `{trimmed}`. Run `video_ops` first, or pass a local video path."
+                    )
+                }),
+        );
+    }
+
+    if let Some(idx_str) = lower.strip_prefix("edited_video:") {
+        let parsed = idx_str.parse::<usize>().ok().filter(|&n| n >= 1);
+        return Some(match parsed {
+            Some(n) => {
+                let videos = ctx
+                    .session_id
+                    .as_deref()
+                    .map(session_edited_video_files)
+                    .unwrap_or_default();
+                videos.into_iter().nth(n - 1).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Edited video selector `{trimmed}` not found (1-based index out of range; this session currently has fewer than {n} edited video(s))."
+                    )
+                })
+            }
+            None => Err(anyhow::anyhow!(
+                "Invalid edited video selector `{trimmed}`. Use `last_edited_video` (latest) or a 1-based index like `edited_video:1`, `edited_video:2` (oldest-first)."
+            )),
+        });
+    }
+
     if trimmed.is_empty() || lower == "last_video" || lower == "video:last" {
         return Some(
             ctx.session_id
                 .as_deref()
-                .and_then(last_generated_video_file)
+                .and_then(|sid| last_generated_video_file(sid).or_else(|| last_edited_video_file(sid)))
                 .ok_or_else(|| {
                     anyhow::anyhow!(
-                        "No previously generated video found in this session. Generate a video with `video_gen` first, or pass a local video path."
+                        "No previously generated or edited video found in this session. Generate a video with `video_gen` or process one with `video_ops` first, or pass a local video path."
                     )
                 }),
         );
@@ -1891,8 +1968,7 @@ fn resolve_local_or_server_media(
     }
 }
 
-/// Resolve a local input video reference for local `video_gen` actions
-/// (`extract_frame`, `stitch`).
+/// Resolve a local input video reference for local `video_ops` actions.
 pub(in crate::tools) fn resolve_input_video(raw_video: &str, ctx: &ToolContext) -> Result<PathBuf> {
     let trimmed = raw_video.trim();
     if let Some(resolved) = resolve_session_video_token(trimmed, ctx) {
@@ -1901,6 +1977,30 @@ pub(in crate::tools) fn resolve_input_video(raw_video: &str, ctx: &ToolContext) 
     match resolve_local_or_server_media(trimmed, ctx, "video", has_video_extension, false)? {
         InputImageSource::LocalUpload(path) => Ok(path),
         InputImageSource::ServerFilename(name) => bail!("Local video file not found: {name}"),
+    }
+}
+
+/// Resolve a local audio (or video-with-audio) reference for local `video_ops`
+/// actions (e.g. `audio` track replacement).
+pub(in crate::tools) fn resolve_input_audio_local(
+    raw_audio: &str,
+    ctx: &ToolContext,
+) -> Result<PathBuf> {
+    let trimmed = raw_audio.trim();
+    if trimmed.is_empty() {
+        bail!(
+            "Empty `audio_input`. Pass a local audio/video path or a session selector like `last_audio`, `audio:1`, `last_video`, or `last_edited_video`."
+        );
+    }
+    if let Some(resolved) = resolve_session_audio_token(trimmed, ctx) {
+        return resolved;
+    }
+    if let Some(resolved) = resolve_session_video_token(trimmed, ctx) {
+        return resolved;
+    }
+    match resolve_local_or_server_media(trimmed, ctx, "audio", has_audio_extension, false)? {
+        InputImageSource::LocalUpload(path) => Ok(path),
+        InputImageSource::ServerFilename(name) => bail!("Local audio file not found: {name}"),
     }
 }
 

@@ -157,7 +157,7 @@ pub enum ImageKind {
     Generated,
     /// Produced by local raster editing (`image_ops`, `face`).
     Edited,
-    /// Captured or extracted video frame (`video_gen`).
+    /// Captured or extracted video frame (`video_gen`, `video_ops`).
     VideoFrame,
 }
 
