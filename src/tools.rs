@@ -1,5 +1,6 @@
 pub(crate) mod ask_user;
 mod audio_gen;
+mod audio_ops;
 pub(crate) mod birefnet;
 pub(crate) mod browser;
 mod cargo;
@@ -1755,6 +1756,7 @@ macro_rules! register_tools {
 register_tools! {
     blocking: ask_user,
     async: audio_gen,
+    async: audio_ops,
     async: browser,
     async: cargo,
     blocking: clipboard,

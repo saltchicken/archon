@@ -722,12 +722,10 @@ impl TuiApp {
             .padding(Padding::horizontal(1))
             .border_style(Style::default().fg(border_color));
         if let Some(attach_badge) = self.queued_attachments_badge() {
-            block = block.title_top(
-                Line::from(Span::styled(
-                    attach_badge,
-                    Style::default().fg(theme::MODAL_HINT),
-                )),
-            );
+            block = block.title_top(Line::from(Span::styled(
+                attach_badge,
+                Style::default().fg(theme::MODAL_HINT),
+            )));
         }
         self.text_area.set_block(block);
 

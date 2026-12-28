@@ -1878,7 +1878,7 @@ fn resolve_session_audio_token(trimmed: &str, ctx: &ToolContext) -> Option<Resul
                 .and_then(last_edited_audio_file)
                 .ok_or_else(|| {
                     anyhow::anyhow!(
-                        "No previously edited/extracted audio found in this session for `{trimmed}`. Extract audio with `video_ops` first, or pass a local audio path."
+                        "No previously edited/extracted audio found in this session for `{trimmed}`. Process audio with `audio_ops` or extract it with `video_ops` first, or pass a local audio path."
                     )
                 }),
         );
@@ -1916,7 +1916,7 @@ fn resolve_session_audio_token(trimmed: &str, ctx: &ToolContext) -> Option<Resul
                 })
                 .ok_or_else(|| {
                     anyhow::anyhow!(
-                        "No audio found in this session for `{trimmed}`. Attach audio, extract it with `video_ops`, or generate audio with `audio_gen` first, or pass a local audio path or ComfyUI server filename."
+                        "No audio found in this session for `{trimmed}`. Attach audio, process it with `audio_ops`, extract it with `video_ops`, or generate audio with `audio_gen` first, or pass a local audio path or ComfyUI server filename."
                     )
                 }),
         );

@@ -513,7 +513,7 @@ impl TuiApp {
             if self.audio_attachments.is_empty() {
                 self.push_local_message(
                     "/audio",
-                    "No audio files tracked in this session.\nAttach an audio file via drag-and-drop, Ctrl+V (copied file), or Ctrl+F, extract one with `video_ops`, or generate one with `audio_gen`.".to_string(),
+                    "No audio files tracked in this session.\nAttach an audio file via drag-and-drop, Ctrl+V (copied file), or Ctrl+F, process one with `audio_ops`, extract one with `video_ops`, or generate one with `audio_gen`.".to_string(),
                 );
                 return;
             }

@@ -1772,6 +1772,7 @@ impl Default for AppSettings {
                 "image_gen:list_models",
                 "video_gen:list_models",
                 "video_ops:info",
+                "audio_ops:info",
                 "audio_gen:list_models",
                 "lua:lint",
                 "lua:fmt_check",
