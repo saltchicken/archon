@@ -1406,7 +1406,9 @@ pub struct AppSettings {
     /// reviewing the pre-compaction history later via `/sessions`.
     pub auto_compact_snapshot: bool,
     /// When `true`, enables debug-only features (e.g. writing the latest
-    /// user-initiated turn's wire payload to `<history_dir>/logs/last_payload.json`).
+    /// user-initiated turn's wire payload to `<history_dir>/logs/last_payload.json`
+    /// and the latest failing stream's diagnostics + payload to
+    /// `<history_dir>/logs/last_error_payload.json`).
     /// Also enabled automatically when `RUST_LOG=debug`. Default is `false`.
     pub debug: bool,
     #[serde(alias = "include_hidden")]

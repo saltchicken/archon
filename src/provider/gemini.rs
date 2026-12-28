@@ -1,7 +1,7 @@
 use crate::{
     config::{Config, dotenv_locations_hint},
     engine::EngineEvent,
-    provider::open_line_stream,
+    provider::{Provider, StreamDiagnostics, StreamErrorDetails, open_line_stream},
     session::{ChatMessage, ThoughtPart},
     tools::{ToolCall, ToolFunction},
 };
@@ -345,12 +345,27 @@ fn push_thought_part(collected: &mut Vec<ThoughtPart>, text: Option<String>, sig
     });
 }
 
+fn join_thought_parts(thoughts: &[ThoughtPart]) -> String {
+    let mut out = String::new();
+    for t in thoughts {
+        if let Some(text) = t.text.as_deref().filter(|s| !s.is_empty()) {
+            if !out.is_empty() {
+                out.push_str("\n\n");
+            }
+            out.push_str(text);
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn stream_chat(
     client: Client,
     base_url: String,
     api_key: String,
     model: String,
     payload: Value,
+    debug_history_dir: Option<String>,
     tx: UnboundedSender<EngineEvent>,
 ) {
     let model_id = normalize_model_name(&model);
@@ -358,14 +373,30 @@ pub async fn stream_chat(
         "{}/models/{model_id}:streamGenerateContent?alt=sse",
         base_url.trim_end_matches('/')
     );
+    let mut diag = StreamDiagnostics::new(Provider::Gemini, model_id, &url, debug_history_dir);
     info!("Initiating Gemini stream request for model {model_id}");
 
     let req = client
         .post(&url)
         .header("x-goog-api-key", &api_key)
         .json(&payload);
-    let Some(mut lines) = open_line_stream(req, &tx).await else {
-        return;
+    let mut lines = match open_line_stream(req).await {
+        Ok(s) => s,
+        Err(err) => {
+            diag.emit_error(
+                &tx,
+                &StreamErrorDetails {
+                    err: &err,
+                    raw_line: None,
+                    tools: 0,
+                    done: None,
+                    done_reason: None,
+                    thinking_text: "",
+                },
+                &payload,
+            );
+            return;
+        }
     };
 
     let mut collected_tools = Vec::new();
@@ -382,8 +413,20 @@ pub async fn stream_chat(
         let line = match line_res {
             Ok(l) => l,
             Err(e) => {
-                error!("Gemini stream reading error: {e}");
-                let _ = tx.send(EngineEvent::StreamError(format!("Stream interrupted: {e}")));
+                let err = format!("Stream interrupted: {e}");
+                let thoughts_text = join_thought_parts(&collected_thoughts);
+                diag.emit_error(
+                    &tx,
+                    &StreamErrorDetails {
+                        err: &err,
+                        raw_line: None,
+                        tools: collected_tools.len(),
+                        done: None,
+                        done_reason: done_reason.as_deref(),
+                        thinking_text: &thoughts_text,
+                    },
+                    &payload,
+                );
                 return;
             }
         };
@@ -394,6 +437,7 @@ pub async fn stream_chat(
         if data_str.is_empty() || data_str == "[DONE]" {
             continue;
         }
+        diag.record_line(data_str);
 
         let Ok(chunk) = serde_json::from_str::<GeminiStreamChunk>(data_str) else {
             error!("Failed to parse Gemini SSE chunk | Data: {data_str}");
@@ -407,8 +451,19 @@ pub async fn stream_chat(
                 .unwrap_or_else(|| "UNKNOWN".into());
             let message = err.message.unwrap_or_else(|| "Unknown error".into());
             let msg = format!("Gemini stream error ({status}): {message}");
-            error!("{msg}");
-            let _ = tx.send(EngineEvent::StreamError(msg));
+            let thoughts_text = join_thought_parts(&collected_thoughts);
+            diag.emit_error(
+                &tx,
+                &StreamErrorDetails {
+                    err: &msg,
+                    raw_line: Some(data_str),
+                    tools: collected_tools.len(),
+                    done: None,
+                    done_reason: done_reason.as_deref(),
+                    thinking_text: &thoughts_text,
+                },
+                &payload,
+            );
             return;
         }
 
@@ -420,8 +475,19 @@ pub async fn stream_chat(
                 .filter(|m| !m.is_empty())
                 .map_or_default(|m| format!(": {m}"));
             let msg = format!("Gemini blocked prompt ({reason}){detail}");
-            error!("{msg}");
-            let _ = tx.send(EngineEvent::StreamError(msg));
+            let thoughts_text = join_thought_parts(&collected_thoughts);
+            diag.emit_error(
+                &tx,
+                &StreamErrorDetails {
+                    err: &msg,
+                    raw_line: Some(data_str),
+                    tools: collected_tools.len(),
+                    done: None,
+                    done_reason: done_reason.as_deref(),
+                    thinking_text: &thoughts_text,
+                },
+                &payload,
+            );
             return;
         }
 
@@ -452,10 +518,12 @@ pub async fn stream_chat(
                 let text = part.text.filter(|t| !t.is_empty());
                 if part.thought {
                     if let Some(ref t) = text {
+                        diag.record_thinking(t);
                         let _ = tx.send(EngineEvent::StreamThoughtChunk(t.clone()));
                     }
                 } else if let Some(ref t) = text {
                     has_text = true;
+                    diag.record_content(t);
                     let _ = tx.send(EngineEvent::StreamChunk(t.clone()));
                 }
 
@@ -492,8 +560,19 @@ pub async fn stream_chat(
             .as_deref()
             .map_or_default(|m| format!(": {m}"));
         let msg = format!("Gemini generation stopped ({reason}){detail}");
-        error!("{msg}");
-        let _ = tx.send(EngineEvent::StreamError(msg));
+        let thoughts_text = join_thought_parts(&collected_thoughts);
+        diag.emit_error(
+            &tx,
+            &StreamErrorDetails {
+                err: &msg,
+                raw_line: None,
+                tools: collected_tools.len(),
+                done: None,
+                done_reason: raw_finish_reason.as_deref(),
+                thinking_text: &thoughts_text,
+            },
+            &payload,
+        );
         return;
     }
 

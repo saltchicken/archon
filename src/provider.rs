@@ -13,7 +13,7 @@ use futures_util::{Stream, TryStreamExt};
 use reqwest::{Client, RequestBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use std::{fmt::Write as _, io, time::Duration};
+use std::{collections::VecDeque, fmt::Write as _, io, time::Duration};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::{
     codec::{FramedRead, LinesCodec, LinesCodecError},
@@ -21,16 +21,219 @@ use tokio_util::{
 };
 use tracing::{error, info};
 
+const RECENT_LINES_CAP: usize = 10;
+const RECENT_LINE_MAX_CHARS: usize = 500;
+const THINKING_TAIL_MAX_CHARS: usize = 300;
+
+pub(crate) fn debug_dump_enabled(config: &Config) -> bool {
+    config.app.debug || tracing::enabled!(tracing::Level::DEBUG)
+}
+
+pub(crate) fn write_debug_json_dump(
+    history_dir: String,
+    filename: &'static str,
+    snapshot: Value,
+) -> tokio::task::JoinHandle<()> {
+    let bytes = serde_json::to_vec_pretty(&snapshot).unwrap_or_default();
+    tokio::task::spawn_blocking(move || {
+        let log_dir = crate::config::expand_tilde(&history_dir).join("logs");
+        if let Err(e) = std::fs::create_dir_all(&log_dir) {
+            tracing::warn!("Failed to create logs directory for {filename}: {e}");
+            return;
+        }
+        let target = log_dir.join(filename);
+        if let Err(e) = crate::tools::executor::utils::fs::atomic_write_file(&target, bytes) {
+            tracing::warn!("Failed to write {filename}: {e}");
+        }
+    })
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    match s.char_indices().nth(max_chars) {
+        None => s.to_string(),
+        Some((idx, _)) => format!("{}…", &s[..idx]),
+    }
+}
+
+fn tail_chars(s: &str, max_chars: usize) -> String {
+    if max_chars == 0 || s.is_empty() {
+        return String::new();
+    }
+    match s.char_indices().rev().nth(max_chars - 1) {
+        None | Some((0, _)) => s.to_string(),
+        Some((idx, _)) => format!("…{}", &s[idx..]),
+    }
+}
+
+/// Error-site metadata passed to [`StreamDiagnostics::emit_error`].
+pub(crate) struct StreamErrorDetails<'a> {
+    pub(crate) err: &'a str,
+    pub(crate) raw_line: Option<&'a str>,
+    pub(crate) tools: usize,
+    pub(crate) done: Option<bool>,
+    pub(crate) done_reason: Option<&'a str>,
+    pub(crate) thinking_text: &'a str,
+}
+
+/// Tracks lightweight per-stream progress so provider errors emit consistent,
+/// actionable diagnostics to both `archon.log` and the UI, and optionally
+/// preserve the failing request under `<history_dir>/logs/last_error_payload.json`.
+pub(crate) struct StreamDiagnostics {
+    provider: Provider,
+    model: String,
+    url: String,
+    chunks: usize,
+    thinking_bytes: usize,
+    content_bytes: usize,
+    recent_lines: VecDeque<String>,
+    debug_history_dir: Option<String>,
+}
+
+impl StreamDiagnostics {
+    pub(crate) fn new(
+        provider: Provider,
+        model: impl Into<String>,
+        url: impl Into<String>,
+        debug_history_dir: Option<String>,
+    ) -> Self {
+        Self {
+            provider,
+            model: model.into(),
+            url: url.into(),
+            chunks: 0,
+            thinking_bytes: 0,
+            content_bytes: 0,
+            recent_lines: VecDeque::with_capacity(RECENT_LINES_CAP),
+            debug_history_dir,
+        }
+    }
+
+    pub(crate) fn record_line(&mut self, line: &str) {
+        self.chunks += 1;
+        if self.recent_lines.len() == RECENT_LINES_CAP {
+            self.recent_lines.pop_front();
+        }
+        self.recent_lines
+            .push_back(truncate_chars(line, RECENT_LINE_MAX_CHARS));
+    }
+
+    pub(crate) fn record_thinking(&mut self, text: &str) {
+        self.thinking_bytes += text.len();
+    }
+
+    pub(crate) fn record_content(&mut self, text: &str) {
+        self.content_bytes += text.len();
+    }
+
+    pub(crate) fn format_ui_error(
+        &self,
+        err: &str,
+        tools: usize,
+        done: Option<bool>,
+        done_reason: Option<&str>,
+    ) -> String {
+        let mut meta = format!(
+            "model={}, chunks={}, thinking={}B, content={}B, tools={tools}",
+            self.model, self.chunks, self.thinking_bytes, self.content_bytes
+        );
+        if let Some(d) = done {
+            let _ = write!(meta, ", done={d}");
+        }
+        if let Some(reason) = done_reason {
+            let _ = write!(meta, ", done_reason={reason}");
+        }
+        format!("{err}\n[{meta}]")
+    }
+
+    pub(crate) fn build_error_snapshot(
+        &self,
+        details: &StreamErrorDetails<'_>,
+        payload: &Value,
+    ) -> Value {
+        let provider_name = match self.provider {
+            Provider::Ollama => "ollama",
+            Provider::Gemini => "gemini",
+        };
+        let thinking_tail = tail_chars(details.thinking_text, THINKING_TAIL_MAX_CHARS);
+        let stripped_payload = strip_images_for_dump(self.provider, payload);
+        json!({
+            "provider": provider_name,
+            "model": self.model,
+            "url": self.url,
+            "error": details.err,
+            "raw_error_line": details.raw_line,
+            "chunks": self.chunks,
+            "thinking_bytes": self.thinking_bytes,
+            "content_bytes": self.content_bytes,
+            "tools": details.tools,
+            "done": details.done,
+            "done_reason": details.done_reason,
+            "thinking_tail": thinking_tail,
+            "recent_lines": self.recent_lines,
+            "payload": stripped_payload,
+        })
+    }
+
+    pub(crate) fn emit_error(
+        &self,
+        tx: &UnboundedSender<EngineEvent>,
+        details: &StreamErrorDetails<'_>,
+        payload: &Value,
+    ) {
+        let provider_name = match self.provider {
+            Provider::Ollama => "ollama",
+            Provider::Gemini => "gemini",
+        };
+        let thinking_tail = tail_chars(details.thinking_text, THINKING_TAIL_MAX_CHARS);
+        let options = payload.get("options").unwrap_or(&Value::Null);
+        let think_opt = payload.get("think").unwrap_or(&Value::Null);
+        let raw_line_preview = details
+            .raw_line
+            .map(|l| truncate_chars(l, RECENT_LINE_MAX_CHARS));
+
+        error!(
+            "Provider stream error | provider={provider_name} model={} url={} error={:?} \
+             chunks={} thinking_bytes={} content_bytes={} tools={} done={:?} \
+             done_reason={:?} options={options} think={think_opt} \
+             raw_line={raw_line_preview:?} thinking_tail={thinking_tail:?} recent_lines={:?}",
+            self.model,
+            self.url,
+            details.err,
+            self.chunks,
+            self.thinking_bytes,
+            self.content_bytes,
+            details.tools,
+            details.done,
+            details.done_reason,
+            self.recent_lines,
+        );
+
+        if let Some(ref history_dir) = self.debug_history_dir {
+            let snapshot = self.build_error_snapshot(details, payload);
+            write_debug_json_dump(history_dir.clone(), "last_error_payload.json", snapshot);
+        }
+
+        let ui_msg = self.format_ui_error(
+            details.err,
+            details.tools,
+            details.done,
+            details.done_reason,
+        );
+        let _ = tx.send(EngineEvent::StreamError(ui_msg));
+    }
+}
+
 pub async fn open_line_stream(
     req: RequestBuilder,
-    tx: &UnboundedSender<EngineEvent>,
-) -> Option<impl Stream<Item = std::result::Result<String, LinesCodecError>> + Unpin> {
+) -> std::result::Result<
+    impl Stream<Item = std::result::Result<String, LinesCodecError>> + Unpin,
+    String,
+> {
     let resp = match req.send().await {
         Ok(r) => r,
         Err(e) => {
             error!("HTTP Request failed: {e}");
-            let _ = tx.send(EngineEvent::StreamError(format!("Request failed: {e}")));
-            return None;
+            return Err(format!("Request failed: {e}"));
         }
     };
 
@@ -38,13 +241,12 @@ pub async fn open_line_stream(
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
         error!("API returned error status {status}: {text}");
-        let _ = tx.send(EngineEvent::StreamError(format!("HTTP {status}: {text}")));
-        return None;
+        return Err(format!("HTTP {status}: {text}"));
     }
 
     info!("Stream connection established successfully.");
     let byte_stream = resp.bytes_stream().map_err(io::Error::other);
-    Some(FramedRead::new(
+    Ok(FramedRead::new(
         StreamReader::new(byte_stream),
         LinesCodec::new_with_max_length(8 * 1024 * 1024),
     ))
@@ -339,10 +541,11 @@ impl Provider {
         payload: Value,
         tx: UnboundedSender<EngineEvent>,
     ) {
+        let debug_history_dir = debug_dump_enabled(&config).then(|| config.app.history_dir.clone());
         match self {
             Self::Ollama => {
                 let base_url = config.ollama_base_url(&model).to_string();
-                ollama::stream_chat(client, base_url, payload, tx).await;
+                ollama::stream_chat(client, base_url, payload, debug_history_dir, tx).await;
             }
             Self::Gemini => {
                 let Some(api_key) = config.gemini.resolve_api_key() else {
@@ -361,6 +564,7 @@ impl Provider {
                     api_key,
                     api_model,
                     payload,
+                    debug_history_dir,
                     tx,
                 )
                 .await;
@@ -602,23 +806,13 @@ impl Provider {
         // inspected without polluting `archon.log`. Gated on config debug flag or
         // `RUST_LOG=debug` so there is zero clone, serialization, or disk I/O
         // under default settings.
-        if config.app.debug || tracing::enabled!(tracing::Level::DEBUG) {
-            let history_dir = config.app.history_dir.clone();
-            let provider = *self;
-            let snapshot = strip_images_for_dump(provider, &payload);
-            let bytes = serde_json::to_vec_pretty(&snapshot).unwrap_or_default();
-            tokio::task::spawn_blocking(move || {
-                let log_dir = crate::config::expand_tilde(&history_dir).join("logs");
-                if let Err(e) = std::fs::create_dir_all(&log_dir) {
-                    tracing::warn!("Failed to create logs directory for payload dump: {e}");
-                    return;
-                }
-                let target = log_dir.join("last_payload.json");
-                if let Err(e) = crate::tools::executor::utils::fs::atomic_write_file(&target, bytes)
-                {
-                    tracing::warn!("Failed to write last_payload.json: {e}");
-                }
-            });
+        if debug_dump_enabled(&config) {
+            let snapshot = strip_images_for_dump(*self, &payload);
+            write_debug_json_dump(
+                config.app.history_dir.clone(),
+                "last_payload.json",
+                snapshot,
+            );
         }
 
         self.stream_payload(client, model, config, payload, tx)
@@ -1905,5 +2099,148 @@ mod tests {
             "{with_user}"
         );
         assert!(with_user.contains("48kHz, stereo, 18.50s"), "{with_user}");
+    }
+
+    #[test]
+    fn truncate_and_tail_chars_handle_ascii_and_utf8() {
+        assert_eq!(truncate_chars("abc", 3), "abc");
+        assert_eq!(truncate_chars("abcd", 3), "abc…");
+        assert_eq!(truncate_chars("αβγδ", 2), "αβ…");
+
+        assert_eq!(tail_chars("", 3), "");
+        assert_eq!(tail_chars("abc", 0), "");
+        assert_eq!(tail_chars("ab", 3), "ab");
+        assert_eq!(tail_chars("abc", 3), "abc");
+        assert_eq!(tail_chars("abcd", 3), "…bcd");
+        assert_eq!(tail_chars("αβγδ", 2), "…γδ");
+    }
+
+    #[test]
+    fn stream_diagnostics_caps_recent_lines_and_formats_ui_error() {
+        let mut diag = StreamDiagnostics::new(
+            Provider::Ollama,
+            "huihui_ai/Qwen4-abliterated",
+            "http://localhost:11434/api/chat",
+            None,
+        );
+        for i in 0..15 {
+            diag.record_line(&format!("line-{i}"));
+        }
+        let long_line = "x".repeat(RECENT_LINE_MAX_CHARS + 50);
+        diag.record_line(&long_line);
+        diag.record_thinking("let me search the codebase");
+        diag.record_content("hello");
+
+        assert_eq!(diag.chunks, 16);
+        assert_eq!(diag.recent_lines.len(), RECENT_LINES_CAP);
+        assert_eq!(
+            diag.recent_lines.front().map(String::as_str),
+            Some("line-6")
+        );
+        let last = diag.recent_lines.back().unwrap();
+        assert_eq!(last.chars().count(), RECENT_LINE_MAX_CHARS + 1);
+        assert!(last.ends_with('…'));
+
+        let ui = diag.format_ui_error(
+            "XML syntax error on line 14: unexpected EOF",
+            1,
+            Some(false),
+            None,
+        );
+        assert_eq!(
+            ui,
+            "XML syntax error on line 14: unexpected EOF\n\
+             [model=huihui_ai/Qwen4-abliterated, chunks=16, thinking=26B, content=5B, tools=1, done=false]"
+        );
+
+        let ui_with_reason = diag.format_ui_error("boom", 0, None, Some("MALFORMED_FUNCTION_CALL"));
+        assert!(ui_with_reason.contains("done_reason=MALFORMED_FUNCTION_CALL"));
+        assert!(!ui_with_reason.contains("done="));
+    }
+
+    #[test]
+    fn stream_diagnostics_error_snapshot_strips_images_and_captures_context() {
+        let mut diag = StreamDiagnostics::new(
+            Provider::Ollama,
+            "huihui_ai/Qwen4-abliterated",
+            "http://localhost:11434/api/chat",
+            None,
+        );
+        diag.record_line(r#"{"message":{"thinking":"abc"}}"#);
+        diag.record_thinking("abc");
+
+        let payload = json!({
+            "model": "huihui_ai/Qwen4-abliterated",
+            "messages": [
+                {"role": "user", "content": "hi", "images": ["BASE64DATA"]}
+            ],
+            "options": {"temperature": 0.2, "repeat_penalty": 1.0}
+        });
+        let raw_err = r#"{"error":"XML syntax error on line 14: unexpected EOF"}"#;
+        let details = StreamErrorDetails {
+            err: "XML syntax error on line 14: unexpected EOF",
+            raw_line: Some(raw_err),
+            tools: 0,
+            done: Some(false),
+            done_reason: None,
+            thinking_text: "thinking content",
+        };
+        let snap = diag.build_error_snapshot(&details, &payload);
+
+        assert_eq!(snap["provider"], "ollama");
+        assert_eq!(snap["model"], "huihui_ai/Qwen4-abliterated");
+        assert_eq!(snap["chunks"], 1);
+        assert_eq!(snap["thinking_bytes"], 3);
+        assert_eq!(snap["content_bytes"], 0);
+        assert_eq!(snap["raw_error_line"], raw_err);
+        assert_eq!(snap["thinking_tail"], "thinking content");
+        assert!(snap["payload"]["messages"][0].get("images").is_none());
+        assert_eq!(snap["payload"]["options"]["repeat_penalty"], 1.0);
+    }
+
+    #[tokio::test]
+    async fn stream_diagnostics_emit_error_sends_event_and_debug_dump_writes_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let history_dir = tmp.path().to_string_lossy().to_string();
+
+        let mut diag = StreamDiagnostics::new(
+            Provider::Ollama,
+            "qwen4",
+            "http://localhost:11434/api/chat",
+            None,
+        );
+        diag.record_line(r#"{"error":"bad xml"}"#);
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let payload = json!({"model": "qwen4", "messages": []});
+        let details = StreamErrorDetails {
+            err: "bad xml",
+            raw_line: Some(r#"{"error":"bad xml"}"#),
+            tools: 0,
+            done: Some(false),
+            done_reason: None,
+            thinking_text: "",
+        };
+        diag.emit_error(&tx, &details, &payload);
+
+        match rx.recv().await {
+            Some(EngineEvent::StreamError(msg)) => {
+                assert!(msg.starts_with("bad xml\n[model=qwen4, chunks=1,"));
+            }
+            other => panic!("expected StreamError, got {other:?}"),
+        }
+
+        // Verify write_debug_json_dump writes atomically to <history_dir>/logs/last_error_payload.json.
+        let snap = diag.build_error_snapshot(&details, &payload);
+        write_debug_json_dump(history_dir, "last_error_payload.json", snap)
+            .await
+            .unwrap();
+
+        let dump_path = tmp.path().join("logs").join("last_error_payload.json");
+        let written: Value =
+            serde_json::from_str(&std::fs::read_to_string(&dump_path).unwrap()).unwrap();
+        assert_eq!(written["error"], "bad xml");
+        assert_eq!(written["provider"], "ollama");
+        assert_eq!(written["chunks"], 1);
     }
 }

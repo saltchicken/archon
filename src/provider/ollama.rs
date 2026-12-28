@@ -1,7 +1,7 @@
 use crate::{
     config::{Config, ModelPreset, ThinkValue},
     engine::EngineEvent,
-    provider::open_line_stream,
+    provider::{Provider, StreamDiagnostics, StreamErrorDetails, open_line_stream},
     session::{ChatMessage, ThoughtPart},
     tools::ToolCall,
 };
@@ -242,13 +242,34 @@ pub async fn stream_chat(
     client: Client,
     base_url: String,
     payload: Value,
+    debug_history_dir: Option<String>,
     tx: UnboundedSender<EngineEvent>,
 ) {
     let url = format!("{}/api/chat", base_url.trim_end_matches('/'));
+    let model_name = payload
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("<unknown>");
+    let mut diag = StreamDiagnostics::new(Provider::Ollama, model_name, &url, debug_history_dir);
     info!("Initiating stream request to {url}");
 
-    let Some(mut lines) = open_line_stream(client.post(&url).json(&payload), &tx).await else {
-        return;
+    let mut lines = match open_line_stream(client.post(&url).json(&payload)).await {
+        Ok(s) => s,
+        Err(err) => {
+            diag.emit_error(
+                &tx,
+                &StreamErrorDetails {
+                    err: &err,
+                    raw_line: None,
+                    tools: 0,
+                    done: None,
+                    done_reason: None,
+                    thinking_text: "",
+                },
+                &payload,
+            );
+            return;
+        }
     };
 
     let mut collected_tools = Vec::new();
@@ -259,11 +280,13 @@ pub async fn stream_chat(
     let mut prompt_eval_ns = 0i64;
     let mut done_reason = None;
 
-    let mut emit = |is_thought: bool, piece: String| {
+    let mut emit = |is_thought: bool, piece: String, diag: &mut StreamDiagnostics| {
         if is_thought {
+            diag.record_thinking(&piece);
             collected_thinking.push_str(&piece);
             let _ = tx.send(EngineEvent::StreamThoughtChunk(piece));
         } else {
+            diag.record_content(&piece);
             let _ = tx.send(EngineEvent::StreamChunk(piece));
         }
     };
@@ -272,8 +295,19 @@ pub async fn stream_chat(
         let line = match line_res {
             Ok(l) => l,
             Err(e) => {
-                error!("Stream reading error: {e}");
-                let _ = tx.send(EngineEvent::StreamError(format!("Stream interrupted: {e}")));
+                let err = format!("Stream interrupted: {e}");
+                diag.emit_error(
+                    &tx,
+                    &StreamErrorDetails {
+                        err: &err,
+                        raw_line: None,
+                        tools: collected_tools.len(),
+                        done: None,
+                        done_reason: done_reason.as_deref(),
+                        thinking_text: &collected_thinking,
+                    },
+                    &payload,
+                );
                 return;
             }
         };
@@ -281,6 +315,7 @@ pub async fn stream_chat(
         if line.trim().is_empty() {
             continue;
         }
+        diag.record_line(&line);
 
         let Ok(chunk) = serde_json::from_str::<StreamResponseChunk>(&line) else {
             error!("Failed to parse stream chunk | Line: {line}");
@@ -288,17 +323,28 @@ pub async fn stream_chat(
         };
 
         if let Some(err) = chunk.error {
-            let _ = tx.send(EngineEvent::StreamError(err));
+            diag.emit_error(
+                &tx,
+                &StreamErrorDetails {
+                    err: &err,
+                    raw_line: Some(&line),
+                    tools: collected_tools.len(),
+                    done: Some(chunk.done),
+                    done_reason: chunk.done_reason.as_deref().or(done_reason.as_deref()),
+                    thinking_text: &collected_thinking,
+                },
+                &payload,
+            );
             return;
         }
 
         if let Some(msg) = chunk.message {
             if let Some(thinking) = msg.thinking.filter(|t| !t.is_empty()) {
-                emit(true, thinking);
+                emit(true, thinking, &mut diag);
             }
             if let Some(content) = msg.content.filter(|c| !c.is_empty()) {
                 for (is_thought, piece) in splitter.feed(&content) {
-                    emit(is_thought, piece);
+                    emit(is_thought, piece, &mut diag);
                 }
             }
             if let Some(mut tc) = msg.tool_calls.filter(|t| !t.is_empty()) {
@@ -315,7 +361,7 @@ pub async fn stream_chat(
     }
 
     if let Some((is_thought, piece)) = splitter.flush() {
-        emit(is_thought, piece);
+        emit(is_thought, piece, &mut diag);
     }
 
     let thoughts = if collected_thinking.trim().is_empty() {
