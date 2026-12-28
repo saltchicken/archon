@@ -148,7 +148,85 @@ pub(super) struct CompletionContext<'a> {
     pub video_attachments: &'a [VideoAttachment],
     pub pinned_pages: &'a [PinnedPage],
     pub background_tasks: &'a [BackgroundTaskSnapshot],
+    pub prompt_history: &'a [String],
     pub workspace_root: &'a Path,
+}
+
+/// Computes a small recency boost (`0..=36`) for a leading trigger (`label`,
+/// e.g. `"/state"`, `":git"`, `"::git"`, `"@review"`) based on `prompt_history`.
+///
+/// The boost is large enough to surface recently used items on empty/tie queries
+/// while staying well below exact/prefix fuzzy match scores (`300+`).
+fn recency_boost(label: &str, history: &[String]) -> i32 {
+    const MAX_SCAN: usize = 64;
+    let want_bare_tool = label.strip_prefix("::").or_else(|| label.strip_prefix(':'));
+
+    for (age, entry) in history.iter().rev().take(MAX_SCAN).enumerate() {
+        let Some(first_tok) = entry.split_whitespace().next() else {
+            continue;
+        };
+        let matched = if first_tok.eq_ignore_ascii_case(label) {
+            true
+        } else if let Some(tool_name) = want_bare_tool {
+            // Treat `:git`, `::git`, and `:git:status` as recent uses of `git`.
+            let entry_tool = first_tok
+                .strip_prefix("::")
+                .or_else(|| first_tok.strip_prefix(':'))
+                .map(|r| r.split_once(':').map_or(r, |(base, _)| base));
+            entry_tool.is_some_and(|t| t.eq_ignore_ascii_case(tool_name))
+        } else {
+            false
+        };
+        if matched {
+            return 36 - ((age as i32) / 2).min(30);
+        }
+    }
+    0
+}
+
+/// Fish-style inline history autosuggestion: when composing a single non-empty
+/// line with the cursor at the end of the line, returns the trailing suffix of
+/// the most recent matching single-line entry from `prompt_history`.
+pub(super) fn history_ghost_suffix(
+    lines: &[String],
+    cursor_row: usize,
+    cursor_col: usize,
+    history: &[String],
+) -> Option<String> {
+    if lines.len() != 1 || cursor_row != 0 {
+        return None;
+    }
+    let line = &lines[0];
+    if line.is_empty() || cursor_col != line.chars().count() {
+        return None;
+    }
+    for entry in history.iter().rev() {
+        if entry.contains('\n') {
+            continue;
+        }
+        if let Some(suffix) = entry.strip_prefix(line.as_str())
+            && !suffix.is_empty()
+        {
+            return Some(suffix.to_string());
+        }
+    }
+    None
+}
+
+/// Extracts the leading whitespace plus next word from a ghost suffix (for
+/// Fish-style word-by-word acceptance via `Alt+→` / `Alt+F`).
+pub(super) fn next_ghost_word(ghost: &str) -> &str {
+    let mut seen_non_ws = false;
+    for (idx, ch) in ghost.char_indices() {
+        if ch.is_whitespace() {
+            if seen_non_ws {
+                return &ghost[..idx];
+            }
+        } else {
+            seen_non_ws = true;
+        }
+    }
+    ghost
 }
 
 /// Subsequence fuzzy matcher (case-insensitive) returning `(score, matched_char_indices)`.
@@ -649,6 +727,7 @@ fn compute_command_completion(
         for spec in COMMAND_SPECS {
             if let Some((score, indices)) = fuzzy_match(query, spec.name) {
                 let label = format!("/{}", spec.name);
+                let boost = recency_boost(&label, ctx.prompt_history);
                 candidates.push(CompletionCandidate {
                     label: label.clone(),
                     insert_text: label,
@@ -658,7 +737,7 @@ fn compute_command_completion(
                     shortcut: spec.shortcut.map(str::to_string),
                     detail: Some(spec.usage.to_string()),
                     match_indices: offset_indices(indices, 1),
-                    score,
+                    score: score + boost,
                     submit_on_enter: spec.submit_on_enter,
                 });
             }
@@ -876,7 +955,7 @@ fn candidates_for_arg_kind(
         }
         ArgKind::Skill => {
             let q = query.strip_prefix('@').unwrap_or(query);
-            let out = complete_skills(q, ctx.config);
+            let out = complete_skills(q, ctx.config, ctx.prompt_history);
             (out, "Skills".into())
         }
         ArgKind::SignedToolOrGroup => {
@@ -1178,6 +1257,7 @@ fn compute_tool_completion(
         for &name in std::iter::once(&LOAD_TOOLS_NAME).chain(ALL_TOOL_NAMES.iter()) {
             if let Some((score, indices)) = fuzzy_match(rest, name) {
                 let label = format!("{prefix_mark}{name}");
+                let boost = recency_boost(&label, ctx.prompt_history);
                 candidates.push(CompletionCandidate {
                     label: label.clone(),
                     insert_text: label,
@@ -1187,7 +1267,7 @@ fn compute_tool_completion(
                     shortcut: None,
                     detail: Some(format!("{prefix_mark}{name} {}", tool_param_hint(name))),
                     match_indices: offset_indices(indices, prefix_chars),
-                    score,
+                    score: score + boost,
                     submit_on_enter: false,
                 });
             }
@@ -1444,7 +1524,7 @@ fn build_tool_signature(
 
 // ─── `@` Skills ──────────────────────────────────────────────────────────────
 
-fn complete_skills(query: &str, config: &Config) -> Vec<CompletionCandidate> {
+fn complete_skills(query: &str, config: &Config, history: &[String]) -> Vec<CompletionCandidate> {
     let mut out = Vec::new();
     for skill in &config.skills {
         if skill.is_abstract {
@@ -1462,6 +1542,7 @@ fn complete_skills(query: &str, config: &Config) -> Vec<CompletionCandidate> {
             continue;
         };
         let label = format!("@{trigger}");
+        let boost = recency_boost(&label, history);
         let kind = if skill.is_multi_step() {
             CandidateKind::MultiStepSkill
         } else {
@@ -1477,7 +1558,7 @@ fn complete_skills(query: &str, config: &Config) -> Vec<CompletionCandidate> {
             shortcut: skill.model.clone(),
             detail,
             match_indices: indices,
-            score,
+            score: score + boost,
             submit_on_enter: false,
         });
     }
@@ -1516,7 +1597,7 @@ fn compute_skill_completion(
     // Token 0: completing `@skill` trigger.
     if prior.is_empty() {
         let query = tok_before.strip_prefix('@').unwrap_or(tok_before);
-        let candidates = complete_skills(query, ctx.config);
+        let candidates = complete_skills(query, ctx.config, ctx.prompt_history);
         return CompletionSnapshot {
             mode: PromptMode::Skill,
             title: "Skills".into(),
@@ -1825,6 +1906,7 @@ mod tests {
             video_attachments: &[],
             pinned_pages: &[],
             background_tasks: &[],
+            prompt_history: &[],
             workspace_root: ws,
         }
     }
@@ -2034,6 +2116,7 @@ mod tests {
             video_attachments: &vids,
             pinned_pages: &[],
             background_tasks: &[],
+            prompt_history: &[],
             workspace_root: tmp.path(),
         };
 
@@ -2064,5 +2147,66 @@ mod tests {
         assert_eq!(snap.candidates.len(), 1);
         assert_eq!(snap.candidates[0].label, "alpha/");
         assert!(!snap.candidates[0].append_space);
+    }
+
+    #[test]
+    fn recency_weighted_ranking_promotes_recent_commands_and_tools() {
+        let cfg = Config::default();
+        let tmp = tempfile::tempdir().unwrap();
+        let history = vec![
+            "/videos".into(),
+            ":git status".into(),
+            "/tools +cargo".into(),
+        ];
+        let ctx = CompletionContext {
+            config: &cfg,
+            attachments: &[],
+            video_attachments: &[],
+            pinned_pages: &[],
+            background_tasks: &[],
+            prompt_history: &history,
+            workspace_root: tmp.path(),
+        };
+
+        // Empty `/` query floats most-recently used `/tools` to #1 and `/videos` to #2.
+        let cmds = compute_completion(&["/".into()], 0, 1, &ctx);
+        assert_eq!(cmds.candidates[0].label, "/tools");
+        assert_eq!(cmds.candidates[1].label, "/videos");
+
+        // Empty `:` query floats recently used `:git` to #1 (and `::git` too).
+        let tools = compute_completion(&[":".into()], 0, 1, &ctx);
+        assert_eq!(tools.candidates[0].label, ":git");
+        let ctx_tools = compute_completion(&["::".into()], 0, 2, &ctx);
+        assert_eq!(ctx_tools.candidates[0].label, "::git");
+    }
+
+    #[test]
+    fn history_ghost_suffix_and_word_step_work_like_fish() {
+        let history = vec![
+            "explain how rust traits work".into(),
+            "multiline\nprompt".into(),
+            "explain how tokio runtime schedules tasks".into(),
+        ];
+
+        // Most recent single-line match wins when cursor is at end-of-line.
+        let ghost = history_ghost_suffix(&["explain how ".into()], 0, 12, &history);
+        assert_eq!(ghost.as_deref(), Some("tokio runtime schedules tasks"));
+
+        // Cursor not at end-of-line suppresses ghost.
+        assert_eq!(
+            history_ghost_suffix(&["explain how ".into()], 0, 5, &history),
+            None
+        );
+
+        // Multi-line entries are skipped.
+        assert_eq!(
+            history_ghost_suffix(&["multi".into()], 0, 5, &history),
+            None
+        );
+
+        // Word-by-word extraction.
+        assert_eq!(next_ghost_word("tokio runtime schedules"), "tokio");
+        assert_eq!(next_ghost_word(" runtime schedules"), " runtime");
+        assert_eq!(next_ghost_word("single"), "single");
     }
 }

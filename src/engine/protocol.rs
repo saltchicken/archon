@@ -133,6 +133,10 @@ pub enum EngineCommand {
     ToggleImageQueued(u64),
     /// Remove a single image `#id` from the session registry.
     RemoveImage(u64),
+    /// Toggle whether session video `v#id` is queued in the prompt attachment tray.
+    ToggleVideoQueued(u64),
+    /// Remove a single video `v#id` from the session registry.
+    RemoveVideo(u64),
     SendPrompt {
         prompt: String,
         turn: TurnConfig,

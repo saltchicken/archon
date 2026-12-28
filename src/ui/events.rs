@@ -7,16 +7,25 @@ impl TuiApp {
         match ev {
             EngineEvent::AttachmentsUpdated(list) => {
                 self.attachments = list;
-                if self.attachments.is_empty() {
-                    self.state_image_idx = 0;
+                let total = self.total_media_count();
+                if total == 0 {
+                    self.state_media_idx = 0;
                     self.state_scroll = 0;
                     self.inline_images.clear_modal_preview();
                 } else {
-                    self.state_image_idx = self.state_image_idx.min(self.attachments.len() - 1);
+                    self.state_media_idx = self.state_media_idx.min(total - 1);
                 }
             }
             EngineEvent::VideosUpdated(list) => {
                 self.video_attachments = list;
+                let total = self.total_media_count();
+                if total == 0 {
+                    self.state_media_idx = 0;
+                    self.state_scroll = 0;
+                    self.inline_images.clear_modal_preview();
+                } else {
+                    self.state_media_idx = self.state_media_idx.min(total - 1);
+                }
             }
             EngineEvent::ChatUpdated {
                 session_id,

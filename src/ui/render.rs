@@ -1969,7 +1969,7 @@ mod tests {
         ];
 
         app.modal = ActiveModal::State;
-        app.state_panel = super::super::StatePanel::Images;
+        app.state_panel = super::super::StatePanel::Media;
 
         let backend = TestBackend::new(100, 32);
         let mut terminal = Terminal::new(backend).unwrap();
@@ -1993,7 +1993,7 @@ mod tests {
 
         // Down moves selection to #2.
         app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
-        assert_eq!(app.state_image_idx, 1);
+        assert_eq!(app.state_media_idx, 1);
 
         // Space toggles prompt queue for #2.
         app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
@@ -2075,7 +2075,7 @@ mod tests {
         assert_eq!(image_badge(&app.messages[0]), " [#1]");
 
         app.modal = ActiveModal::State;
-        app.state_panel = super::super::StatePanel::Images;
+        app.state_panel = super::super::StatePanel::Media;
 
         let backend = TestBackend::new(110, 32);
         let mut terminal = Terminal::new(backend).unwrap();
@@ -2235,7 +2235,7 @@ mod tests {
             .collect();
         assert!(sig_buf.contains("/state"), "{sig_buf}");
         assert!(
-            sig_buf.contains("[config|tools|pinned|images]"),
+            sig_buf.contains("[config|tools|pinned|media|images|videos]"),
             "{sig_buf}"
         );
 
@@ -2272,6 +2272,138 @@ mod tests {
         assert!(
             multi_h > single_h,
             "expected prompt box to auto-grow: single={single_h}, multi={multi_h}"
+        );
+    }
+
+    #[test]
+    fn tabbed_inspector_switches_tabs_and_drives_unified_media_and_pinned_actions() {
+        use crate::engine::EngineCommand;
+        use crate::video_registry::{VideoAttachment, VideoKind, VideoMetadata};
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use ratatui::{Terminal, backend::TestBackend};
+        use std::path::PathBuf;
+
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = TuiApp::new("test-model".into(), Config::default(), cmd_tx);
+        app.pinned_pages.push(crate::session::PinnedPage {
+            id: "p1".into(),
+            title: "Rust Async Book".into(),
+            url: "https://rust-lang.github.io/async-book".into(),
+            captured_kind: "article".into(),
+            content: "async content".into(),
+            pinned_at: "2026-12-28T00:00:00Z".into(),
+        });
+        app.video_attachments.push(VideoAttachment {
+            id: 1,
+            path: PathBuf::from("/tmp/scene.mp4"),
+            name: "scene.mp4".into(),
+            kind: VideoKind::Generated,
+            parent_id: None,
+            last_frame_path: None,
+            meta: VideoMetadata {
+                width: Some(1280),
+                height: Some(720),
+                fps: Some(24.0),
+                duration: Some(5.0),
+                ..Default::default()
+            },
+            queued_for_prompt: false,
+            sent: false,
+        });
+
+        // Open State Inspector with ^B -> Config tab; Tab cycles through all 4 tabs.
+        app.modal = ActiveModal::None;
+        app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
+        assert_eq!(app.modal, ActiveModal::State);
+        assert_eq!(app.state_panel, super::super::StatePanel::Config);
+
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.state_panel, super::super::StatePanel::Tools);
+
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.state_panel, super::super::StatePanel::Pinned);
+
+        // `d` in Pinned tab emits UnpinPage for selected page.
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert!(matches!(
+            cmd_rx.try_recv().unwrap(),
+            EngineCommand::UnpinPage(Some(ref id)) if id == "p1"
+        ));
+
+        // `4` jumps directly to Media tab and renders video entry.
+        app.handle_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE));
+        assert_eq!(app.state_panel, super::super::StatePanel::Media);
+
+        let backend = TestBackend::new(110, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let buf_text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(buf_text.contains("[1] Config"), "{buf_text}");
+        assert!(buf_text.contains("[4] Media (1)"), "{buf_text}");
+        assert!(buf_text.contains("v#1"), "{buf_text}");
+        assert!(buf_text.contains("scene.mp4"), "{buf_text}");
+
+        // Space queues video v#1; `d` removes v#1; Enter inserts `v#1 ` into prompt.
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        assert!(matches!(
+            cmd_rx.try_recv().unwrap(),
+            EngineCommand::ToggleVideoQueued(1)
+        ));
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert!(matches!(
+            cmd_rx.try_recv().unwrap(),
+            EngineCommand::RemoveVideo(1)
+        ));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.modal, ActiveModal::Prompt);
+        assert_eq!(app.text_area.lines().join("\n"), "v#1 ");
+    }
+
+    #[test]
+    fn prompt_renders_fish_style_history_ghost_and_accepts_word_or_full() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let mut app = TuiApp::new("test-model".into(), Config::default(), cmd_tx);
+        app.modal = ActiveModal::Prompt;
+        app.prompt_history = vec!["refactor the completion engine cleanly".into()];
+
+        for ch in "refact".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+
+        let backend = TestBackend::new(100, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let buf_text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            buf_text.contains("refactor the completion engine cleanly"),
+            "expected inline ghost suggestion rendered: {buf_text}"
+        );
+        assert!(buf_text.contains("[→] Accept suggestion"), "{buf_text}");
+
+        // Alt+Right accepts just the next word (`or`).
+        app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::ALT));
+        assert_eq!(app.text_area.lines().join("\n"), "refactor");
+
+        // Plain Right accepts the rest of the suggestion.
+        app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        assert_eq!(
+            app.text_area.lines().join("\n"),
+            "refactor the completion engine cleanly"
         );
     }
 }

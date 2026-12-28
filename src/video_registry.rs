@@ -388,6 +388,38 @@ pub fn clear_queued_videos(session_id: &str) -> bool {
     changed
 }
 
+/// Toggle whether session video `v#id` is queued for the next prompt.
+/// Returns `Some(new_queued_state)` if found.
+pub fn toggle_video_queued(session_id: &str, id: u64) -> Option<bool> {
+    let mut guard = store()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let state = guard.get_mut(session_id)?;
+    let entry = state.entries.iter_mut().find(|e| e.id == id)?;
+    entry.queued_for_prompt = !entry.queued_for_prompt;
+    let now = entry.queued_for_prompt;
+    state.bump();
+    Some(now)
+}
+
+/// Remove a tracked video `v#id` from the session registry (does not delete the
+/// source file on disk). Returns `true` if an entry was removed.
+pub fn remove_video(session_id: &str, id: u64) -> bool {
+    let mut guard = store()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(state) = guard.get_mut(session_id) else {
+        return false;
+    };
+    let before = state.entries.len();
+    state.entries.retain(|e| e.id != id);
+    let removed = state.entries.len() < before;
+    if removed {
+        state.bump();
+    }
+    removed
+}
+
 pub fn get_by_id(session_id: &str, id: u64) -> Option<VideoAttachment> {
     let guard = store()
         .lock()

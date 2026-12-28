@@ -236,6 +236,18 @@ impl CoreEngine {
         }
     }
 
+    pub(super) async fn handle_toggle_video_queued(&mut self, id: u64) {
+        if crate::video_registry::toggle_video_queued(&self.session.id, id).is_some() {
+            self.emit_videos_updated();
+        }
+    }
+
+    pub(super) async fn handle_remove_video(&mut self, id: u64) {
+        if crate::video_registry::remove_video(&self.session.id, id) {
+            self.emit_videos_updated();
+        }
+    }
+
     pub(super) async fn collect_unsent_images(&mut self) -> CollectedPromptImages {
         let staging = Arc::clone(&self.attachments);
 

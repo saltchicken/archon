@@ -628,6 +628,8 @@ impl CoreEngine {
             | EngineCommand::ClearImages
             | EngineCommand::ToggleImageQueued(_)
             | EngineCommand::RemoveImage(_)
+            | EngineCommand::ToggleVideoQueued(_)
+            | EngineCommand::RemoveVideo(_)
             | EngineCommand::PinPage { .. }
             | EngineCommand::UnpinPage(_)
             | EngineCommand::ListPinnedPages
@@ -778,6 +780,14 @@ impl CoreEngine {
             EngineCommand::RemoveImage(id) => {
                 info!("Removing image #{id}");
                 self.handle_remove_image(id).await;
+            }
+            EngineCommand::ToggleVideoQueued(id) => {
+                info!("Toggling prompt queue for video v#{id}");
+                self.handle_toggle_video_queued(id).await;
+            }
+            EngineCommand::RemoveVideo(id) => {
+                info!("Removing video v#{id}");
+                self.handle_remove_video(id).await;
             }
             EngineCommand::PinPage {
                 url,

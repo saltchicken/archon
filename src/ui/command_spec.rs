@@ -535,9 +535,9 @@ pub(super) const COMMAND_SPECS: &[CommandSpec] = &[
         command: SlashCommand::State,
         name: "state",
         category: CommandCategory::Navigation,
-        summary: "Open the state inspector panel (config, tools, pinned, images)",
+        summary: "Open the state inspector (config, tools, pinned, media)",
         shortcut: Some("^B"),
-        usage: "/state [config | tools [@skill] | pinned | images]",
+        usage: "/state [config | tools [@skill] | pinned | media]",
         subcommands: &[
             SubcommandSpec {
                 name: "config",
@@ -557,12 +557,22 @@ pub(super) const COMMAND_SPECS: &[CommandSpec] = &[
             },
             SubcommandSpec {
                 name: "pinned",
-                summary: "Inspect pinned web pages in context",
+                summary: "Inspect, open, or unpin pinned web pages in context",
+                args: &[],
+            },
+            SubcommandSpec {
+                name: "media",
+                summary: "Inspect, queue, copy, open, or remove session images & videos",
                 args: &[],
             },
             SubcommandSpec {
                 name: "images",
-                summary: "Inspect, queue, copy, or remove session images",
+                summary: "Alias for /state media (images & videos)",
+                args: &[],
+            },
+            SubcommandSpec {
+                name: "videos",
+                summary: "Alias for /state media (images & videos)",
                 args: &[],
             },
         ],

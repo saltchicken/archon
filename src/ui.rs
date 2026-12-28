@@ -111,14 +111,34 @@ impl SessionView {
     }
 }
 
-/// Which panel the floating `State` modal is showing (one per `/state <panel>`).
+/// Which tab the unified `State` Inspector modal (`^B`) is showing.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum StatePanel {
     #[default]
     Config,
     Tools,
     Pinned,
-    Images,
+    Media,
+}
+
+impl StatePanel {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Config => Self::Tools,
+            Self::Tools => Self::Pinned,
+            Self::Pinned => Self::Media,
+            Self::Media => Self::Config,
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        match self {
+            Self::Config => Self::Media,
+            Self::Tools => Self::Config,
+            Self::Pinned => Self::Tools,
+            Self::Media => Self::Pinned,
+        }
+    }
 }
 
 /// Per-message display state. A message is either shown in **full** (all of
@@ -334,7 +354,8 @@ pub struct TuiApp {
     pub(super) state_panel: StatePanel,
     pub(super) state_scroll: usize,
     pub(super) help_scroll: usize,
-    pub(super) state_image_idx: usize,
+    pub(super) state_media_idx: usize,
+    pub(super) state_pinned_idx: usize,
     pub(super) state_status_msg: Option<String>,
     pub(super) state_tools_skill: Option<String>,
     pub(super) active_turn_skill: Option<String>,
@@ -485,7 +506,8 @@ impl TuiApp {
             state_panel: StatePanel::default(),
             state_scroll: 0,
             help_scroll: 0,
-            state_image_idx: 0,
+            state_media_idx: 0,
+            state_pinned_idx: 0,
             state_status_msg: None,
             state_tools_skill: None,
             active_turn_skill: None,
@@ -527,6 +549,33 @@ impl TuiApp {
             .unwrap_or_else(|| std::path::PathBuf::from("."))
     }
 
+    pub(super) fn total_media_count(&self) -> usize {
+        self.attachments.len() + self.video_attachments.len()
+    }
+
+    pub(super) fn switch_state_panel(&mut self, panel: StatePanel) {
+        if self.state_panel == StatePanel::Media && panel != StatePanel::Media {
+            self.inline_images.clear_modal_preview();
+        }
+        self.state_panel = panel;
+        self.state_scroll = 0;
+        self.state_status_msg = None;
+        if panel != StatePanel::Tools {
+            self.state_tools_skill = None;
+        }
+        let media_total = self.total_media_count();
+        if media_total == 0 {
+            self.state_media_idx = 0;
+        } else {
+            self.state_media_idx = self.state_media_idx.min(media_total - 1);
+        }
+        if self.pinned_pages.is_empty() {
+            self.state_pinned_idx = 0;
+        } else {
+            self.state_pinned_idx = self.state_pinned_idx.min(self.pinned_pages.len() - 1);
+        }
+    }
+
     pub(super) fn refresh_skills_for_prompt(&mut self) {
         self.config.skills = crate::skills::discover_skills_with_groups(
             &self.config.app.skills_dir,
@@ -536,6 +585,19 @@ impl TuiApp {
 
     pub(super) fn is_completion_popup_open(&self) -> bool {
         !self.prompt_completion.dismissed && !self.prompt_completion.snapshot.candidates.is_empty()
+    }
+
+    pub(super) fn active_history_ghost(&self) -> Option<String> {
+        if self.is_completion_popup_open() {
+            return None;
+        }
+        let cursor = self.text_area.cursor();
+        completion::history_ghost_suffix(
+            self.text_area.lines(),
+            cursor.0,
+            cursor.1,
+            &self.prompt_history,
+        )
     }
 
     pub(super) fn refresh_prompt_completion(&mut self) {
@@ -555,6 +617,7 @@ impl TuiApp {
             video_attachments: &self.video_attachments,
             pinned_pages: &self.pinned_pages,
             background_tasks: &self.background_tasks,
+            prompt_history: &self.prompt_history,
             workspace_root: &ws,
         };
         let snapshot = completion::compute_completion(self.text_area.lines(), row, col, &ctx);

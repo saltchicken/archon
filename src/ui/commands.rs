@@ -324,7 +324,7 @@ impl TuiApp {
     /// Bare `/state` defaults to the Config overview; `/state tools @<skill>`
     /// previews the effective tool set for a specific skill.
     fn handle_state_slash_command(&mut self, raw_prompt: &str, args: &str) {
-        const USAGE: &str = "Usage: /state [config | tools [@skill] | pinned | images]";
+        const USAGE: &str = "Usage: /state [config | tools [@skill] | pinned | media]";
         self.record_prompt_and_clear(raw_prompt);
         let trimmed = args.trim();
         let (first, rest) = match trimmed.split_once(char::is_whitespace) {
@@ -335,7 +335,9 @@ impl TuiApp {
         let (panel, preview_skill) = match first.to_ascii_lowercase().as_str() {
             "" | "config" | "cfg" if rest.is_empty() => (StatePanel::Config, None),
             "pinned" | "pins" if rest.is_empty() => (StatePanel::Pinned, None),
-            "images" | "img" if rest.is_empty() => (StatePanel::Images, None),
+            "media" | "images" | "img" | "videos" | "vid" if rest.is_empty() => {
+                (StatePanel::Media, None)
+            }
             "tools" => {
                 if rest.is_empty() {
                     (StatePanel::Tools, None)
@@ -369,11 +371,10 @@ impl TuiApp {
                 return;
             }
         };
-        self.state_panel = panel;
+        self.switch_state_panel(panel);
         self.state_tools_skill = preview_skill;
-        self.state_scroll = 0;
-        self.state_image_idx = 0;
-        self.state_status_msg = None;
+        self.state_media_idx = 0;
+        self.state_pinned_idx = 0;
         self.modal = ActiveModal::State;
     }
 
@@ -607,11 +608,8 @@ impl TuiApp {
             }
             Some(SlashCommand::Images) => {
                 self.record_prompt_and_clear(raw_prompt);
-                self.state_panel = StatePanel::Images;
-                self.state_tools_skill = None;
-                self.state_scroll = 0;
-                self.state_image_idx = 0;
-                self.state_status_msg = None;
+                self.switch_state_panel(StatePanel::Media);
+                self.state_media_idx = 0;
                 self.modal = ActiveModal::State;
                 false
             }
@@ -1357,9 +1355,11 @@ mod tests {
             ("/state TOOLS", StatePanel::Tools),
             ("/state pinned", StatePanel::Pinned),
             ("/state pins", StatePanel::Pinned),
-            ("/state images", StatePanel::Images),
-            ("/state img", StatePanel::Images),
-            ("/images", StatePanel::Images),
+            ("/state images", StatePanel::Media),
+            ("/state img", StatePanel::Media),
+            ("/state media", StatePanel::Media),
+            ("/state videos", StatePanel::Media),
+            ("/images", StatePanel::Media),
         ] {
             app.modal = ActiveModal::Prompt;
             app.state_scroll = 4;

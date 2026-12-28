@@ -259,7 +259,7 @@ impl TuiApp {
             }
             ActiveModal::ModelSelect => rects.push(centered_rect(65, 45, screen)),
             ActiveModal::Memory => rects.push(centered_rect(75, 60, screen)),
-            ActiveModal::State => rects.push(centered_rect(72, 62, screen)),
+            ActiveModal::State => rects.push(self.state_modal_rect(screen)),
             ActiveModal::ConfirmCancel => rects.push(centered_rect(50, 22, screen)),
             ActiveModal::Help => rects.push(centered_rect(78, 72, screen)),
         }
@@ -740,9 +740,52 @@ impl TuiApp {
 
         f.render_widget(&self.text_area, layout.prompt_box);
 
+        // Fish-style inline history ghost suggestion right after the cursor on
+        // an unwrapped single-line prompt when no completion popover is open.
+        let active_ghost = self.active_history_ghost();
+        if let Some(ref ghost) = active_ghost {
+            let inner_x = layout.prompt_box.x.saturating_add(2);
+            let inner_y = layout.prompt_box.y.saturating_add(1);
+            let inner_w = usize::from(layout.prompt_box.width.saturating_sub(4));
+            let line0 = self.text_area.lines().first().map_or("", String::as_str);
+            let line_w = display_width(line0);
+            if line_w < inner_w
+                && inner_y < layout.prompt_box.y + layout.prompt_box.height.saturating_sub(1)
+            {
+                let buf = f.buffer_mut();
+                let mut col_offset = line_w;
+                let mut is_first = true;
+                for ch in ghost.chars() {
+                    let mut tmp = [0u8; 4];
+                    let s = ch.encode_utf8(&mut tmp);
+                    let cw = display_width(s).max(1);
+                    if col_offset + cw > inner_w {
+                        break;
+                    }
+                    let cell_x = inner_x.saturating_add(col_offset as u16);
+                    if let Some(cell) = buf.cell_mut((cell_x, inner_y)) {
+                        cell.set_symbol(s);
+                        if is_first && prompt_cursor_visible {
+                            cell.set_style(
+                                Style::default()
+                                    .fg(theme::SIGNATURE_MUTED)
+                                    .add_modifier(Modifier::REVERSED),
+                            );
+                        } else {
+                            cell.set_style(Style::default().fg(theme::SIGNATURE_MUTED));
+                        }
+                    }
+                    is_first = false;
+                    col_offset += cw;
+                }
+            }
+        }
+
         if layout.footer.height > 0 {
             let footer_text = if layout.popover.is_some() {
                 " [Tab] Accept   [↑/↓] Select   [⏎] Confirm   [Esc] Dismiss"
+            } else if active_ghost.is_some() {
+                " [→] Accept suggestion   [Alt+→] Accept word   [⏎] Send   [Esc] Close"
             } else if layout.footer.width >= 94 {
                 " [⏎] Send  [⇧⏎] Newline  [↑/↓] History  [Tab] Complete  /Cmd :Tool @Skill !Shell  [Esc] Close"
             } else {
@@ -1127,30 +1170,93 @@ impl TuiApp {
         );
     }
 
-    /// Renders the floating state panel — a single view selected by `/state <panel>`
-    /// (Config / Tools / Pinned / Images). All panels share scrolling and clamping.
+    fn state_modal_rect(&self, screen: Rect) -> Rect {
+        if self.state_panel == StatePanel::Media && self.total_media_count() > 0 {
+            centered_rect(82, 68, screen)
+        } else {
+            centered_rect(76, 64, screen)
+        }
+    }
+
+    fn build_state_tab_bar(&self) -> Line<'static> {
+        let pinned_n = self.pinned_pages.len();
+        let media_n = self.total_media_count();
+
+        let tabs: [(StatePanel, String); 4] = [
+            (StatePanel::Config, "[1] Config".into()),
+            (StatePanel::Tools, "[2] Tools".into()),
+            (
+                StatePanel::Pinned,
+                if pinned_n > 0 {
+                    format!("[3] Pinned ({pinned_n})")
+                } else {
+                    "[3] Pinned".into()
+                },
+            ),
+            (
+                StatePanel::Media,
+                if media_n > 0 {
+                    format!("[4] Media ({media_n})")
+                } else {
+                    "[4] Media".into()
+                },
+            ),
+        ];
+
+        let mut spans = vec![Span::raw(" ")];
+        for (i, (panel, label)) in tabs.into_iter().enumerate() {
+            if i > 0 {
+                spans.push(Span::styled(
+                    "   ",
+                    Style::default().fg(theme::TAB_INACTIVE),
+                ));
+            }
+            let style = if self.state_panel == panel {
+                Style::default()
+                    .fg(theme::BORDER_MODAL_ACCENT)
+                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+            } else {
+                Style::default().fg(theme::TAB_INACTIVE)
+            };
+            spans.push(Span::styled(label, style));
+        }
+        Line::from(spans)
+    }
+
+    /// Renders the unified tabbed State Inspector (`^B`) — Config, Tools, Pinned, Media.
     pub(super) fn draw_state_modal(&mut self, f: &mut Frame) {
-        if self.state_panel == StatePanel::Images {
-            self.draw_images_state_modal(f);
+        if self.state_panel == StatePanel::Media {
+            self.draw_media_state_modal(f);
             return;
         }
 
-        let area = centered_rect(72, 62, f.area());
+        let area = self.state_modal_rect(f.area());
         f.render_widget(Clear, area);
 
         let chunks = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Fill(1), Constraint::Length(1)])
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Fill(1),
+                Constraint::Length(1),
+            ])
             .split(area);
 
+        f.render_widget(Paragraph::new(self.build_state_tab_bar()), chunks[0]);
+
         let accent = Style::default().fg(theme::BORDER_MODAL_ACCENT);
-        let inner_w = usize::from(chunks[0].width.saturating_sub(2)).max(1);
+        let inner_w = usize::from(chunks[1].width.saturating_sub(2)).max(1);
 
         let (title, lines): (String, Vec<Line<'static>>) = match self.state_panel {
             StatePanel::Config => self.build_state_config_lines(inner_w),
             StatePanel::Tools => self.build_state_tool_lines(),
             StatePanel::Pinned => {
-                let title_max = inner_w.saturating_sub(18).max(20);
+                let title_max = inner_w.saturating_sub(22).max(20);
+                if !self.pinned_pages.is_empty() {
+                    self.state_pinned_idx = self.state_pinned_idx.min(self.pinned_pages.len() - 1);
+                } else {
+                    self.state_pinned_idx = 0;
+                }
                 let lines = if self.pinned_pages.is_empty() {
                     vec![Line::from(Span::styled(
                         "No pinned pages yet — run /pin <url>.",
@@ -1159,13 +1265,19 @@ impl TuiApp {
                 } else {
                     self.pinned_pages
                         .iter()
-                        .map(|p| {
+                        .enumerate()
+                        .map(|(i, p)| {
+                            let is_sel = i == self.state_pinned_idx;
+                            let (prefix, style) = selection_style(is_sel, false);
                             let tok = p.content.len().div_ceil(4);
-                            Line::from(format!(
-                                "[{}] {} (~{}t)",
-                                p.id,
-                                truncate_str(&p.title, title_max),
-                                tok
+                            Line::from(Span::styled(
+                                format!(
+                                    "{prefix}[{}] {} (~{}t)",
+                                    p.id,
+                                    truncate_str(&p.title, title_max),
+                                    tok
+                                ),
+                                style,
                             ))
                         })
                         .collect()
@@ -1175,11 +1287,11 @@ impl TuiApp {
                     lines,
                 )
             }
-            StatePanel::Images => unreachable!("handled by draw_images_state_modal"),
+            StatePanel::Media => unreachable!("handled by draw_media_state_modal"),
         };
 
         let block = chat_block(title).border_style(accent);
-        let inner_h = usize::from(block.inner(chunks[0]).height).max(1);
+        let inner_h = usize::from(block.inner(chunks[1]).height).max(1);
         let max_scroll = lines.len().saturating_sub(inner_h);
         self.state_scroll = self.state_scroll.min(max_scroll);
         let visible: Vec<Line<'static>> = lines
@@ -1187,40 +1299,58 @@ impl TuiApp {
             .skip(self.state_scroll)
             .take(inner_h)
             .collect();
-        f.render_widget(Paragraph::new(visible).block(block), chunks[0]);
+        f.render_widget(Paragraph::new(visible).block(block), chunks[1]);
 
-        let scroll_hint = if max_scroll > 0 {
-            "   [↑/↓] Scroll"
-        } else {
-            ""
-        };
-        let footer_lines = vec![hint_line(format!(
-            " [Esc/^B] Close{scroll_hint}   /state config · tools · pinned · images"
-        ))];
-        f.render_widget(Paragraph::new(footer_lines), chunks[1]);
+        let footer = self
+            .state_status_msg
+            .as_deref()
+            .map(|m| {
+                Line::from(Span::styled(
+                    format!(" {m}"),
+                    Style::default().fg(theme::STATUS_ENABLED),
+                ))
+            })
+            .unwrap_or_else(|| {
+                let scroll_hint = if max_scroll > 0 {
+                    "   [↑/↓] Scroll"
+                } else {
+                    ""
+                };
+                if self.state_panel == StatePanel::Pinned && !self.pinned_pages.is_empty() {
+                    hint_line(format!(
+                        " [Tab/1-4] Tabs{scroll_hint}   [o] Open   [d] Unpin   [Esc/^B] Close"
+                    ))
+                } else {
+                    hint_line(format!(" [Tab/1-4] Tabs{scroll_hint}   [Esc/^B] Close"))
+                }
+            });
+        f.render_widget(Paragraph::new(vec![footer]), chunks[2]);
     }
 
-    /// Interactive split-pane Images panel: selectable catalog on the left,
-    /// live terminal-graphics thumbnail preview + metadata on the right.
-    fn draw_images_state_modal(&mut self, f: &mut Frame) {
+    /// Interactive split-pane Media panel (Images + Videos): unified selectable
+    /// catalog on the left, live terminal-graphics preview + metadata on the right.
+    fn draw_media_state_modal(&mut self, f: &mut Frame) {
         use crate::attachments::{
             ImageVisibility, compute_image_visibility, is_image_visible_to_model,
             vision_target_dims,
         };
 
-        let total = self.attachments.len();
+        let img_count = self.attachments.len();
+        let vid_count = self.video_attachments.len();
+        let total = img_count + vid_count;
         let max_turns = self.config.app.max_inline_image_turns;
         let vision_max_dim = self.config.app.vision_max_dim;
+
         let visibilities: Vec<ImageVisibility> = self
             .attachments
             .iter()
             .map(|a| compute_image_visibility(a, &self.messages, max_turns))
             .collect();
-        let queued = visibilities
+        let queued_imgs = visibilities
             .iter()
             .filter(|v| matches!(v, ImageVisibility::Queued { .. }))
             .count();
-        let visible = visibilities
+        let visible_imgs = visibilities
             .iter()
             .filter(|v| {
                 matches!(
@@ -1230,36 +1360,58 @@ impl TuiApp {
                 )
             })
             .count();
+        let queued_vids = self
+            .video_attachments
+            .iter()
+            .filter(|v| v.queued_for_prompt)
+            .count();
 
-        let area = if total == 0 {
-            centered_rect(72, 50, f.area())
-        } else {
-            centered_rect(82, 68, f.area())
-        };
+        let area = self.state_modal_rect(f.area());
         f.render_widget(Clear, area);
 
         let chunks = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Fill(1), Constraint::Length(1)])
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Fill(1),
+                Constraint::Length(1),
+            ])
             .split(area);
 
+        f.render_widget(Paragraph::new(self.build_state_tab_bar()), chunks[0]);
+
         let accent = Style::default().fg(theme::BORDER_MODAL_ACCENT);
-        let mut counts = vec![format!("{total}")];
-        if queued > 0 {
-            counts.push(format!("{queued} queued"));
-        }
-        if visible > 0 {
-            counts.push(format!("{visible} visible"));
-        }
-        let title = format!(" Images ({}) ", counts.join(", "));
+        let title = if vid_count == 0 {
+            let mut counts = vec![format!("{img_count}")];
+            if queued_imgs > 0 {
+                counts.push(format!("{queued_imgs} queued"));
+            }
+            if visible_imgs > 0 {
+                counts.push(format!("{visible_imgs} visible"));
+            }
+            format!(" Media — Images ({}) ", counts.join(", "))
+        } else if img_count == 0 {
+            let mut counts = vec![format!("{vid_count}")];
+            if queued_vids > 0 {
+                counts.push(format!("{queued_vids} queued"));
+            }
+            format!(" Media — Videos ({}) ", counts.join(", "))
+        } else {
+            let total_queued = queued_imgs + queued_vids;
+            if total_queued > 0 {
+                format!(" Media ({img_count} img, {vid_count} vid · {total_queued} queued) ")
+            } else {
+                format!(" Media ({img_count} img, {vid_count} vid) ")
+            }
+        };
 
         if total == 0 {
             let block = chat_block(title).border_style(accent);
             let empty = vec![Line::from(Span::styled(
-                "No images in session — press ^V to paste from clipboard or ^F to import a file.",
+                "No images or videos in session — press ^V to paste from clipboard or ^F to import a file.",
                 Style::default().fg(theme::STATE_EMPTY_IMAGES),
             ))];
-            f.render_widget(Paragraph::new(empty).block(block), chunks[0]);
+            f.render_widget(Paragraph::new(empty).block(block), chunks[1]);
             let footer = self
                 .state_status_msg
                 .as_deref()
@@ -1270,23 +1422,18 @@ impl TuiApp {
                     ))
                 })
                 .unwrap_or_else(|| {
-                    hint_line(
-                        " [^V] Paste   [^F] Add file   [Esc/^B] Close   /state config · tools · pinned · images",
-                    )
+                    hint_line(" [Tab/1-4] Tabs   [^V] Paste   [^F] Add file   [Esc/^B] Close")
                 });
-            f.render_widget(Paragraph::new(vec![footer]), chunks[1]);
+            f.render_widget(Paragraph::new(vec![footer]), chunks[2]);
             return;
         }
 
-        self.state_image_idx = self.state_image_idx.min(total - 1);
-        let selected = self.attachments[self.state_image_idx].clone();
-        let selected_vis = visibilities[self.state_image_idx];
-        let selected_is_visible =
-            is_image_visible_to_model(selected.id, &selected.name, &self.messages, max_turns);
+        self.state_media_idx = self.state_media_idx.min(total - 1);
+        let selected_is_image = self.state_media_idx < img_count;
 
         let outer_block = chat_block(title).border_style(accent);
-        let outer_inner = outer_block.inner(chunks[0]);
-        f.render_widget(outer_block, chunks[0]);
+        let outer_inner = outer_block.inner(chunks[1]);
+        f.render_widget(outer_block, chunks[1]);
 
         let split_panes = outer_inner.width >= 54;
         let (list_area, preview_area) = if split_panes {
@@ -1299,60 +1446,100 @@ impl TuiApp {
             (outer_inner, None)
         };
 
-        // Keep `state_scroll` centered around `state_image_idx`.
         let list_h = usize::from(list_area.height).max(1);
-        if self.state_image_idx < self.state_scroll {
-            self.state_scroll = self.state_image_idx;
-        } else if self.state_image_idx >= self.state_scroll + list_h {
-            self.state_scroll = self.state_image_idx + 1 - list_h;
+        if self.state_media_idx < self.state_scroll {
+            self.state_scroll = self.state_media_idx;
+        } else if self.state_media_idx >= self.state_scroll + list_h {
+            self.state_scroll = self.state_media_idx + 1 - list_h;
         }
         let max_scroll = total.saturating_sub(list_h);
         self.state_scroll = self.state_scroll.min(max_scroll);
 
-        let list_lines: Vec<Line<'static>> = self
-            .attachments
-            .iter()
-            .enumerate()
+        // Build unified list lines (images first, then videos).
+        let mut all_lines: Vec<Line<'static>> = Vec::with_capacity(total);
+        for (i, a) in self.attachments.iter().enumerate() {
+            let is_sel = i == self.state_media_idx;
+            let (prefix, base_style) = selection_style(is_sel, false);
+            let (status_label, status_color) = match visibilities[i] {
+                ImageVisibility::Queued { .. } => ("queued", theme::STATUS_ENABLED),
+                ImageVisibility::Visible { .. } => ("visible", theme::BORDER_MODAL_ACCENT),
+                ImageVisibility::Ref { .. } => ("ref", theme::MODAL_MUTED),
+            };
+            let lineage = a.parent_id.map(|p| format!(" ← #{p}")).unwrap_or_default();
+            let id_str = format!("{prefix}#{} ", a.id);
+            let status_str = format!("[{status_label}] ");
+            let kind_str = format!("[{}] ", a.kind.as_str());
+            let fixed_w = id_str.chars().count()
+                + status_str.chars().count()
+                + kind_str.chars().count()
+                + lineage.chars().count();
+            let avail_for_name = usize::from(list_area.width).saturating_sub(fixed_w + 1);
+            let short_name = if a.name.chars().count() <= avail_for_name {
+                a.name.clone()
+            } else {
+                truncate_str(&a.name, avail_for_name.saturating_sub(3))
+            };
+            all_lines.push(Line::from(vec![
+                Span::styled(id_str, base_style),
+                Span::styled(
+                    status_str,
+                    Style::default().fg(status_color).add_modifier(if is_sel {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
+                ),
+                Span::styled(format!("{kind_str}{short_name}{lineage}"), base_style),
+            ]));
+        }
+
+        for (vi, v) in self.video_attachments.iter().enumerate() {
+            let i = img_count + vi;
+            let is_sel = i == self.state_media_idx;
+            let (prefix, base_style) = selection_style(is_sel, false);
+            let (status_label, status_color) = if v.queued_for_prompt {
+                ("queued", theme::STATUS_ENABLED)
+            } else if v.sent {
+                ("sent", theme::BORDER_MODAL_ACCENT)
+            } else {
+                ("video", theme::MODAL_MUTED)
+            };
+            let lineage = v.parent_id.map(|p| format!(" ← v#{p}")).unwrap_or_default();
+            let id_str = format!("{prefix}v#{} ", v.id);
+            let status_str = format!("[{status_label}] ");
+            let kind_str = format!("[{}] ", v.kind.as_str());
+            let fixed_w = id_str.chars().count()
+                + status_str.chars().count()
+                + kind_str.chars().count()
+                + lineage.chars().count();
+            let avail_for_name = usize::from(list_area.width).saturating_sub(fixed_w + 1);
+            let short_name = if v.name.chars().count() <= avail_for_name {
+                v.name.clone()
+            } else {
+                truncate_str(&v.name, avail_for_name.saturating_sub(3))
+            };
+            all_lines.push(Line::from(vec![
+                Span::styled(id_str, base_style),
+                Span::styled(
+                    status_str,
+                    Style::default().fg(status_color).add_modifier(if is_sel {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
+                ),
+                Span::styled(format!("{kind_str}{short_name}{lineage}"), base_style),
+            ]));
+        }
+
+        let visible_lines: Vec<Line<'static>> = all_lines
+            .into_iter()
             .skip(self.state_scroll)
             .take(list_h)
-            .map(|(i, a)| {
-                let is_sel = i == self.state_image_idx;
-                let (prefix, base_style) = selection_style(is_sel, false);
-                let (status_label, status_color) = match visibilities[i] {
-                    ImageVisibility::Queued { .. } => ("queued", theme::STATUS_ENABLED),
-                    ImageVisibility::Visible { .. } => ("visible", theme::BORDER_MODAL_ACCENT),
-                    ImageVisibility::Ref { .. } => ("ref", theme::MODAL_MUTED),
-                };
-                let lineage = a.parent_id.map(|p| format!(" ← #{p}")).unwrap_or_default();
-                let id_str = format!("{prefix}#{} ", a.id);
-                let status_str = format!("[{status_label}] ");
-                let kind_str = format!("[{}] ", a.kind.as_str());
-                let fixed_w = id_str.chars().count()
-                    + status_str.chars().count()
-                    + kind_str.chars().count()
-                    + lineage.chars().count();
-                let avail_for_name = usize::from(list_area.width).saturating_sub(fixed_w + 1);
-                let short_name = if a.name.chars().count() <= avail_for_name {
-                    a.name.clone()
-                } else {
-                    truncate_str(&a.name, avail_for_name.saturating_sub(3))
-                };
-                Line::from(vec![
-                    Span::styled(id_str, base_style),
-                    Span::styled(
-                        status_str,
-                        Style::default().fg(status_color).add_modifier(if is_sel {
-                            Modifier::BOLD
-                        } else {
-                            Modifier::empty()
-                        }),
-                    ),
-                    Span::styled(format!("{kind_str}{short_name}{lineage}"), base_style),
-                ])
-            })
             .collect();
-        f.render_widget(Paragraph::new(list_lines), list_area);
+        f.render_widget(Paragraph::new(visible_lines), list_area);
 
+        // Right pane: preview + metadata for the selected image or video.
         if let Some(right_area) = preview_area {
             let right_block = Block::default()
                 .borders(Borders::LEFT)
@@ -1366,111 +1553,178 @@ impl TuiApp {
                 .constraints([Constraint::Fill(1), Constraint::Length(meta_h)])
                 .split(right_inner);
 
-            // Render thumbnail preview inside the top section.
             let preview_box = Rect {
                 x: right_chunks[0].x.saturating_add(1),
                 y: right_chunks[0].y,
                 width: right_chunks[0].width.saturating_sub(2),
                 height: right_chunks[0].height,
             };
-            if !self
-                .inline_images
-                .render_modal_preview(&selected.path, preview_box, f.buffer_mut())
-            {
-                let fallback = Paragraph::new(Line::from(Span::styled(
-                    "(preview unavailable)",
-                    Style::default().fg(theme::MODAL_MUTED),
-                )));
-                f.render_widget(fallback, preview_box);
-            }
-
-            // Render compact metadata footer below the thumbnail.
             let meta_w = usize::from(right_chunks[1].width).saturating_sub(2).max(12);
-            let sent_dims = vision_target_dims(selected.dimensions, vision_max_dim);
-            let dims_part = if sent_dims != selected.dimensions
-                && selected.dimensions.0 > 0
-                && selected.dimensions.1 > 0
-            {
-                format!(
-                    "{}x{} → {}x{}",
-                    selected.dimensions.0, selected.dimensions.1, sent_dims.0, sent_dims.1
-                )
-            } else {
-                format!("{}x{}", selected.dimensions.0, selected.dimensions.1)
-            };
-            let (status_desc, status_color) = match selected_vis {
-                ImageVisibility::Queued { also_visible: true } => (
-                    "queued for next prompt (also visible in context)".to_string(),
-                    theme::STATUS_ENABLED,
-                ),
-                ImageVisibility::Queued {
-                    also_visible: false,
-                } => (
-                    "queued for next prompt (pixels will be sent)".to_string(),
-                    theme::STATUS_ENABLED,
-                ),
-                ImageVisibility::Visible {
-                    last_sent_user_turn,
-                    turns_until_prune: Some(n),
-                } => {
-                    let noun = if n == 1 { "turn" } else { "turns" };
-                    (
+
+            if selected_is_image {
+                let selected = self.attachments[self.state_media_idx].clone();
+                let selected_vis = visibilities[self.state_media_idx];
+
+                if !self.inline_images.render_modal_preview(
+                    &selected.path,
+                    preview_box,
+                    f.buffer_mut(),
+                ) {
+                    let fallback = Paragraph::new(Line::from(Span::styled(
+                        "(preview unavailable)",
+                        Style::default().fg(theme::MODAL_MUTED),
+                    )));
+                    f.render_widget(fallback, preview_box);
+                }
+
+                let sent_dims = vision_target_dims(selected.dimensions, vision_max_dim);
+                let dims_part = if sent_dims != selected.dimensions
+                    && selected.dimensions.0 > 0
+                    && selected.dimensions.1 > 0
+                {
+                    format!(
+                        "{}x{} → {}x{}",
+                        selected.dimensions.0, selected.dimensions.1, sent_dims.0, sent_dims.1
+                    )
+                } else {
+                    format!("{}x{}", selected.dimensions.0, selected.dimensions.1)
+                };
+                let (status_desc, status_color) = match selected_vis {
+                    ImageVisibility::Queued { also_visible: true } => (
+                        "queued for next prompt (also visible in context)".to_string(),
+                        theme::STATUS_ENABLED,
+                    ),
+                    ImageVisibility::Queued {
+                        also_visible: false,
+                    } => (
+                        "queued for next prompt (pixels will be sent)".to_string(),
+                        theme::STATUS_ENABLED,
+                    ),
+                    ImageVisibility::Visible {
+                        last_sent_user_turn,
+                        turns_until_prune: Some(n),
+                    } => {
+                        let noun = if n == 1 { "turn" } else { "turns" };
+                        (
+                            format!(
+                                "visible to model (turn {last_sent_user_turn} · {n} image {noun} left)"
+                            ),
+                            theme::BORDER_MODAL_ACCENT,
+                        )
+                    }
+                    ImageVisibility::Visible {
+                        last_sent_user_turn,
+                        turns_until_prune: None,
+                    } => (
+                        format!("visible to model (turn {last_sent_user_turn})"),
+                        theme::BORDER_MODAL_ACCENT,
+                    ),
+                    ImageVisibility::Ref {
+                        pruned_from_user_turn: Some(turn),
+                    } => (
+                        format!("ref only (turn {turn}, pruned · Space to attach pixels)"),
+                        theme::MODAL_MUTED,
+                    ),
+                    ImageVisibility::Ref {
+                        pruned_from_user_turn: None,
+                    } => (
+                        "ref only (pixels not sent · Space to attach)".to_string(),
+                        theme::MODAL_MUTED,
+                    ),
+                };
+                let lineage_part = selected
+                    .parent_id
+                    .map(|p| format!(" · ← #{p}"))
+                    .unwrap_or_default();
+                let display_path = crate::config::format_tilde_path(&selected.path);
+                let meta_lines = vec![
+                    Line::from(Span::styled(
                         format!(
-                            "visible to model (turn {last_sent_user_turn} · {n} image {noun} left)"
+                            " #{} · {} · {dims_part} ({}KB)",
+                            selected.id,
+                            selected.kind.as_str(),
+                            selected.size_kb
                         ),
+                        Style::default()
+                            .fg(theme::MODAL_TITLE_ACCENT)
+                            .add_modifier(Modifier::BOLD),
+                    )),
+                    Line::from(Span::styled(
+                        format!(
+                            " {}",
+                            truncate_str(&format!("{status_desc}{lineage_part}"), meta_w)
+                        ),
+                        Style::default().fg(status_color),
+                    )),
+                    Line::from(Span::styled(
+                        format!(" {}", truncate_str(&display_path, meta_w)),
+                        Style::default().fg(theme::MODAL_MUTED),
+                    )),
+                ];
+                f.render_widget(Paragraph::new(meta_lines), right_chunks[1]);
+            } else {
+                let vid = self.video_attachments[self.state_media_idx - img_count].clone();
+                let preview_png = self
+                    .inline_images
+                    .copyable_image_path(&vid.path, super::markdown::InlineMediaKind::Video)
+                    .or_else(|| vid.last_frame_path.clone());
+                let rendered = preview_png.as_deref().is_some_and(|p| {
+                    self.inline_images
+                        .render_modal_preview(p, preview_box, f.buffer_mut())
+                });
+                if !rendered {
+                    let fallback = Paragraph::new(Line::from(Span::styled(
+                        "(video preview pending — press [o] to play)",
+                        Style::default().fg(theme::MODAL_MUTED),
+                    )));
+                    f.render_widget(fallback, preview_box);
+                }
+
+                let meta_compact = vid.meta.format_compact();
+                let header_meta = if meta_compact.is_empty() {
+                    format!(" v#{} · {}", vid.id, vid.kind.as_str())
+                } else {
+                    format!(" v#{} · {} · {meta_compact}", vid.id, vid.kind.as_str())
+                };
+                let (status_desc, status_color) = if vid.queued_for_prompt {
+                    (
+                        "queued for next prompt (Space to unqueue)",
+                        theme::STATUS_ENABLED,
+                    )
+                } else if vid.sent {
+                    (
+                        "sent in session (Space to re-queue)",
                         theme::BORDER_MODAL_ACCENT,
                     )
-                }
-                ImageVisibility::Visible {
-                    last_sent_user_turn,
-                    turns_until_prune: None,
-                } => (
-                    format!("visible to model (turn {last_sent_user_turn})"),
-                    theme::BORDER_MODAL_ACCENT,
-                ),
-                ImageVisibility::Ref {
-                    pruned_from_user_turn: Some(turn),
-                } => (
-                    format!("ref only (turn {turn}, pruned · Space to attach pixels)"),
-                    theme::MODAL_MUTED,
-                ),
-                ImageVisibility::Ref {
-                    pruned_from_user_turn: None,
-                } => (
-                    "ref only (pixels not sent · Space to attach)".to_string(),
-                    theme::MODAL_MUTED,
-                ),
-            };
-            let lineage_part = selected
-                .parent_id
-                .map(|p| format!(" · ← #{p}"))
-                .unwrap_or_default();
-            let display_path = crate::config::format_tilde_path(&selected.path);
-            let meta_lines = vec![
-                Line::from(Span::styled(
-                    format!(
-                        " #{} · {} · {dims_part} ({}KB)",
-                        selected.id,
-                        selected.kind.as_str(),
-                        selected.size_kb
-                    ),
-                    Style::default()
-                        .fg(theme::MODAL_TITLE_ACCENT)
-                        .add_modifier(Modifier::BOLD),
-                )),
-                Line::from(Span::styled(
-                    format!(
-                        " {}",
-                        truncate_str(&format!("{status_desc}{lineage_part}"), meta_w)
-                    ),
-                    Style::default().fg(status_color),
-                )),
-                Line::from(Span::styled(
-                    format!(" {}", truncate_str(&display_path, meta_w)),
-                    Style::default().fg(theme::MODAL_MUTED),
-                )),
-            ];
-            f.render_widget(Paragraph::new(meta_lines), right_chunks[1]);
+                } else {
+                    ("tracked in session (Space to queue)", theme::MODAL_MUTED)
+                };
+                let lineage_part = vid
+                    .parent_id
+                    .map(|p| format!(" · ← v#{p}"))
+                    .unwrap_or_default();
+                let display_path = crate::config::format_tilde_path(&vid.path);
+                let meta_lines = vec![
+                    Line::from(Span::styled(
+                        truncate_str(&header_meta, meta_w),
+                        Style::default()
+                            .fg(theme::MODAL_TITLE_ACCENT)
+                            .add_modifier(Modifier::BOLD),
+                    )),
+                    Line::from(Span::styled(
+                        format!(
+                            " {}",
+                            truncate_str(&format!("{status_desc}{lineage_part}"), meta_w)
+                        ),
+                        Style::default().fg(status_color),
+                    )),
+                    Line::from(Span::styled(
+                        format!(" {}", truncate_str(&display_path, meta_w)),
+                        Style::default().fg(theme::MODAL_MUTED),
+                    )),
+                ];
+                f.render_widget(Paragraph::new(meta_lines), right_chunks[1]);
+            }
         }
 
         let footer = self
@@ -1483,17 +1737,28 @@ impl TuiApp {
                 ))
             })
             .unwrap_or_else(|| {
-                let remove_hint = if selected_is_visible {
-                    ""
+                if selected_is_image {
+                    let sel = &self.attachments[self.state_media_idx];
+                    let selected_is_visible =
+                        is_image_visible_to_model(sel.id, &sel.name, &self.messages, max_turns);
+                    let remove_hint = if selected_is_visible {
+                        ""
+                    } else {
+                        "   [d] Remove"
+                    };
+                    hint_line(format!(
+                        " [Tab/1-4] Tabs   [Space] Queue   [⏎] Insert #{}   [y] Copy   [o] Open{remove_hint}   [Esc] Close",
+                        sel.id
+                    ))
                 } else {
-                    "   [d] Remove"
-                };
-                hint_line(format!(
-                    " [↑/↓] Select   [Space] Attach pixels   [⏎] Insert #{} ref   [y] Copy   [o] Open{remove_hint}   [Esc] Close",
-                    selected.id
-                ))
+                    let vid = &self.video_attachments[self.state_media_idx - img_count];
+                    hint_line(format!(
+                        " [Tab/1-4] Tabs   [Space] Queue   [⏎] Insert v#{}   [o] Play   [d] Remove   [Esc] Close",
+                        vid.id
+                    ))
+                }
             });
-        f.render_widget(Paragraph::new(vec![footer]), chunks[1]);
+        f.render_widget(Paragraph::new(vec![footer]), chunks[2]);
     }
 
     /// Hotkey, sigil, & slash-command reference modal (Ctrl+/ or `/help`).
@@ -1590,7 +1855,10 @@ impl TuiApp {
         lines.extend([
             entry("^S", "Sessions browser"),
             entry("^N", "Model selector"),
-            entry("^B", "State panel"),
+            entry(
+                "^B",
+                "State Inspector (Config / Tools / Pinned / Media — Tab or 1-4)",
+            ),
             entry("^P", "Persistent memory"),
             entry("^T", "Toggle tools on/off"),
             entry("^V", "Paste clipboard image"),
