@@ -2,7 +2,6 @@ use ratatui::style::Color;
 
 // ─── Borders & Chrome ────────────────────────────────────────────────────────
 pub const BORDER_PROMPT: Color = Color::Cyan;
-pub const BORDER_PROMPT_HINT: Color = Color::Yellow;
 pub const BORDER_MODAL_ACCENT: Color = Color::Cyan;
 pub const BORDER_MODAL_WARN: Color = Color::Yellow;
 pub const BORDER_MODAL_DANGER: Color = Color::Red;

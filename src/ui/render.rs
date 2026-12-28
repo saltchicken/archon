@@ -1,8 +1,6 @@
 use super::{
     ActiveModal, CodeCopyButton, ForkButton, KnowledgeFoldButton, Link, MsgUiState, PreserveButton,
-    StyledMessage, TuiApp,
-    commands::matching_unified_slash_triggers,
-    images,
+    StyledMessage, TuiApp, images,
     markdown::{
         RenderedMarkdown, extract_code_block_from, is_opening_code_fence,
         render_markdown_with_links, spans_display_width,
@@ -435,167 +433,6 @@ impl TuiApp {
                     .fg(badge_color)
                     .add_modifier(Modifier::BOLD),
             ));
-        }
-    }
-
-    pub(super) fn prompt_hint_title(&self) -> Option<String> {
-        let first_trimmed = self
-            .text_area
-            .lines()
-            .first()
-            .map_or("", |l| l.trim_start());
-
-        if !first_trimmed.starts_with("///")
-            && let Some((include_ctx, prefix_mark, rest)) = first_trimmed
-                .strip_prefix("//")
-                .map(|r| (true, "//", r))
-                .or_else(|| first_trimmed.strip_prefix('/').map(|r| (false, "/", r)))
-            && !rest.starts_with(char::is_whitespace)
-        {
-            if let Some((cmd, _rest)) = rest.split_once(char::is_whitespace) {
-                if !include_ctx {
-                    if cmd.eq_ignore_ascii_case("tools") {
-                        return Some(
-                            " Prompt — /tools [list | +<name|@group> | -<name|@group> | reset] "
-                                .into(),
-                        );
-                    }
-                    if cmd.eq_ignore_ascii_case("knowledge") {
-                        return Some(
-                            " Prompt — /knowledge [status | on | off | +<tool>[=cols] | -<tool> | reload | reset | query|get|add|update|ingest|list|remove ...] ".into(),
-                        );
-                    }
-                    if cmd.eq_ignore_ascii_case("memory") {
-                        return Some(
-                            " Prompt — /memory [list | remove <idx|text> | clear | on | off | add <fact> | <fact>] (or /memory:set) ".into(),
-                        );
-                    }
-                    if cmd.eq_ignore_ascii_case("pin") {
-                        return Some(
-                            " Prompt — /pin [url|tab_id] [auto|selection|article|full] [selector=<css>] | /pin session ".into(),
-                        );
-                    }
-                    if cmd.eq_ignore_ascii_case("unpin") {
-                        return Some(" Prompt — /unpin [id | url | all] ".into());
-                    }
-                    if cmd.eq_ignore_ascii_case("jobs") {
-                        return Some(" Prompt — /jobs [list | cancel <id|all> | clear] ".into());
-                    }
-                    if cmd.eq_ignore_ascii_case("plan") {
-                        return Some(
-                            " Prompt — /plan [list|add|update|remove|clear ...] | [import] <file.md|clipboard> [--replace] ".into(),
-                        );
-                    }
-                    if cmd.eq_ignore_ascii_case("cd") {
-                        return Some(" Prompt — /cd <path> ".into());
-                    }
-                    if cmd.eq_ignore_ascii_case("state") {
-                        return Some(
-                            " Prompt — /state [config | tools [@skill] | pinned | images] ".into(),
-                        );
-                    }
-                    if cmd.eq_ignore_ascii_case("videos") {
-                        return Some(" Prompt — /videos [list | v#N | open <v#N>] ".into());
-                    }
-                }
-                let base_name = cmd.split_once(':').map_or(cmd, |(n, _)| n);
-                return tools::canonical_tool_name(base_name).map(|canonical| {
-                    let mode_label = if include_ctx { "+CTX" } else { "local" };
-                    let hint = tools::tool_param_hint(canonical);
-                    let ctx_note = if include_ctx {
-                        "adds output to context"
-                    } else {
-                        "local only; use // to add to context"
-                    };
-                    format!(
-                        " Prompt — Tool ({mode_label}): {prefix_mark}{cmd} {hint} ({ctx_note}) "
-                    )
-                });
-            }
-            if include_ctx {
-                let matches: Vec<String> = tools::matching_tool_triggers("//", rest)
-                    .into_iter()
-                    .take(6)
-                    .collect();
-                (!matches.is_empty())
-                    .then(|| format!(" Prompt — Tools (+CTX): {} ", matches.join(" │ ")))
-            } else {
-                let matches: Vec<String> = matching_unified_slash_triggers(rest)
-                    .into_iter()
-                    .take(8)
-                    .collect();
-                if !matches.is_empty() {
-                    let suffix = if rest.is_empty() {
-                        " (or //<tool> for +CTX)"
-                    } else {
-                        ""
-                    };
-                    let label = if rest.contains(':') {
-                        "Tool Actions"
-                    } else {
-                        "Commands & Tools"
-                    };
-                    Some(format!(
-                        " Prompt — {label}: {}{suffix} ",
-                        matches.join(" │ ")
-                    ))
-                } else {
-                    None
-                }
-            }
-        } else if let Some(rest) = first_trimmed.strip_prefix('@') {
-            if let Some(ws_idx) = rest.find(char::is_whitespace) {
-                let cmd_token = &rest[..ws_idx];
-                crate::skills::find_skill(&self.config, cmd_token).map(|s| {
-                    if s.is_abstract {
-                        format!(
-                            " Prompt — Skill: {} (abstract base — cannot be invoked directly) ",
-                            s.name
-                        )
-                    } else if s.is_multi_step() {
-                        let chain = s
-                            .steps
-                            .iter()
-                            .map(|st| st.label.as_str())
-                            .collect::<Vec<_>>()
-                            .join(" → ");
-                        format!(" Prompt — Skill: @{} ({chain}) [+<task>] ", s.name)
-                    } else {
-                        let args_hint = s.args_usage_hint();
-                        if args_hint.is_empty() {
-                            format!(" Prompt — Skill: @{} [+<prompt>] ", s.name)
-                        } else {
-                            format!(" Prompt — Skill: @{} {args_hint} [+<prompt>] ", s.name)
-                        }
-                    }
-                })
-            } else {
-                let matches: Vec<String> = self
-                    .config
-                    .skills
-                    .iter()
-                    .filter(|s| {
-                        !s.is_abstract
-                            && ((!s.command.is_empty() && s.command.starts_with(rest))
-                                || s.name.starts_with(rest))
-                    })
-                    .map(|s| format!("@{}", s.trigger()))
-                    .take(4)
-                    .collect();
-                (!matches.is_empty()).then(|| format!(" Prompt — Skills: {} ", matches.join(" │ ")))
-            }
-        } else if first_trimmed.starts_with("!!") {
-            Some(
-                " Prompt — Shell in Context: !!<command> (runs in workspace root & adds output to context) "
-                    .into(),
-            )
-        } else if first_trimmed.starts_with('!') {
-            Some(
-                " Prompt — Shell Escape: !<command> (local only; use !!<command> to add to context) "
-                    .into(),
-            )
-        } else {
-            None
         }
     }
 
@@ -1896,16 +1733,6 @@ mod tests {
             ..Default::default()
         });
         let mut app = TuiApp::new("claude-sonnet-4-5-20250929".into(), cfg, cmd_tx);
-
-        // Prompt hint shows `/state` usage once a space follows `/state`.
-        app.text_area = super::super::create_text_area_with("/state ");
-        let hint = app
-            .prompt_hint_title()
-            .expect("expected prompt hint for `/state `");
-        assert!(
-            hint.contains("/state [config | tools [@skill] | pinned | images]"),
-            "{hint}"
-        );
 
         // Wide modal width preserves long workspace paths and model names (no 22/14-char clipping).
         let (cfg_title, cfg_lines) = app.build_state_config_lines(80);
