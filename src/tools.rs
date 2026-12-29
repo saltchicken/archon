@@ -29,6 +29,7 @@ mod lua;
 mod manual;
 mod memory;
 mod notify;
+pub(crate) mod onnx;
 pub mod plan;
 mod process;
 mod process_runner;
@@ -36,6 +37,7 @@ mod read_file;
 mod repo_map;
 pub mod review_verdict;
 mod search;
+mod segment;
 mod session;
 mod skill;
 mod sqlite;
@@ -1950,6 +1952,7 @@ register_tools! {
     blocking: repo_map,
     blocking: review_verdict,
     blocking: search,
+    async: segment,
     blocking: session,
     blocking: skill,
     blocking: sqlite,

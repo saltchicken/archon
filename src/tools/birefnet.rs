@@ -13,16 +13,15 @@
 //! sigmoid-activated before use as an alpha matte.
 
 use crate::config::BiRefNetSettings;
-use crate::tools::face::detector::{download_and_verify_model, with_shared_ort_env};
+use crate::tools::onnx::{
+    ModelFileSpec as KnownBiRefNetModel, download_and_verify_model, load_cpu_session,
+};
 use anyhow::{Context, Result, anyhow, bail};
 use image::{
     DynamicImage, GenericImageView, GrayImage,
     imageops::{self, FilterType},
 };
-use ort::{
-    session::{Session, builder::GraphOptimizationLevel},
-    value::Tensor,
-};
+use ort::{session::Session, value::Tensor};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -39,13 +38,6 @@ const MAX_MODEL_DOWNLOAD_BYTES: usize = 2 * 1024 * 1024 * 1024;
 /// ImageNet normalization constants from the HF `preprocessor_config.json`.
 const IMAGENET_MEAN: [f32; 3] = [0.485, 0.456, 0.406];
 const IMAGENET_STD: [f32; 3] = [0.229, 0.224, 0.225];
-
-#[derive(Debug, Clone, Copy)]
-struct KnownBiRefNetModel {
-    filename: &'static str,
-    urls: &'static [&'static str],
-    sha256: &'static str,
-}
 
 /// Verified BiRefNet ONNX models eligible for automatic on-demand download.
 ///
@@ -223,21 +215,7 @@ fn ensure_session<'a>(
     };
 
     if needs_reload {
-        let session = with_shared_ort_env(|env| {
-            let mut builder = Session::builder(env)
-                .map_err(|e| anyhow!("Failed to create ONNX Runtime session builder: {e}"))?
-                .with_optimization_level(GraphOptimizationLevel::Level3)
-                .map_err(|e| anyhow!("Failed to set ONNX optimization level: {e}"))?
-                .with_intra_threads(threads)
-                .map_err(|e| anyhow!("Failed to set ONNX intra-op threads ({threads}): {e}"))?;
-
-            builder.commit_from_file(model_path).map_err(|e| {
-                anyhow!(
-                    "Failed to load BiRefNet ONNX model '{}': {e}",
-                    model_path.display()
-                )
-            })
-        })?;
+        let session = load_cpu_session(model_path, threads, "BiRefNet")?;
 
         let input_name = session
             .inputs()

@@ -112,6 +112,7 @@ pub struct Config {
     pub voice: VoiceSettings,
     pub face: FaceSettings,
     pub birefnet: BiRefNetSettings,
+    pub segment: SegmentSettings,
     pub knowledge: KnowledgeSettings,
     #[serde(skip)]
     pub knowledge_collections: Vec<crate::tools::knowledge::KnowledgeCollectionEntry>,
@@ -1273,6 +1274,79 @@ impl BiRefNetSettings {
     }
 }
 
+/// Default directory for local SAM 2.1 segmentation ONNX models.
+pub const DEFAULT_SEGMENT_MODEL_DIR: &str = "~/.local/share/archon/models/sam";
+/// Default SAM 2.1 variant inside `segment.model_dir`
+/// (`onnx-community/sam2.1-hiera-small-ONNX`, fp32, ~184 MB total).
+pub const DEFAULT_SEGMENT_MODEL: &str = "sam2.1-hiera-small";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SegmentSettings {
+    /// Root directory storing SAM 2.1 ONNX model variant folders (tilde expanded).
+    pub model_dir: String,
+    /// SAM 2.1 variant name (`"sam2.1-hiera-tiny"`, `"sam2.1-hiera-small"`,
+    /// `"sam2.1-hiera-base-plus"`, or `*-int8` equivalents) or an absolute/tilde
+    /// path to a custom directory containing `vision_encoder.onnx` and
+    /// `prompt_encoder_mask_decoder.onnx`.
+    pub model: String,
+    /// Automatically download known SAM 2.1 ONNX models on first use when
+    /// missing. Default is `true`.
+    pub auto_download: bool,
+    /// Optional intra-op CPU thread count for ONNX Runtime (`None` = default 4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threads: Option<usize>,
+}
+
+impl Default for SegmentSettings {
+    fn default() -> Self {
+        Self {
+            model_dir: DEFAULT_SEGMENT_MODEL_DIR.into(),
+            model: DEFAULT_SEGMENT_MODEL.into(),
+            auto_download: true,
+            threads: None,
+        }
+    }
+}
+
+impl SegmentSettings {
+    /// Resolves `model_dir` (expanding `~`, falling back to `DEFAULT_SEGMENT_MODEL_DIR`).
+    pub fn resolved_model_dir(&self) -> PathBuf {
+        let dir = self.model_dir.trim();
+        if dir.is_empty() {
+            expand_tilde(DEFAULT_SEGMENT_MODEL_DIR)
+        } else {
+            expand_tilde(dir)
+        }
+    }
+
+    /// Returns the trimmed model variant name (falling back to `DEFAULT_SEGMENT_MODEL`).
+    pub fn effective_model_name(&self) -> &str {
+        let m = self.model.trim();
+        if m.is_empty() {
+            DEFAULT_SEGMENT_MODEL
+        } else {
+            m
+        }
+    }
+
+    /// Resolves the directory containing the variant's ONNX files (expanding `~`;
+    /// relative variant names are joined under `model_dir`).
+    pub fn resolved_variant_dir(&self) -> PathBuf {
+        let raw = self.effective_model_name();
+        let expanded = expand_tilde(raw);
+        if expanded.is_absolute() {
+            expanded
+        } else {
+            self.resolved_model_dir().join(expanded)
+        }
+    }
+
+    pub fn effective_threads(&self) -> usize {
+        self.threads.unwrap_or(4).clamp(1, 64)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct KnowledgeSettings {
@@ -2127,6 +2201,7 @@ impl Default for Config {
             voice: VoiceSettings::default(),
             face: FaceSettings::default(),
             birefnet: BiRefNetSettings::default(),
+            segment: SegmentSettings::default(),
             knowledge: KnowledgeSettings::default(),
             knowledge_collections: Vec::new(),
             tool_playbooks: BTreeMap::new(),

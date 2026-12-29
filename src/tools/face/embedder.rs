@@ -7,18 +7,13 @@
 
 use super::{
     align::align_arcface_112,
-    detector::{
-        FaceDetection, KnownDetectorModel, MAX_MODEL_DOWNLOAD_BYTES, download_and_verify_model,
-        with_shared_ort_env,
-    },
+    detector::{FaceDetection, KnownDetectorModel, MAX_MODEL_DOWNLOAD_BYTES},
 };
 use crate::config::FaceSettings;
+use crate::tools::onnx::{download_and_verify_model, load_cpu_session};
 use anyhow::{Result, anyhow, bail};
 use image::{DynamicImage, GenericImageView, RgbaImage, imageops::FilterType};
-use ort::{
-    session::{Session, builder::GraphOptimizationLevel},
-    value::Tensor,
-};
+use ort::{session::Session, value::Tensor};
 use std::{
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
@@ -176,21 +171,7 @@ fn ensure_recognizer_session<'a>(
     };
 
     if needs_reload {
-        let session = with_shared_ort_env(|env| {
-            let mut builder = Session::builder(env)
-                .map_err(|e| anyhow!("Failed to create ONNX Runtime session builder: {e}"))?
-                .with_optimization_level(GraphOptimizationLevel::Level3)
-                .map_err(|e| anyhow!("Failed to set ONNX optimization level: {e}"))?
-                .with_intra_threads(threads)
-                .map_err(|e| anyhow!("Failed to set ONNX intra-op threads ({threads}): {e}"))?;
-
-            builder.commit_from_file(model_path).map_err(|e| {
-                anyhow!(
-                    "Failed to load ArcFace ONNX model '{}': {e}",
-                    model_path.display()
-                )
-            })
-        })?;
+        let session = load_cpu_session(model_path, threads, "ArcFace")?;
 
         let input_name = session
             .inputs()

@@ -71,7 +71,7 @@ pub struct ImageAnalyzeArgs {
 /// 2. Configured `app.vision_model`
 /// 3. Active session model (when running inside a `CoreEngine` turn)
 /// 4. Configured `config.startup_model()`
-pub(super) fn resolve_vision_model(
+pub(crate) fn resolve_vision_model(
     config: &Config,
     active_model: Option<&str>,
     requested: Option<&str>,

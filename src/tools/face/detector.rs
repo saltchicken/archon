@@ -7,32 +7,20 @@
 //! (`left_eye`, `right_eye`, `nose`, `left_mouth`, `right_mouth`).
 
 use crate::config::FaceSettings;
-use crate::tools::knowledge::sha256_hex;
+pub(crate) use crate::tools::onnx::{
+    ModelFileSpec as KnownDetectorModel, download_and_verify_model, load_cpu_session,
+};
 use anyhow::{Context, Result, anyhow, bail};
 use image::{DynamicImage, GenericImageView, imageops::FilterType};
-use ort::{
-    environment::Environment,
-    session::{Session, builder::GraphOptimizationLevel},
-    value::Tensor,
-};
+use ort::{session::Session, value::Tensor};
 use std::{
     collections::BTreeMap,
-    fs,
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
-    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 /// Upper bound on downloaded ONNX model size (320 MiB; covers `w600k_r50.onnx` at ~166 MiB).
 pub(crate) const MAX_MODEL_DOWNLOAD_BYTES: usize = 320 * 1024 * 1024;
-const MODEL_DOWNLOAD_TIMEOUT_SECS: u64 = 300;
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct KnownDetectorModel {
-    pub filename: &'static str,
-    pub urls: &'static [&'static str],
-    pub sha256: &'static str,
-}
 
 /// Verified InsightFace SCRFD ONNX models eligible for automatic on-demand download.
 const KNOWN_DETECTOR_MODELS: &[KnownDetectorModel] = &[
@@ -85,125 +73,6 @@ static MODEL_DOWNLOAD_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 
 fn download_lock() -> &'static tokio::sync::Mutex<()> {
     MODEL_DOWNLOAD_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
-}
-
-/// Download an ONNX model from the first succeeding URL in `urls`, verify its
-/// SHA-256 digest, and atomically move it into `dest`. `max_bytes` bounds the
-/// accepted remote/downloaded size (callers pass their own cap; face models use
-/// [`MAX_MODEL_DOWNLOAD_BYTES`]).
-pub(crate) async fn download_and_verify_model(
-    urls: &[&str],
-    expected_sha256: &str,
-    dest: &Path,
-    max_bytes: usize,
-) -> Result<()> {
-    if urls.is_empty() {
-        bail!("No download URLs configured for '{}'.", dest.display());
-    }
-    if let Some(parent) = dest.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("Cannot create model directory '{}'", parent.display()))?;
-    }
-
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(20))
-        .timeout(Duration::from_secs(MODEL_DOWNLOAD_TIMEOUT_SECS))
-        .user_agent("archon-face/1.0")
-        .build()
-        .context("Failed to build HTTP client for face model download")?;
-
-    let mut errors: Vec<String> = Vec::new();
-    for &url in urls {
-        match fetch_and_verify_single(&client, url, expected_sha256, dest, max_bytes).await {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                tracing::warn!(url, error = %e, "Face model download attempt failed");
-                errors.push(format!("{url}: {e}"));
-            }
-        }
-    }
-
-    bail!(
-        "All download sources failed:\n  - {}",
-        errors.join("\n  - ")
-    )
-}
-
-async fn fetch_and_verify_single(
-    client: &reqwest::Client,
-    url: &str,
-    expected_sha256: &str,
-    dest: &Path,
-    max_bytes: usize,
-) -> Result<()> {
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .with_context(|| format!("HTTP request failed for {url}"))?;
-    let status = resp.status();
-    if !status.is_success() {
-        bail!("HTTP {status}");
-    }
-    if let Some(len) = resp.content_length()
-        && len as usize > max_bytes
-    {
-        bail!("Remote file size ({len} bytes) exceeds maximum allowed ({max_bytes} bytes)");
-    }
-
-    let bytes = resp
-        .bytes()
-        .await
-        .with_context(|| format!("Failed reading response body from {url}"))?;
-    if bytes.is_empty() {
-        bail!("Downloaded file was empty");
-    }
-    if bytes.len() > max_bytes {
-        bail!(
-            "Downloaded size ({} bytes) exceeds maximum allowed ({max_bytes} bytes)",
-            bytes.len()
-        );
-    }
-
-    let actual_sha = sha256_hex(&bytes);
-    if !actual_sha.eq_ignore_ascii_case(expected_sha256) {
-        bail!("SHA-256 mismatch (expected {expected_sha256}, got {actual_sha})");
-    }
-
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp_name = format!(
-        ".{}.{}.{ts}.part",
-        dest.file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("model.onnx"),
-        std::process::id()
-    );
-    let tmp_path = dest.with_file_name(tmp_name);
-
-    if let Err(e) = fs::write(&tmp_path, &bytes) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e).with_context(|| {
-            format!(
-                "Failed writing temporary model file '{}'",
-                tmp_path.display()
-            )
-        });
-    }
-    if let Err(e) = fs::rename(&tmp_path, dest) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e).with_context(|| {
-            format!(
-                "Failed moving downloaded model into place at '{}'",
-                dest.display()
-            )
-        });
-    }
-    Ok(())
 }
 
 /// Ensure the configured SCRFD detector `.onnx` file exists on disk.
@@ -323,29 +192,7 @@ impl DetectOptions {
     }
 }
 
-// ── Shared ORT environment & lazy detector session cache ─────────────────────
-
-static SHARED_ORT_ENV: OnceLock<Mutex<Option<Environment>>> = OnceLock::new();
-
-/// Initialize (once) and borrow the process-wide ONNX Runtime [`Environment`]
-/// shared by both the SCRFD detector and ArcFace recognizer sessions.
-pub(crate) fn with_shared_ort_env<T>(f: impl FnOnce(&Environment) -> Result<T>) -> Result<T> {
-    let lock = SHARED_ORT_ENV.get_or_init(|| Mutex::new(None));
-    let mut guard = lock
-        .lock()
-        .map_err(|_| anyhow!("ONNX Runtime environment lock poisoned"))?;
-    if guard.is_none() {
-        let env = ort::init()
-            .with_name("archon-face")
-            .build()
-            .map_err(|e| anyhow!("Failed to initialize ONNX Runtime environment: {e}"))?;
-        *guard = Some(env);
-    }
-    let env = guard
-        .as_ref()
-        .ok_or_else(|| anyhow!("ONNX Runtime environment not initialized"))?;
-    f(env)
-}
+// ── Lazy detector session cache ──────────────────────────────────────────────
 
 struct DetectorCache {
     cached: Option<CachedSession>,
@@ -383,21 +230,7 @@ fn ensure_session<'a>(
     };
 
     if needs_reload {
-        let session = with_shared_ort_env(|env| {
-            let mut builder = Session::builder(env)
-                .map_err(|e| anyhow!("Failed to create ONNX Runtime session builder: {e}"))?
-                .with_optimization_level(GraphOptimizationLevel::Level3)
-                .map_err(|e| anyhow!("Failed to set ONNX optimization level: {e}"))?
-                .with_intra_threads(threads)
-                .map_err(|e| anyhow!("Failed to set ONNX intra-op threads ({threads}): {e}"))?;
-
-            builder.commit_from_file(model_path).map_err(|e| {
-                anyhow!(
-                    "Failed to load SCRFD ONNX model '{}': {e}",
-                    model_path.display()
-                )
-            })
-        })?;
+        let session = load_cpu_session(model_path, threads, "SCRFD")?;
 
         let input_name = session
             .inputs()
