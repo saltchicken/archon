@@ -39,7 +39,9 @@ pub const HEADER_ERROR: Color = Color::LightRed;
 pub const HEADER_SYSTEM: Color = Color::LightGreen;
 
 pub const BADGE_TRUNCATED: Color = Color::LightRed;
-pub const BADGE_NO_CONTEXT: Color = Color::LightRed;
+/// Background tint for out-of-context message blocks (the model never sees
+/// them). A dark slate shade so the whole block reads as visibly separate.
+pub const BG_NO_CONTEXT: Color = Color::Rgb(38, 39, 54);
 pub const BADGE_COLLAPSED: Color = Color::Blue;
 pub const SCROLL_ELLIPSIS: Color = Color::Blue;
 pub const BADGE_FORK: Color = Color::Yellow;

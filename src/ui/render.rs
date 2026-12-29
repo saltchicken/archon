@@ -136,10 +136,9 @@ impl TuiApp {
             "assistant" => primary("ARCHON".to_string(), theme::HEADER_ASSISTANT),
             "error" => primary("⚠ ERROR".to_string(), theme::HEADER_ERROR),
             "local" => {
-                // In-context is the default for everything else in the chat, so
-                // it gets no marker. Out-of-context output is ephemeral (the
-                // model never sees it), so it gets a loud badge instead of the
-                // old quiet `[+CTX]` suffix on the in-context case.
+                // Out-of-context output is ephemeral (the model never sees it),
+                // so the whole block gets a distinct background tint instead of
+                // a text badge (see render_message_block_with_knowledge).
                 let is_loop_guard = m.tool_name.as_deref() == Some("LoopGuard");
                 let mut spans = match m.tool_name.as_deref() {
                     // LoopGuard intervention banners get a dedicated, eye-catching header.
@@ -151,12 +150,9 @@ impl TuiApp {
                     None => primary("SHELL".to_string(), theme::HEADER_LOCAL),
                 };
                 if !m.include_in_context && !is_loop_guard {
-                    spans.push(Span::styled(
-                        " NOT IN CONTEXT ",
-                        Style::default()
-                            .fg(theme::BADGE_NO_CONTEXT)
-                            .add_modifier(Modifier::BOLD | Modifier::REVERSED),
-                    ));
+                    for span in &mut spans {
+                        span.style = span.style.bg(theme::BG_NO_CONTEXT);
+                    }
                 }
                 spans
             }
@@ -600,9 +596,9 @@ impl TuiApp {
         let start_visual = lines.len();
         let state = self.msg_states[idx];
         // Out-of-context local output (manual shell/tool, background tasks) is
-        // ephemeral: the model never sees it. Dim the body so the block reads
-        // as visibly secondary to in-context content. LoopGuard banners keep
-        // their full-strength treatment.
+        // ephemeral: the model never sees it. The whole block gets a distinct
+        // background tint so it reads as visibly secondary to in-context
+        // content. LoopGuard banners keep their full-strength treatment.
         let dim_body = self.messages.get(idx).is_some_and(|m| {
             m.role == "local"
                 && !m.include_in_context
@@ -684,11 +680,20 @@ impl TuiApp {
             lines.push(Line::from(""));
         }
         if dim_body {
-            // Dim everything below the header line (header keeps full strength
-            // so the NOT IN CONTEXT badge stays legible).
-            for line in &mut lines[start_visual + 1..] {
+            // Out-of-context blocks get a distinct background tint across the
+            // whole block (header included) so they read as visibly separate
+            // from in-context content. The header spans already carry the tint
+            // (see message_header); pad each line to the full pane width so the
+            // tint covers the entire area, not just the text.
+            let tint = Style::default().bg(theme::BG_NO_CONTEXT);
+            let full_width = usize::from(self.chat_inner_area().width);
+            for line in &mut lines[start_visual..] {
                 for span in &mut line.spans {
-                    span.style = span.style.add_modifier(Modifier::DIM);
+                    span.style = span.style.bg(theme::BG_NO_CONTEXT);
+                }
+                let used = line.spans.iter().map(|s| display_width(&s.content)).sum::<usize>();
+                if used < full_width {
+                    line.spans.push(Span::styled(" ".repeat(full_width - used), tint));
                 }
             }
         }
@@ -1281,8 +1286,15 @@ mod tests {
 
         let text = header_text(&app, 0);
         assert!(text.contains("TOOL [workflow]"), "got: {text}");
-        // Out-of-context output gets the loud badge, not the old [+CTX] suffix.
-        assert!(text.contains("NOT IN CONTEXT"), "got: {text}");
+        // Out-of-context output is marked by a background tint on the block,
+        // not a text badge.
+        assert!(
+            app.message_header(0)
+                .iter()
+                .any(|s| s.style.bg == Some(theme::BG_NO_CONTEXT)),
+            "header should carry the out-of-context background tint"
+        );
+        assert!(!text.contains("NOT IN CONTEXT"), "got: {text}");
         assert!(!text.contains("+CTX"), "got: {text}");
     }
 
@@ -1308,6 +1320,12 @@ mod tests {
         assert!(
             !tool_header.contains("NOT IN CONTEXT"),
             "got: {tool_header}"
+        );
+        assert!(
+            !app.message_header(0)
+                .iter()
+                .any(|s| s.style.bg == Some(theme::BG_NO_CONTEXT)),
+            "in-context header should not carry the tint"
         );
         assert!(!tool_header.contains("+CTX"), "got: {tool_header}");
 
