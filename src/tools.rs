@@ -1334,6 +1334,64 @@ pub fn matching_tool_triggers(prefix_mark: &str, query: &str) -> Vec<String> {
     matches
 }
 
+fn push_unique_string(vec: &mut Vec<String>, item: &str) {
+    if !vec.iter().any(|existing| existing == item) {
+        vec.push(item.to_string());
+    }
+}
+
+pub(crate) fn auto_approve_rule_covers(broad: &str, target: &str) -> bool {
+    if broad == "*" || broad.eq_ignore_ascii_case(target) {
+        return true;
+    }
+    let broad_tool = broad.strip_suffix(":*").unwrap_or(broad);
+    let target_tool = target.split_once(':').map_or(target, |(t, _)| t);
+    (!broad.contains(':') || broad.ends_with(":*")) && broad_tool.eq_ignore_ascii_case(target_tool)
+}
+
+pub(crate) fn apply_positive_auto_approve(
+    merged: &mut Vec<String>,
+    excluded: &mut Vec<String>,
+    rule: &str,
+) {
+    let r = rule.trim();
+    if r.is_empty() {
+        return;
+    }
+    if r == "*" {
+        push_unique_string(merged, "*");
+        excluded.clear();
+        return;
+    }
+    push_unique_string(merged, r);
+    excluded.retain(|ex| !auto_approve_rule_covers(r, ex));
+}
+
+pub(crate) fn apply_negative_auto_approve(
+    merged: &mut Vec<String>,
+    excluded: &mut Vec<String>,
+    neg: &str,
+) {
+    let n = neg.trim();
+    if n.is_empty() {
+        return;
+    }
+    if n == "*" {
+        merged.retain(|r| r != "*");
+        excluded.retain(|ex| merged.iter().any(|m| auto_approve_rule_covers(m, ex)));
+        return;
+    }
+    merged.retain(|r| !auto_approve_rule_covers(n, r));
+    excluded.retain(|ex| !auto_approve_rule_covers(n, ex));
+    let canonical_ex = n.strip_suffix(":*").unwrap_or(n);
+    if merged
+        .iter()
+        .any(|m| auto_approve_rule_covers(m, canonical_ex))
+    {
+        push_unique_string(excluded, canonical_ex);
+    }
+}
+
 pub fn auto_approve_match_specificity(call: &ToolCall, rule: &str) -> Option<u8> {
     let r = rule.trim();
     if r.is_empty() {
@@ -1344,13 +1402,16 @@ pub fn auto_approve_match_specificity(call: &ToolCall, rule: &str) -> Option<u8>
 
     if r == "*" {
         Some(1)
-    } else if r == sig {
+    } else if r.eq_ignore_ascii_case(&sig) {
         Some(3)
-    } else if r == name {
+    } else if r.eq_ignore_ascii_case(name) {
         // When `sig != name`, the call has a subaction, so bare `name` matches the whole tool family.
         Some(if sig == name { 3 } else { 2 })
     } else if let Some(p) = r.strip_suffix(":*")
-        && (name == p || sig.starts_with(&format!("{p}:")))
+        && (name.eq_ignore_ascii_case(p)
+            || sig
+                .split_once(':')
+                .is_some_and(|(tool, _)| tool.eq_ignore_ascii_case(p)))
     {
         Some(2)
     } else {
@@ -1358,13 +1419,54 @@ pub fn auto_approve_match_specificity(call: &ToolCall, rule: &str) -> Option<u8>
     }
 }
 
+/// Evaluates separate positive and negative auto-approve rule iterators by max specificity.
+/// Exact signatures (3) beat tool wildcards (2) and `*` (1); ties fail closed (deny).
+pub fn auto_approve_allows_with_exclusions<'a, P, N>(
+    call: &ToolCall,
+    positive: P,
+    negative: N,
+) -> bool
+where
+    P: IntoIterator<Item = &'a str>,
+    N: IntoIterator<Item = &'a str>,
+{
+    let Some(incl) = positive
+        .into_iter()
+        .filter_map(|r| auto_approve_match_specificity(call, r))
+        .max()
+    else {
+        return false;
+    };
+    let excl = negative
+        .into_iter()
+        .filter_map(|r| auto_approve_match_specificity(call, r))
+        .max();
+    excl.is_none_or(|e| incl > e)
+}
+
+/// Evaluates a flat list of auto-approve rules (supporting `!rule` negation) by max specificity.
+/// Exact signatures win over wildcards regardless of order; ties fail closed and negation-only
+/// lists return `false`.
 pub fn is_auto_approved<'a, I>(call: &ToolCall, rules: I) -> bool
 where
     I: IntoIterator<Item = &'a str>,
 {
-    rules
-        .into_iter()
-        .any(|r| auto_approve_match_specificity(call, r).is_some())
+    let mut incl: Option<u8> = None;
+    let mut excl: Option<u8> = None;
+    for raw in rules {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(neg) = trimmed.strip_prefix('!') {
+            if let Some(spec) = auto_approve_match_specificity(call, neg) {
+                excl = Some(excl.map_or(spec, |cur| cur.max(spec)));
+            }
+        } else if let Some(spec) = auto_approve_match_specificity(call, trimmed) {
+            incl = Some(incl.map_or(spec, |cur| cur.max(spec)));
+        }
+    }
+    incl.is_some_and(|i| excl.is_none_or(|e| i > e))
 }
 
 pub fn is_tool_enabled(name: &str, config: &Config) -> bool {
@@ -3862,5 +3964,104 @@ mod tests {
             !sys_unbound.contains("alongside `load_tools`"),
             "note should be omitted when tool_knowledge is disabled:\n{sys_unbound}"
         );
+    }
+
+    #[test]
+    fn is_auto_approved_supports_negation_and_specificity() {
+        let make_call = |name: &str, action: Option<&str>| super::ToolCall {
+            function: super::ToolFunction {
+                name: name.to_string(),
+                arguments: match action {
+                    Some(a) => serde_json::json!({ "action": a }),
+                    None => serde_json::json!({}),
+                },
+            },
+            thought_signature: None,
+        };
+
+        // Tool wildcard with exact negation (order-independent).
+        for rules in [["git:*", "!git:commit"], ["!git:commit", "git:*"]] {
+            assert!(super::is_auto_approved(
+                &make_call("git", Some("status")),
+                rules
+            ));
+            assert!(!super::is_auto_approved(
+                &make_call("git", Some("commit")),
+                rules
+            ));
+            assert!(!super::is_auto_approved(
+                &make_call("cargo", Some("check")),
+                rules
+            ));
+        }
+
+        // Exact positive beats tool wildcard negation (order-independent).
+        for rules in [["!git:*", "git:status"], ["git:status", "!git:*"]] {
+            assert!(super::is_auto_approved(
+                &make_call("git", Some("status")),
+                rules
+            ));
+            assert!(!super::is_auto_approved(
+                &make_call("git", Some("commit")),
+                rules
+            ));
+        }
+
+        // Global wildcard -> tool wildcard negation -> exact positive override.
+        let layered = ["*", "!git:*", "git:status", "!edit_file"];
+        assert!(super::is_auto_approved(
+            &make_call("read_file", None),
+            layered
+        ));
+        assert!(!super::is_auto_approved(
+            &make_call("edit_file", None),
+            layered
+        ));
+        assert!(!super::is_auto_approved(
+            &make_call("git", Some("commit")),
+            layered
+        ));
+        assert!(super::is_auto_approved(
+            &make_call("git", Some("status")),
+            layered
+        ));
+
+        // Equal-specificity ties fail closed (deny).
+        assert!(!super::is_auto_approved(
+            &make_call("git", Some("commit")),
+            ["git:commit", "!git:commit"]
+        ));
+        assert!(!super::is_auto_approved(
+            &make_call("git", Some("status")),
+            ["git:*", "!git:*"]
+        ));
+        assert!(!super::is_auto_approved(
+            &make_call("read_file", None),
+            ["*", "!*"]
+        ));
+        assert!(!super::is_auto_approved(
+            &make_call("git", Some("status")),
+            ["git", "!git:*"]
+        ));
+
+        // Negation-only and degenerate rules fail closed.
+        assert!(!super::is_auto_approved(
+            &make_call("git", Some("status")),
+            ["!git:commit"]
+        ));
+        assert!(!super::is_auto_approved(
+            &make_call("read_file", None),
+            ["!", "   ", "!*"]
+        ));
+
+        // Case-insensitive matching and whitespace after `!`.
+        assert!(!super::is_auto_approved(
+            &make_call("git", Some("commit")),
+            ["GIT:*", "! Git:Commit"],
+        ));
+        assert!(super::is_auto_approved(
+            &make_call("git", Some("status")),
+            ["!git:*", "Git:Status"],
+        ));
     }
 }

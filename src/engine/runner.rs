@@ -192,16 +192,15 @@ impl CoreEngine {
         if self.config.app.auto_approve_all {
             return true;
         }
-        let global_or_session = tools::is_auto_approved(
+        // Explicit session approvals ("Always approve") override global rules,
+        // including global `!rule` negations.
+        if tools::is_auto_approved(call, self.session.auto_approve.iter().map(String::as_str)) {
+            return true;
+        }
+        if tools::is_auto_approved(
             call,
-            self.config
-                .app
-                .auto_approve
-                .iter()
-                .chain(self.session.auto_approve.iter())
-                .map(String::as_str),
-        );
-        if global_or_session {
+            self.config.app.auto_approve.iter().map(String::as_str),
+        ) {
             return true;
         }
         self.active_turn_skill()
@@ -1544,6 +1543,39 @@ Coder."#,
         engine.config.app.auto_approve_all = true;
         assert!(engine.is_call_auto_approved(&edit_call));
         assert!(!engine.is_call_auto_approved(&ask_call));
+    }
+
+    #[test]
+    fn session_auto_approve_overrides_global_negation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = config::Config::default();
+        cfg.app.history_dir = tmp.path().to_string_lossy().into_owned();
+        cfg.app.auto_approve = vec!["git:*".to_string(), "!git:commit".to_string()];
+
+        let (tx, _rx) = unbounded_channel();
+        let mut engine = CoreEngine::new("test-model".to_string(), cfg, tx).unwrap();
+
+        let git_status = ToolCall {
+            function: ToolFunction {
+                name: "git".to_string(),
+                arguments: json!({ "action": "status" }),
+            },
+            thought_signature: None,
+        };
+        let git_commit = ToolCall {
+            function: ToolFunction {
+                name: "git".to_string(),
+                arguments: json!({ "action": "commit" }),
+            },
+            thought_signature: None,
+        };
+
+        assert!(engine.is_call_auto_approved(&git_status));
+        assert!(!engine.is_call_auto_approved(&git_commit));
+
+        // User chooses "Always approve" for `git:commit` in this session.
+        engine.session.auto_approve.insert("git:commit".to_string());
+        assert!(engine.is_call_auto_approved(&git_commit));
     }
 
     #[tokio::test]

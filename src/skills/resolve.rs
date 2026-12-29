@@ -3,6 +3,9 @@
 
 use super::types::{SkillArgDef, SkillDefinition};
 use crate::config::Config;
+use crate::tools::{
+    apply_negative_auto_approve, apply_positive_auto_approve, auto_approve_rule_covers,
+};
 use std::{
     collections::{BTreeMap, HashMap},
     path::PathBuf,
@@ -29,50 +32,6 @@ fn expand_skill_tool_token(
             .collect();
     }
     vec![trimmed.to_string()]
-}
-
-fn auto_approve_rule_covers(broad: &str, target: &str) -> bool {
-    if broad == "*" || broad.eq_ignore_ascii_case(target) {
-        return true;
-    }
-    let broad_tool = broad.strip_suffix(":*").unwrap_or(broad);
-    let target_tool = target.split_once(':').map_or(target, |(t, _)| t);
-    (!broad.contains(':') || broad.ends_with(":*")) && broad_tool.eq_ignore_ascii_case(target_tool)
-}
-
-fn apply_positive_auto_approve(merged: &mut Vec<String>, excluded: &mut Vec<String>, rule: &str) {
-    let r = rule.trim();
-    if r.is_empty() {
-        return;
-    }
-    if r == "*" {
-        push_unique_string(merged, "*");
-        excluded.clear();
-        return;
-    }
-    push_unique_string(merged, r);
-    excluded.retain(|ex| !auto_approve_rule_covers(r, ex));
-}
-
-fn apply_negative_auto_approve(merged: &mut Vec<String>, excluded: &mut Vec<String>, neg: &str) {
-    let n = neg.trim();
-    if n.is_empty() {
-        return;
-    }
-    if n == "*" {
-        merged.retain(|r| r != "*");
-        excluded.retain(|ex| merged.iter().any(|m| auto_approve_rule_covers(m, ex)));
-        return;
-    }
-    merged.retain(|r| !auto_approve_rule_covers(n, r));
-    excluded.retain(|ex| !auto_approve_rule_covers(n, ex));
-    let canonical_ex = n.strip_suffix(":*").unwrap_or(n);
-    if merged
-        .iter()
-        .any(|m| auto_approve_rule_covers(m, canonical_ex))
-    {
-        push_unique_string(excluded, canonical_ex);
-    }
 }
 
 fn merge_arg_def(vec: &mut Vec<SkillArgDef>, incoming: SkillArgDef) {

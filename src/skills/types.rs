@@ -251,20 +251,11 @@ impl SkillDefinition {
     }
 
     pub fn auto_approve_allows(&self, call: &crate::tools::ToolCall) -> bool {
-        let Some(incl) = self
-            .auto_approve
-            .iter()
-            .filter_map(|r| crate::tools::auto_approve_match_specificity(call, r))
-            .max()
-        else {
-            return false;
-        };
-        let excl = self
-            .excluded_auto_approve
-            .iter()
-            .filter_map(|r| crate::tools::auto_approve_match_specificity(call, r))
-            .max();
-        excl.is_none_or(|e| incl > e)
+        crate::tools::auto_approve_allows_with_exclusions(
+            call,
+            self.auto_approve.iter().map(String::as_str),
+            self.excluded_auto_approve.iter().map(String::as_str),
+        )
     }
 
     pub fn all_dirs(&self) -> impl Iterator<Item = &Path> {
