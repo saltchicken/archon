@@ -320,6 +320,23 @@ impl TuiApp {
         self.push_error_message("Usage: /jobs [list | cancel <id|all> | clear]".into());
     }
 
+    pub(super) fn handle_logs_slash_command(&mut self, raw_prompt: &str, args: &str) {
+        self.record_prompt_and_clear(raw_prompt);
+        let trimmed = args.trim();
+        if trimmed.eq_ignore_ascii_case("clear") {
+            self.activity_logs.clear();
+            self.logs_scroll = 0;
+            self.logs_follow_tail = true;
+            return;
+        }
+        if !trimmed.is_empty() {
+            self.push_error_message("Usage: /logs [clear]".into());
+            return;
+        }
+        self.logs_follow_tail = true;
+        self.modal = ActiveModal::Logs;
+    }
+
     /// Opens the floating state panel for a specific `/state <panel>` view.
     /// Bare `/state` defaults to the Config overview; `/state tools @<skill>`
     /// previews the effective tool set for a specific skill.
@@ -737,6 +754,10 @@ impl TuiApp {
             }
             Some(SlashCommand::Jobs) => {
                 self.handle_jobs_slash_command(raw_prompt, args);
+                false
+            }
+            Some(SlashCommand::Logs) => {
+                self.handle_logs_slash_command(raw_prompt, args);
                 false
             }
             Some(SlashCommand::State) => {

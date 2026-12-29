@@ -15,8 +15,9 @@ pub use background::{
     cancel_hook,
 };
 pub use protocol::{
-    EngineCommand, EngineEvent, PlanSource, PlanTaskItem, PlanUpdateKind, SessionKnowledgeAction,
-    SessionToolsAction, SkillState, ToolExecSource, TruncatedToolAction, TurnConfig,
+    ActivityLogEntry, ActivityLogLevel, EngineCommand, EngineEvent, PlanSource, PlanTaskItem,
+    PlanUpdateKind, SessionKnowledgeAction, SessionToolsAction, SkillState, ToolExecSource,
+    TruncatedToolAction, TurnConfig,
 };
 
 use crate::attachments::ImageStaging;
@@ -432,6 +433,17 @@ impl CoreEngine {
         let _ = self
             .tx
             .send(EngineEvent::SkillsUpdated(self.config.skills.clone()));
+    }
+
+    fn emit_activity_log(
+        &self,
+        level: ActivityLogLevel,
+        source: impl Into<String>,
+        message: impl Into<String>,
+    ) {
+        let _ = self.tx.send(EngineEvent::ActivityLog(ActivityLogEntry::now(
+            level, source, message,
+        )));
     }
 
     fn emit_model_config(&self) {

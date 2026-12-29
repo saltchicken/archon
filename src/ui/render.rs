@@ -713,6 +713,7 @@ impl TuiApp {
             ActiveModal::State => self.draw_state_modal(f),
             ActiveModal::ConfirmCancel => self.draw_confirm_cancel_modal(f),
             ActiveModal::Help => self.draw_help_modal(f),
+            ActiveModal::Logs => self.draw_logs_modal(f),
             ActiveModal::None => {}
         }
 

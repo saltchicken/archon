@@ -682,6 +682,15 @@ impl ToolMeta for Tool {
     fn format_result(_args: &Value, result: &str, _is_error: bool) -> String {
         result.to_string()
     }
+
+    fn quiet_manual_on_success(args: &Value) -> bool {
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("speak");
+        matches!(action, "speak" | "stop")
+            && args.get("dry_run").and_then(Value::as_bool) != Some(true)
+    }
 }
 
 impl AsyncTool for Tool {
@@ -793,5 +802,26 @@ mod tests {
                 .as_deref(),
             Some("clone [foo.wav]")
         );
+    }
+
+    #[test]
+    fn quiet_manual_on_success_matches_speak_and_stop_only() {
+        assert!(Tool::quiet_manual_on_success(&json!({ "text": "hi" })));
+        assert!(Tool::quiet_manual_on_success(
+            &json!({ "action": "speak", "text": "hi" })
+        ));
+        assert!(Tool::quiet_manual_on_success(&json!({ "action": "stop" })));
+        assert!(!Tool::quiet_manual_on_success(
+            &json!({ "action": "speak", "text": "hi", "dry_run": true })
+        ));
+        assert!(!Tool::quiet_manual_on_success(
+            &json!({ "action": "list_speakers" })
+        ));
+        assert!(!Tool::quiet_manual_on_success(
+            &json!({ "action": "list_presets" })
+        ));
+        assert!(!Tool::quiet_manual_on_success(
+            &json!({ "action": "clone", "voice_clip": "a#1" })
+        ));
     }
 }

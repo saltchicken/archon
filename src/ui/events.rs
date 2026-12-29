@@ -218,6 +218,12 @@ impl TuiApp {
             EngineEvent::BackgroundTasksUpdated(tasks) => {
                 self.background_tasks = tasks;
             }
+            EngineEvent::ActivityLog(entry) => {
+                if self.activity_logs.len() >= super::MAX_ACTIVITY_LOGS {
+                    self.activity_logs.pop_front();
+                }
+                self.activity_logs.push_back(entry);
+            }
         }
     }
 
@@ -678,5 +684,37 @@ mod tests {
         app.prompt_history_idx = Some(0);
         app.handle_engine_event(EngineEvent::PromptHistoryLoaded(vec!["new-only".into()]));
         assert_eq!(app.prompt_history, vec!["from-a", "from-b"]);
+    }
+
+    #[test]
+    fn activity_log_evicts_oldest_and_logs_command_opens_or_clears() {
+        use crate::config::Config;
+        use crate::engine::{ActivityLogEntry, ActivityLogLevel};
+        use tokio::sync::mpsc;
+
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let mut app = TuiApp::new("test-model".into(), Config::default(), cmd_tx);
+
+        for i in 0..(super::super::MAX_ACTIVITY_LOGS + 5) {
+            app.handle_engine_event(EngineEvent::ActivityLog(ActivityLogEntry::now(
+                ActivityLogLevel::Info,
+                "tts:speak",
+                format!("entry-{i}"),
+            )));
+        }
+        assert_eq!(app.activity_logs.len(), super::super::MAX_ACTIVITY_LOGS);
+        assert_eq!(app.activity_logs.front().unwrap().message, "entry-5");
+        assert_eq!(
+            app.activity_logs.back().unwrap().message,
+            format!("entry-{}", super::super::MAX_ACTIVITY_LOGS + 4)
+        );
+
+        app.handle_logs_slash_command("/logs", "");
+        assert_eq!(app.modal, ActiveModal::Logs);
+        assert!(app.logs_follow_tail);
+
+        app.handle_logs_slash_command("/logs clear", "clear");
+        assert!(app.activity_logs.is_empty());
+        assert_eq!(app.logs_scroll, 0);
     }
 }

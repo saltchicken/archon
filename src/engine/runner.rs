@@ -662,6 +662,7 @@ impl CoreEngine {
                 ToolExecSource::ManualTool { tool_name, .. }
                     if matches!(tool_name.as_str(), "memory" | "plan" | tools::LOAD_TOOLS_NAME)
             );
+        let mut appended_message = true;
         match source {
             ToolExecSource::Model {
                 tool_name,
@@ -725,16 +726,34 @@ impl CoreEngine {
                     surfaced_briefs,
                 })
                 .await;
-                self.session.messages.push(ChatMessage {
-                    truncated,
-                    include_in_context,
-                    tool_name: Some(summary),
-                    ..ChatMessage::new("local", output)
-                });
+                let quiet_manual = !include_in_context
+                    && !is_error
+                    && tools::tool_quiet_manual_on_success(&tool_name, &arguments);
+                if quiet_manual {
+                    info!("Manual tool {summary} completed quietly: {output}");
+                    self.emit_activity_log(crate::engine::ActivityLogLevel::Info, summary, output);
+                    appended_message = false;
+                } else {
+                    if is_error {
+                        self.emit_activity_log(
+                            crate::engine::ActivityLogLevel::Error,
+                            &summary,
+                            &output,
+                        );
+                    }
+                    self.session.messages.push(ChatMessage {
+                        truncated,
+                        include_in_context,
+                        tool_name: Some(summary),
+                        ..ChatMessage::new("local", output)
+                    });
+                }
             }
         }
 
-        self.save_and_emit_chat(Vec::new()).await;
+        if appended_message {
+            self.save_and_emit_chat(Vec::new()).await;
+        }
         if affects_context {
             self.emit_estimated_token_usage();
         }

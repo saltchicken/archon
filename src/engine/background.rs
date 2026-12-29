@@ -107,6 +107,15 @@ pub enum BackgroundTaskEvent {
     /// A background task was cancelled or exited abnormally (e.g. panicked)
     /// without producing a [`Self::Finished`] event.
     Removed { id: String },
+    /// A background task with `quiet_on_success: true` finished successfully.
+    /// Refreshes active job snapshots and records the output in logs / the
+    /// in-app Activity modal without injecting a message into chat history.
+    FinishedQuiet {
+        id: String,
+        tool_name: String,
+        label: String,
+        output: String,
+    },
     /// Terminal completion of a background task.
     Finished {
         id: String,
@@ -303,10 +312,13 @@ impl BackgroundTaskSpawner {
             // receiver already excludes this task.
             guard.disarm();
             drop(guard);
-            if quiet_on_success && let Ok(text) = &output {
-                info!("Background task {id_for_task} ({tool_name}: {label}) finished quietly");
-                debug!("Background task {id_for_task} ({tool_name}) output: {text}");
-                let _ = tx.send(BackgroundTaskEvent::Removed { id: id_for_task });
+            if quiet_on_success && let Ok(output) = output {
+                let _ = tx.send(BackgroundTaskEvent::FinishedQuiet {
+                    id: id_for_task,
+                    tool_name,
+                    label,
+                    output,
+                });
             } else {
                 let _ = tx.send(BackgroundTaskEvent::Finished {
                     id: id_for_task,
@@ -570,7 +582,15 @@ impl CoreEngine {
         match ev {
             BackgroundTaskEvent::Started { id } => {
                 debug!("Background task {id} started");
-                self.emit_background_tasks();
+                let snapshot = self.bg_spawner.snapshot();
+                if let Some(task) = snapshot.iter().find(|t| t.id == id) {
+                    self.emit_activity_log(
+                        crate::engine::ActivityLogLevel::Info,
+                        task.tool_name.clone(),
+                        format!("started {} ({id})", task.label),
+                    );
+                }
+                let _ = self.tx.send(EngineEvent::BackgroundTasksUpdated(snapshot));
             }
             BackgroundTaskEvent::Progress { id, status } => {
                 debug!("Background task {id}: {status}");
@@ -578,6 +598,25 @@ impl CoreEngine {
             }
             BackgroundTaskEvent::Removed { id } => {
                 debug!("Background task {id} removed");
+                self.emit_activity_log(
+                    crate::engine::ActivityLogLevel::Info,
+                    "bg",
+                    format!("{id} stopped/removed"),
+                );
+                self.emit_background_tasks();
+            }
+            BackgroundTaskEvent::FinishedQuiet {
+                id,
+                tool_name,
+                label,
+                output,
+            } => {
+                info!("Background task {id} ({tool_name}: {label}) finished: {output}");
+                self.emit_activity_log(
+                    crate::engine::ActivityLogLevel::Info,
+                    tool_name,
+                    format!("{label} ({id}) — {output}"),
+                );
                 self.emit_background_tasks();
             }
             BackgroundTaskEvent::Finished {
@@ -592,6 +631,20 @@ impl CoreEngine {
                     "Background task {id} ({tool_name}: {label}) finished (ok={})",
                     output.is_ok()
                 );
+                if session_id == self.session.id {
+                    match &output {
+                        Ok(text) => self.emit_activity_log(
+                            crate::engine::ActivityLogLevel::Info,
+                            &tool_name,
+                            format!("{label} ({id}) finished: {text}"),
+                        ),
+                        Err(err) => self.emit_activity_log(
+                            crate::engine::ActivityLogLevel::Error,
+                            &tool_name,
+                            format!("{label} ({id}) failed: {err}"),
+                        ),
+                    }
+                }
                 self.emit_background_tasks();
                 self.sync_attachments_if_changed().await;
                 if include_in_context && session_id == self.session.id {
@@ -1030,6 +1083,7 @@ mod tests {
                     assert!(tasks.is_empty());
                     saw_bg_updated = true;
                 }
+                EngineEvent::ActivityLog(_) => {}
                 other => panic!("unexpected event while busy: {other:?}"),
             }
         }
@@ -1826,8 +1880,18 @@ mod tests {
 
         let ev_started = rx.recv().await.expect("expected Started");
         assert!(matches!(ev_started, BackgroundTaskEvent::Started { ref id } if id == &ok_id));
-        let ev_done = rx.recv().await.expect("expected Removed for quiet success");
-        assert!(matches!(ev_done, BackgroundTaskEvent::Removed { ref id } if id == &ok_id));
+        let ev_done = rx
+            .recv()
+            .await
+            .expect("expected FinishedQuiet for quiet success");
+        assert!(matches!(
+            ev_done,
+            BackgroundTaskEvent::FinishedQuiet {
+                ref id,
+                ref output,
+                ..
+            } if id == &ok_id && output == "played"
+        ));
         assert_eq!(spawner.active_count(), 0);
 
         let mut err_spec = sample_spec("s1");

@@ -247,6 +247,15 @@ pub trait ToolMeta {
     fn format_result(args: &Value, result: &str, _is_error: bool) -> String {
         display::default_format_result(args, result)
     }
+
+    /// Whether a local-only manual invocation (`:<tool>`, where
+    /// `include_in_context == false`) should route successful output to the
+    /// Activity/Logs modal and `archon.log` instead of appending a message to
+    /// the conversation window. Errors and in-context (`::<tool>`) calls still
+    /// appear in the conversation window.
+    fn quiet_manual_on_success(_args: &Value) -> bool {
+        false
+    }
 }
 
 pub trait BlockingTool: ToolMeta {
@@ -1756,6 +1765,14 @@ macro_rules! register_tools {
             }
         }
 
+        pub fn tool_quiet_manual_on_success(tool_name: &str, args: &Value) -> bool {
+            match tool_name {
+                LOAD_TOOLS_NAME => register_tools!(@quiet_manual_on_success load_tools)(args),
+                $( $mod::Tool::NAME => register_tools!(@quiet_manual_on_success $mod)(args), )*
+                _ => false,
+            }
+        }
+
         pub fn tool_format_result(
             tool_name: &str,
             args: &Value,
@@ -1879,6 +1896,9 @@ macro_rules! register_tools {
     };
     (@header_label $mod:ident) => {
         <$mod::Tool as ToolMeta>::header_label
+    };
+    (@quiet_manual_on_success $mod:ident) => {
+        <$mod::Tool as ToolMeta>::quiet_manual_on_success
     };
     (@format_result $mod:ident) => {
         <$mod::Tool as ToolMeta>::format_result

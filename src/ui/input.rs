@@ -129,6 +129,7 @@ impl TuiApp {
             ActiveModal::State => return String::new(),
             ActiveModal::ConfirmCancel => return String::new(),
             ActiveModal::Help => return String::new(),
+            ActiveModal::Logs => return String::new(),
             ActiveModal::None => {}
         }
 
@@ -398,6 +399,20 @@ impl TuiApp {
                 return;
             }
             ActiveModal::Help => return,
+            ActiveModal::Logs => {
+                match mouse.kind {
+                    MouseEventKind::ScrollUp => {
+                        self.logs_follow_tail = false;
+                        self.logs_scroll = self.logs_scroll.saturating_sub(3);
+                    }
+                    MouseEventKind::ScrollDown => {
+                        self.logs_follow_tail = false;
+                        self.logs_scroll = self.logs_scroll.saturating_add(3);
+                    }
+                    _ => {}
+                }
+                return;
+            }
             ActiveModal::State => {
                 match mouse.kind {
                     MouseEventKind::ScrollUp => match self.state_panel {
@@ -559,6 +574,7 @@ impl TuiApp {
             ActiveModal::State => self.handle_state_key(key.code, ctrl),
             ActiveModal::ConfirmCancel => self.handle_confirm_cancel_key(key.code),
             ActiveModal::Help => self.handle_help_key(key.code),
+            ActiveModal::Logs => self.handle_logs_key(key.code),
             ActiveModal::None => return self.handle_reading_mode_key(key, ctrl),
         }
         false
@@ -671,6 +687,44 @@ impl TuiApp {
             }
             KeyCode::PageDown => {
                 self.help_scroll = self.help_scroll.saturating_add(10);
+            }
+            _ => {}
+        }
+    }
+
+    /// Activity & Logs modal: close on Esc / `q`, scroll with j/k/arrows/PgUp/PgDn/Home/End, clear with `c`.
+    fn handle_logs_key(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.modal = ActiveModal::None;
+            }
+            KeyCode::Char('c') => {
+                self.activity_logs.clear();
+                self.logs_scroll = 0;
+                self.logs_follow_tail = true;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.logs_follow_tail = false;
+                self.logs_scroll = self.logs_scroll.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.logs_follow_tail = false;
+                self.logs_scroll = self.logs_scroll.saturating_add(1);
+            }
+            KeyCode::PageUp => {
+                self.logs_follow_tail = false;
+                self.logs_scroll = self.logs_scroll.saturating_sub(10);
+            }
+            KeyCode::PageDown => {
+                self.logs_follow_tail = false;
+                self.logs_scroll = self.logs_scroll.saturating_add(10);
+            }
+            KeyCode::Home => {
+                self.logs_follow_tail = false;
+                self.logs_scroll = 0;
+            }
+            KeyCode::End => {
+                self.logs_follow_tail = true;
             }
             _ => {}
         }
