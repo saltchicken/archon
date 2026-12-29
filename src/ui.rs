@@ -301,6 +301,10 @@ struct PromptCompletionState {
     /// Set when the user explicitly dismisses the popover with Esc; cleared on
     /// any subsequent edit, cursor change, or explicit Tab completion.
     dismissed: bool,
+    /// Set when the user explicitly moves the popup selection (`Up`/`Down`/
+    /// `BackTab`/scroll wheel); cleared whenever completion refreshes so Enter
+    /// submits on an empty trailing-space token unless a candidate was chosen.
+    user_navigated: bool,
 }
 
 pub struct TuiApp {
@@ -678,6 +682,7 @@ impl TuiApp {
 
         self.prompt_completion.snapshot = snapshot;
         self.prompt_completion.selected = selected;
+        self.prompt_completion.user_navigated = false;
         if self.prompt_completion.scroll > selected {
             self.prompt_completion.scroll = selected;
         }

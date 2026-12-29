@@ -387,11 +387,13 @@ impl TuiApp {
                         MouseEventKind::ScrollUp if count > 0 => {
                             self.prompt_completion.selected =
                                 self.prompt_completion.selected.saturating_sub(1);
+                            self.prompt_completion.user_navigated = true;
                         }
                         MouseEventKind::ScrollDown
                             if self.prompt_completion.selected + 1 < count =>
                         {
                             self.prompt_completion.selected += 1;
+                            self.prompt_completion.user_navigated = true;
                         }
                         _ => {}
                     }
@@ -1576,6 +1578,7 @@ impl TuiApp {
                         } else {
                             self.prompt_completion.selected - 1
                         };
+                        self.prompt_completion.user_navigated = true;
                     }
                 }
             }
@@ -1625,8 +1628,9 @@ impl TuiApp {
                         // An empty token means the current stage is already fully typed
                         // (e.g. Tab accepted `:todo list ` and the chained arg popup is
                         // open). Enter should submit instead of pulling in the highlighted
-                        // next-arg candidate.
-                        let nothing_to_complete = cur_token.trim().is_empty();
+                        // next-arg candidate, unless the user explicitly navigated to one.
+                        let nothing_to_complete =
+                            cur_token.trim().is_empty() && !self.prompt_completion.user_navigated;
                         if !already_exact && !nothing_to_complete {
                             if cand.submit_on_enter {
                                 self.accept_completion_candidate(sel, false);
@@ -1655,6 +1659,7 @@ impl TuiApp {
                         } else {
                             self.prompt_completion.selected - 1
                         };
+                        self.prompt_completion.user_navigated = true;
                     }
                 } else if self.is_prompt_empty() {
                     if let Some(idx) = self.prompt_history.len().checked_sub(1) {
@@ -1680,6 +1685,7 @@ impl TuiApp {
                     if count > 0 {
                         self.prompt_completion.selected =
                             (self.prompt_completion.selected + 1) % count;
+                        self.prompt_completion.user_navigated = true;
                     }
                 } else if !self.is_prompt_empty()
                     && let Some(idx) = self.prompt_history_idx

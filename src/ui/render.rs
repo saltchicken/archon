@@ -2393,6 +2393,27 @@ mod tests {
         }
         assert!(got_manual, "expected RunManualTool to be dispatched");
         assert!(app.text_area.lines().join("\n").trim().is_empty());
+
+        // Explicit popup navigation on an empty trailing-space token still confirms
+        // the highlighted candidate on Enter instead of submitting the bare prefix.
+        app.modal = ActiveModal::Prompt;
+        for ch in ['/', 's', 't', 'a', 't', 'e', ' '] {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert!(app.is_completion_popup_open());
+        assert!(!app.prompt_completion.user_navigated);
+        let expected_sub = app.prompt_completion.snapshot.candidates[1]
+            .insert_text
+            .clone();
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert!(app.prompt_completion.user_navigated);
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.modal, ActiveModal::Prompt);
+        assert_eq!(
+            app.text_area.lines().join("\n"),
+            format!("/state {expected_sub}")
+        );
+        assert!(!app.prompt_completion.user_navigated);
     }
 
     #[test]
