@@ -79,6 +79,11 @@ pub struct BackgroundTaskSpec {
     /// so another tool action can cancel matching tasks via
     /// [`BackgroundTaskSpawner::cancel_by_external_key_without_hook`].
     pub external_key: Option<String>,
+    /// When `true`, successful completion clears the task quietly via
+    /// [`BackgroundTaskEvent::Removed`] without appending a transcript
+    /// message (errors are still delivered via
+    /// [`BackgroundTaskEvent::Finished`]).
+    pub quiet_on_success: bool,
 }
 
 /// Point-in-time snapshot of an active background task for diagnostics or UI.
@@ -280,6 +285,7 @@ impl BackgroundTaskSpawner {
         let tool_name = spec.tool_name.clone();
         let label = spec.label.clone();
         let include_in_context = spec.include_in_context && self.include_in_context;
+        let quiet_on_success = spec.quiet_on_success;
 
         let mut map = self
             .tasks
@@ -293,18 +299,24 @@ impl BackgroundTaskSpawner {
             };
             let output = f(progress).await.map_err(|e| format!("{e:#}"));
             // Disarm the abnormal-exit notification and drop the registry entry
-            // BEFORE delivering Finished so any snapshot taken by the receiver
-            // already excludes this task.
+            // BEFORE delivering Finished/Removed so any snapshot taken by the
+            // receiver already excludes this task.
             guard.disarm();
             drop(guard);
-            let _ = tx.send(BackgroundTaskEvent::Finished {
-                id: id_for_task,
-                session_id,
-                tool_name,
-                label,
-                output,
-                include_in_context,
-            });
+            if quiet_on_success && let Ok(text) = &output {
+                info!("Background task {id_for_task} ({tool_name}: {label}) finished quietly");
+                debug!("Background task {id_for_task} ({tool_name}) output: {text}");
+                let _ = tx.send(BackgroundTaskEvent::Removed { id: id_for_task });
+            } else {
+                let _ = tx.send(BackgroundTaskEvent::Finished {
+                    id: id_for_task,
+                    session_id,
+                    tool_name,
+                    label,
+                    output,
+                    include_in_context,
+                });
+            }
         });
 
         map.insert(
@@ -768,6 +780,7 @@ mod tests {
             label: "txt2img [a cat]".to_string(),
             include_in_context: true,
             external_key: None,
+            quiet_on_success: false,
         }
     }
 
@@ -1579,6 +1592,7 @@ mod tests {
                 label: "txt2img [retry]".into(),
                 include_in_context: true,
                 external_key: None,
+                quiet_on_success: false,
             },
             move |_| async move {
                 let _ = gate_rx.await;
@@ -1798,5 +1812,41 @@ mod tests {
         let remaining: Vec<String> = spawner.snapshot().into_iter().map(|t| t.id).collect();
         assert_eq!(remaining, vec![id2, id3]);
         spawner.abort_all();
+    }
+
+    #[tokio::test]
+    async fn quiet_on_success_emits_removed_for_ok_and_finished_for_err() {
+        let (spawner, mut rx) = BackgroundTaskSpawner::new();
+
+        let mut ok_spec = sample_spec("s1");
+        ok_spec.tool_name = "tts:speak".into();
+        ok_spec.include_in_context = false;
+        ok_spec.quiet_on_success = true;
+        let ok_id = spawner.spawn(ok_spec, |_| async move { Ok("played".into()) });
+
+        let ev_started = rx.recv().await.expect("expected Started");
+        assert!(matches!(ev_started, BackgroundTaskEvent::Started { ref id } if id == &ok_id));
+        let ev_done = rx.recv().await.expect("expected Removed for quiet success");
+        assert!(matches!(ev_done, BackgroundTaskEvent::Removed { ref id } if id == &ok_id));
+        assert_eq!(spawner.active_count(), 0);
+
+        let mut err_spec = sample_spec("s1");
+        err_spec.tool_name = "tts:speak".into();
+        err_spec.include_in_context = false;
+        err_spec.quiet_on_success = true;
+        let err_id = spawner.spawn(err_spec, |_| async move { anyhow::bail!("audio failed") });
+
+        let ev_started2 = rx.recv().await.expect("expected Started");
+        assert!(matches!(ev_started2, BackgroundTaskEvent::Started { ref id } if id == &err_id));
+        let ev_done2 = rx.recv().await.expect("expected Finished for error");
+        assert!(matches!(
+            ev_done2,
+            BackgroundTaskEvent::Finished {
+                ref id,
+                output: Err(ref msg),
+                ..
+            } if id == &err_id && msg.contains("audio failed")
+        ));
+        assert_eq!(spawner.active_count(), 0);
     }
 }

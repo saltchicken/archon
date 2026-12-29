@@ -1129,6 +1129,7 @@ mod tests {
                 label: format!("job {pid}"),
                 include_in_context: true,
                 external_key: Some(client::comfy_task_key(url, pid)),
+                quiet_on_success: false,
             };
             let hook = flag.map(|f| {
                 cancel_hook(move || async move {

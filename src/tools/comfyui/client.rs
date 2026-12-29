@@ -1106,6 +1106,7 @@ where
                 label: spec.label,
                 include_in_context: true,
                 external_key: Some(comfy_task_key(&base, &prompt_id)),
+                quiet_on_success: false,
             },
             Some(cancel_hook(move || {
                 cancel_comfy_prompt(cancel_client, cancel_base, cancel_prompt_id)

@@ -508,8 +508,6 @@ async fn run_speak(args: &TtsArgs, ctx: &ToolContext) -> Result<String> {
 
     let sample_rate = gen_stream.sample_rate;
     let channels = gen_stream.channels;
-    let seed_preview = gen_stream.seed.clone();
-    let resolved_preview = gen_stream.resolved_voice.clone();
     let playback = PlaybackSession::start(sample_rate, channels)?;
 
     if let Some(spawner) = &ctx.bg_tasks
@@ -518,13 +516,14 @@ async fn run_speak(args: &TtsArgs, ctx: &ToolContext) -> Result<String> {
         let cancel_handle = playback.cancel_handle();
         let label = format!("speak \"{}\"", short_preview(&args.text, 40));
         let bg_session_id = ctx.session_id.clone().unwrap_or_default();
-        let job_id = spawner.spawn_with_cancel(
+        spawner.spawn_with_cancel(
             BackgroundTaskSpec {
                 session_id: bg_session_id,
                 tool_name: "tts:speak".to_string(),
                 label,
                 include_in_context: false,
                 external_key: Some(TTS_BG_EXTERNAL_KEY.to_string()),
+                quiet_on_success: true,
             },
             Some(cancel_hook(move || async move {
                 cancel_handle.cancel();
@@ -536,18 +535,7 @@ async fn run_speak(args: &TtsArgs, ctx: &ToolContext) -> Result<String> {
             },
         );
 
-        let mut summary = format!(
-            "Speaking in background (job={job_id}, {sample_rate} Hz, {}ch).",
-            channels
-        );
-        if let Some(seed) = seed_preview {
-            let _ = write!(summary, " seed={seed}.");
-        }
-        if let Some((req, res)) = resolved_preview {
-            let _ = write!(summary, " Resolved voice {req:?} -> {res}.");
-        }
-        summary.push_str(" Use `tts stop` or `/jobs` to interrupt playback.");
-        return Ok(summary);
+        return Ok("Speaking.".to_string());
     }
 
     let stats = stream_to_playback(gen_stream, playback, prebuffer_secs, t0).await?;
