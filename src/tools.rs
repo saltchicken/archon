@@ -44,6 +44,7 @@ mod system;
 pub mod tasks;
 pub mod todo;
 mod tts;
+pub(crate) use tts::is_playback_active as is_tts_playback_active;
 mod video_gen;
 pub(crate) mod video_media;
 mod video_ops;

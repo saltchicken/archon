@@ -21,6 +21,7 @@ use crate::{
     ipc::InjectMessage,
     session::{ChatMessage, PinnedPage, SessionSummary},
     tools::SessionToolState,
+    voice::{VoiceEvent, VoiceHandle, VoiceSessionOptions, VoiceState},
 };
 use anyhow::Result;
 use crossterm::{
@@ -402,6 +403,14 @@ pub struct TuiApp {
     pub(super) truncated_guide_prompt: String,
 
     ipc_listener: Option<tokio::net::TcpListener>,
+
+    pub(super) voice_handle: Option<VoiceHandle>,
+    pub(super) voice_state: VoiceState,
+    pub(super) voice_mode: crate::config::VoiceMode,
+    pub(super) voice_submit: bool,
+    pub(super) voice_language: String,
+    pub(super) voice_tx: UnboundedSender<VoiceEvent>,
+    voice_rx: Option<UnboundedReceiver<VoiceEvent>>,
 }
 
 fn create_editor_area(title: &'static str, initial: &str) -> TextArea<'static> {
@@ -468,6 +477,10 @@ impl TuiApp {
         let memory_initial = config.memory.to_editor_text();
         let memory_enabled_draft = config.memory.enabled;
         let memory_draft = config.memory.clone();
+        let voice_mode = config.voice.mode;
+        let voice_submit = config.voice.submit;
+        let voice_language = config.voice.language.clone();
+        let (voice_tx, voice_rx) = tokio::sync::mpsc::unbounded_channel();
 
         let mut inline_images = images::InlineImageCache::default();
         inline_images.set_video_preview(config.ui.video_preview.clone());
@@ -557,6 +570,95 @@ impl TuiApp {
             tool_feedback: String::new(),
             truncated_guide_prompt: String::new(),
             ipc_listener: None,
+            voice_handle: None,
+            voice_state: VoiceState::Off,
+            voice_mode,
+            voice_submit,
+            voice_language,
+            voice_tx,
+            voice_rx: Some(voice_rx),
+        }
+    }
+
+    /// Starts a voice capture session using the given capture mode and the
+    /// active per-session overrides (`voice_submit`, `voice_language`, config skill).
+    pub(super) fn start_voice(&mut self, mode: crate::config::VoiceMode) {
+        self.stop_voice();
+        let mut opts = VoiceSessionOptions::from_config(&self.config);
+        opts.mode = mode;
+        opts.submit = self.voice_submit;
+        let lang = self.voice_language.trim();
+        opts.language = if lang.is_empty() || lang.eq_ignore_ascii_case("auto") {
+            None
+        } else {
+            Some(lang.to_string())
+        };
+        self.voice_state = VoiceState::Connecting;
+        self.voice_handle = Some(VoiceHandle::spawn(
+            self.config.clone(),
+            opts,
+            self.voice_tx.clone(),
+        ));
+    }
+
+    /// Stops any active voice capture session and immediately releases the mic.
+    pub(super) fn stop_voice(&mut self) {
+        if let Some(handle) = self.voice_handle.take() {
+            handle.stop();
+        }
+        self.voice_state = VoiceState::Off;
+    }
+
+    /// Global `^G` voice toggle:
+    /// - `Off` -> start capture in the configured mode
+    /// - `Speaking` -> flush the active utterance immediately to STT
+    /// - `Connecting` / `Listening` / `Transcribing` -> stop & release mic
+    pub(super) fn toggle_voice_hotkey(&mut self) {
+        match self.voice_state {
+            VoiceState::Off => self.start_voice(self.voice_mode),
+            VoiceState::Speaking => {
+                if let Some(ref handle) = self.voice_handle {
+                    handle.flush();
+                } else {
+                    self.voice_state = VoiceState::Off;
+                }
+            }
+            VoiceState::Connecting | VoiceState::Listening | VoiceState::Transcribing => {
+                self.stop_voice();
+            }
+        }
+    }
+
+    pub(super) fn handle_voice_event(&mut self, ev: VoiceEvent) {
+        match ev {
+            VoiceEvent::StateChanged(state) => {
+                self.voice_state = state;
+                if state == VoiceState::Off {
+                    self.voice_handle = None;
+                }
+            }
+            VoiceEvent::Transcript { text, submit } => {
+                self.handle_inject_message(InjectMessage { text, submit });
+            }
+            VoiceEvent::Info(msg) => {
+                self.push_local_message("voice", msg);
+            }
+            VoiceEvent::Error(err) => {
+                self.voice_state = VoiceState::Off;
+                self.voice_handle = None;
+                self.push_error_message(format!("Voice: {err}"));
+            }
+        }
+    }
+
+    /// Formatted badge text and accent color when voice capture is active.
+    pub(super) fn voice_status_badge(&self) -> Option<(&'static str, ratatui::style::Color)> {
+        match self.voice_state {
+            VoiceState::Off => None,
+            VoiceState::Connecting => Some(("◌ MIC connecting…", theme::BADGE_BG_TASK)),
+            VoiceState::Listening => Some(("● MIC listening (^G)", theme::STATUS_ENABLED)),
+            VoiceState::Speaking => Some(("● REC speaking (^G flush)", theme::HEADER_ERROR)),
+            VoiceState::Transcribing => Some(("◌ STT transcribing…", theme::BADGE_BG_TASK)),
         }
     }
 
@@ -952,6 +1054,11 @@ impl TuiApp {
             }
         }
 
+        let mut voice_rx = self.voice_rx.take();
+        if self.config.voice.enabled {
+            self.start_voice(self.voice_mode);
+        }
+
         'main_loop: loop {
             if dirty {
                 terminal.draw(|f| self.draw(f))?;
@@ -1070,9 +1177,31 @@ impl TuiApp {
                         }
                     }
                 }
+                maybe_voice = async {
+                    match voice_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending::<Option<VoiceEvent>>().await,
+                    }
+                } => {
+                    match maybe_voice {
+                        Some(ev) => {
+                            self.handle_voice_event(ev);
+                            dirty = true;
+                            if let Some(rx) = voice_rx.as_mut() {
+                                while let Ok(next_ev) = rx.try_recv() {
+                                    self.handle_voice_event(next_ev);
+                                }
+                            }
+                        }
+                        None => {
+                            voice_rx = None;
+                        }
+                    }
+                }
             }
         }
 
+        self.stop_voice();
         restore_terminal(terminal.backend_mut(), keyboard_enhanced);
         Ok(())
     }

@@ -186,6 +186,75 @@ fn parse_listen_flag() {
 }
 
 #[test]
+fn parse_voice_flag_and_subcommands() {
+    let cli = CliArgs::parse_from(["--voice"].into_iter().map(String::from), None).unwrap();
+    assert!(cli.voice);
+
+    let check = CliArgs::parse_from(
+        ["voice", "check", "--url", "http://10.0.0.15:8000"]
+            .into_iter()
+            .map(String::from),
+        None,
+    )
+    .unwrap();
+    assert!(matches!(
+        check.command,
+        Some(archon::cli::ArchonCommand::Voice(ref g))
+            if matches!(
+                g.command,
+                archon::cli::VoiceCommand::Check { ref url }
+                    if url.as_deref() == Some("http://10.0.0.15:8000")
+            )
+    ));
+
+    let mic = CliArgs::parse_from(
+        [
+            "voice", "mic", "--loop", "--inject", "--submit", "--skill", "feature", "--lang",
+            "auto",
+        ]
+        .into_iter()
+        .map(String::from),
+        None,
+    )
+    .unwrap();
+    assert!(matches!(
+        mic.command,
+        Some(archon::cli::ArchonCommand::Voice(ref g))
+            if matches!(
+                g.command,
+                archon::cli::VoiceCommand::Mic {
+                    keep_listening: true,
+                    inject: true,
+                    submit: true,
+                    ref skill,
+                    ref lang,
+                    ..
+                } if skill.as_deref() == Some("feature") && lang.as_deref() == Some("auto")
+            )
+    ));
+
+    let file = CliArgs::parse_from(
+        ["voice", "file", "clip.wav", "--lang", "de"]
+            .into_iter()
+            .map(String::from),
+        None,
+    )
+    .unwrap();
+    assert!(matches!(
+        file.command,
+        Some(archon::cli::ArchonCommand::Voice(ref g))
+            if matches!(
+                g.command,
+                archon::cli::VoiceCommand::File {
+                    ref path,
+                    ref lang,
+                    ..
+                } if path == std::path::Path::new("clip.wav") && lang.as_deref() == Some("de")
+            )
+    ));
+}
+
+#[test]
 fn parse_profile_flag() {
     let cli = CliArgs::parse_from(["-P", "work"].into_iter().map(String::from), None).unwrap();
     assert_eq!(cli.profile.as_deref(), Some("work"));

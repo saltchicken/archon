@@ -76,9 +76,85 @@ pub struct SendCommand {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum VoiceCommand {
+    /// Capture from local microphone (one-shot by default; pass --loop for continuous)
+    Mic {
+        /// Keep listening after each utterance instead of stopping after the first transcript
+        #[arg(name = "loop", long = "loop")]
+        keep_listening: bool,
+        /// Override `speaches` server URL (defaults to `[voice].server_url`)
+        #[arg(long)]
+        url: Option<String>,
+        /// Override Whisper model ID (defaults to `[voice].model`)
+        #[arg(short, long)]
+        model: Option<String>,
+        /// Override target language (BCP-47, e.g. "en", "de", or "auto")
+        #[arg(short, long)]
+        lang: Option<String>,
+        /// Forward transcribed utterances to a running Archon instance via IPC
+        #[arg(long)]
+        inject: bool,
+        /// Auto-submit injected text instead of staging in the prompt box (requires --inject)
+        #[arg(long)]
+        submit: bool,
+        /// Prepend `@<NAME>` to injected transcripts (requires --inject)
+        #[arg(long)]
+        skill: Option<String>,
+        /// Archon IPC host (defaults to `ipc.host`, or 127.0.0.1)
+        #[arg(long)]
+        host: Option<String>,
+        /// Archon IPC port (defaults to `ipc.port`, or 47810)
+        #[arg(long)]
+        port: Option<u16>,
+    },
+    /// Transcribe an audio file via `speaches` and print (or inject) the transcript
+    File {
+        /// Path to audio file (WAV, MP3, OGG, FLAC, M4A, etc.)
+        path: PathBuf,
+        /// Override `speaches` server URL (defaults to `[voice].server_url`)
+        #[arg(long)]
+        url: Option<String>,
+        /// Override Whisper model ID (defaults to `[voice].model`)
+        #[arg(short, long)]
+        model: Option<String>,
+        /// Override target language (BCP-47, e.g. "en", "de", or "auto")
+        #[arg(short, long)]
+        lang: Option<String>,
+        /// Forward transcript to a running Archon instance via IPC
+        #[arg(long)]
+        inject: bool,
+        /// Auto-submit injected text instead of staging in the prompt box (requires --inject)
+        #[arg(long)]
+        submit: bool,
+        /// Prepend `@<NAME>` to injected transcript (requires --inject)
+        #[arg(long)]
+        skill: Option<String>,
+        /// Archon IPC host (defaults to `ipc.host`, or 127.0.0.1)
+        #[arg(long)]
+        host: Option<String>,
+        /// Archon IPC port (defaults to `ipc.port`, or 47810)
+        #[arg(long)]
+        port: Option<u16>,
+    },
+    /// Verify default microphone availability and `speaches` server health
+    Check {
+        /// Override `speaches` server URL (defaults to `[voice].server_url`)
+        #[arg(long)]
+        url: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
+pub struct VoiceGroup {
+    #[command(subcommand)]
+    pub command: VoiceCommand,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum ArchonCommand {
     Skill(SkillGroup),
     Send(SendCommand),
+    Voice(VoiceGroup),
 }
 
 #[derive(Debug, Parser)]
@@ -192,10 +268,14 @@ pub struct CliArgs {
     #[arg(long)]
     pub listen: bool,
 
+    /// Start TUI with built-in voice-to-text listening active
+    #[arg(long)]
+    pub voice: bool,
+
     /// Positional argument(s): always treated as the prompt (joined with spaces)
     pub positional: Vec<String>,
 
-    /// Subcommand (`skill`, `send`)
+    /// Subcommand (`skill`, `send`, `voice`)
     #[command(subcommand)]
     pub command: Option<ArchonCommand>,
 

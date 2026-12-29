@@ -728,6 +728,17 @@ impl TuiApp {
                 Style::default().fg(theme::MODAL_HINT),
             )));
         }
+        if let Some((voice_label, voice_color)) = self.voice_status_badge() {
+            block = block.title_top(
+                Line::from(Span::styled(
+                    format!(" {voice_label} "),
+                    Style::default()
+                        .fg(voice_color)
+                        .add_modifier(Modifier::BOLD),
+                ))
+                .right_aligned(),
+            );
+        }
         self.text_area.set_block(block);
 
         let prompt_cursor_visible =
@@ -2248,6 +2259,7 @@ impl TuiApp {
                 "State Inspector (Config / Tools / Context — Tab or 1-3)",
             ),
             entry("^P", "Persistent memory"),
+            entry("^G", "Voice input toggle (flush while speaking)"),
             entry("^T", "Toggle tools on/off"),
             entry("^V", "Paste clipboard image"),
             entry("^F", "Import image / video file"),

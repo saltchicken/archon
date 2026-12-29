@@ -31,6 +31,7 @@ pub(super) enum SlashCommand {
     Tools,
     Unpin,
     Videos,
+    Voice,
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -737,6 +738,60 @@ pub(super) const COMMAND_SPECS: &[CommandSpec] = &[
             repeatable: false,
             description: "Session audio handle to play directly",
         }],
+        submit_on_enter: true,
+    },
+    CommandSpec {
+        command: SlashCommand::Voice,
+        name: "voice",
+        category: CommandCategory::Tools,
+        summary: "Toggle or configure built-in voice-to-text capture (speaches STT)",
+        shortcut: Some("^G"),
+        usage: "/voice [on | off | loop | status | submit [on|off] | lang <code>]",
+        subcommands: &[
+            SubcommandSpec {
+                name: "on",
+                summary: "Start one-shot voice capture",
+                args: &[],
+            },
+            SubcommandSpec {
+                name: "off",
+                summary: "Stop active voice capture and release microphone",
+                args: &[],
+            },
+            SubcommandSpec {
+                name: "loop",
+                summary: "Start continuous listening across utterances",
+                args: &[],
+            },
+            SubcommandSpec {
+                name: "status",
+                summary: "Show voice config, microphone device, and speaches server health",
+                args: &[],
+            },
+            SubcommandSpec {
+                name: "submit",
+                summary: "Toggle or set auto-submit for voice transcripts",
+                args: &[ArgSpec {
+                    name: "mode",
+                    kind: ArgKind::Choices(&["on", "off"]),
+                    required: false,
+                    repeatable: false,
+                    description: "Enable or disable auto-submit (omit to toggle)",
+                }],
+            },
+            SubcommandSpec {
+                name: "lang",
+                summary: "Show or set transcription language (BCP-47 or 'auto')",
+                args: &[ArgSpec {
+                    name: "code",
+                    kind: ArgKind::FreeText,
+                    required: false,
+                    repeatable: false,
+                    description: "Language code (e.g. en, de, auto)",
+                }],
+            },
+        ],
+        args: &[],
         submit_on_enter: true,
     },
 ];

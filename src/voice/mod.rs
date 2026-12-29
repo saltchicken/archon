@@ -1,12 +1,15 @@
 //! Built-in voice-to-text pipeline backed by local Earshot VAD, `cpal`
 //! microphone capture, and a `speaches` (OpenAI-compatible Whisper) STT server.
 
+pub mod cli;
+pub mod controller;
 pub mod mic;
 pub mod resample;
 pub mod stt;
 pub mod vad;
 pub mod wav;
 
+pub use controller::{VoiceEvent, VoiceHandle, VoiceSessionOptions, VoiceState};
 pub use mic::MicCapture;
 pub use stt::SpeachesClient;
 pub use vad::{VadAction, VadConfig, VadSegmenter};

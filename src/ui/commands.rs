@@ -789,6 +789,10 @@ impl TuiApp {
                 self.handle_audio_slash_command(raw_prompt, args);
                 false
             }
+            Some(SlashCommand::Voice) => {
+                self.handle_voice_slash_command(raw_prompt, args);
+                false
+            }
             Some(SlashCommand::Help) => {
                 self.record_prompt_and_clear(raw_prompt);
                 self.help_scroll = 0;
@@ -976,6 +980,130 @@ impl TuiApp {
         // Stage in the prompt box for review (or busy fallback) without
         // clobbering active confirmation or utility modals.
         self.stage_text_in_prompt(&msg.text, "\n");
+    }
+
+    fn handle_voice_slash_command(&mut self, raw_prompt: &str, args: &str) {
+        self.record_prompt_and_clear(raw_prompt);
+        let trimmed = args.trim();
+        let (sub, rest) = match trimmed.split_once(char::is_whitespace) {
+            Some((s, r)) => (s.to_ascii_lowercase(), r.trim()),
+            None => (trimmed.to_ascii_lowercase(), ""),
+        };
+
+        match sub.as_str() {
+            "" => {
+                if self.voice_state == crate::voice::VoiceState::Off {
+                    self.start_voice(self.voice_mode);
+                } else {
+                    self.stop_voice();
+                }
+            }
+            "on" | "start" | "oneshot" => {
+                self.voice_mode = crate::config::VoiceMode::Oneshot;
+                self.start_voice(crate::config::VoiceMode::Oneshot);
+            }
+            "loop" | "continuous" => {
+                self.voice_mode = crate::config::VoiceMode::Continuous;
+                self.start_voice(crate::config::VoiceMode::Continuous);
+            }
+            "off" | "stop" => {
+                self.stop_voice();
+            }
+            "submit" => {
+                match rest.to_ascii_lowercase().as_str() {
+                    "" => self.voice_submit = !self.voice_submit,
+                    "on" | "true" | "1" => self.voice_submit = true,
+                    "off" | "false" | "0" => self.voice_submit = false,
+                    _ => {
+                        self.push_error_message("Usage: /voice submit [on|off]".into());
+                        return;
+                    }
+                }
+                let state = if self.voice_submit { "ON" } else { "OFF" };
+                self.push_local_message("voice", format!("Voice auto-submit: {state}"));
+            }
+            "lang" | "language" => {
+                if rest.is_empty() {
+                    let display = if self.voice_language.trim().is_empty() {
+                        "auto"
+                    } else {
+                        self.voice_language.trim()
+                    };
+                    self.push_local_message("voice", format!("Voice language: {display}"));
+                } else {
+                    self.voice_language = rest.to_string();
+                    self.push_local_message(
+                        "voice",
+                        format!("Voice language set to: {}", self.voice_language),
+                    );
+                }
+            }
+            "status" => {
+                let mode_str = match self.voice_mode {
+                    crate::config::VoiceMode::Oneshot => "oneshot",
+                    crate::config::VoiceMode::Continuous => "continuous",
+                };
+                let lang_str = if self.voice_language.trim().is_empty() {
+                    "auto".to_string()
+                } else {
+                    self.voice_language.trim().to_string()
+                };
+                let submit_str = if self.voice_submit { "on" } else { "off" };
+                let state_str = self.voice_state.label();
+                let url = self.config.voice.resolved_server_url().to_string();
+                let model = self.config.voice.resolved_model().to_string();
+
+                let config_clone = self.config.clone();
+                let tx = self.voice_tx.clone();
+                tokio::spawn(async move {
+                    let mic_line = match tokio::task::spawn_blocking(
+                        crate::voice::MicCapture::check_default_device,
+                    )
+                    .await
+                    {
+                        Ok(Ok(desc)) => format!("Mic:      {desc}"),
+                        Ok(Err(e)) => format!("Mic:      unavailable ({e})"),
+                        Err(e) => format!("Mic:      check failed ({e})"),
+                    };
+
+                    let server_line = match crate::voice::SpeachesClient::from_config(
+                        &config_clone,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await
+                    {
+                        Ok(client) => match client.health_check().await {
+                            Ok(()) => match client.list_models().await {
+                                Ok(models) if !models.is_empty() => format!(
+                                    "Server:   OK ({url}) — {} model(s) available",
+                                    models.len()
+                                ),
+                                _ => format!("Server:   OK ({url})"),
+                            },
+                            Err(e) => format!("Server:   UNREACHABLE ({url}) — {e}"),
+                        },
+                        Err(e) => format!("Server:   CONFIG ERROR ({url}) — {e}"),
+                    };
+
+                    let report = format!(
+                        "State:    {state_str}\n\
+                         Mode:     {mode_str} (submit: {submit_str}, lang: {lang_str})\n\
+                         Model:    {model}\n\
+                         {mic_line}\n\
+                         {server_line}"
+                    );
+                    let _ = tx.send(crate::voice::VoiceEvent::Info(report));
+                });
+            }
+            _ => {
+                self.push_error_message(
+                    "Usage: /voice [on | off | loop | status | submit [on|off] | lang <code>]"
+                        .into(),
+                );
+            }
+        }
     }
 }
 
@@ -2080,6 +2208,66 @@ mod tests {
                 .unwrap()
                 .content
                 .contains("Usage: /audio")
+        );
+    }
+
+    #[test]
+    fn voice_slash_command_updates_submit_lang_and_handles_events() {
+        assert_eq!(SlashCommand::from_name("voice"), Some(SlashCommand::Voice));
+
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = TuiApp::new(
+            "test-model".into(),
+            crate::config::Config::default(),
+            cmd_tx,
+        );
+        assert_eq!(app.voice_state, crate::voice::VoiceState::Off);
+        assert!(app.voice_status_badge().is_none());
+
+        app.text_area = create_text_area_with("/voice submit on");
+        app.submit_prompt();
+        assert!(app.voice_submit);
+        assert!(app.messages.last().unwrap().content.contains("ON"));
+
+        app.text_area = create_text_area_with("/voice submit off");
+        app.submit_prompt();
+        assert!(!app.voice_submit);
+        assert!(app.messages.last().unwrap().content.contains("OFF"));
+
+        app.text_area = create_text_area_with("/voice lang auto");
+        app.submit_prompt();
+        assert_eq!(app.voice_language, "auto");
+        assert!(app.messages.last().unwrap().content.contains("auto"));
+
+        // Voice events update state badge and inject transcripts into the prompt box.
+        app.handle_voice_event(crate::voice::VoiceEvent::StateChanged(
+            crate::voice::VoiceState::Speaking,
+        ));
+        assert_eq!(app.voice_state, crate::voice::VoiceState::Speaking);
+        let (badge, _) = app.voice_status_badge().unwrap();
+        assert!(badge.contains("speaking"), "got: {badge}");
+
+        app.handle_voice_event(crate::voice::VoiceEvent::Transcript {
+            text: "check voice integration".into(),
+            submit: false,
+        });
+        assert_eq!(app.text_area.lines().join("\n"), "check voice integration");
+
+        // Error resets state to Off and logs an error message.
+        app.handle_voice_event(crate::voice::VoiceEvent::Error("server down".into()));
+        assert_eq!(app.voice_state, crate::voice::VoiceState::Off);
+        assert_eq!(app.messages.last().unwrap().role, "error");
+        assert!(app.messages.last().unwrap().content.contains("server down"));
+
+        app.text_area = create_text_area_with("/voice bogus");
+        app.submit_prompt();
+        assert_eq!(app.messages.last().unwrap().role, "error");
+        assert!(
+            app.messages
+                .last()
+                .unwrap()
+                .content
+                .contains("Usage: /voice")
         );
     }
 }

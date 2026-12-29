@@ -63,6 +63,16 @@ pub(super) fn stop_active_playback() -> bool {
     }
 }
 
+/// Returns `true` while a TTS playback stream is currently active (not cancelled).
+/// Used by voice capture to suppress acoustic echo in continuous listening mode.
+pub(crate) fn is_playback_active() -> bool {
+    ACTIVE_PLAYBACK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|h| !h.is_cancelled())
+}
+
 fn register_active_playback(handle: ActivePlaybackHandle) {
     let prev = {
         let mut guard = ACTIVE_PLAYBACK.lock().unwrap_or_else(|e| e.into_inner());

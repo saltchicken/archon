@@ -124,6 +124,9 @@ async fn main() -> Result<()> {
                 println!("{reply}");
                 Ok(())
             }
+            archon::cli::ArchonCommand::Voice(group) => {
+                archon::voice::cli::handle_command(group.command, &config).await
+            }
         };
         if let Err(e) = result {
             eprintln!("{e}");
@@ -157,6 +160,9 @@ async fn main() -> Result<()> {
     if cli_args.listen {
         config.ipc.enabled = true;
     }
+    if cli_args.voice {
+        config.voice.enabled = true;
+    }
     let registry_root = workspace_root_from_config(&config).unwrap_or_else(|_| cwd.clone());
     ProcessRegistry::global().init_root(registry_root)?;
     if let Some(ref allowed) = cli_args.allowed_tools {
@@ -177,6 +183,9 @@ async fn main() -> Result<()> {
     info!("Archon starting up. Config loaded successfully.");
     if cli_args.listen && cli_args.headless {
         warn!("--listen has no effect in headless mode; ignoring.");
+    }
+    if cli_args.voice && cli_args.headless {
+        warn!("--voice has no effect in headless mode; ignoring.");
     }
 
     // Atomically bind the loopback IPC listener before provider preflight or

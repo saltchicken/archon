@@ -1501,6 +1501,10 @@ impl TuiApp {
                 self.open_memory_modal();
                 true
             }
+            KeyCode::Char('g') => {
+                self.toggle_voice_hotkey();
+                true
+            }
             _ => false,
         }
     }

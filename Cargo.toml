@@ -1,7 +1,3 @@
-[workspace]
-members = [".", "archon-voice"]
-default-members = ["."]
-
 [package]
 name = "archon"
 version = "1.0.0"

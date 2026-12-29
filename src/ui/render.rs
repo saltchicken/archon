@@ -909,6 +909,30 @@ impl TuiApp {
                 Span::raw(" (^P)"),
             ]),
             Line::from(vec![
+                Span::raw("Voice:   "),
+                Span::styled(
+                    self.voice_state.label(),
+                    Style::default().fg(match self.voice_state {
+                        crate::voice::VoiceState::Off => theme::STATUS_DISABLED,
+                        crate::voice::VoiceState::Listening => theme::STATUS_ENABLED,
+                        crate::voice::VoiceState::Speaking => theme::HEADER_ERROR,
+                        crate::voice::VoiceState::Connecting
+                        | crate::voice::VoiceState::Transcribing => theme::BADGE_BG_TASK,
+                    }),
+                ),
+                Span::styled(
+                    format!(
+                        " · {}",
+                        truncate_str(
+                            self.config.voice.resolved_server_url(),
+                            max_width.saturating_sub(24).max(16)
+                        )
+                    ),
+                    Style::default().fg(theme::MODAL_MUTED),
+                ),
+                Span::raw(" (^G)"),
+            ]),
+            Line::from(vec![
                 Span::raw("GitRoot: "),
                 toggle_badge(
                     self.config.app.git_root,
@@ -1214,6 +1238,14 @@ impl TuiApp {
         }
         if !badges.is_empty() {
             title_spans.push(Span::raw(badges));
+        }
+        if let Some((voice_label, voice_color)) = self.voice_status_badge() {
+            title_spans.push(Span::styled(
+                format!(" [{voice_label}]"),
+                Style::default()
+                    .fg(voice_color)
+                    .add_modifier(Modifier::BOLD),
+            ));
         }
         let chat_title = Line::from(title_spans);
         f.render_widget(

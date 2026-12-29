@@ -67,6 +67,9 @@ pub enum VadAction {
     Utterance(Vec<f32>),
 }
 
+#[cfg(test)]
+type TestVoicePredicate = Box<dyn FnMut(&[f32; VAD_FRAME_SAMPLES]) -> bool + Send>;
+
 /// Frame-by-frame VAD utterance segmenter.
 pub struct VadSegmenter {
     /// Heap-allocated because `earshot::Detector` is large on the stack.
@@ -78,6 +81,8 @@ pub struct VadSegmenter {
     voiced_samples: usize,
     speaking: bool,
     silence_frames: usize,
+    #[cfg(test)]
+    test_predicate: Option<TestVoicePredicate>,
 }
 
 impl VadSegmenter {
@@ -95,7 +100,20 @@ impl VadSegmenter {
             voiced_samples: 0,
             speaking: false,
             silence_frames: 0,
+            #[cfg(test)]
+            test_predicate: None,
         }
+    }
+
+    /// Creates a segmenter driven by a deterministic voice predicate (unit tests only).
+    #[cfg(test)]
+    pub(crate) fn with_test_predicate<F>(config: VadConfig, predicate: F) -> Self
+    where
+        F: FnMut(&[f32; VAD_FRAME_SAMPLES]) -> bool + Send + 'static,
+    {
+        let mut seg = Self::with_config(config);
+        seg.test_predicate = Some(Box::new(predicate));
+        seg
     }
 
     pub fn is_speaking(&self) -> bool {
@@ -115,11 +133,19 @@ impl VadSegmenter {
             {
                 *dst = src;
             }
-            let is_voice = self.detector.predict_f32(&frame) > self.config.threshold;
+            let is_voice = self.classify_frame(&frame);
             self.step_frame(&frame, is_voice, &mut actions);
         }
 
         actions
+    }
+
+    fn classify_frame(&mut self, frame: &[f32; VAD_FRAME_SAMPLES]) -> bool {
+        #[cfg(test)]
+        if let Some(ref mut pred) = self.test_predicate {
+            return pred(frame);
+        }
+        self.detector.predict_f32(frame) > self.config.threshold
     }
 
     /// Feeds samples using a caller-supplied voice predicate (used in unit tests).

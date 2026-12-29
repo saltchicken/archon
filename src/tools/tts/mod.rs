@@ -9,6 +9,8 @@ mod client;
 mod controls;
 mod playback;
 
+pub(crate) use playback::is_playback_active;
+
 use self::{
     client::{ZonosClient, format_speaker_list},
     controls::{
