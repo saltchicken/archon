@@ -487,7 +487,7 @@ impl Provider {
             .then(|| tools::TurnToolSet::new(config, session_tools, active_skill).schemas())
             .filter(|t| !t.is_empty());
 
-        let effective_system_prompt = crate::skills::compose_system_prompt_for_turn(
+        let effective_system_prompt = crate::skills::compose_system_prompt_for_session(
             &turn.system_prompt,
             active_skill,
             skill_args,
@@ -497,6 +497,7 @@ impl Provider {
             turn.enable_tools,
             session_tools,
             pinned_pages,
+            session_id,
         );
 
         let mut sanitized_messages = sanitize_messages_for_turn(messages);
@@ -505,17 +506,8 @@ impl Provider {
         {
             append_ephemeral_tail_block(&mut sanitized_messages, plan_block);
         }
-        if turn.enable_tools
-            && let Some(sid) = session_id
-            && let Some(videos_block) = crate::video_registry::format_session_videos_for_prompt(sid)
-        {
-            append_ephemeral_tail_block(&mut sanitized_messages, videos_block);
-        }
-        if turn.enable_tools
-            && let Some(sid) = session_id
-            && let Some(audio_block) = crate::audio_registry::format_session_audio_for_prompt(sid)
-        {
-            append_ephemeral_tail_block(&mut sanitized_messages, audio_block);
+        for block in ephemeral_attachment_blocks_for_turn(turn, session_id) {
+            append_ephemeral_tail_block(&mut sanitized_messages, block);
         }
 
         match self {
@@ -923,6 +915,53 @@ pub(crate) fn active_plan_block_for_turn(
         turn.skill.name.as_deref(),
     );
     tools::plan::format_active_plan_for_prompt(config, sid, ask_user_enabled)
+}
+
+/// Builds ephemeral session attachment catalog blocks (`<session_files>`,
+/// `<session_videos>`, `<session_audio>`) appended to the tail of the message
+/// list so mid-session attaches never invalidate the system-prompt KV cache.
+/// Shared by `Provider::build_turn_payload` and `context_tokens` estimation.
+pub(crate) fn ephemeral_attachment_blocks_for_turn(
+    turn: &TurnConfig,
+    session_id: Option<&str>,
+) -> Vec<String> {
+    let Some(sid) = session_id else {
+        return Vec::new();
+    };
+    let mut blocks = Vec::new();
+    if turn.enable_tools {
+        if let Some(files_block) = crate::file_registry::format_session_files_for_prompt(sid) {
+            blocks.push(files_block);
+        }
+        if let Some(videos_block) = crate::video_registry::format_session_videos_for_prompt(sid) {
+            blocks.push(videos_block);
+        }
+        if let Some(audio_block) = crate::audio_registry::format_session_audio_for_prompt(sid) {
+            blocks.push(audio_block);
+        }
+    } else {
+        // When tools are off, inline-pinned files are already in `<pinned_files>`.
+        // Still mention ref-only attached files/dirs so the model knows they exist.
+        let ref_only: Vec<_> = crate::file_registry::list_session_files(sid)
+            .into_iter()
+            .filter(|e| {
+                (e.is_dir && e.path.is_dir()) || (!e.is_dir && !e.inline_pinned && e.path.is_file())
+            })
+            .collect();
+        if !ref_only.is_empty() {
+            use std::fmt::Write as _;
+            let mut out = String::from(
+                "<session_files>\nAttached as ref-only (tools are currently disabled — enable tools or pin inline in State > Context to read their contents):\n",
+            );
+            for e in ref_only {
+                let kind = if e.is_dir { "dir" } else { "ref" };
+                let _ = writeln!(out, "- `{}` [{kind}] `{}`", e.handle(), e.name);
+            }
+            out.push_str("</session_files>");
+            blocks.push(out);
+        }
+    }
+    blocks
 }
 
 /// Appends an ephemeral block (such as `<plan>`) to the tail of the sanitized

@@ -3,6 +3,7 @@ use crate::{
     attachments::ImageAttachment,
     audio_registry::AudioAttachment,
     config::Memory,
+    file_registry::FileAttachment,
     session::{ChatMessage, PinnedPage, SessionSummary, ThoughtPart},
     skills::SkillDefinition,
     tools::{SessionToolState, ToolCall, ToolExecutionOutput, browser::CaptureMode},
@@ -132,6 +133,8 @@ pub enum EngineCommand {
     ClearImages,
     /// Toggle whether session image `#id` is queued in the prompt attachment tray.
     ToggleImageQueued(u64),
+    /// Toggle whether session image `#id` is pinned (pixels stay hydrated across turns).
+    ToggleImagePinned(u64),
     /// Remove a single image `#id` from the session registry.
     RemoveImage(u64),
     /// Toggle whether session video `v#id` is queued in the prompt attachment tray.
@@ -142,6 +145,13 @@ pub enum EngineCommand {
     ToggleAudioQueued(u64),
     /// Remove a single audio `a#id` from the session registry.
     RemoveAudio(u64),
+    /// Toggle inline content pinning (`ref` ↔ `inline`) for attached file `f#id`.
+    ToggleFileInline(u64),
+    /// Remove a single attached file (`is_dir = false`) or directory (`is_dir = true`).
+    RemoveFile {
+        id: u64,
+        is_dir: bool,
+    },
     SendPrompt {
         prompt: String,
         turn: TurnConfig,
@@ -260,6 +270,7 @@ pub enum EngineEvent {
     AttachmentsUpdated(Vec<ImageAttachment>),
     VideosUpdated(Vec<VideoAttachment>),
     AudiosUpdated(Vec<AudioAttachment>),
+    FilesUpdated(Vec<FileAttachment>),
     ChatUpdated {
         session_id: String,
         session_title: String,

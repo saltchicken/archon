@@ -143,9 +143,7 @@ impl TuiApp {
                 let is_loop_guard = m.tool_name.as_deref() == Some("LoopGuard");
                 let mut spans = match m.tool_name.as_deref() {
                     // LoopGuard intervention banners get a dedicated, eye-catching header.
-                    Some("LoopGuard") => {
-                        primary("🛑 LOOPGUARD".to_string(), theme::HEADER_ERROR)
-                    }
+                    Some("LoopGuard") => primary("🛑 LOOPGUARD".to_string(), theme::HEADER_ERROR),
                     Some(summary) => primary(
                         sanitize_line(&format!("TOOL [{summary}]")),
                         theme::HEADER_LOCAL,
@@ -1180,8 +1178,26 @@ impl TuiApp {
         if self.session_is_fork {
             badges.push_str(" 󰘬");
         }
+        let mut ctx_parts: Vec<String> = Vec::new();
         if !self.pinned_pages.is_empty() {
-            badges.push_str(&format!(" [{} pinned]", self.pinned_pages.len()));
+            ctx_parts.push(format!("{} pinned", self.pinned_pages.len()));
+        }
+        let attached_files = self.file_attachments.iter().filter(|f| !f.is_dir).count();
+        let attached_dirs = self.file_attachments.iter().filter(|f| f.is_dir).count();
+        if attached_files > 0 {
+            let noun = if attached_files == 1 { "file" } else { "files" };
+            ctx_parts.push(format!("{attached_files} {noun}"));
+        }
+        if attached_dirs > 0 {
+            let noun = if attached_dirs == 1 { "dir" } else { "dirs" };
+            ctx_parts.push(format!("{attached_dirs} {noun}"));
+        }
+        let pinned_imgs = self.attachments.iter().filter(|a| a.pinned).count();
+        if pinned_imgs > 0 {
+            ctx_parts.push(format!("{pinned_imgs} pinned img"));
+        }
+        if !ctx_parts.is_empty() {
+            badges.push_str(&format!(" [{}]", ctx_parts.join(" · ")));
         }
         if !badges.is_empty() {
             title_spans.push(Span::raw(badges));
@@ -1284,13 +1300,22 @@ mod tests {
         });
 
         let tool_header = header_text(&app, 0);
-        assert!(tool_header.contains("TOOL [workflow]"), "got: {tool_header}");
-        assert!(!tool_header.contains("NOT IN CONTEXT"), "got: {tool_header}");
+        assert!(
+            tool_header.contains("TOOL [workflow]"),
+            "got: {tool_header}"
+        );
+        assert!(
+            !tool_header.contains("NOT IN CONTEXT"),
+            "got: {tool_header}"
+        );
         assert!(!tool_header.contains("+CTX"), "got: {tool_header}");
 
         let shell_header = header_text(&app, 1);
         assert!(shell_header.contains("SHELL"), "got: {shell_header}");
-        assert!(!shell_header.contains("NOT IN CONTEXT"), "got: {shell_header}");
+        assert!(
+            !shell_header.contains("NOT IN CONTEXT"),
+            "got: {shell_header}"
+        );
     }
 
     #[test]
@@ -1911,14 +1936,15 @@ mod tests {
             });
         }
         app.modal = ActiveModal::State;
-        app.state_panel = super::super::StatePanel::Pinned;
+        app.state_panel = super::super::StatePanel::Context;
+        app.state_context_idx = 19;
         app.state_scroll = 999;
 
         let backend = ratatui::backend::TestBackend::new(80, 20);
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
         terminal.draw(|f| app.draw_state_modal(f)).unwrap();
 
-        // Scroll is clamped to the valid range for Pinned (not left unclamped at 999),
+        // Scroll is clamped to the valid range for Context (not left unclamped at 999),
         // and the footer displays the scroll hint when overflowing.
         assert!(
             app.state_scroll > 0 && app.state_scroll < 20,
@@ -1932,7 +1958,7 @@ mod tests {
             .iter()
             .map(|c| c.symbol())
             .collect();
-        assert!(buf_text.contains("Pinned Pages (20)"), "{buf_text}");
+        assert!(buf_text.contains("Context (20 pages)"), "{buf_text}");
         assert!(buf_text.contains("[↑/↓] Scroll"), "{buf_text}");
         assert!(
             !buf_text.contains("State (^B)"),
@@ -2009,6 +2035,7 @@ mod tests {
                 content_hash: "h1".into(),
                 queued_for_prompt: true,
                 sent: false,
+                pinned: false,
             },
             ImageAttachment {
                 id: 2,
@@ -2023,11 +2050,12 @@ mod tests {
                 content_hash: "h2".into(),
                 queued_for_prompt: false,
                 sent: false,
+                pinned: false,
             },
         ];
 
         app.modal = ActiveModal::State;
-        app.state_panel = super::super::StatePanel::Media;
+        app.state_panel = super::super::StatePanel::Context;
 
         let backend = TestBackend::new(100, 32);
         let mut terminal = Terminal::new(backend).unwrap();
@@ -2039,7 +2067,10 @@ mod tests {
             .iter()
             .map(|c| c.symbol())
             .collect();
-        assert!(buf_text.contains("Images (2, 1 queued)"), "{buf_text}");
+        assert!(
+            buf_text.contains("Context (2 img · 1 queued)"),
+            "{buf_text}"
+        );
         assert!(buf_text.contains("i#1 [queued] [paste]"), "{buf_text}");
         assert!(buf_text.contains("i#2 [ref] [generated]"), "{buf_text}");
         assert!(buf_text.contains("← i#1"), "{buf_text}");
@@ -2051,7 +2082,7 @@ mod tests {
 
         // Down moves selection to #2.
         app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
-        assert_eq!(app.state_media_idx, 1);
+        assert_eq!(app.state_context_idx, 1);
 
         // Space toggles prompt queue for #2.
         app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
@@ -2127,13 +2158,14 @@ mod tests {
             content_hash: "h1".into(),
             queued_for_prompt: false,
             sent: true,
+            pinned: false,
         }];
 
         // Chat badge shows `[i#1]` instead of `[+1 img]`.
         assert_eq!(image_badge(&app.messages[0]), " [i#1]");
 
         app.modal = ActiveModal::State;
-        app.state_panel = super::super::StatePanel::Media;
+        app.state_panel = super::super::StatePanel::Context;
 
         let backend = TestBackend::new(110, 32);
         let mut terminal = Terminal::new(backend).unwrap();
@@ -2145,7 +2177,7 @@ mod tests {
             .iter()
             .map(|c| c.symbol())
             .collect();
-        assert!(buf_text.contains("Images (1, 1 visible)"), "{buf_text}");
+        assert!(buf_text.contains("Context (1 img)"), "{buf_text}");
         assert!(buf_text.contains("i#1 [visible] [paste]"), "{buf_text}");
         assert!(buf_text.contains("visible to model (turn 1"), "{buf_text}");
         assert!(
@@ -2292,7 +2324,7 @@ mod tests {
             .collect();
         assert!(sig_buf.contains("/state"), "{sig_buf}");
         assert!(
-            sig_buf.contains("[config|tools|pinned|media|images|videos]"),
+            sig_buf.contains("[config|tools|context|pinned|media|files|images|videos]"),
             "{sig_buf}"
         );
 
@@ -2368,7 +2400,7 @@ mod tests {
             sent: false,
         });
 
-        // Open State Inspector with ^B -> Config tab; Tab cycles through all 4 tabs.
+        // Open State Inspector with ^B -> Config tab; Tab cycles through all 3 tabs.
         app.modal = ActiveModal::None;
         app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
         assert_eq!(app.modal, ActiveModal::State);
@@ -2378,18 +2410,18 @@ mod tests {
         assert_eq!(app.state_panel, super::super::StatePanel::Tools);
 
         app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-        assert_eq!(app.state_panel, super::super::StatePanel::Pinned);
+        assert_eq!(app.state_panel, super::super::StatePanel::Context);
 
-        // `d` in Pinned tab emits UnpinPage for selected page.
+        // `d` on index 0 (pinned page) emits UnpinPage for selected page.
         app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
         assert!(matches!(
             cmd_rx.try_recv().unwrap(),
             EngineCommand::UnpinPage(Some(ref id)) if id == "p1"
         ));
 
-        // `4` jumps directly to Media tab and renders video entry.
-        app.handle_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE));
-        assert_eq!(app.state_panel, super::super::StatePanel::Media);
+        // Down moves to index 1 (video v#1) in the unified Context tab.
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.state_context_idx, 1);
 
         let backend = TestBackend::new(110, 30);
         let mut terminal = Terminal::new(backend).unwrap();
@@ -2402,7 +2434,7 @@ mod tests {
             .map(|c| c.symbol())
             .collect();
         assert!(buf_text.contains("[1] Config"), "{buf_text}");
-        assert!(buf_text.contains("[4] Media (1)"), "{buf_text}");
+        assert!(buf_text.contains("[3] Context (2)"), "{buf_text}");
         assert!(buf_text.contains("v#1"), "{buf_text}");
         assert!(buf_text.contains("scene.mp4"), "{buf_text}");
 
@@ -2508,10 +2540,10 @@ mod tests {
             "{prompt_buf}"
         );
 
-        // Open State -> Media panel and inspect audio entry + actions.
+        // Open State -> Context panel and inspect audio entry + actions.
         app.modal = ActiveModal::State;
-        app.state_panel = super::super::StatePanel::Media;
-        app.state_media_idx = 0;
+        app.state_panel = super::super::StatePanel::Context;
+        app.state_context_idx = 0;
 
         terminal.draw(|f| app.draw(f)).unwrap();
         let media_buf: String = terminal
@@ -2521,7 +2553,7 @@ mod tests {
             .iter()
             .map(|c| c.symbol())
             .collect();
-        assert!(media_buf.contains("[4] Media (1)"), "{media_buf}");
+        assert!(media_buf.contains("[3] Context (1)"), "{media_buf}");
         assert!(media_buf.contains("a#1"), "{media_buf}");
         assert!(media_buf.contains("song.flac"), "{media_buf}");
         assert!(media_buf.contains("48 kHz"), "{media_buf}");
@@ -2539,5 +2571,115 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(app.modal, ActiveModal::Prompt);
         assert_eq!(app.text_area.lines().join("\n"), "a#1 ");
+    }
+
+    #[test]
+    fn context_tab_handles_attached_files_dirs_inline_toggle_and_chat_badge() {
+        use crate::engine::{EngineCommand, EngineEvent};
+        use crate::file_registry::FileAttachment;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("notes.md");
+        let dir = tmp.path().join("external_proj");
+        std::fs::write(&file, "# Architecture\nLine two\n").unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Cargo.toml"), "[package]\n").unwrap();
+
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let mut app = TuiApp::new("test-model".into(), Config::default(), cmd_tx);
+
+        app.handle_engine_event(EngineEvent::FilesUpdated(vec![
+            FileAttachment {
+                id: 1,
+                path: file,
+                name: "notes.md".into(),
+                is_dir: false,
+                size_bytes: 24,
+                line_count: Some(2),
+                is_binary: false,
+                inline_pinned: false,
+                pinned_at: "2026-12-28 12:00:00".into(),
+            },
+            FileAttachment {
+                id: 1,
+                path: dir,
+                name: "external_proj".into(),
+                is_dir: true,
+                size_bytes: 0,
+                line_count: None,
+                is_binary: false,
+                inline_pinned: false,
+                pinned_at: "2026-12-28 12:00:01".into(),
+            },
+        ]));
+
+        // Chat header badge surfaces attached file & dir counts.
+        app.modal = ActiveModal::None;
+        let backend = TestBackend::new(110, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let chat_buf: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(chat_buf.contains("[1 file · 1 dir]"), "{chat_buf}");
+
+        // Open State -> Context tab: shows f#1 [ref] with text preview and d#1 [dir].
+        app.modal = ActiveModal::State;
+        app.state_panel = super::super::StatePanel::Context;
+        app.state_context_idx = 0;
+
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let ctx_buf: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(ctx_buf.contains("[3] Context (2)"), "{ctx_buf}");
+        assert!(ctx_buf.contains("f#1 [ref] notes.md"), "{ctx_buf}");
+        assert!(ctx_buf.contains("d#1 [dir] external_proj/"), "{ctx_buf}");
+        assert!(ctx_buf.contains("# Architecture"), "{ctx_buf}");
+
+        // Space toggles inline pin on f#1.
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        assert!(matches!(
+            cmd_rx.try_recv().unwrap(),
+            EngineCommand::ToggleFileInline(1)
+        ));
+
+        // Down selects d#1 [dir]; Enter inserts `d#1 ` into prompt.
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.state_context_idx, 1);
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let dir_buf: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(dir_buf.contains("Cargo.toml"), "{dir_buf}");
+
+        // `d` emits RemoveFile for d#1.
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert!(matches!(
+            cmd_rx.try_recv().unwrap(),
+            EngineCommand::RemoveFile {
+                id: 1,
+                is_dir: true
+            }
+        ));
+
+        // Enter inserts `d#1 ` into prompt modal.
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.modal, ActiveModal::Prompt);
+        assert_eq!(app.text_area.lines().join("\n"), "d#1 ");
     }
 }

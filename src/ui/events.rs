@@ -3,40 +3,34 @@ use crate::engine::EngineEvent;
 use crate::session::{ChatMessage, SessionSummary, ThoughtPart};
 
 impl TuiApp {
+    fn clamp_state_context_idx(&mut self) {
+        let total = self.total_context_count();
+        if total == 0 {
+            self.state_context_idx = 0;
+            self.state_scroll = 0;
+            self.inline_images.clear_modal_preview();
+        } else {
+            self.state_context_idx = self.state_context_idx.min(total - 1);
+        }
+    }
+
     pub(super) fn handle_engine_event(&mut self, ev: EngineEvent) {
         match ev {
             EngineEvent::AttachmentsUpdated(list) => {
                 self.attachments = list;
-                let total = self.total_media_count();
-                if total == 0 {
-                    self.state_media_idx = 0;
-                    self.state_scroll = 0;
-                    self.inline_images.clear_modal_preview();
-                } else {
-                    self.state_media_idx = self.state_media_idx.min(total - 1);
-                }
+                self.clamp_state_context_idx();
             }
             EngineEvent::VideosUpdated(list) => {
                 self.video_attachments = list;
-                let total = self.total_media_count();
-                if total == 0 {
-                    self.state_media_idx = 0;
-                    self.state_scroll = 0;
-                    self.inline_images.clear_modal_preview();
-                } else {
-                    self.state_media_idx = self.state_media_idx.min(total - 1);
-                }
+                self.clamp_state_context_idx();
             }
             EngineEvent::AudiosUpdated(list) => {
                 self.audio_attachments = list;
-                let total = self.total_media_count();
-                if total == 0 {
-                    self.state_media_idx = 0;
-                    self.state_scroll = 0;
-                    self.inline_images.clear_modal_preview();
-                } else {
-                    self.state_media_idx = self.state_media_idx.min(total - 1);
-                }
+                self.clamp_state_context_idx();
+            }
+            EngineEvent::FilesUpdated(list) => {
+                self.file_attachments = list;
+                self.clamp_state_context_idx();
             }
             EngineEvent::ChatUpdated {
                 session_id,
@@ -198,6 +192,7 @@ impl TuiApp {
             }
             EngineEvent::PinnedPagesUpdated(pages) => {
                 self.pinned_pages = pages;
+                self.clamp_state_context_idx();
             }
             EngineEvent::MessagePreserveUpdated {
                 msg_idx,

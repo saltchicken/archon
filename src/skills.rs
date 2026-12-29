@@ -252,6 +252,36 @@ pub fn compose_system_prompt_for_turn(
     session_tools: &SessionToolState,
     pinned_pages: &[PinnedPage],
 ) -> String {
+    compose_system_prompt_for_session(
+        base_system_prompt,
+        active_skill,
+        skill_args,
+        raw_skill_args,
+        skill_inputs,
+        config,
+        enable_tools,
+        session_tools,
+        pinned_pages,
+        None,
+    )
+}
+
+/// Same as [`compose_system_prompt_for_turn`], additionally injecting any
+/// inline-pinned local files (`<pinned_files>`) for `session_id` alongside
+/// `<pinned_pages>`.
+#[allow(clippy::too_many_arguments)]
+pub fn compose_system_prompt_for_session(
+    base_system_prompt: &str,
+    active_skill: Option<&str>,
+    skill_args: Option<&str>,
+    raw_skill_args: Option<&str>,
+    skill_inputs: &BTreeMap<String, Value>,
+    config: &Config,
+    enable_tools: bool,
+    session_tools: &SessionToolState,
+    pinned_pages: &[PinnedPage],
+    session_id: Option<&str>,
+) -> String {
     let mut sections = Vec::new();
     if !base_system_prompt.trim().is_empty() {
         sections.push(base_system_prompt.trim().to_string());
@@ -266,6 +296,12 @@ pub fn compose_system_prompt_for_turn(
 
     if let Some(pinned_block) = format_pinned_pages_for_prompt(pinned_pages) {
         sections.push(pinned_block);
+    }
+
+    if let Some(sid) = session_id
+        && let Some(pinned_files_block) = crate::file_registry::format_pinned_files_for_prompt(sid)
+    {
+        sections.push(pinned_files_block);
     }
 
     if let Some(skill_name) = active_skill

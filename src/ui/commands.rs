@@ -324,7 +324,7 @@ impl TuiApp {
     /// Bare `/state` defaults to the Config overview; `/state tools @<skill>`
     /// previews the effective tool set for a specific skill.
     fn handle_state_slash_command(&mut self, raw_prompt: &str, args: &str) {
-        const USAGE: &str = "Usage: /state [config | tools [@skill] | pinned | media]";
+        const USAGE: &str = "Usage: /state [config | tools [@skill] | context]";
         self.record_prompt_and_clear(raw_prompt);
         let trimmed = args.trim();
         let (first, rest) = match trimmed.split_once(char::is_whitespace) {
@@ -334,9 +334,11 @@ impl TuiApp {
 
         let (panel, preview_skill) = match first.to_ascii_lowercase().as_str() {
             "" | "config" | "cfg" if rest.is_empty() => (StatePanel::Config, None),
-            "pinned" | "pins" if rest.is_empty() => (StatePanel::Pinned, None),
-            "media" | "images" | "img" | "videos" | "vid" if rest.is_empty() => {
-                (StatePanel::Media, None)
+            "context" | "ctx" | "pinned" | "pins" | "media" | "files" | "images" | "img"
+            | "videos" | "vid" | "audio"
+                if rest.is_empty() =>
+            {
+                (StatePanel::Context, None)
             }
             "tools" => {
                 if rest.is_empty() {
@@ -373,8 +375,7 @@ impl TuiApp {
         };
         self.switch_state_panel(panel);
         self.state_tools_skill = preview_skill;
-        self.state_media_idx = 0;
-        self.state_pinned_idx = 0;
+        self.state_context_idx = 0;
         self.modal = ActiveModal::State;
     }
 
@@ -419,6 +420,60 @@ impl TuiApp {
             Err(err) => {
                 self.push_error_message(err);
             }
+        }
+    }
+
+    fn handle_attach_slash_command(&mut self, raw_prompt: &str, args: &str) {
+        self.record_prompt_and_clear(raw_prompt);
+        self.scroll_to_bottom();
+        let trimmed = args.trim();
+
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("list") {
+            if self.file_attachments.is_empty() {
+                self.push_local_message(
+                    "/attach",
+                    "No files or directories attached in this session.\nAttach any path via `/attach <path>`, drag-and-drop, Ctrl+V (copied file), or Ctrl+F.".to_string(),
+                );
+                return;
+            }
+            use std::fmt::Write as _;
+            let mut out = format!(
+                "Attached files & directories ({}) — press ^B → [3] Context to inspect or toggle inline:\n",
+                self.file_attachments.len()
+            );
+            for f in &self.file_attachments {
+                let mode = if f.is_dir {
+                    "dir"
+                } else if f.inline_pinned {
+                    "inline"
+                } else {
+                    "ref"
+                };
+                let meta = f.format_compact_meta();
+                let meta_part = if f.is_dir || meta.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({meta})")
+                };
+                let _ = writeln!(
+                    out,
+                    "  {} [{mode}] {}{meta_part} -> {}",
+                    f.handle(),
+                    f.name,
+                    f.path.display()
+                );
+            }
+            self.push_local_message("/attach", out.trim_end().to_string());
+            return;
+        }
+
+        let paths = crate::external_files::parse_file_paths_from_text(trimmed);
+        if paths.is_empty() {
+            self.push_error_message("Usage: /attach [path ...]".into());
+            return;
+        }
+        for path in paths {
+            let _ = self.cmd_tx.send(EngineCommand::ImportFile(path));
         }
     }
 
@@ -688,10 +743,20 @@ impl TuiApp {
                 self.handle_state_slash_command(raw_prompt, args);
                 false
             }
+            Some(SlashCommand::Attach) => {
+                self.handle_attach_slash_command(raw_prompt, args);
+                false
+            }
             Some(SlashCommand::Images) => {
                 self.record_prompt_and_clear(raw_prompt);
-                self.switch_state_panel(StatePanel::Media);
-                self.state_media_idx = 0;
+                self.switch_state_panel(StatePanel::Context);
+                self.state_context_idx = self.pinned_pages.len() + self.file_attachments.len();
+                let total = self.total_context_count();
+                if total == 0 {
+                    self.state_context_idx = 0;
+                } else {
+                    self.state_context_idx = self.state_context_idx.min(total - 1);
+                }
                 self.modal = ActiveModal::State;
                 false
             }
@@ -1439,13 +1504,16 @@ mod tests {
             ("/state config", StatePanel::Config),
             ("/state cfg", StatePanel::Config),
             ("/state TOOLS", StatePanel::Tools),
-            ("/state pinned", StatePanel::Pinned),
-            ("/state pins", StatePanel::Pinned),
-            ("/state images", StatePanel::Media),
-            ("/state img", StatePanel::Media),
-            ("/state media", StatePanel::Media),
-            ("/state videos", StatePanel::Media),
-            ("/images", StatePanel::Media),
+            ("/state context", StatePanel::Context),
+            ("/state ctx", StatePanel::Context),
+            ("/state pinned", StatePanel::Context),
+            ("/state pins", StatePanel::Context),
+            ("/state files", StatePanel::Context),
+            ("/state images", StatePanel::Context),
+            ("/state img", StatePanel::Context),
+            ("/state media", StatePanel::Context),
+            ("/state videos", StatePanel::Context),
+            ("/images", StatePanel::Context),
         ] {
             app.modal = ActiveModal::Prompt;
             app.state_scroll = 4;

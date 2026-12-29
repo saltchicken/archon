@@ -10,6 +10,7 @@ use crate::{
     audio_registry::AudioAttachment,
     config::Config,
     engine::BackgroundTaskSnapshot,
+    file_registry::FileAttachment,
     session::PinnedPage,
     skills::{self, SkillArgType, SkillDefinition},
     tools::{
@@ -136,6 +137,7 @@ pub(super) struct CompletionContext<'a> {
     pub attachments: &'a [ImageAttachment],
     pub video_attachments: &'a [VideoAttachment],
     pub audio_attachments: &'a [AudioAttachment],
+    pub file_attachments: &'a [FileAttachment],
     pub pinned_pages: &'a [PinnedPage],
     pub background_tasks: &'a [BackgroundTaskSnapshot],
     pub prompt_history: &'a [String],
@@ -724,6 +726,101 @@ fn try_inline_media_completion(
         return Some(CompletionSnapshot {
             mode,
             title: "Session Images".into(),
+            replace_row: row,
+            replace_start_col: tok_start,
+            replace_end_col: tok_end,
+            candidates,
+            signature: None,
+        });
+    }
+
+    // Attached file handle `f#...`
+    if let Some(rest) = tok_before
+        .strip_prefix("f#")
+        .or_else(|| tok_before.strip_prefix("F#"))
+    {
+        let files: Vec<&FileAttachment> =
+            ctx.file_attachments.iter().filter(|f| !f.is_dir).collect();
+        if files.is_empty() {
+            return None;
+        }
+        let mut candidates = Vec::new();
+        for f in files {
+            let label = format!("f#{}", f.id);
+            let id_str = f.id.to_string();
+            let matched = fuzzy_match(rest, &id_str)
+                .map(|(sc, idx)| (sc + 50, offset_indices(idx, 2)))
+                .or_else(|| fuzzy_match(rest, &f.name).map(|(sc, _)| (sc, Vec::new())));
+            let Some((score, match_indices)) = matched else {
+                continue;
+            };
+            let mode_tag = if f.inline_pinned {
+                " [inline]"
+            } else {
+                " [ref]"
+            };
+            let meta = f.format_compact_meta();
+            candidates.push(CompletionCandidate {
+                label: label.clone(),
+                insert_text: label,
+                append_space: true,
+                kind: CandidateKind::Path,
+                description: format!("{} ({meta}){mode_tag}", f.name),
+                shortcut: None,
+                detail: Some(f.path.display().to_string()),
+                match_indices,
+                score,
+                submit_on_enter: false,
+            });
+        }
+        candidates.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.label.cmp(&b.label)));
+        return Some(CompletionSnapshot {
+            mode,
+            title: "Attached Files".into(),
+            replace_row: row,
+            replace_start_col: tok_start,
+            replace_end_col: tok_end,
+            candidates,
+            signature: None,
+        });
+    }
+
+    // Attached directory handle `d#...`
+    if let Some(rest) = tok_before
+        .strip_prefix("d#")
+        .or_else(|| tok_before.strip_prefix("D#"))
+    {
+        let dirs: Vec<&FileAttachment> = ctx.file_attachments.iter().filter(|f| f.is_dir).collect();
+        if dirs.is_empty() {
+            return None;
+        }
+        let mut candidates = Vec::new();
+        for d in dirs {
+            let label = format!("d#{}", d.id);
+            let id_str = d.id.to_string();
+            let matched = fuzzy_match(rest, &id_str)
+                .map(|(sc, idx)| (sc + 50, offset_indices(idx, 2)))
+                .or_else(|| fuzzy_match(rest, &d.name).map(|(sc, _)| (sc, Vec::new())));
+            let Some((score, match_indices)) = matched else {
+                continue;
+            };
+            candidates.push(CompletionCandidate {
+                label: label.clone(),
+                insert_text: label,
+                append_space: true,
+                kind: CandidateKind::Dir,
+                description: format!("{}/ [dir]", d.name),
+                shortcut: None,
+                detail: Some(d.path.display().to_string()),
+                match_indices,
+                score,
+                submit_on_enter: false,
+            });
+        }
+        candidates.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.label.cmp(&b.label)));
+        return Some(CompletionSnapshot {
+            mode,
+            title: "Attached Directories".into(),
             replace_row: row,
             replace_start_col: tok_start,
             replace_end_col: tok_end,
@@ -1974,6 +2071,7 @@ mod tests {
             attachments: &[],
             video_attachments: &[],
             audio_attachments: &[],
+            file_attachments: &[],
             pinned_pages: &[],
             background_tasks: &[],
             prompt_history: &[],
@@ -2162,6 +2260,7 @@ mod tests {
             content_hash: "abc".into(),
             queued_for_prompt: true,
             sent: false,
+            pinned: false,
         }];
         let vids = vec![VideoAttachment {
             id: 2,
@@ -2196,11 +2295,36 @@ mod tests {
             queued_for_prompt: false,
             sent: false,
         }];
+        let files = vec![
+            FileAttachment {
+                id: 1,
+                path: PathBuf::from("/tmp/notes.md"),
+                name: "notes.md".into(),
+                is_dir: false,
+                size_bytes: 512,
+                line_count: Some(12),
+                is_binary: false,
+                inline_pinned: false,
+                pinned_at: String::new(),
+            },
+            FileAttachment {
+                id: 1,
+                path: PathBuf::from("/tmp/docs"),
+                name: "docs".into(),
+                is_dir: true,
+                size_bytes: 0,
+                line_count: None,
+                is_binary: false,
+                inline_pinned: false,
+                pinned_at: String::new(),
+            },
+        ];
         let ctx = CompletionContext {
             config: &cfg,
             attachments: &imgs,
             video_attachments: &vids,
             audio_attachments: &audios,
+            file_attachments: &files,
             pinned_pages: &[],
             background_tasks: &[],
             prompt_history: &[],
@@ -2221,6 +2345,16 @@ mod tests {
         assert_eq!(aud_snap.candidates.len(), 1);
         assert_eq!(aud_snap.candidates[0].label, "a#3");
         assert_eq!(aud_snap.replace_start_col, 6);
+
+        let file_snap = compute_completion(&["Read f#".into()], 0, 7, &ctx);
+        assert_eq!(file_snap.candidates.len(), 1);
+        assert_eq!(file_snap.candidates[0].label, "f#1");
+        assert_eq!(file_snap.replace_start_col, 5);
+
+        let dir_snap = compute_completion(&["Search d#".into()], 0, 9, &ctx);
+        assert_eq!(dir_snap.candidates.len(), 1);
+        assert_eq!(dir_snap.candidates[0].label, "d#1");
+        assert_eq!(dir_snap.replace_start_col, 7);
 
         // Bare `#1` and `#heading` do NOT trigger image completion (hard cutover to `i#`).
         assert!(
@@ -2263,6 +2397,7 @@ mod tests {
             attachments: &[],
             video_attachments: &[],
             audio_attachments: &[],
+            file_attachments: &[],
             pinned_pages: &[],
             background_tasks: &[],
             prompt_history: &history,

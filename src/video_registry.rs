@@ -294,6 +294,14 @@ pub fn remove_video(session_id: &str, id: u64) -> bool {
     SESSION_VIDEOS.remove(session_id, id)
 }
 
+pub fn restore_session(session_id: &str, entries: Vec<VideoAttachment>) {
+    SESSION_VIDEOS.restore(session_id, entries);
+}
+
+pub fn clone_session(from_id: &str, to_id: &str) {
+    SESSION_VIDEOS.clone_session(from_id, to_id);
+}
+
 pub fn get_by_id(session_id: &str, id: u64) -> Option<VideoAttachment> {
     SESSION_VIDEOS.get_by_id(session_id, id)
 }

@@ -44,18 +44,66 @@ impl CoreEngine {
         self.emit_audios_updated();
     }
 
+    pub(super) async fn persist_session_files(&mut self) {
+        if !self.save_session {
+            return;
+        }
+        self.flush_save_task().await;
+        let sessions = Arc::clone(&self.sessions);
+        let id = self.session.id.clone();
+        let files = crate::file_registry::list_session_files(&id);
+        if let Err(e) = spawn_and_flatten(move || sessions.save_session_files(&id, &files)).await {
+            error!("Failed to persist session files: {e}");
+        }
+    }
+
+    pub(super) async fn persist_session_videos(&mut self) {
+        if !self.save_session {
+            return;
+        }
+        self.flush_save_task().await;
+        let sessions = Arc::clone(&self.sessions);
+        let id = self.session.id.clone();
+        let videos = crate::video_registry::list_session_videos(&id);
+        if let Err(e) = spawn_and_flatten(move || sessions.save_session_videos(&id, &videos)).await
+        {
+            error!("Failed to persist session videos: {e}");
+        }
+    }
+
+    pub(super) async fn persist_session_audios(&mut self) {
+        if !self.save_session {
+            return;
+        }
+        self.flush_save_task().await;
+        let sessions = Arc::clone(&self.sessions);
+        let id = self.session.id.clone();
+        let audios = crate::audio_registry::list_session_audios(&id);
+        if let Err(e) = spawn_and_flatten(move || sessions.save_session_audios(&id, &audios)).await
+        {
+            error!("Failed to persist session audios: {e}");
+        }
+    }
+
+    pub(super) fn emit_files_updated(&mut self) {
+        self.last_emitted_files_rev = crate::file_registry::revision(&self.session.id);
+        let list = crate::file_registry::list_session_files(&self.session.id);
+        let _ = self.tx.send(EngineEvent::FilesUpdated(list));
+    }
+
     pub(super) fn emit_videos_updated(&mut self) {
         self.last_emitted_videos_rev = crate::video_registry::revision(&self.session.id);
         let list = crate::video_registry::list_session_videos(&self.session.id);
         let _ = self.tx.send(EngineEvent::VideosUpdated(list));
     }
 
-    pub(super) fn sync_videos_if_changed(&mut self) {
+    pub(super) fn sync_videos_if_changed(&mut self) -> bool {
         let rev = crate::video_registry::revision(&self.session.id);
         if rev == self.last_emitted_videos_rev {
-            return;
+            return false;
         }
         self.emit_videos_updated();
+        true
     }
 
     pub(super) fn collect_queued_videos(&mut self) -> Vec<crate::video_registry::VideoAttachment> {
@@ -72,12 +120,13 @@ impl CoreEngine {
         let _ = self.tx.send(EngineEvent::AudiosUpdated(list));
     }
 
-    pub(super) fn sync_audios_if_changed(&mut self) {
+    pub(super) fn sync_audios_if_changed(&mut self) -> bool {
         let rev = crate::audio_registry::revision(&self.session.id);
         if rev == self.last_emitted_audios_rev {
-            return;
+            return false;
         }
         self.emit_audios_updated();
+        true
     }
 
     pub(super) fn collect_queued_audios(&mut self) -> Vec<crate::audio_registry::AudioAttachment> {
@@ -88,13 +137,41 @@ impl CoreEngine {
         drained
     }
 
+    pub(super) async fn attach_local_file(&mut self, path: PathBuf) {
+        let sid = self.session.id.clone();
+        let path_for_attach = path.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            crate::file_registry::attach_path(&sid, &path_for_attach)
+        })
+        .await;
+        match res {
+            Ok(Ok(_)) => {
+                self.persist_session_files().await;
+                self.emit_files_updated();
+                self.emit_estimated_token_usage();
+            }
+            Ok(Err(e)) => {
+                warn!("File attach failed for '{}': {e}", path.display());
+                self.emit_error(format!("Cannot attach path: {e}")).await;
+            }
+            Err(e) => {
+                warn!("File attach task failed for '{}': {e}", path.display());
+                self.emit_error(format!("Cannot attach path: {e}")).await;
+            }
+        }
+    }
+
     pub(super) async fn attach_local_video(&mut self, path: PathBuf) {
         let meta = crate::tools::video_media::probe_video(&path, 5, "video_ops", "attach")
             .await
             .map(|p| p.to_registry_metadata())
             .unwrap_or_default();
         match crate::video_registry::attach_video(&self.session.id, &path, meta) {
-            Ok(_) => self.emit_videos_updated(),
+            Ok(_) => {
+                self.persist_session_videos().await;
+                self.emit_videos_updated();
+                self.emit_estimated_token_usage();
+            }
             Err(e) => {
                 warn!("Video attach failed for '{}': {e}", path.display());
                 self.emit_error(format!("Cannot attach video: {e}")).await;
@@ -108,7 +185,11 @@ impl CoreEngine {
             .map(|p| p.to_audio_registry_metadata())
             .unwrap_or_default();
         match crate::audio_registry::attach_audio(&self.session.id, &path, meta) {
-            Ok(_) => self.emit_audios_updated(),
+            Ok(_) => {
+                self.persist_session_audios().await;
+                self.emit_audios_updated();
+                self.emit_estimated_token_usage();
+            }
             Err(e) => {
                 warn!("Audio attach failed for '{}': {e}", path.display());
                 self.emit_error(format!("Cannot attach audio: {e}")).await;
@@ -117,26 +198,44 @@ impl CoreEngine {
     }
 
     pub(super) async fn handle_import_file(&mut self, path: PathBuf) {
-        match crate::external_files::classify_media_path(&path) {
+        let expanded = crate::config::expand_tilde(&path.to_string_lossy());
+        let resolved = if expanded.is_absolute() {
+            expanded
+        } else {
+            match crate::tools::workspace_root_from_config(&self.config) {
+                Ok(root) => root.join(&expanded),
+                Err(_) => expanded,
+            }
+        };
+
+        if resolved.is_dir() {
+            self.attach_local_file(resolved).await;
+            return;
+        }
+        match crate::external_files::classify_media_path(&resolved) {
             Some(crate::external_files::MediaFileKind::Video) => {
-                self.attach_local_video(path).await;
+                self.attach_local_video(resolved).await;
             }
             Some(crate::external_files::MediaFileKind::Audio) => {
-                self.attach_local_audio(path).await;
+                self.attach_local_audio(resolved).await;
             }
-            Some(crate::external_files::MediaFileKind::Image) | None => {
-                self.update_attachments(move |s| s.import_file(&path)).await;
+            Some(crate::external_files::MediaFileKind::Image) => {
+                self.update_attachments(move |s| s.import_file(&resolved))
+                    .await;
+            }
+            None => {
+                self.attach_local_file(resolved).await;
             }
         }
     }
 
     pub(super) async fn handle_paste_clipboard(&mut self) {
-        // Check Wayland `text/uri-list` first so copying an image, video, or
-        // audio file in a file manager attaches the real file (instead of
-        // failing or grabbing a thumbnail icon). Falls back to standard image
-        // clipboard paste otherwise.
+        // Check Wayland `text/uri-list` first so copying any file or directory
+        // in a file manager attaches the real path (instead of failing or
+        // grabbing a thumbnail icon). Falls back to standard image clipboard
+        // paste otherwise.
         let uri_paths =
-            tokio::task::spawn_blocking(crate::external_files::read_wayland_clipboard_media_files)
+            tokio::task::spawn_blocking(crate::external_files::read_wayland_clipboard_files)
                 .await
                 .unwrap_or_default();
         if !uri_paths.is_empty() {
@@ -149,9 +248,10 @@ impl CoreEngine {
             .await;
     }
 
-    /// Clears all non-visible images from the session registry (queued unsent
-    /// attachments and ref-only entries) while preserving images whose pixels
-    /// are currently visible to the model in the active conversation window.
+    /// Clears all non-visible, non-pinned images from the session registry
+    /// (queued unsent attachments and ref-only entries) while preserving images
+    /// that are pinned or currently visible to the model in the active
+    /// conversation window.
     pub(super) async fn handle_clear_images(&mut self) {
         let max_turns = self.config.app.max_inline_image_turns;
         let removable_ids: Vec<u64> = self
@@ -159,7 +259,13 @@ impl CoreEngine {
             .list_attachments()
             .into_iter()
             .filter(|entry| {
-                !is_image_visible_to_model(entry.id, &entry.name, &self.session.messages, max_turns)
+                !entry.pinned
+                    && !is_image_visible_to_model(
+                        entry.id,
+                        &entry.name,
+                        &self.session.messages,
+                        max_turns,
+                    )
             })
             .map(|entry| entry.id)
             .collect();
@@ -223,8 +329,12 @@ impl CoreEngine {
     /// Emits `EngineEvent::AttachmentsUpdated` / `VideosUpdated` / `AudiosUpdated`
     /// if a tool or hook mutated any registry directly. No-op when unchanged.
     pub(super) async fn sync_attachments_if_changed(&mut self) {
-        self.sync_videos_if_changed();
-        self.sync_audios_if_changed();
+        if self.sync_videos_if_changed() {
+            self.persist_session_videos().await;
+        }
+        if self.sync_audios_if_changed() {
+            self.persist_session_audios().await;
+        }
         if self.attachments.revision() == self.last_emitted_attachments_rev {
             return;
         }
@@ -251,6 +361,27 @@ impl CoreEngine {
         {
             self.last_emitted_attachments_rev = observed_rev;
             let _ = self.tx.send(EngineEvent::AttachmentsUpdated(list));
+        }
+    }
+
+    pub(super) async fn handle_toggle_image_pinned(&mut self, id: u64) {
+        let staging = Arc::clone(&self.attachments);
+        let sessions = self.save_session.then(|| Arc::clone(&self.sessions));
+        let session_id = self.session.id.clone();
+        if let Ok((observed_rev, list)) = tokio::task::spawn_blocking(move || {
+            if let Some(updated) = staging.toggle_pinned(id)
+                && let Some(ref mgr) = sessions
+            {
+                let _ = mgr.set_image_pinned(&session_id, id, updated.pinned);
+            }
+            let observed_rev = staging.revision();
+            (observed_rev, staging.list_attachments())
+        })
+        .await
+        {
+            self.last_emitted_attachments_rev = observed_rev;
+            let _ = self.tx.send(EngineEvent::AttachmentsUpdated(list));
+            self.emit_estimated_token_usage();
         }
     }
 
@@ -296,7 +427,9 @@ impl CoreEngine {
 
     pub(super) async fn handle_remove_video(&mut self, id: u64) {
         if crate::video_registry::remove_video(&self.session.id, id) {
+            self.persist_session_videos().await;
             self.emit_videos_updated();
+            self.emit_estimated_token_usage();
         }
     }
 
@@ -308,7 +441,39 @@ impl CoreEngine {
 
     pub(super) async fn handle_remove_audio(&mut self, id: u64) {
         if crate::audio_registry::remove_audio(&self.session.id, id) {
+            self.persist_session_audios().await;
             self.emit_audios_updated();
+            self.emit_estimated_token_usage();
+        }
+    }
+
+    pub(super) async fn handle_toggle_file_inline(&mut self, id: u64) {
+        let sid = self.session.id.clone();
+        let res =
+            tokio::task::spawn_blocking(move || crate::file_registry::toggle_inline(&sid, id))
+                .await;
+        match res {
+            Ok(Ok(Some(_))) => {
+                self.persist_session_files().await;
+                self.emit_files_updated();
+                self.emit_estimated_token_usage();
+            }
+            Ok(Ok(None)) => {}
+            Ok(Err(e)) => {
+                self.emit_error(e.to_string()).await;
+            }
+            Err(e) => {
+                self.emit_error(format!("Failed toggling file pin: {e}"))
+                    .await;
+            }
+        }
+    }
+
+    pub(super) async fn handle_remove_file(&mut self, id: u64, is_dir: bool) {
+        if crate::file_registry::remove_entry(&self.session.id, id, is_dir) {
+            self.persist_session_files().await;
+            self.emit_files_updated();
+            self.emit_estimated_token_usage();
         }
     }
 
@@ -413,6 +578,9 @@ impl CoreEngine {
         let msgs = self.session.messages.clone();
         let registry_meta = self.attachments.persisted_metadata_snapshot();
         let blobs_by_id: HashMap<u64, Vec<u8>> = new_images.into_iter().collect();
+        let session_files = crate::file_registry::list_session_files(&id);
+        let session_videos = crate::video_registry::list_session_videos(&id);
+        let session_audios = crate::audio_registry::list_session_audios(&id);
 
         self.save_task = Some(tokio::task::spawn_blocking(move || {
             if let Err(e) = sessions.save(
@@ -427,11 +595,28 @@ impl CoreEngine {
                 is_pinned,
             ) {
                 error!("Failed to save session {id}: {e}");
-            } else if (!registry_meta.is_empty() || !blobs_by_id.is_empty())
-                && let Err(e) =
-                    sessions.upsert_image_registry_with_blobs(&id, &registry_meta, &blobs_by_id)
-            {
-                warn!("Failed to persist image registry metadata for session {id}: {e}");
+            } else {
+                if (!registry_meta.is_empty() || !blobs_by_id.is_empty())
+                    && let Err(e) =
+                        sessions.upsert_image_registry_with_blobs(&id, &registry_meta, &blobs_by_id)
+                {
+                    warn!("Failed to persist image registry metadata for session {id}: {e}");
+                }
+                if !session_files.is_empty()
+                    && let Err(e) = sessions.save_session_files(&id, &session_files)
+                {
+                    warn!("Failed to persist attached files for session {id}: {e}");
+                }
+                if !session_videos.is_empty()
+                    && let Err(e) = sessions.save_session_videos(&id, &session_videos)
+                {
+                    warn!("Failed to persist session videos for session {id}: {e}");
+                }
+                if !session_audios.is_empty()
+                    && let Err(e) = sessions.save_session_audios(&id, &session_audios)
+                {
+                    warn!("Failed to persist session audios for session {id}: {e}");
+                }
             }
         }));
     }
@@ -487,6 +672,12 @@ impl CoreEngine {
                 .collect();
 
             let pinned_pages = sessions.load_pinned_pages(&data.id);
+            let persisted_files = sessions.load_session_files(&data.id);
+            crate::file_registry::restore_session(&data.id, persisted_files);
+            let persisted_videos = sessions.load_session_videos(&data.id);
+            crate::video_registry::restore_session(&data.id, persisted_videos);
+            let persisted_audios = sessions.load_session_audios(&data.id);
+            crate::audio_registry::restore_session(&data.id, persisted_audios);
             let registry_records = sessions.load_image_registry(&data.id);
             let _ =
                 staging.restore_from_registry(&registry_records, &all_image_names, &sent_image_ids);
@@ -551,6 +742,7 @@ impl CoreEngine {
                 self.session.id = data.id;
                 self.attachments
                     .set_session_id(Some(self.session.id.clone()));
+                self.emit_files_updated();
                 self.emit_videos_updated();
                 self.emit_audios_updated();
                 self.session.is_pinned = data.pinned;
@@ -652,6 +844,12 @@ impl CoreEngine {
         let _ = tokio::task::spawn_blocking(move || {
             let _ = crate::tools::plan::clone_session_plan(&cfg, &from_id, &to_id);
             let _ = sessions_for_pins.clone_pinned_pages(&from_id, &to_id);
+            let _ = sessions_for_pins.clone_session_files(&from_id, &to_id);
+            let _ = sessions_for_pins.clone_session_videos(&from_id, &to_id);
+            let _ = sessions_for_pins.clone_session_audios(&from_id, &to_id);
+            crate::file_registry::clone_session(&from_id, &to_id);
+            crate::video_registry::clone_session(&from_id, &to_id);
+            crate::audio_registry::clone_session(&from_id, &to_id);
         })
         .await;
 
@@ -705,6 +903,7 @@ impl CoreEngine {
 
         self.last_emitted_attachments_rev = attachments_rev;
         let _ = self.tx.send(EngineEvent::AttachmentsUpdated(attachments));
+        self.emit_files_updated();
         self.emit_videos_updated();
         self.emit_audios_updated();
         let _ = self
@@ -810,6 +1009,7 @@ impl CoreEngine {
         self.session = ActiveSessionState::new();
         self.attachments
             .set_session_id(Some(self.session.id.clone()));
+        self.emit_files_updated();
         self.emit_videos_updated();
         self.emit_audios_updated();
         self.reset_skill_and_sync_model_limits();

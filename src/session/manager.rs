@@ -1,8 +1,12 @@
 use crate::attachments::{ImageStaging, PersistedImageMeta, PersistedImageRecord};
+use crate::audio_registry::{AudioAttachment, AudioKind, AudioMetadata};
+use crate::file_registry::FileAttachment;
+use crate::video_registry::{VideoAttachment, VideoKind, VideoMetadata};
 use anyhow::{Context, Result};
 use chrono::Local;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 use super::{
@@ -49,6 +53,7 @@ impl SessionManager {
                  sha256 TEXT NOT NULL DEFAULT '',
                  external_path TEXT,
                  parent_id INTEGER,
+                 pinned INTEGER NOT NULL DEFAULT 0,
                  PRIMARY KEY (session_id, seq_id),
                  FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
              );
@@ -70,6 +75,67 @@ impl SessionManager {
 
              CREATE INDEX IF NOT EXISTS idx_session_pinned_pages_session_pos
                  ON session_pinned_pages(session_id, position ASC);
+
+             CREATE TABLE IF NOT EXISTS session_files (
+                 session_id TEXT NOT NULL,
+                 seq_id INTEGER NOT NULL,
+                 is_dir INTEGER NOT NULL DEFAULT 0,
+                 path TEXT NOT NULL,
+                 name TEXT NOT NULL,
+                 size_bytes INTEGER NOT NULL DEFAULT 0,
+                 line_count INTEGER,
+                 is_binary INTEGER NOT NULL DEFAULT 0,
+                 inline_pinned INTEGER NOT NULL DEFAULT 0,
+                 pinned_at TEXT NOT NULL DEFAULT '',
+                 position INTEGER NOT NULL DEFAULT 0,
+                 PRIMARY KEY (session_id, is_dir, seq_id)
+             );
+
+             CREATE INDEX IF NOT EXISTS idx_session_files_session_pos
+                 ON session_files(session_id, position ASC);
+
+             CREATE TABLE IF NOT EXISTS session_videos (
+                 session_id TEXT NOT NULL,
+                 seq_id INTEGER NOT NULL,
+                 path TEXT NOT NULL,
+                 name TEXT NOT NULL,
+                 kind TEXT NOT NULL,
+                 parent_id INTEGER,
+                 last_frame_path TEXT,
+                 width INTEGER,
+                 height INTEGER,
+                 fps REAL,
+                 duration REAL,
+                 frame_count INTEGER,
+                 has_audio INTEGER,
+                 is_vfr INTEGER NOT NULL DEFAULT 0,
+                 sent INTEGER NOT NULL DEFAULT 0,
+                 position INTEGER NOT NULL DEFAULT 0,
+                 PRIMARY KEY (session_id, seq_id)
+             );
+
+             CREATE INDEX IF NOT EXISTS idx_session_videos_session_pos
+                 ON session_videos(session_id, position ASC);
+
+             CREATE TABLE IF NOT EXISTS session_audios (
+                 session_id TEXT NOT NULL,
+                 seq_id INTEGER NOT NULL,
+                 path TEXT NOT NULL,
+                 name TEXT NOT NULL,
+                 kind TEXT NOT NULL,
+                 parent_id INTEGER,
+                 duration REAL,
+                 sample_rate INTEGER,
+                 channels INTEGER,
+                 codec TEXT,
+                 bit_rate INTEGER,
+                 sent INTEGER NOT NULL DEFAULT 0,
+                 position INTEGER NOT NULL DEFAULT 0,
+                 PRIMARY KEY (session_id, seq_id)
+             );
+
+             CREATE INDEX IF NOT EXISTS idx_session_audios_session_pos
+                 ON session_audios(session_id, position ASC);
 
              CREATE TABLE IF NOT EXISTS prompt_history (
                  id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -589,12 +655,13 @@ impl SessionManager {
             let width = i64::from(entry.width);
             let height = i64::from(entry.height);
             let parent_id = entry.parent_id.map(|p| p as i64);
+            let pinned_int = i64::from(entry.pinned);
             if let Some(ext_path) = entry.external_path.as_ref() {
                 let ext_str = ext_path.to_string_lossy();
                 tx.execute(
                     "INSERT INTO session_images
-                        (session_id, seq_id, name, data, kind, mime, width, height, sha256, external_path, parent_id)
-                     VALUES (?1, ?2, ?3, X'', ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                        (session_id, seq_id, name, data, kind, mime, width, height, sha256, external_path, parent_id, pinned)
+                     VALUES (?1, ?2, ?3, X'', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                      ON CONFLICT(session_id, seq_id) DO UPDATE SET
                         name = excluded.name,
                         kind = excluded.kind,
@@ -603,7 +670,8 @@ impl SessionManager {
                         height = excluded.height,
                         sha256 = excluded.sha256,
                         external_path = excluded.external_path,
-                        parent_id = excluded.parent_id",
+                        parent_id = excluded.parent_id,
+                        pinned = excluded.pinned",
                     params![
                         session_id,
                         seq_id,
@@ -614,14 +682,15 @@ impl SessionManager {
                         height,
                         entry.sha256,
                         ext_str.as_ref(),
-                        parent_id
+                        parent_id,
+                        pinned_int
                     ],
                 )?;
             } else if let Some(bytes) = blobs_by_id.get(&entry.seq_id) {
                 tx.execute(
                     "INSERT INTO session_images
-                        (session_id, seq_id, name, data, kind, mime, width, height, sha256, external_path, parent_id)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10)
+                        (session_id, seq_id, name, data, kind, mime, width, height, sha256, external_path, parent_id, pinned)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10, ?11)
                      ON CONFLICT(session_id, seq_id) DO UPDATE SET
                         name = excluded.name,
                         data = excluded.data,
@@ -631,7 +700,8 @@ impl SessionManager {
                         height = excluded.height,
                         sha256 = excluded.sha256,
                         external_path = NULL,
-                        parent_id = excluded.parent_id",
+                        parent_id = excluded.parent_id,
+                        pinned = excluded.pinned",
                     params![
                         session_id,
                         seq_id,
@@ -642,7 +712,8 @@ impl SessionManager {
                         width,
                         height,
                         entry.sha256,
-                        parent_id
+                        parent_id,
+                        pinned_int
                     ],
                 )?;
             } else {
@@ -654,7 +725,8 @@ impl SessionManager {
                          width = ?6,
                          height = ?7,
                          sha256 = ?8,
-                         parent_id = ?9
+                         parent_id = ?9,
+                         pinned = ?10
                      WHERE session_id = ?1 AND seq_id = ?2",
                     params![
                         session_id,
@@ -665,7 +737,8 @@ impl SessionManager {
                         width,
                         height,
                         entry.sha256,
-                        parent_id
+                        parent_id,
+                        pinned_int
                     ],
                 )?;
                 if updated == 0 {
@@ -679,7 +752,8 @@ impl SessionManager {
                              width = ?6,
                              height = ?7,
                              sha256 = ?8,
-                             parent_id = ?9
+                             parent_id = ?9,
+                             pinned = ?10
                          WHERE session_id = ?1 AND name = ?2",
                         params![
                             session_id,
@@ -690,7 +764,8 @@ impl SessionManager {
                             width,
                             height,
                             entry.sha256,
-                            parent_id
+                            parent_id,
+                            pinned_int
                         ],
                     );
                 }
@@ -705,7 +780,7 @@ impl SessionManager {
     pub fn load_image_registry(&self, session_id: &str) -> Vec<PersistedImageRecord> {
         let conn = self.lock_conn();
         let Ok(mut stmt) = conn.prepare(
-            "SELECT name, data, seq_id, kind, mime, width, height, sha256, external_path, parent_id
+            "SELECT name, data, seq_id, kind, mime, width, height, sha256, external_path, parent_id, pinned
              FROM session_images
              WHERE session_id = ?1
              ORDER BY CASE WHEN seq_id > 0 THEN 0 ELSE 1 END, seq_id ASC, rowid ASC",
@@ -718,6 +793,7 @@ impl SessionManager {
             let width_raw: i64 = row.get(5)?;
             let height_raw: i64 = row.get(6)?;
             let parent_raw: Option<i64> = row.get(9)?;
+            let pinned_raw: i64 = row.get(10)?;
             Ok(PersistedImageRecord {
                 name: row.get(0)?,
                 data: row.get(1)?,
@@ -729,6 +805,7 @@ impl SessionManager {
                 sha256: row.get(7)?,
                 external_path: row.get(8)?,
                 parent_id: parent_raw.and_then(|v| u64::try_from(v).ok()),
+                pinned: pinned_raw != 0,
             })
         })
         .ok()
@@ -742,11 +819,20 @@ impl SessionManager {
         let conn = self.lock_conn();
         conn.execute(
             "INSERT OR REPLACE INTO session_images
-                (session_id, name, data, seq_id, kind, mime, width, height, sha256, external_path, parent_id)
-             SELECT ?2, name, data, seq_id, kind, mime, width, height, sha256, external_path, parent_id
+                (session_id, name, data, seq_id, kind, mime, width, height, sha256, external_path, parent_id, pinned)
+             SELECT ?2, name, data, seq_id, kind, mime, width, height, sha256, external_path, parent_id, pinned
              FROM session_images
              WHERE session_id = ?1",
             params![from_session_id, to_session_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_image_pinned(&self, session_id: &str, seq_id: u64, pinned: bool) -> Result<()> {
+        let conn = self.lock_conn();
+        conn.execute(
+            "UPDATE session_images SET pinned = ?3 WHERE session_id = ?1 AND seq_id = ?2",
+            params![session_id, seq_id as i64, i64::from(pinned)],
         )?;
         Ok(())
     }
@@ -811,10 +897,301 @@ impl SessionManager {
         self.save_pinned_pages(to_id, &pages)
     }
 
+    pub fn load_session_files(&self, session_id: &str) -> Vec<FileAttachment> {
+        let conn = self.lock_conn();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT seq_id, is_dir, path, name, size_bytes, line_count, is_binary, inline_pinned, pinned_at
+             FROM session_files
+             WHERE session_id = ?1
+             ORDER BY position ASC, seq_id ASC",
+        ) else {
+            return Vec::new();
+        };
+
+        stmt.query_map(params![session_id], |row| {
+            let seq_raw: i64 = row.get(0)?;
+            let is_dir_raw: i64 = row.get(1)?;
+            let path_str: String = row.get(2)?;
+            let size_raw: i64 = row.get(4)?;
+            let lines_raw: Option<i64> = row.get(5)?;
+            let bin_raw: i64 = row.get(6)?;
+            let inline_raw: i64 = row.get(7)?;
+            Ok(FileAttachment {
+                id: u64::try_from(seq_raw).unwrap_or(1),
+                is_dir: is_dir_raw != 0,
+                path: PathBuf::from(path_str),
+                name: row.get(3)?,
+                size_bytes: u64::try_from(size_raw).unwrap_or(0),
+                line_count: lines_raw.and_then(|v| u64::try_from(v).ok()),
+                is_binary: bin_raw != 0,
+                inline_pinned: inline_raw != 0,
+                pinned_at: row.get(8)?,
+            })
+        })
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| {
+            if e.is_dir {
+                e.path.is_dir()
+            } else {
+                e.path.is_file()
+            }
+        })
+        .collect()
+    }
+
+    pub fn save_session_files(&self, session_id: &str, files: &[FileAttachment]) -> Result<()> {
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM session_files WHERE session_id = ?1",
+            params![session_id],
+        )?;
+        for (pos, entry) in files.iter().enumerate() {
+            let path_str = entry.path.to_string_lossy();
+            tx.execute(
+                "INSERT INTO session_files
+                 (session_id, seq_id, is_dir, path, name, size_bytes, line_count, is_binary, inline_pinned, pinned_at, position)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    session_id,
+                    entry.id as i64,
+                    i64::from(entry.is_dir),
+                    path_str.as_ref(),
+                    entry.name,
+                    entry.size_bytes as i64,
+                    entry.line_count.map(|n| n as i64),
+                    i64::from(entry.is_binary),
+                    i64::from(entry.inline_pinned),
+                    entry.pinned_at,
+                    pos as i64
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn clone_session_files(&self, from_id: &str, to_id: &str) -> Result<()> {
+        let files = self.load_session_files(from_id);
+        self.save_session_files(to_id, &files)
+    }
+
+    pub fn load_session_videos(&self, session_id: &str) -> Vec<VideoAttachment> {
+        let conn = self.lock_conn();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT seq_id, path, name, kind, parent_id, last_frame_path, width, height, fps, duration, frame_count, has_audio, is_vfr, sent
+             FROM session_videos
+             WHERE session_id = ?1
+             ORDER BY position ASC, seq_id ASC",
+        ) else {
+            return Vec::new();
+        };
+
+        stmt.query_map(params![session_id], |row| {
+            let seq_raw: i64 = row.get(0)?;
+            let path_str: String = row.get(1)?;
+            let kind_str: String = row.get(3)?;
+            let parent_raw: Option<i64> = row.get(4)?;
+            let last_frame_raw: Option<String> = row.get(5)?;
+            let width_raw: Option<i64> = row.get(6)?;
+            let height_raw: Option<i64> = row.get(7)?;
+            let fps: Option<f64> = row.get(8)?;
+            let duration: Option<f64> = row.get(9)?;
+            let frame_count_raw: Option<i64> = row.get(10)?;
+            let has_audio_raw: Option<i64> = row.get(11)?;
+            let is_vfr_raw: i64 = row.get(12)?;
+            let sent_raw: i64 = row.get(13)?;
+
+            let kind = match kind_str.as_str() {
+                "edited" => VideoKind::Edited,
+                "generated" => VideoKind::Generated,
+                _ => VideoKind::Attached,
+            };
+            Ok(VideoAttachment {
+                id: u64::try_from(seq_raw).unwrap_or(1),
+                path: PathBuf::from(path_str),
+                name: row.get(2)?,
+                kind,
+                parent_id: parent_raw.and_then(|v| u64::try_from(v).ok()),
+                last_frame_path: last_frame_raw.map(PathBuf::from),
+                meta: VideoMetadata {
+                    width: width_raw.and_then(|v| u32::try_from(v).ok()),
+                    height: height_raw.and_then(|v| u32::try_from(v).ok()),
+                    fps,
+                    duration,
+                    frame_count: frame_count_raw.and_then(|v| u64::try_from(v).ok()),
+                    has_audio: has_audio_raw.map(|v| v != 0),
+                    is_vfr: is_vfr_raw != 0,
+                },
+                queued_for_prompt: false,
+                sent: sent_raw != 0,
+            })
+        })
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|v| {
+            (!v.path.as_os_str().is_empty() && v.path.is_file())
+                || v.last_frame_path.as_ref().is_some_and(|p| p.is_file())
+        })
+        .collect()
+    }
+
+    pub fn save_session_videos(&self, session_id: &str, videos: &[VideoAttachment]) -> Result<()> {
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM session_videos WHERE session_id = ?1",
+            params![session_id],
+        )?;
+        for (pos, v) in videos.iter().enumerate() {
+            let path_str = v.path.to_string_lossy();
+            let last_frame = v
+                .last_frame_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned());
+            tx.execute(
+                "INSERT INTO session_videos
+                 (session_id, seq_id, path, name, kind, parent_id, last_frame_path, width, height, fps, duration, frame_count, has_audio, is_vfr, sent, position)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                params![
+                    session_id,
+                    v.id as i64,
+                    path_str.as_ref(),
+                    v.name,
+                    v.kind.as_str(),
+                    v.parent_id.map(|p| p as i64),
+                    last_frame,
+                    v.meta.width.map(i64::from),
+                    v.meta.height.map(i64::from),
+                    v.meta.fps,
+                    v.meta.duration,
+                    v.meta.frame_count.map(|n| n as i64),
+                    v.meta.has_audio.map(i64::from),
+                    i64::from(v.meta.is_vfr),
+                    i64::from(v.sent),
+                    pos as i64
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn clone_session_videos(&self, from_id: &str, to_id: &str) -> Result<()> {
+        let videos = self.load_session_videos(from_id);
+        self.save_session_videos(to_id, &videos)
+    }
+
+    pub fn load_session_audios(&self, session_id: &str) -> Vec<AudioAttachment> {
+        let conn = self.lock_conn();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT seq_id, path, name, kind, parent_id, duration, sample_rate, channels, codec, bit_rate, sent
+             FROM session_audios
+             WHERE session_id = ?1
+             ORDER BY position ASC, seq_id ASC",
+        ) else {
+            return Vec::new();
+        };
+
+        stmt.query_map(params![session_id], |row| {
+            let seq_raw: i64 = row.get(0)?;
+            let path_str: String = row.get(1)?;
+            let kind_str: String = row.get(3)?;
+            let parent_raw: Option<i64> = row.get(4)?;
+            let duration: Option<f64> = row.get(5)?;
+            let sr_raw: Option<i64> = row.get(6)?;
+            let ch_raw: Option<i64> = row.get(7)?;
+            let codec: Option<String> = row.get(8)?;
+            let br_raw: Option<i64> = row.get(9)?;
+            let sent_raw: i64 = row.get(10)?;
+
+            let kind = match kind_str.as_str() {
+                "edited" => AudioKind::Edited,
+                "generated" => AudioKind::Generated,
+                _ => AudioKind::Attached,
+            };
+            Ok(AudioAttachment {
+                id: u64::try_from(seq_raw).unwrap_or(1),
+                path: PathBuf::from(path_str),
+                name: row.get(2)?,
+                kind,
+                parent_id: parent_raw.and_then(|v| u64::try_from(v).ok()),
+                meta: AudioMetadata {
+                    duration,
+                    sample_rate: sr_raw.and_then(|v| u32::try_from(v).ok()),
+                    channels: ch_raw.and_then(|v| u32::try_from(v).ok()),
+                    codec,
+                    bit_rate: br_raw.and_then(|v| u64::try_from(v).ok()),
+                },
+                queued_for_prompt: false,
+                sent: sent_raw != 0,
+            })
+        })
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|a| !a.path.as_os_str().is_empty() && a.path.is_file())
+        .collect()
+    }
+
+    pub fn save_session_audios(&self, session_id: &str, audios: &[AudioAttachment]) -> Result<()> {
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM session_audios WHERE session_id = ?1",
+            params![session_id],
+        )?;
+        for (pos, a) in audios.iter().enumerate() {
+            let path_str = a.path.to_string_lossy();
+            tx.execute(
+                "INSERT INTO session_audios
+                 (session_id, seq_id, path, name, kind, parent_id, duration, sample_rate, channels, codec, bit_rate, sent, position)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                params![
+                    session_id,
+                    a.id as i64,
+                    path_str.as_ref(),
+                    a.name,
+                    a.kind.as_str(),
+                    a.parent_id.map(|p| p as i64),
+                    a.meta.duration,
+                    a.meta.sample_rate.map(i64::from),
+                    a.meta.channels.map(i64::from),
+                    a.meta.codec,
+                    a.meta.bit_rate.map(|n| n as i64),
+                    i64::from(a.sent),
+                    pos as i64
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn clone_session_audios(&self, from_id: &str, to_id: &str) -> Result<()> {
+        let audios = self.load_session_audios(from_id);
+        self.save_session_audios(to_id, &audios)
+    }
+
     pub fn delete(&self, id: &str) -> Result<()> {
         let conn = self.lock_conn();
         conn.execute(
             "DELETE FROM session_pinned_pages WHERE session_id = ?1",
+            params![id],
+        )?;
+        conn.execute(
+            "DELETE FROM session_files WHERE session_id = ?1",
+            params![id],
+        )?;
+        conn.execute(
+            "DELETE FROM session_videos WHERE session_id = ?1",
+            params![id],
+        )?;
+        conn.execute(
+            "DELETE FROM session_audios WHERE session_id = ?1",
             params![id],
         )?;
         conn.execute("DELETE FROM sessions WHERE id = ?1", params![id])?;
@@ -934,6 +1311,10 @@ fn migrate_session_images_schema(conn: &Connection) -> Result<()> {
             "parent_id",
             "ALTER TABLE session_images ADD COLUMN parent_id INTEGER",
         ),
+        (
+            "pinned",
+            "ALTER TABLE session_images ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
+        ),
     ];
 
     for &(col, sql) in MIGRATIONS {
@@ -958,6 +1339,7 @@ fn migrate_session_images_schema(conn: &Connection) -> Result<()> {
                  sha256 TEXT NOT NULL DEFAULT '',
                  external_path TEXT,
                  parent_id INTEGER,
+                 pinned INTEGER NOT NULL DEFAULT 0,
                  PRIMARY KEY (session_id, seq_id),
                  FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
              );",
@@ -966,14 +1348,14 @@ fn migrate_session_images_schema(conn: &Connection) -> Result<()> {
 
         let migrate_rows = (|| -> Result<()> {
             let mut select = conn.prepare(
-                "SELECT session_id, name, data, seq_id, kind, mime, width, height, sha256, external_path, parent_id
+                "SELECT session_id, name, data, seq_id, kind, mime, width, height, sha256, external_path, parent_id, pinned
                  FROM session_images
                  ORDER BY session_id ASC, CASE WHEN seq_id > 0 THEN 0 ELSE 1 END, seq_id ASC, rowid ASC",
             )?;
             let mut insert = conn.prepare(
                 "INSERT INTO session_images_v2
-                    (session_id, name, data, seq_id, kind, mime, width, height, sha256, external_path, parent_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    (session_id, name, data, seq_id, kind, mime, width, height, sha256, external_path, parent_id, pinned)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             )?;
 
             let mut used_ids: HashMap<String, HashSet<i64>> = HashMap::new();
@@ -992,11 +1374,12 @@ fn migrate_session_images_schema(conn: &Connection) -> Result<()> {
                     r.get::<_, String>(8)?,
                     r.get::<_, Option<String>>(9)?,
                     r.get::<_, Option<i64>>(10)?,
+                    r.get::<_, i64>(11)?,
                 ))
             })?;
 
             for row in rows {
-                let (sid, name, data, raw_seq, kind, mime, w, h, sha, ext, parent) = row?;
+                let (sid, name, data, raw_seq, kind, mime, w, h, sha, ext, parent, pinned) = row?;
                 let used = used_ids.entry(sid.clone()).or_default();
                 let next = next_id_for.entry(sid.clone()).or_insert(1);
                 let seq = if raw_seq > 0 && !used.contains(&raw_seq) {
@@ -1014,7 +1397,7 @@ fn migrate_session_images_schema(conn: &Connection) -> Result<()> {
                 };
                 used.insert(seq);
                 insert.execute(params![
-                    sid, name, data, seq, kind, mime, w, h, sha, ext, parent
+                    sid, name, data, seq, kind, mime, w, h, sha, ext, parent, pinned
                 ])?;
             }
             Ok(())
@@ -1131,6 +1514,7 @@ mod tests {
                     sha256: "hash1".into(),
                     external_path: None,
                     parent_id: None,
+                    pinned: false,
                 },
                 PersistedImageMeta {
                     seq_id: 2,
@@ -1142,6 +1526,7 @@ mod tests {
                     sha256: "hash2".into(),
                     external_path: Some(ext_file.clone()),
                     parent_id: Some(1),
+                    pinned: false,
                 },
             ],
         )?;
@@ -1248,6 +1633,7 @@ mod tests {
                     sha256: "ha".into(),
                     external_path: Some(file_a),
                     parent_id: None,
+                    pinned: false,
                 },
                 PersistedImageMeta {
                     seq_id: 2,
@@ -1259,6 +1645,7 @@ mod tests {
                     sha256: "hb".into(),
                     external_path: Some(file_b),
                     parent_id: Some(1),
+                    pinned: false,
                 },
             ],
         )?;
@@ -1282,6 +1669,109 @@ mod tests {
         let remaining = mgr.load_image_registry("sess-collide");
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].seq_id, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn session_files_videos_audios_persist_clone_and_delete() -> Result<()> {
+        let (tmp, mgr) = temp_manager()?;
+        let doc = tmp.path().join("spec.md");
+        let ext_dir = tmp.path().join("docs");
+        let clip = tmp.path().join("clip.mp4");
+        let track = tmp.path().join("song.flac");
+        std::fs::write(&doc, "# Spec\nline 2\n")?;
+        std::fs::create_dir_all(&ext_dir)?;
+        std::fs::write(&clip, b"mp4")?;
+        std::fs::write(&track, b"flac")?;
+
+        let files = vec![
+            FileAttachment {
+                id: 1,
+                path: doc.clone(),
+                name: "spec.md".into(),
+                is_dir: false,
+                size_bytes: 14,
+                line_count: Some(2),
+                is_binary: false,
+                inline_pinned: true,
+                pinned_at: "2026-12-28 12:00:00".into(),
+            },
+            FileAttachment {
+                id: 1,
+                path: ext_dir.clone(),
+                name: "docs".into(),
+                is_dir: true,
+                size_bytes: 0,
+                line_count: None,
+                is_binary: false,
+                inline_pinned: false,
+                pinned_at: "2026-12-28 12:00:01".into(),
+            },
+        ];
+        mgr.save_session_files("s-src", &files)?;
+        let loaded_files = mgr.load_session_files("s-src");
+        assert_eq!(loaded_files.len(), 2);
+        assert!(loaded_files[0].inline_pinned);
+        assert!(loaded_files[1].is_dir);
+
+        let videos = vec![VideoAttachment {
+            id: 1,
+            path: clip,
+            name: "clip.mp4".into(),
+            kind: VideoKind::Attached,
+            parent_id: None,
+            last_frame_path: None,
+            meta: VideoMetadata {
+                width: Some(1920),
+                height: Some(1080),
+                fps: Some(24.0),
+                duration: Some(3.5),
+                ..Default::default()
+            },
+            queued_for_prompt: true,
+            sent: true,
+        }];
+        mgr.save_session_videos("s-src", &videos)?;
+        let loaded_vids = mgr.load_session_videos("s-src");
+        assert_eq!(loaded_vids.len(), 1);
+        assert_eq!(loaded_vids[0].meta.fps, Some(24.0));
+        assert!(!loaded_vids[0].queued_for_prompt);
+
+        let audios = vec![AudioAttachment {
+            id: 1,
+            path: track,
+            name: "song.flac".into(),
+            kind: AudioKind::Attached,
+            parent_id: None,
+            meta: AudioMetadata {
+                duration: Some(12.0),
+                sample_rate: Some(48_000),
+                channels: Some(2),
+                codec: Some("flac".into()),
+                bit_rate: None,
+            },
+            queued_for_prompt: false,
+            sent: true,
+        }];
+        mgr.save_session_audios("s-src", &audios)?;
+        let loaded_auds = mgr.load_session_audios("s-src");
+        assert_eq!(loaded_auds.len(), 1);
+        assert_eq!(loaded_auds[0].meta.codec.as_deref(), Some("flac"));
+
+        // Clone into a forked session and verify all three registries copied cleanly.
+        mgr.clone_session_files("s-src", "s-fork")?;
+        mgr.clone_session_videos("s-src", "s-fork")?;
+        mgr.clone_session_audios("s-src", "s-fork")?;
+        assert_eq!(mgr.load_session_files("s-fork").len(), 2);
+        assert_eq!(mgr.load_session_videos("s-fork").len(), 1);
+        assert_eq!(mgr.load_session_audios("s-fork").len(), 1);
+
+        // Deleting s-src clears its rows while keeping s-fork intact.
+        mgr.delete("s-src")?;
+        assert!(mgr.load_session_files("s-src").is_empty());
+        assert!(mgr.load_session_videos("s-src").is_empty());
+        assert!(mgr.load_session_audios("s-src").is_empty());
+        assert_eq!(mgr.load_session_files("s-fork").len(), 2);
         Ok(())
     }
 }

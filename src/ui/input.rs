@@ -1,5 +1,5 @@
 use super::{
-    ActiveModal, ContextMenu, ContextMenuAction, StatePanel, TuiApp,
+    ActiveModal, ContextItemIdx, ContextMenu, ContextMenuAction, StatePanel, TuiApp,
     render::format_assistant_display,
 };
 use crate::attachments::{copy_image_to_clipboard, copy_text_to_clipboard};
@@ -401,15 +401,8 @@ impl TuiApp {
             ActiveModal::State => {
                 match mouse.kind {
                     MouseEventKind::ScrollUp => match self.state_panel {
-                        StatePanel::Media => {
-                            self.state_media_idx = self.state_media_idx.saturating_sub(1);
-                            self.state_status_msg = None;
-                        }
-                        StatePanel::Pinned => {
-                            self.state_pinned_idx = self.state_pinned_idx.saturating_sub(1);
-                            if self.state_pinned_idx < self.state_scroll {
-                                self.state_scroll = self.state_pinned_idx;
-                            }
+                        StatePanel::Context => {
+                            self.state_context_idx = self.state_context_idx.saturating_sub(1);
                             self.state_status_msg = None;
                         }
                         _ => {
@@ -417,17 +410,11 @@ impl TuiApp {
                         }
                     },
                     MouseEventKind::ScrollDown => match self.state_panel {
-                        StatePanel::Media => {
-                            let total = self.total_media_count();
+                        StatePanel::Context => {
+                            let total = self.total_context_count();
                             if total > 0 {
-                                self.state_media_idx = (self.state_media_idx + 1).min(total - 1);
-                            }
-                            self.state_status_msg = None;
-                        }
-                        StatePanel::Pinned => {
-                            if !self.pinned_pages.is_empty() {
-                                self.state_pinned_idx =
-                                    (self.state_pinned_idx + 1).min(self.pinned_pages.len() - 1);
+                                self.state_context_idx =
+                                    (self.state_context_idx + 1).min(total - 1);
                             }
                             self.state_status_msg = None;
                         }
@@ -866,33 +853,22 @@ impl TuiApp {
                 true
             }
             KeyCode::Char('3') => {
-                self.switch_state_panel(StatePanel::Pinned);
-                true
-            }
-            KeyCode::Char('4') => {
-                self.switch_state_panel(StatePanel::Media);
+                self.switch_state_panel(StatePanel::Context);
                 true
             }
             _ => false,
         }
     }
 
-    /// Unified tabbed State Inspector (`^B`): Tab/Left/Right/1-4 switches tabs;
-    /// Esc/q/^B closes; honors ^N/^P/^T shortcuts; drives interactive Pinned and Media tabs.
+    /// Unified tabbed State Inspector (`^B`): Tab/Left/Right/1-3 switches tabs;
+    /// Esc/q/^B closes; honors ^N/^P/^T shortcuts; drives interactive Context tab.
     fn handle_state_key(&mut self, code: KeyCode, ctrl: bool) {
         if self.try_switch_state_tab(code, ctrl) {
             return;
         }
-        match self.state_panel {
-            StatePanel::Media => {
-                self.handle_media_state_key(code, ctrl);
-                return;
-            }
-            StatePanel::Pinned => {
-                self.handle_pinned_state_key(code, ctrl);
-                return;
-            }
-            StatePanel::Config | StatePanel::Tools => {}
+        if self.state_panel == StatePanel::Context {
+            self.handle_context_state_key(code, ctrl);
+            return;
         }
         match code {
             KeyCode::Esc => {
@@ -945,111 +921,21 @@ impl TuiApp {
         }
     }
 
-    fn handle_pinned_state_key(&mut self, code: KeyCode, ctrl: bool) {
-        match code {
-            KeyCode::Esc => {
-                self.modal = ActiveModal::None;
-                self.state_tools_skill = None;
-                self.state_status_msg = None;
-            }
-            KeyCode::Char('q') if !ctrl => {
-                self.modal = ActiveModal::None;
-                self.state_tools_skill = None;
-                self.state_status_msg = None;
-            }
-            KeyCode::Char('b') if ctrl => {
-                self.modal = ActiveModal::None;
-                self.state_tools_skill = None;
-                self.state_status_msg = None;
-            }
-            KeyCode::Char('t') if ctrl => {
-                self.enable_tools = !self.enable_tools;
-            }
-            KeyCode::Char('n') if ctrl => {
-                self.state_tools_skill = None;
-                self.state_status_msg = None;
-                if self.config.models.is_empty() {
-                    self.modal = ActiveModal::None;
-                    self.scroll_to_bottom();
-                }
-                self.handle_global_shortcut(KeyCode::Char('n'));
-            }
-            KeyCode::Char('p') if ctrl => {
-                self.state_tools_skill = None;
-                self.state_status_msg = None;
-                self.open_memory_modal();
-            }
-            KeyCode::Up | KeyCode::Char('k') if !ctrl => {
-                self.state_pinned_idx = self.state_pinned_idx.saturating_sub(1);
-                if self.state_pinned_idx < self.state_scroll {
-                    self.state_scroll = self.state_pinned_idx;
-                }
-                self.state_status_msg = None;
-            }
-            KeyCode::Down | KeyCode::Char('j') if !ctrl => {
-                if !self.pinned_pages.is_empty() {
-                    self.state_pinned_idx =
-                        (self.state_pinned_idx + 1).min(self.pinned_pages.len() - 1);
-                    self.state_scroll = self
-                        .state_scroll
-                        .max(self.state_pinned_idx.saturating_sub(8));
-                }
-                self.state_status_msg = None;
-            }
-            KeyCode::PageUp => {
-                self.state_pinned_idx = self.state_pinned_idx.saturating_sub(10);
-                self.state_scroll = self.state_scroll.saturating_sub(10);
-                self.state_status_msg = None;
-            }
-            KeyCode::PageDown => {
-                if !self.pinned_pages.is_empty() {
-                    self.state_pinned_idx =
-                        (self.state_pinned_idx + 10).min(self.pinned_pages.len() - 1);
-                }
-                self.state_scroll = self.state_scroll.saturating_add(10);
-                self.state_status_msg = None;
-            }
-            KeyCode::Char('o') | KeyCode::Enter if !ctrl => {
-                if let Some(page) = self.pinned_pages.get(self.state_pinned_idx) {
-                    let target = super::LinkTarget::Url(page.url.clone());
-                    let id = page.id.clone();
-                    match super::open::open_link(&target) {
-                        Ok(()) => {
-                            self.state_status_msg = Some(format!("Opened pinned page [{id}]"));
-                        }
-                        Err(e) => {
-                            self.state_status_msg = Some(format!("Open failed: {e}"));
-                        }
-                    }
-                }
-            }
-            KeyCode::Char('d') | KeyCode::Delete | KeyCode::Backspace if !ctrl => {
-                if let Some(page) = self.pinned_pages.get(self.state_pinned_idx) {
-                    let id = page.id.clone();
-                    self.state_status_msg = Some(format!("Unpinned [{id}]"));
-                    let _ = self.cmd_tx.send(EngineCommand::UnpinPage(Some(id)));
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn handle_media_state_key(&mut self, code: KeyCode, ctrl: bool) {
-        let close_media_modal = |app: &mut Self| {
+    fn handle_context_state_key(&mut self, code: KeyCode, ctrl: bool) {
+        let close_context_modal = |app: &mut Self| {
             app.modal = ActiveModal::None;
             app.state_tools_skill = None;
             app.state_status_msg = None;
             app.inline_images.clear_modal_preview();
         };
 
-        let img_count = self.attachments.len();
-        let vid_count = self.video_attachments.len();
-        let total = self.total_media_count();
+        let total = self.total_context_count();
+        let selected_item = self.context_item_at(self.state_context_idx);
 
         match code {
-            KeyCode::Esc => close_media_modal(self),
-            KeyCode::Char('q') if !ctrl => close_media_modal(self),
-            KeyCode::Char('b') if ctrl => close_media_modal(self),
+            KeyCode::Esc => close_context_modal(self),
+            KeyCode::Char('q') if !ctrl => close_context_modal(self),
+            KeyCode::Char('b') if ctrl => close_context_modal(self),
             KeyCode::Char('t') if ctrl => {
                 self.enable_tools = !self.enable_tools;
             }
@@ -1081,60 +967,79 @@ impl TuiApp {
             }
             KeyCode::Char('x') if ctrl => {
                 let max_turns = self.config.app.max_inline_image_turns;
-                let has_visible = self.attachments.iter().any(|a| {
-                    crate::attachments::is_image_visible_to_model(
-                        a.id,
-                        &a.name,
-                        &self.messages,
-                        max_turns,
-                    )
+                let has_protected = self.attachments.iter().any(|a| {
+                    a.pinned
+                        || crate::attachments::is_image_visible_to_model(
+                            a.id,
+                            &a.name,
+                            &self.messages,
+                            max_turns,
+                        )
                 });
                 self.state_status_msg = Some(
-                    if has_visible {
-                        "Cleared removable media (kept visible images)"
+                    if has_protected {
+                        "Cleared removable media (kept pinned/visible images)"
                     } else {
                         "Cleared session media queue"
                     }
                     .into(),
                 );
-                self.state_media_idx = 0;
-                self.state_scroll = 0;
                 self.inline_images.clear_modal_preview();
                 let _ = self.cmd_tx.send(EngineCommand::ClearImages);
             }
             KeyCode::Up => {
-                self.state_media_idx = self.state_media_idx.saturating_sub(1);
+                self.state_context_idx = self.state_context_idx.saturating_sub(1);
                 self.state_status_msg = None;
             }
             KeyCode::Char('k') if !ctrl => {
-                self.state_media_idx = self.state_media_idx.saturating_sub(1);
+                self.state_context_idx = self.state_context_idx.saturating_sub(1);
                 self.state_status_msg = None;
             }
             KeyCode::Down => {
                 if total > 0 {
-                    self.state_media_idx = (self.state_media_idx + 1).min(total - 1);
+                    self.state_context_idx = (self.state_context_idx + 1).min(total - 1);
                 }
                 self.state_status_msg = None;
             }
             KeyCode::Char('j') if !ctrl => {
                 if total > 0 {
-                    self.state_media_idx = (self.state_media_idx + 1).min(total - 1);
+                    self.state_context_idx = (self.state_context_idx + 1).min(total - 1);
                 }
                 self.state_status_msg = None;
             }
             KeyCode::PageUp => {
-                self.state_media_idx = self.state_media_idx.saturating_sub(10);
+                self.state_context_idx = self.state_context_idx.saturating_sub(10);
                 self.state_status_msg = None;
             }
             KeyCode::PageDown => {
                 if total > 0 {
-                    self.state_media_idx = (self.state_media_idx + 10).min(total - 1);
+                    self.state_context_idx = (self.state_context_idx + 10).min(total - 1);
                 }
                 self.state_status_msg = None;
             }
-            KeyCode::Char(' ') if !ctrl => {
-                if self.state_media_idx < img_count {
-                    if let Some(selected) = self.attachments.get(self.state_media_idx) {
+            KeyCode::Char(' ') if !ctrl => match selected_item {
+                Some(ContextItemIdx::File(i)) => {
+                    if let Some(f) = self.file_attachments.get(i) {
+                        if f.is_dir {
+                            self.state_status_msg =
+                                Some(format!("{} is a directory (always ref root)", f.handle()));
+                        } else if f.is_binary {
+                            self.state_status_msg =
+                                Some(format!("Cannot inline binary file {}", f.handle()));
+                        } else {
+                            let id = f.id;
+                            let will_inline = !f.inline_pinned;
+                            self.state_status_msg = Some(if will_inline {
+                                format!("Pinned f#{id} inline (live content in context)")
+                            } else {
+                                format!("Switched f#{id} back to ref mode")
+                            });
+                            let _ = self.cmd_tx.send(EngineCommand::ToggleFileInline(id));
+                        }
+                    }
+                }
+                Some(ContextItemIdx::Image(i)) => {
+                    if let Some(selected) = self.attachments.get(i) {
                         let id = selected.id;
                         let will_queue = !selected.queued_for_prompt;
                         self.state_status_msg = Some(if will_queue {
@@ -1144,9 +1049,9 @@ impl TuiApp {
                         });
                         let _ = self.cmd_tx.send(EngineCommand::ToggleImageQueued(id));
                     }
-                } else if self.state_media_idx < img_count + vid_count {
-                    if let Some(vid) = self.video_attachments.get(self.state_media_idx - img_count)
-                    {
+                }
+                Some(ContextItemIdx::Video(i)) => {
+                    if let Some(vid) = self.video_attachments.get(i) {
                         let id = vid.id;
                         let will_queue = !vid.queued_for_prompt;
                         self.state_status_msg = Some(if will_queue {
@@ -1156,59 +1061,144 @@ impl TuiApp {
                         });
                         let _ = self.cmd_tx.send(EngineCommand::ToggleVideoQueued(id));
                     }
-                } else if let Some(aud) = self
-                    .audio_attachments
-                    .get(self.state_media_idx - img_count - vid_count)
-                {
-                    let id = aud.id;
-                    let will_queue = !aud.queued_for_prompt;
-                    self.state_status_msg = Some(if will_queue {
-                        format!("Queued a#{id} for next prompt")
-                    } else {
-                        format!("Removed a#{id} from prompt queue")
-                    });
-                    let _ = self.cmd_tx.send(EngineCommand::ToggleAudioQueued(id));
                 }
-            }
-            KeyCode::Enter => {
-                let handle = if self.state_media_idx < img_count {
-                    self.attachments
-                        .get(self.state_media_idx)
-                        .map(|a| format!("i#{}", a.id))
-                } else if self.state_media_idx < img_count + vid_count {
-                    self.video_attachments
-                        .get(self.state_media_idx - img_count)
-                        .map(|v| format!("v#{}", v.id))
-                } else {
-                    self.audio_attachments
-                        .get(self.state_media_idx - img_count - vid_count)
-                        .map(|a| format!("a#{}", a.id))
-                };
-                if let Some(handle) = handle {
-                    let cursor = self.text_area.cursor();
-                    let (row, col) = (cursor.0, cursor.1);
-                    let needs_space = self
-                        .text_area
-                        .lines()
-                        .get(row)
-                        .and_then(|l| l.chars().take(col).last())
-                        .is_some_and(|ch| !ch.is_whitespace());
-                    let token = if needs_space {
-                        format!(" {handle} ")
-                    } else {
-                        format!("{handle} ")
+                Some(ContextItemIdx::Audio(i)) => {
+                    if let Some(aud) = self.audio_attachments.get(i) {
+                        let id = aud.id;
+                        let will_queue = !aud.queued_for_prompt;
+                        self.state_status_msg = Some(if will_queue {
+                            format!("Queued a#{id} for next prompt")
+                        } else {
+                            format!("Removed a#{id} from prompt queue")
+                        });
+                        let _ = self.cmd_tx.send(EngineCommand::ToggleAudioQueued(id));
+                    }
+                }
+                Some(ContextItemIdx::Page(_)) => {
+                    self.state_status_msg = Some("Web pages are always pinned inline".into());
+                }
+                None => {}
+            },
+            KeyCode::Char('p') if !ctrl => match selected_item {
+                Some(ContextItemIdx::File(i)) => {
+                    if let Some(f) = self.file_attachments.get(i) {
+                        if f.is_dir {
+                            self.state_status_msg =
+                                Some(format!("{} is a directory (always ref root)", f.handle()));
+                        } else if f.is_binary {
+                            self.state_status_msg =
+                                Some(format!("Cannot inline binary file {}", f.handle()));
+                        } else {
+                            let id = f.id;
+                            let will_inline = !f.inline_pinned;
+                            self.state_status_msg = Some(if will_inline {
+                                format!("Pinned f#{id} inline (live content in context)")
+                            } else {
+                                format!("Switched f#{id} back to ref mode")
+                            });
+                            let _ = self.cmd_tx.send(EngineCommand::ToggleFileInline(id));
+                        }
+                    }
+                }
+                Some(ContextItemIdx::Image(i)) => {
+                    if let Some(selected) = self.attachments.get(i) {
+                        let id = selected.id;
+                        let will_pin = !selected.pinned;
+                        self.state_status_msg = Some(if will_pin {
+                            format!("Pinned i#{id} (pixels stay visible across turns)")
+                        } else {
+                            format!("Unpinned i#{id}")
+                        });
+                        let _ = self.cmd_tx.send(EngineCommand::ToggleImagePinned(id));
+                    }
+                }
+                _ => {}
+            },
+            KeyCode::Enter => match selected_item {
+                Some(ContextItemIdx::Page(i)) => {
+                    if let Some(page) = self.pinned_pages.get(i) {
+                        let target = super::LinkTarget::Url(page.url.clone());
+                        let id = page.id.clone();
+                        match super::open::open_link(&target) {
+                            Ok(()) => {
+                                self.state_status_msg = Some(format!("Opened pinned page [{id}]"));
+                            }
+                            Err(e) => {
+                                self.state_status_msg = Some(format!("Open failed: {e}"));
+                            }
+                        }
+                    }
+                }
+                other => {
+                    let handle = match other {
+                        Some(ContextItemIdx::File(i)) => {
+                            self.file_attachments.get(i).map(|f| f.handle())
+                        }
+                        Some(ContextItemIdx::Image(i)) => {
+                            self.attachments.get(i).map(|a| format!("i#{}", a.id))
+                        }
+                        Some(ContextItemIdx::Video(i)) => {
+                            self.video_attachments.get(i).map(|v| format!("v#{}", v.id))
+                        }
+                        Some(ContextItemIdx::Audio(i)) => {
+                            self.audio_attachments.get(i).map(|a| format!("a#{}", a.id))
+                        }
+                        Some(ContextItemIdx::Page(_)) | None => None,
                     };
-                    self.text_area.insert_str(&token);
-                    self.state_status_msg = None;
-                    self.inline_images.clear_modal_preview();
-                    self.modal = ActiveModal::Prompt;
-                    self.prompt_completion.dismissed = false;
-                    self.refresh_prompt_completion();
+                    if let Some(handle) = handle {
+                        let cursor = self.text_area.cursor();
+                        let (row, col) = (cursor.0, cursor.1);
+                        let needs_space = self
+                            .text_area
+                            .lines()
+                            .get(row)
+                            .and_then(|l| l.chars().take(col).last())
+                            .is_some_and(|ch| !ch.is_whitespace());
+                        let token = if needs_space {
+                            format!(" {handle} ")
+                        } else {
+                            format!("{handle} ")
+                        };
+                        self.text_area.insert_str(&token);
+                        self.state_status_msg = None;
+                        self.inline_images.clear_modal_preview();
+                        self.modal = ActiveModal::Prompt;
+                        self.prompt_completion.dismissed = false;
+                        self.refresh_prompt_completion();
+                    }
                 }
-            }
-            KeyCode::Char('y' | 'c') if !ctrl => {
-                if self.state_media_idx < img_count {
-                    if let Some(selected) = self.attachments.get(self.state_media_idx) {
+            },
+            KeyCode::Char('y' | 'c') if !ctrl => match selected_item {
+                Some(ContextItemIdx::Page(i)) => {
+                    if let Some(page) = self.pinned_pages.get(i) {
+                        let id = page.id.clone();
+                        match copy_text_to_clipboard(&page.url) {
+                            Ok(()) => {
+                                self.state_status_msg =
+                                    Some(format!("Copied page [{id}] URL to clipboard"));
+                            }
+                            Err(e) => {
+                                self.state_status_msg = Some(format!("Copy failed: {e}"));
+                            }
+                        }
+                    }
+                }
+                Some(ContextItemIdx::File(i)) => {
+                    if let Some(f) = self.file_attachments.get(i) {
+                        let handle = f.handle();
+                        match copy_text_to_clipboard(&f.path.to_string_lossy()) {
+                            Ok(()) => {
+                                self.state_status_msg =
+                                    Some(format!("Copied {handle} path to clipboard"));
+                            }
+                            Err(e) => {
+                                self.state_status_msg = Some(format!("Copy failed: {e}"));
+                            }
+                        }
+                    }
+                }
+                Some(ContextItemIdx::Image(i)) => {
+                    if let Some(selected) = self.attachments.get(i) {
                         let id = selected.id;
                         match copy_image_to_clipboard(&selected.path) {
                             Ok(()) => {
@@ -1219,9 +1209,9 @@ impl TuiApp {
                             }
                         }
                     }
-                } else if self.state_media_idx < img_count + vid_count {
-                    if let Some(vid) = self.video_attachments.get(self.state_media_idx - img_count)
-                    {
+                }
+                Some(ContextItemIdx::Video(i)) => {
+                    if let Some(vid) = self.video_attachments.get(i) {
                         let id = vid.id;
                         let preview_path = self
                             .inline_images
@@ -1237,31 +1227,66 @@ impl TuiApp {
                                     self.state_status_msg = Some(format!("Copy failed: {e}"));
                                 }
                             },
-                            None => {
-                                self.state_status_msg =
-                                    Some(format!("No raster preview available yet for v#{id}"));
-                            }
-                        }
-                    }
-                } else if let Some(aud) = self
-                    .audio_attachments
-                    .get(self.state_media_idx - img_count - vid_count)
-                {
-                    let id = aud.id;
-                    match copy_text_to_clipboard(&aud.path.to_string_lossy()) {
-                        Ok(()) => {
-                            self.state_status_msg =
-                                Some(format!("Copied a#{id} path to clipboard"));
-                        }
-                        Err(e) => {
-                            self.state_status_msg = Some(format!("Copy failed: {e}"));
+                            None => match copy_text_to_clipboard(&vid.path.to_string_lossy()) {
+                                Ok(()) => {
+                                    self.state_status_msg =
+                                        Some(format!("Copied v#{id} path to clipboard"));
+                                }
+                                Err(e) => {
+                                    self.state_status_msg = Some(format!("Copy failed: {e}"));
+                                }
+                            },
                         }
                     }
                 }
-            }
-            KeyCode::Char('o') if !ctrl => {
-                if self.state_media_idx < img_count {
-                    if let Some(selected) = self.attachments.get(self.state_media_idx) {
+                Some(ContextItemIdx::Audio(i)) => {
+                    if let Some(aud) = self.audio_attachments.get(i) {
+                        let id = aud.id;
+                        match copy_text_to_clipboard(&aud.path.to_string_lossy()) {
+                            Ok(()) => {
+                                self.state_status_msg =
+                                    Some(format!("Copied a#{id} path to clipboard"));
+                            }
+                            Err(e) => {
+                                self.state_status_msg = Some(format!("Copy failed: {e}"));
+                            }
+                        }
+                    }
+                }
+                None => {}
+            },
+            KeyCode::Char('o') if !ctrl => match selected_item {
+                Some(ContextItemIdx::Page(i)) => {
+                    if let Some(page) = self.pinned_pages.get(i) {
+                        let target = super::LinkTarget::Url(page.url.clone());
+                        let id = page.id.clone();
+                        match super::open::open_link(&target) {
+                            Ok(()) => {
+                                self.state_status_msg = Some(format!("Opened pinned page [{id}]"));
+                            }
+                            Err(e) => {
+                                self.state_status_msg = Some(format!("Open failed: {e}"));
+                            }
+                        }
+                    }
+                }
+                Some(ContextItemIdx::File(i)) => {
+                    if let Some(f) = self.file_attachments.get(i) {
+                        let handle = f.handle();
+                        let target =
+                            super::LinkTarget::LocalFile(f.path.to_string_lossy().into_owned());
+                        match super::open::open_link(&target) {
+                            Ok(()) => {
+                                self.state_status_msg = Some(format!("Opened {handle}"));
+                            }
+                            Err(e) => {
+                                self.state_status_msg = Some(format!("Open failed: {e}"));
+                            }
+                        }
+                    }
+                }
+                Some(ContextItemIdx::Image(i)) => {
+                    if let Some(selected) = self.attachments.get(i) {
                         let id = selected.id;
                         match super::open::open_image_file(&selected.path) {
                             Ok(()) => {
@@ -1272,9 +1297,9 @@ impl TuiApp {
                             }
                         }
                     }
-                } else if self.state_media_idx < img_count + vid_count {
-                    if let Some(vid) = self.video_attachments.get(self.state_media_idx - img_count)
-                    {
+                }
+                Some(ContextItemIdx::Video(i)) => {
+                    if let Some(vid) = self.video_attachments.get(i) {
                         let id = vid.id;
                         let target =
                             super::LinkTarget::LocalFile(vid.path.to_string_lossy().into_owned());
@@ -1287,61 +1312,80 @@ impl TuiApp {
                             }
                         }
                     }
-                } else if let Some(aud) = self
-                    .audio_attachments
-                    .get(self.state_media_idx - img_count - vid_count)
-                {
-                    let id = aud.id;
-                    let target =
-                        super::LinkTarget::LocalFile(aud.path.to_string_lossy().into_owned());
-                    match super::open::open_link(&target) {
-                        Ok(()) => {
-                            self.state_status_msg = Some(format!("Opened a#{id} in viewer"));
-                        }
-                        Err(e) => {
-                            self.state_status_msg = Some(format!("Open failed: {e}"));
+                }
+                Some(ContextItemIdx::Audio(i)) => {
+                    if let Some(aud) = self.audio_attachments.get(i) {
+                        let id = aud.id;
+                        let target =
+                            super::LinkTarget::LocalFile(aud.path.to_string_lossy().into_owned());
+                        match super::open::open_link(&target) {
+                            Ok(()) => {
+                                self.state_status_msg = Some(format!("Opened a#{id} in viewer"));
+                            }
+                            Err(e) => {
+                                self.state_status_msg = Some(format!("Open failed: {e}"));
+                            }
                         }
                     }
                 }
-            }
-            KeyCode::Char('d') if !ctrl => self.remove_selected_media(),
-            KeyCode::Delete | KeyCode::Backspace => self.remove_selected_media(),
+                None => {}
+            },
+            KeyCode::Char('d') if !ctrl => self.remove_selected_context_item(),
+            KeyCode::Delete | KeyCode::Backspace => self.remove_selected_context_item(),
             _ => {}
         }
     }
 
-    fn remove_selected_media(&mut self) {
-        let img_count = self.attachments.len();
-        let vid_count = self.video_attachments.len();
-        if self.state_media_idx < img_count {
-            if let Some(selected) = self.attachments.get(self.state_media_idx) {
-                let id = selected.id;
-                if crate::attachments::is_image_visible_to_model(
-                    id,
-                    &selected.name,
-                    &self.messages,
-                    self.config.app.max_inline_image_turns,
-                ) {
-                    self.state_status_msg =
-                        Some(format!("Cannot remove i#{id} while visible to the model"));
-                    return;
+    fn remove_selected_context_item(&mut self) {
+        match self.context_item_at(self.state_context_idx) {
+            Some(ContextItemIdx::Page(i)) => {
+                if let Some(page) = self.pinned_pages.get(i) {
+                    let id = page.id.clone();
+                    self.state_status_msg = Some(format!("Unpinned [{id}]"));
+                    let _ = self.cmd_tx.send(EngineCommand::UnpinPage(Some(id)));
                 }
-                self.state_status_msg = Some(format!("Removed i#{id}"));
-                let _ = self.cmd_tx.send(EngineCommand::RemoveImage(id));
             }
-        } else if self.state_media_idx < img_count + vid_count {
-            if let Some(vid) = self.video_attachments.get(self.state_media_idx - img_count) {
-                let id = vid.id;
-                self.state_status_msg = Some(format!("Removed v#{id}"));
-                let _ = self.cmd_tx.send(EngineCommand::RemoveVideo(id));
+            Some(ContextItemIdx::File(i)) => {
+                if let Some(f) = self.file_attachments.get(i) {
+                    let handle = f.handle();
+                    let id = f.id;
+                    let is_dir = f.is_dir;
+                    self.state_status_msg = Some(format!("Removed {handle}"));
+                    let _ = self.cmd_tx.send(EngineCommand::RemoveFile { id, is_dir });
+                }
             }
-        } else if let Some(aud) = self
-            .audio_attachments
-            .get(self.state_media_idx - img_count - vid_count)
-        {
-            let id = aud.id;
-            self.state_status_msg = Some(format!("Removed a#{id}"));
-            let _ = self.cmd_tx.send(EngineCommand::RemoveAudio(id));
+            Some(ContextItemIdx::Image(i)) => {
+                if let Some(selected) = self.attachments.get(i) {
+                    let id = selected.id;
+                    if crate::attachments::is_image_visible_to_model(
+                        id,
+                        &selected.name,
+                        &self.messages,
+                        self.config.app.max_inline_image_turns,
+                    ) {
+                        self.state_status_msg =
+                            Some(format!("Cannot remove i#{id} while visible to the model"));
+                        return;
+                    }
+                    self.state_status_msg = Some(format!("Removed i#{id}"));
+                    let _ = self.cmd_tx.send(EngineCommand::RemoveImage(id));
+                }
+            }
+            Some(ContextItemIdx::Video(i)) => {
+                if let Some(vid) = self.video_attachments.get(i) {
+                    let id = vid.id;
+                    self.state_status_msg = Some(format!("Removed v#{id}"));
+                    let _ = self.cmd_tx.send(EngineCommand::RemoveVideo(id));
+                }
+            }
+            Some(ContextItemIdx::Audio(i)) => {
+                if let Some(aud) = self.audio_attachments.get(i) {
+                    let id = aud.id;
+                    self.state_status_msg = Some(format!("Removed a#{id}"));
+                    let _ = self.cmd_tx.send(EngineCommand::RemoveAudio(id));
+                }
+            }
+            None => {}
         }
     }
 

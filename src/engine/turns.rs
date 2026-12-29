@@ -915,6 +915,89 @@ impl CoreEngine {
 ///   and dimensions.
 /// - Replaces pruned older messages' raw image bytes with a compact `#id`
 ///   metadata stub so the model can still inspect or edit them via tools.
+fn hydrate_single_image(
+    maybe_id: Option<u64>,
+    maybe_name: Option<&str>,
+    sessions: &crate::session::SessionManager,
+    session_id: &str,
+    registry: &crate::attachments::SessionImageRegistry,
+    vision_max_dim: u32,
+) -> Option<(String, String)> {
+    let entry = maybe_id
+        .and_then(|id| registry.get_by_id(id))
+        .or_else(|| maybe_name.and_then(|n| registry.find_by_name(n)));
+    let raw_bytes = entry
+        .as_ref()
+        .and_then(|e| std::fs::read(&e.path).ok())
+        .or_else(|| maybe_id.and_then(|id| sessions.load_image_by_id(session_id, id)))
+        .or_else(|| {
+            maybe_name.and_then(|name| {
+                sessions
+                    .load_images(session_id, &[name.to_string()])
+                    .into_iter()
+                    .next()
+                    .map(|(_, bytes)| bytes)
+            })
+        })?;
+    let fallback_key;
+    let cache_key = if let Some(h) = entry
+        .as_ref()
+        .map(|e| e.content_hash.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        h
+    } else if let Some(name) = maybe_name {
+        name
+    } else {
+        fallback_key = maybe_id.map_or_else(String::new, |id| format!("id:{id}"));
+        fallback_key.as_str()
+    };
+    let b64 = registry.vision_base64_cached(cache_key, &raw_bytes, vision_max_dim);
+    let label = if let Some(e) = entry.as_ref() {
+        let sent_dims = crate::attachments::vision_target_dims(e.dimensions, vision_max_dim);
+        let lineage = e.parent_id.map(|p| format!(" ← i#{p}")).unwrap_or_default();
+        let pin_tag = if e.pinned { " · pinned" } else { "" };
+        if e.dimensions.0 > 0 && e.dimensions.1 > 0 {
+            if sent_dims != e.dimensions {
+                format!(
+                    "i#{} · {} · {} ({}x{} → {}x{}){lineage}{pin_tag}",
+                    e.id,
+                    e.kind.as_str(),
+                    e.name,
+                    e.dimensions.0,
+                    e.dimensions.1,
+                    sent_dims.0,
+                    sent_dims.1
+                )
+            } else {
+                format!(
+                    "i#{} · {} · {} ({}x{}){lineage}{pin_tag}",
+                    e.id,
+                    e.kind.as_str(),
+                    e.name,
+                    e.dimensions.0,
+                    e.dimensions.1
+                )
+            }
+        } else {
+            format!(
+                "i#{} · {} · {}{lineage}{pin_tag}",
+                e.id,
+                e.kind.as_str(),
+                e.name
+            )
+        }
+    } else if let Some(id) = maybe_id {
+        match maybe_name {
+            Some(name) => format!("i#{id} · {name}"),
+            None => format!("i#{id}"),
+        }
+    } else {
+        maybe_name.unwrap_or_default().to_string()
+    };
+    Some((b64, label))
+}
+
 fn hydrate_messages_for_turn(
     mut msgs: Vec<ChatMessage>,
     sessions: &crate::session::SessionManager,
@@ -923,11 +1006,11 @@ fn hydrate_messages_for_turn(
     vision_max_dim: u32,
     max_inline_image_turns: usize,
 ) -> Vec<ChatMessage> {
-    let image_msg_indices = crate::attachments::image_bearing_message_indices(&msgs);
-    if image_msg_indices.is_empty() {
-        return msgs;
-    }
+    let pinned_entries = registry.pinned_entries();
+    let pinned_ids: std::collections::HashSet<u64> = pinned_entries.iter().map(|e| e.id).collect();
+    let mut hydrated_ids: std::collections::HashSet<u64> = std::collections::HashSet::new();
 
+    let image_msg_indices = crate::attachments::image_bearing_message_indices(&msgs);
     let keep_from_idx =
         crate::attachments::inline_window_start_index(&image_msg_indices, max_inline_image_turns);
 
@@ -945,39 +1028,59 @@ fn hydrate_messages_for_turn(
                 continue;
             };
 
-        if idx < keep_from_idx {
-            msgs[idx].images = None;
-            msgs[idx].image_labels = None;
-            let mut stub_lines = Vec::with_capacity(refs.len());
-            for (maybe_id, maybe_name) in &refs {
-                let entry = maybe_id
-                    .and_then(|id| registry.get_by_id(id))
-                    .or_else(|| maybe_name.as_deref().and_then(|n| registry.find_by_name(n)));
-                if let Some(entry) = entry {
-                    let lineage = entry
-                        .parent_id
-                        .map(|p| format!(" ← i#{p}"))
-                        .unwrap_or_default();
-                    stub_lines.push(format!(
-                        "  - i#{} [{}] {} ({}x{}){lineage}",
-                        entry.id,
-                        entry.kind.as_str(),
-                        entry.name,
-                        entry.dimensions.0,
-                        entry.dimensions.1
-                    ));
-                } else if let Some(id) = maybe_id {
-                    match maybe_name.as_deref() {
-                        Some(name) => stub_lines
-                            .push(format!("  - i#{id} {name} (removed from session catalog)")),
-                        None => {
-                            stub_lines.push(format!("  - i#{id} (removed from session catalog)"))
-                        }
+        let in_window = idx >= keep_from_idx;
+        let mut b64s = Vec::new();
+        let mut labels = Vec::new();
+        let mut stub_lines = Vec::new();
+
+        for (maybe_id, maybe_name) in &refs {
+            let entry = maybe_id
+                .and_then(|id| registry.get_by_id(id))
+                .or_else(|| maybe_name.as_deref().and_then(|n| registry.find_by_name(n)));
+            let resolved_id = maybe_id.or_else(|| entry.as_ref().map(|e| e.id));
+            let is_pinned = resolved_id.is_some_and(|id| pinned_ids.contains(&id));
+
+            if in_window || is_pinned {
+                if let Some((b64, label)) = hydrate_single_image(
+                    *maybe_id,
+                    maybe_name.as_deref(),
+                    sessions,
+                    session_id,
+                    registry,
+                    vision_max_dim,
+                ) {
+                    b64s.push(b64);
+                    labels.push(label);
+                    if let Some(id) = resolved_id {
+                        hydrated_ids.insert(id);
                     }
-                } else if let Some(name) = maybe_name.as_deref() {
-                    stub_lines.push(format!("  - {name}"));
                 }
+            } else if let Some(entry) = entry {
+                let lineage = entry
+                    .parent_id
+                    .map(|p| format!(" ← i#{p}"))
+                    .unwrap_or_default();
+                stub_lines.push(format!(
+                    "  - i#{} [{}] {} ({}x{}){lineage}",
+                    entry.id,
+                    entry.kind.as_str(),
+                    entry.name,
+                    entry.dimensions.0,
+                    entry.dimensions.1
+                ));
+            } else if let Some(id) = maybe_id {
+                match maybe_name.as_deref() {
+                    Some(name) => {
+                        stub_lines.push(format!("  - i#{id} {name} (removed from session catalog)"))
+                    }
+                    None => stub_lines.push(format!("  - i#{id} (removed from session catalog)")),
+                }
+            } else if let Some(name) = maybe_name.as_deref() {
+                stub_lines.push(format!("  - {name}"));
             }
+        }
+
+        if !stub_lines.is_empty() {
             let stub = format!(
                 "[Prior image(s) omitted from inline payload to save context — still available via `image_analyze`, `image_gen`, `image_ops`, `face`, or `clipboard`:\n{}\n]",
                 stub_lines.join("\n")
@@ -988,87 +1091,56 @@ fn hydrate_messages_for_turn(
                 msgs[idx].content.push_str("\n\n");
                 msgs[idx].content.push_str(&stub);
             }
-            continue;
         }
 
-        let mut b64s = Vec::with_capacity(refs.len());
-        let mut labels = Vec::with_capacity(refs.len());
-        for (maybe_id, maybe_name) in &refs {
-            let entry = maybe_id
-                .and_then(|id| registry.get_by_id(id))
-                .or_else(|| maybe_name.as_deref().and_then(|n| registry.find_by_name(n)));
-            let raw_bytes = entry
-                .as_ref()
-                .and_then(|e| std::fs::read(&e.path).ok())
-                .or_else(|| maybe_id.and_then(|id| sessions.load_image_by_id(session_id, id)))
-                .or_else(|| {
-                    maybe_name.as_deref().and_then(|name| {
-                        sessions
-                            .load_images(session_id, &[name.to_string()])
-                            .into_iter()
-                            .next()
-                            .map(|(_, bytes)| bytes)
-                    })
-                });
-            if let Some(bytes) = raw_bytes {
-                let fallback_key;
-                let cache_key = if let Some(h) = entry
-                    .as_ref()
-                    .map(|e| e.content_hash.as_str())
-                    .filter(|s| !s.is_empty())
-                {
-                    h
-                } else if let Some(name) = maybe_name.as_deref() {
-                    name
-                } else {
-                    fallback_key = maybe_id.map_or_else(String::new, |id| format!("id:{id}"));
-                    fallback_key.as_str()
-                };
-                b64s.push(registry.vision_base64_cached(cache_key, &bytes, vision_max_dim));
-
-                let label = if let Some(e) = entry.as_ref() {
-                    let sent_dims =
-                        crate::attachments::vision_target_dims(e.dimensions, vision_max_dim);
-                    let lineage = e.parent_id.map(|p| format!(" ← i#{p}")).unwrap_or_default();
-                    if e.dimensions.0 > 0 && e.dimensions.1 > 0 {
-                        if sent_dims != e.dimensions {
-                            format!(
-                                "i#{} · {} · {} ({}x{} → {}x{}){lineage}",
-                                e.id,
-                                e.kind.as_str(),
-                                e.name,
-                                e.dimensions.0,
-                                e.dimensions.1,
-                                sent_dims.0,
-                                sent_dims.1
-                            )
-                        } else {
-                            format!(
-                                "i#{} · {} · {} ({}x{}){lineage}",
-                                e.id,
-                                e.kind.as_str(),
-                                e.name,
-                                e.dimensions.0,
-                                e.dimensions.1
-                            )
-                        }
-                    } else {
-                        format!("i#{} · {} · {}{lineage}", e.id, e.kind.as_str(), e.name)
-                    }
-                } else if let Some(id) = maybe_id {
-                    match maybe_name.as_deref() {
-                        Some(name) => format!("i#{id} · {name}"),
-                        None => format!("i#{id}"),
-                    }
-                } else {
-                    maybe_name.clone().unwrap_or_default()
-                };
-                labels.push(label);
-            }
-        }
-        if !b64s.is_empty() {
+        if b64s.is_empty() {
+            msgs[idx].images = None;
+            msgs[idx].image_labels = None;
+        } else {
             msgs[idx].images = Some(b64s);
             msgs[idx].image_labels = Some(labels);
+        }
+    }
+
+    // Hydrate any pinned images that are not referenced by any message in `msgs`
+    // (e.g., pinned generated outputs or images whose original turn was compacted away).
+    let unhydrated_pinned: Vec<_> = pinned_entries
+        .into_iter()
+        .filter(|e| !hydrated_ids.contains(&e.id))
+        .collect();
+    if !unhydrated_pinned.is_empty() {
+        let mut extra_b64s = Vec::new();
+        let mut extra_labels = Vec::new();
+        for entry in unhydrated_pinned {
+            if let Some((b64, label)) = hydrate_single_image(
+                Some(entry.id),
+                Some(&entry.name),
+                sessions,
+                session_id,
+                registry,
+                vision_max_dim,
+            ) {
+                extra_b64s.push(b64);
+                extra_labels.push(label);
+            }
+        }
+        if !extra_b64s.is_empty() {
+            if let Some(last_user) = msgs.iter_mut().rev().find(|m| m.role == "user") {
+                last_user
+                    .images
+                    .get_or_insert_with(Vec::new)
+                    .extend(extra_b64s);
+                last_user
+                    .image_labels
+                    .get_or_insert_with(Vec::new)
+                    .extend(extra_labels);
+            } else {
+                msgs.push(ChatMessage {
+                    images: Some(extra_b64s),
+                    image_labels: Some(extra_labels),
+                    ..ChatMessage::new("user", "[Pinned reference image(s)]")
+                });
+            }
         }
     }
 

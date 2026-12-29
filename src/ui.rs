@@ -117,28 +117,35 @@ pub(super) enum StatePanel {
     #[default]
     Config,
     Tools,
-    Pinned,
-    Media,
+    Context,
 }
 
 impl StatePanel {
     pub fn next(self) -> Self {
         match self {
             Self::Config => Self::Tools,
-            Self::Tools => Self::Pinned,
-            Self::Pinned => Self::Media,
-            Self::Media => Self::Config,
+            Self::Tools => Self::Context,
+            Self::Context => Self::Config,
         }
     }
 
     pub fn prev(self) -> Self {
         match self {
-            Self::Config => Self::Media,
+            Self::Config => Self::Context,
             Self::Tools => Self::Config,
-            Self::Pinned => Self::Tools,
-            Self::Media => Self::Pinned,
+            Self::Context => Self::Tools,
         }
     }
+}
+
+/// Identifies a specific entry in the unified `[3] Context` tab list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ContextItemIdx {
+    Page(usize),
+    File(usize),
+    Image(usize),
+    Video(usize),
+    Audio(usize),
 }
 
 /// Per-message display state. A message is either shown in **full** (all of
@@ -296,6 +303,7 @@ pub struct TuiApp {
     pub(super) attachments: Vec<ImageAttachment>,
     pub(super) video_attachments: Vec<crate::video_registry::VideoAttachment>,
     pub(super) audio_attachments: Vec<crate::audio_registry::AudioAttachment>,
+    pub(super) file_attachments: Vec<crate::file_registry::FileAttachment>,
     pub(super) pinned_pages: Vec<PinnedPage>,
     pub(super) messages: Vec<ChatMessage>,
     pub(super) queued_messages: Vec<ChatMessage>,
@@ -355,8 +363,7 @@ pub struct TuiApp {
     pub(super) state_panel: StatePanel,
     pub(super) state_scroll: usize,
     pub(super) help_scroll: usize,
-    pub(super) state_media_idx: usize,
-    pub(super) state_pinned_idx: usize,
+    pub(super) state_context_idx: usize,
     pub(super) state_status_msg: Option<String>,
     pub(super) state_tools_skill: Option<String>,
     pub(super) active_turn_skill: Option<String>,
@@ -457,6 +464,7 @@ impl TuiApp {
             attachments: Vec::new(),
             video_attachments: Vec::new(),
             audio_attachments: Vec::new(),
+            file_attachments: Vec::new(),
             pinned_pages: Vec::new(),
             messages: Vec::new(),
             queued_messages: Vec::new(),
@@ -508,8 +516,7 @@ impl TuiApp {
             state_panel: StatePanel::default(),
             state_scroll: 0,
             help_scroll: 0,
-            state_media_idx: 0,
-            state_pinned_idx: 0,
+            state_context_idx: 0,
             state_status_msg: None,
             state_tools_skill: None,
             active_turn_skill: None,
@@ -551,12 +558,39 @@ impl TuiApp {
             .unwrap_or_else(|| std::path::PathBuf::from("."))
     }
 
-    pub(super) fn total_media_count(&self) -> usize {
-        self.attachments.len() + self.video_attachments.len() + self.audio_attachments.len()
+    pub(super) fn total_context_count(&self) -> usize {
+        self.pinned_pages.len()
+            + self.file_attachments.len()
+            + self.attachments.len()
+            + self.video_attachments.len()
+            + self.audio_attachments.len()
+    }
+
+    pub(super) fn context_item_at(&self, mut idx: usize) -> Option<ContextItemIdx> {
+        if idx < self.pinned_pages.len() {
+            return Some(ContextItemIdx::Page(idx));
+        }
+        idx -= self.pinned_pages.len();
+        if idx < self.file_attachments.len() {
+            return Some(ContextItemIdx::File(idx));
+        }
+        idx -= self.file_attachments.len();
+        if idx < self.attachments.len() {
+            return Some(ContextItemIdx::Image(idx));
+        }
+        idx -= self.attachments.len();
+        if idx < self.video_attachments.len() {
+            return Some(ContextItemIdx::Video(idx));
+        }
+        idx -= self.video_attachments.len();
+        if idx < self.audio_attachments.len() {
+            return Some(ContextItemIdx::Audio(idx));
+        }
+        None
     }
 
     pub(super) fn switch_state_panel(&mut self, panel: StatePanel) {
-        if self.state_panel == StatePanel::Media && panel != StatePanel::Media {
+        if self.state_panel == StatePanel::Context && panel != StatePanel::Context {
             self.inline_images.clear_modal_preview();
         }
         self.state_panel = panel;
@@ -565,16 +599,11 @@ impl TuiApp {
         if panel != StatePanel::Tools {
             self.state_tools_skill = None;
         }
-        let media_total = self.total_media_count();
-        if media_total == 0 {
-            self.state_media_idx = 0;
+        let ctx_total = self.total_context_count();
+        if ctx_total == 0 {
+            self.state_context_idx = 0;
         } else {
-            self.state_media_idx = self.state_media_idx.min(media_total - 1);
-        }
-        if self.pinned_pages.is_empty() {
-            self.state_pinned_idx = 0;
-        } else {
-            self.state_pinned_idx = self.state_pinned_idx.min(self.pinned_pages.len() - 1);
+            self.state_context_idx = self.state_context_idx.min(ctx_total - 1);
         }
     }
 
@@ -620,6 +649,7 @@ impl TuiApp {
             attachments: &self.attachments,
             video_attachments: &self.video_attachments,
             audio_attachments: &self.audio_attachments,
+            file_attachments: &self.file_attachments,
             pinned_pages: &self.pinned_pages,
             background_tasks: &self.background_tasks,
             prompt_history: &self.prompt_history,
@@ -785,7 +815,7 @@ impl TuiApp {
                         self.memory_area.insert_str(text.replace('\r', ""));
                     }
                     ActiveModal::Prompt => {
-                        let dropped = crate::external_files::extract_dropped_media_paths(&text);
+                        let dropped = crate::external_files::extract_dropped_paths(&text);
                         if !dropped.is_empty() {
                             for path in dropped {
                                 let _ = self.cmd_tx.send(EngineCommand::ImportFile(path));
@@ -798,7 +828,7 @@ impl TuiApp {
                         }
                     }
                     ActiveModal::None => {
-                        let dropped = crate::external_files::extract_dropped_media_paths(&text);
+                        let dropped = crate::external_files::extract_dropped_paths(&text);
                         for path in dropped {
                             let _ = self.cmd_tx.send(EngineCommand::ImportFile(path));
                         }

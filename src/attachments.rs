@@ -237,6 +237,9 @@ pub struct ImageAttachment {
     /// True once this image has been sent in at least one user message in the
     /// session.
     pub sent: bool,
+    /// True when the user explicitly pinned this image so its pixels remain
+    /// hydrated for the model across turns (exempt from `max_inline_image_turns` pruning).
+    pub pinned: bool,
 }
 
 /// Canonical visibility state of a tracked session image from the model's
@@ -244,6 +247,9 @@ pub struct ImageAttachment {
 /// history + `max_inline_image_turns`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImageVisibility {
+    /// Explicitly pinned by the user; pixels are hydrated on every turn
+    /// regardless of `max_inline_image_turns`.
+    Pinned,
     /// Queued in the prompt attachment tray; pixels will be sent with the next
     /// user prompt. `also_visible` is true when an earlier turn in the active
     /// inline window already carries this image's pixels.
@@ -352,6 +358,9 @@ pub fn compute_image_visibility(
     messages: &[crate::session::ChatMessage],
     max_inline_image_turns: usize,
 ) -> ImageVisibility {
+    if entry.pinned {
+        return ImageVisibility::Pinned;
+    }
     let image_msg_indices = image_bearing_message_indices(messages);
     let keep_from_idx = inline_window_start_index(&image_msg_indices, max_inline_image_turns);
 
@@ -477,6 +486,7 @@ pub struct PersistedImageMeta {
     pub sha256: String,
     pub external_path: Option<PathBuf>,
     pub parent_id: Option<u64>,
+    pub pinned: bool,
 }
 
 /// Raw row loaded back from SQLite `session_images` during session restore.
@@ -492,6 +502,7 @@ pub struct PersistedImageRecord {
     pub sha256: String,
     pub external_path: Option<String>,
     pub parent_id: Option<u64>,
+    pub pinned: bool,
 }
 
 struct RegistryState {
@@ -737,6 +748,7 @@ impl SessionImageRegistry {
                 sha256: e.content_hash.clone(),
                 external_path: e.is_external.then(|| e.path.clone()),
                 parent_id: e.parent_id,
+                pinned: e.pinned,
             })
             .collect()
     }
@@ -799,6 +811,52 @@ impl SessionImageRegistry {
         drop(state);
         self.bump_revision();
         Some(updated)
+    }
+
+    /// Toggle whether image `#id` is pinned (pixels stay hydrated across turns,
+    /// exempt from `max_inline_image_turns` pruning).
+    pub fn toggle_pinned(&self, id: u64) -> Option<ImageAttachment> {
+        let mut state = self.lock_state();
+        let entry = state.entries.iter_mut().find(|e| e.id == id)?;
+        entry.pinned = !entry.pinned;
+        let updated = entry.clone();
+        drop(state);
+        self.bump_revision();
+        Some(updated)
+    }
+
+    /// Explicitly set whether image `#id` is pinned.
+    pub fn set_pinned(&self, id: u64, pinned: bool) -> Option<ImageAttachment> {
+        let mut state = self.lock_state();
+        let entry = state.entries.iter_mut().find(|e| e.id == id)?;
+        if entry.pinned != pinned {
+            entry.pinned = pinned;
+            let updated = entry.clone();
+            drop(state);
+            self.bump_revision();
+            return Some(updated);
+        }
+        Some(entry.clone())
+    }
+
+    /// Return the set of all currently pinned image handles (`#id`).
+    pub fn pinned_image_ids(&self) -> HashSet<u64> {
+        self.lock_state()
+            .entries
+            .iter()
+            .filter(|e| e.pinned)
+            .map(|e| e.id)
+            .collect()
+    }
+
+    /// Return all currently pinned image entries in deterministic `#id` order.
+    pub fn pinned_entries(&self) -> Vec<ImageAttachment> {
+        self.lock_state()
+            .entries
+            .iter()
+            .filter(|e| e.pinned)
+            .cloned()
+            .collect()
     }
 
     /// Remove a single image `#id` from the session registry (deleting its
@@ -977,6 +1035,7 @@ impl SessionImageRegistry {
             content_hash,
             queued_for_prompt,
             sent: false,
+            pinned: false,
         };
 
         self.lock_state().entries.push(entry.clone());
@@ -1091,6 +1150,7 @@ impl SessionImageRegistry {
             content_hash,
             queued_for_prompt: false,
             sent: false,
+            pinned: false,
         };
         state.entries.push(entry.clone());
         drop(state);
@@ -1218,6 +1278,7 @@ impl SessionImageRegistry {
                     content_hash: rec.sha256.clone(),
                     queued_for_prompt: false,
                     sent: was_sent,
+                    pinned: rec.pinned,
                 });
                 continue;
             }
@@ -1267,6 +1328,7 @@ impl SessionImageRegistry {
                 content_hash,
                 queued_for_prompt: false,
                 sent: true,
+                pinned: rec.pinned,
             });
         }
 
@@ -1296,6 +1358,7 @@ impl SessionImageRegistry {
                 sha256: String::new(),
                 external_path: None,
                 parent_id: None,
+                pinned: false,
             })
             .collect();
         self.restore_from_registry(&records, &[], &HashSet::new())
@@ -1470,6 +1533,7 @@ mod tests {
                 sha256: sha256_hex(&fs::read(&png_path).unwrap()),
                 external_path: None,
                 parent_id: None,
+                pinned: false,
             },
             PersistedImageRecord {
                 name: "photo.jpg".into(),
@@ -1482,6 +1546,7 @@ mod tests {
                 sha256: "abc".into(),
                 external_path: Some(jpg_path.to_string_lossy().into_owned()),
                 parent_id: Some(1),
+                pinned: false,
             },
             PersistedImageRecord {
                 name: "gone.png".into(),
@@ -1500,6 +1565,7 @@ mod tests {
                         .into_owned(),
                 ),
                 parent_id: None,
+                pinned: false,
             },
         ];
 
@@ -1673,6 +1739,7 @@ mod tests {
             content_hash: format!("h{id}"),
             queued_for_prompt: queued,
             sent,
+            pinned: false,
         };
 
         let e1 = make_entry(1, "file_0001.png", false, true);

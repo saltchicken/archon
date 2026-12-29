@@ -289,6 +289,7 @@ pub struct CoreEngine {
     last_emitted_attachments_rev: u64,
     last_emitted_videos_rev: u64,
     last_emitted_audios_rev: u64,
+    last_emitted_files_rev: u64,
     sessions: Arc<SessionManager>,
     session: ActiveSessionState,
     turn: TurnConfig,
@@ -336,6 +337,7 @@ impl CoreEngine {
             last_emitted_attachments_rev: 0,
             last_emitted_videos_rev: 0,
             last_emitted_audios_rev: 0,
+            last_emitted_files_rev: 0,
             sessions,
             session,
             turn: TurnConfig {
@@ -495,7 +497,8 @@ impl CoreEngine {
     fn estimate_context_tokens_for(&self, turn: &TurnConfig) -> (u64, u64) {
         let image_dims_by_id = self.attachments.dims_by_id();
         let image_dims_by_name = self.attachments.dims_by_name();
-        let breakdown = context_tokens::estimate_turn_tokens_with_registry_dims(
+        let pinned_image_ids = self.attachments.pinned_image_ids();
+        let breakdown = context_tokens::estimate_turn_tokens_with_registry(
             &self.config,
             self.active_context_messages(),
             turn,
@@ -504,6 +507,7 @@ impl CoreEngine {
             &self.session.pinned_pages,
             Some(&image_dims_by_id),
             Some(&image_dims_by_name),
+            Some(&pinned_image_ids),
         );
         let raw = breakdown.total();
         let calibrated = self.token_calibration.apply(raw);
@@ -629,11 +633,14 @@ impl CoreEngine {
             | EngineCommand::ImportFile(_)
             | EngineCommand::ClearImages
             | EngineCommand::ToggleImageQueued(_)
+            | EngineCommand::ToggleImagePinned(_)
             | EngineCommand::RemoveImage(_)
             | EngineCommand::ToggleVideoQueued(_)
             | EngineCommand::RemoveVideo(_)
             | EngineCommand::ToggleAudioQueued(_)
             | EngineCommand::RemoveAudio(_)
+            | EngineCommand::ToggleFileInline(_)
+            | EngineCommand::RemoveFile { .. }
             | EngineCommand::PinPage { .. }
             | EngineCommand::UnpinPage(_)
             | EngineCommand::ListPinnedPages
@@ -781,6 +788,10 @@ impl CoreEngine {
                 info!("Toggling prompt queue for image i#{id}");
                 self.handle_toggle_image_queued(id).await;
             }
+            EngineCommand::ToggleImagePinned(id) => {
+                info!("Toggling pin for image i#{id}");
+                self.handle_toggle_image_pinned(id).await;
+            }
             EngineCommand::RemoveImage(id) => {
                 info!("Removing image i#{id}");
                 self.handle_remove_image(id).await;
@@ -800,6 +811,17 @@ impl CoreEngine {
             EngineCommand::RemoveAudio(id) => {
                 info!("Removing audio a#{id}");
                 self.handle_remove_audio(id).await;
+            }
+            EngineCommand::ToggleFileInline(id) => {
+                info!("Toggling inline content pin for file f#{id}");
+                self.handle_toggle_file_inline(id).await;
+            }
+            EngineCommand::RemoveFile { id, is_dir } => {
+                info!(
+                    "Removing attached {} #{id}",
+                    if is_dir { "directory" } else { "file" }
+                );
+                self.handle_remove_file(id, is_dir).await;
             }
             EngineCommand::PinPage {
                 url,

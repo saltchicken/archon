@@ -15,7 +15,7 @@ use crate::{
     tools::{self, SessionToolState},
 };
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Conservative token allowance per attached image when dimensions are unknown
 /// (vision encoders typically consume ~258–1024 tokens per image).
@@ -205,7 +205,7 @@ pub fn estimate_json_bytes(val: &Value) -> usize {
 /// using the same inclusion/exclusion semantics as
 /// `provider::sanitize_messages_for_turn`.
 pub fn estimate_messages_tokens(messages: &[ChatMessage]) -> (u64, u64) {
-    estimate_messages_tokens_with_options(messages, None, None, 0, 0)
+    estimate_messages_tokens_with_options(messages, None, None, None, 0, 0)
 }
 
 /// Approximate text token cost of an inline per-image handle label (`[Image #N ...]`).
@@ -215,12 +215,14 @@ fn estimate_messages_tokens_with_options(
     messages: &[ChatMessage],
     image_dims_by_id: Option<&HashMap<u64, (u32, u32)>>,
     image_dims: Option<&HashMap<String, (u32, u32)>>,
+    pinned_image_ids: Option<&HashSet<u64>>,
     vision_max_dim: u32,
     max_inline_image_turns: usize,
 ) -> (u64, u64) {
     let mut total_bytes: usize = 0;
     let mut total_image_tokens: u64 = 0;
     let mut extra_stub_tokens: u64 = 0;
+    let mut counted_pinned_ids: HashSet<u64> = HashSet::new();
 
     let image_msg_indices = crate::attachments::image_bearing_message_indices(messages);
     let keep_from_idx =
@@ -268,24 +270,17 @@ fn estimate_messages_tokens_with_options(
                     total_bytes += name.len() + 12;
                 }
                 if m.has_image_refs() {
-                    let count = m
-                        .image_ids
-                        .as_ref()
-                        .filter(|v| !v.is_empty())
-                        .map(Vec::len)
-                        .or_else(|| m.image_names.as_ref().map(Vec::len))
-                        .unwrap_or(0);
-                    if idx < keep_from_idx {
-                        extra_stub_tokens = extra_stub_tokens.saturating_add(
-                            (count as u64).saturating_mul(PRUNED_IMAGE_STUB_TOKENS),
-                        );
-                    } else {
-                        extra_stub_tokens = extra_stub_tokens.saturating_add(
-                            (count as u64).saturating_mul(INLINE_IMAGE_LABEL_TOKENS),
-                        );
-                        if let Some(ids) = m.image_ids.as_ref().filter(|v| !v.is_empty()) {
-                            let names = m.image_names.as_ref();
-                            for (i, &id) in ids.iter().enumerate() {
+                    let in_window = idx >= keep_from_idx;
+                    if let Some(ids) = m.image_ids.as_ref().filter(|v| !v.is_empty()) {
+                        let names = m.image_names.as_ref();
+                        for (i, &id) in ids.iter().enumerate() {
+                            let is_pinned = pinned_image_ids.is_some_and(|p| p.contains(&id));
+                            if in_window || is_pinned {
+                                if is_pinned {
+                                    counted_pinned_ids.insert(id);
+                                }
+                                extra_stub_tokens =
+                                    extra_stub_tokens.saturating_add(INLINE_IMAGE_LABEL_TOKENS);
                                 let dims = image_dims_by_id
                                     .and_then(|map| map.get(&id).copied())
                                     .or_else(|| {
@@ -297,9 +292,16 @@ fn estimate_messages_tokens_with_options(
                                     estimate_image_tokens_for_dims(d, vision_max_dim)
                                 });
                                 total_image_tokens = total_image_tokens.saturating_add(img_tok);
+                            } else {
+                                extra_stub_tokens =
+                                    extra_stub_tokens.saturating_add(PRUNED_IMAGE_STUB_TOKENS);
                             }
-                        } else if let Some(names) = m.image_names.as_ref().filter(|n| !n.is_empty())
-                        {
+                        }
+                    } else if let Some(names) = m.image_names.as_ref().filter(|n| !n.is_empty()) {
+                        if in_window {
+                            extra_stub_tokens = extra_stub_tokens.saturating_add(
+                                (names.len() as u64).saturating_mul(INLINE_IMAGE_LABEL_TOKENS),
+                            );
                             for name in names {
                                 let img_tok = image_dims
                                     .and_then(|map| map.get(name).copied())
@@ -308,6 +310,10 @@ fn estimate_messages_tokens_with_options(
                                     });
                                 total_image_tokens = total_image_tokens.saturating_add(img_tok);
                             }
+                        } else {
+                            extra_stub_tokens = extra_stub_tokens.saturating_add(
+                                (names.len() as u64).saturating_mul(PRUNED_IMAGE_STUB_TOKENS),
+                            );
                         }
                     }
                 } else if let Some(imgs) = m.images.as_ref().filter(|i| !i.is_empty()) {
@@ -316,6 +322,23 @@ fn estimate_messages_tokens_with_options(
                     );
                 }
             }
+        }
+    }
+
+    // Account for pinned images not referenced in any message (e.g., pinned
+    // generated outputs or images whose original message was compacted away).
+    if let Some(pinned_ids) = pinned_image_ids {
+        for &id in pinned_ids {
+            if counted_pinned_ids.contains(&id) {
+                continue;
+            }
+            extra_stub_tokens = extra_stub_tokens.saturating_add(INLINE_IMAGE_LABEL_TOKENS);
+            let img_tok = image_dims_by_id
+                .and_then(|map| map.get(&id).copied())
+                .map_or(ESTIMATED_TOKENS_PER_IMAGE, |d| {
+                    estimate_image_tokens_for_dims(d, vision_max_dim)
+                });
+            total_image_tokens = total_image_tokens.saturating_add(img_tok);
         }
     }
 
@@ -383,8 +406,35 @@ pub fn estimate_turn_tokens_with_registry_dims(
     image_dims_by_id: Option<&HashMap<u64, (u32, u32)>>,
     image_dims_by_name: Option<&HashMap<String, (u32, u32)>>,
 ) -> ContextTokenBreakdown {
+    estimate_turn_tokens_with_registry(
+        config,
+        messages,
+        turn,
+        session_id,
+        session_tools,
+        pinned_pages,
+        image_dims_by_id,
+        image_dims_by_name,
+        None,
+    )
+}
+
+/// Same as [`estimate_turn_tokens_with_registry_dims`], also incorporating
+/// explicitly pinned image handles that remain hydrated past `max_inline_image_turns`.
+#[allow(clippy::too_many_arguments)]
+pub fn estimate_turn_tokens_with_registry(
+    config: &Config,
+    messages: &[ChatMessage],
+    turn: &TurnConfig,
+    session_id: Option<&str>,
+    session_tools: &SessionToolState,
+    pinned_pages: &[PinnedPage],
+    image_dims_by_id: Option<&HashMap<u64, (u32, u32)>>,
+    image_dims_by_name: Option<&HashMap<String, (u32, u32)>>,
+    pinned_image_ids: Option<&HashSet<u64>>,
+) -> ContextTokenBreakdown {
     let active_skill = turn.skill.name.as_deref();
-    let effective_system_prompt = skills::compose_system_prompt_for_turn(
+    let effective_system_prompt = skills::compose_system_prompt_for_session(
         &turn.system_prompt,
         active_skill,
         turn.skill.args.as_deref(),
@@ -394,6 +444,7 @@ pub fn estimate_turn_tokens_with_registry_dims(
         turn.enable_tools,
         session_tools,
         pinned_pages,
+        session_id,
     );
 
     let system_tokens = if effective_system_prompt.trim().is_empty() {
@@ -414,6 +465,7 @@ pub fn estimate_turn_tokens_with_registry_dims(
         messages,
         image_dims_by_id,
         image_dims_by_name,
+        pinned_image_ids,
         config.app.vision_max_dim,
         config.app.max_inline_image_turns,
     );
@@ -422,6 +474,9 @@ pub fn estimate_turn_tokens_with_registry_dims(
     {
         // Account for the ephemeral tail-appended `<plan>` block (plus "\n\n" separator).
         message_tokens = message_tokens.saturating_add(bytes_to_tokens(plan_block.len() + 2));
+    }
+    for block in crate::provider::ephemeral_attachment_blocks_for_turn(turn, session_id) {
+        message_tokens = message_tokens.saturating_add(bytes_to_tokens(block.len() + 2));
     }
 
     ContextTokenBreakdown {
@@ -658,5 +713,79 @@ mod tests {
         );
         // Only the last 2 image turns ("small.png" = 258, "big.png" = 1032) incur full vision tokens.
         assert_eq!(est.image_tokens, 258 + 1032);
+    }
+
+    #[test]
+    fn estimate_turn_tokens_accounts_for_ref_files_inline_files_and_pinned_images() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("guide.md");
+        std::fs::write(&file, "hello world ".repeat(200)).unwrap();
+
+        let sid = format!("sess-ctok-files-{}", std::process::id());
+        crate::file_registry::clear_session(&sid);
+
+        let cfg = Config::default();
+        let turn = sample_turn(true, "");
+        let session_tools = SessionToolState::default();
+        let base = estimate_turn_tokens_with_registry(
+            &cfg,
+            &[],
+            &turn,
+            Some(&sid),
+            &session_tools,
+            &[],
+            None,
+            None,
+            None,
+        );
+
+        // Ref-attached file increases tail message_tokens slightly, leaves system_tokens untouched.
+        crate::file_registry::attach_path(&sid, &file).unwrap();
+        let with_ref = estimate_turn_tokens_with_registry(
+            &cfg,
+            &[],
+            &turn,
+            Some(&sid),
+            &session_tools,
+            &[],
+            None,
+            None,
+            None,
+        );
+        assert_eq!(with_ref.system_tokens, base.system_tokens);
+        assert!(with_ref.message_tokens > base.message_tokens);
+
+        // Toggling inline pin injects live file content into system prompt (<pinned_files>).
+        crate::file_registry::toggle_inline(&sid, 1).unwrap();
+        let with_inline = estimate_turn_tokens_with_registry(
+            &cfg,
+            &[],
+            &turn,
+            Some(&sid),
+            &session_tools,
+            &[],
+            None,
+            None,
+            None,
+        );
+        assert!(with_inline.system_tokens > with_ref.system_tokens + 400);
+
+        // Pinned image outside message history still incurs vision image_tokens.
+        let mut dims_by_id = HashMap::new();
+        dims_by_id.insert(7, (512, 512));
+        let mut pinned_ids = HashSet::new();
+        pinned_ids.insert(7);
+        let with_pinned_img = estimate_turn_tokens_with_registry(
+            &cfg,
+            &[],
+            &turn,
+            Some(&sid),
+            &session_tools,
+            &[],
+            Some(&dims_by_id),
+            None,
+            Some(&pinned_ids),
+        );
+        assert_eq!(with_pinned_img.image_tokens, 258);
     }
 }

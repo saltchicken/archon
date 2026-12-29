@@ -6,6 +6,7 @@
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub(super) enum SlashCommand {
+    Attach,
     Audio,
     AutoApproveAll,
     Cd,
@@ -135,6 +136,23 @@ pub(super) struct CommandSpec {
 }
 
 pub(super) const COMMAND_SPECS: &[CommandSpec] = &[
+    CommandSpec {
+        command: SlashCommand::Attach,
+        name: "attach",
+        category: CommandCategory::Context,
+        summary: "Attach a local file, directory, or media asset to this session (ref by default)",
+        shortcut: Some("^F"),
+        usage: "/attach [path ...]",
+        subcommands: &[],
+        args: &[ArgSpec {
+            name: "path",
+            kind: ArgKind::Path { dirs_only: false },
+            required: false,
+            repeatable: true,
+            description: "File or directory to attach (omit to list attached files)",
+        }],
+        submit_on_enter: false,
+    },
     CommandSpec {
         command: SlashCommand::AutoApproveAll,
         name: "auto_approve_all",
@@ -538,9 +556,9 @@ pub(super) const COMMAND_SPECS: &[CommandSpec] = &[
         command: SlashCommand::State,
         name: "state",
         category: CommandCategory::Navigation,
-        summary: "Open the state inspector (config, tools, pinned, media)",
+        summary: "Open the state inspector (config, tools, context)",
         shortcut: Some("^B"),
-        usage: "/state [config | tools [@skill] | pinned | media]",
+        usage: "/state [config | tools [@skill] | context]",
         subcommands: &[
             SubcommandSpec {
                 name: "config",
@@ -559,23 +577,33 @@ pub(super) const COMMAND_SPECS: &[CommandSpec] = &[
                 }],
             },
             SubcommandSpec {
+                name: "context",
+                summary: "Inspect pages, files, directories, images, videos, and audio in context",
+                args: &[],
+            },
+            SubcommandSpec {
                 name: "pinned",
-                summary: "Inspect, open, or unpin pinned web pages in context",
+                summary: "Alias for /state context",
                 args: &[],
             },
             SubcommandSpec {
                 name: "media",
-                summary: "Inspect, queue, copy, open, or remove session images & videos",
+                summary: "Alias for /state context",
+                args: &[],
+            },
+            SubcommandSpec {
+                name: "files",
+                summary: "Alias for /state context",
                 args: &[],
             },
             SubcommandSpec {
                 name: "images",
-                summary: "Alias for /state media (images & videos)",
+                summary: "Alias for /state context",
                 args: &[],
             },
             SubcommandSpec {
                 name: "videos",
-                summary: "Alias for /state media (images & videos)",
+                summary: "Alias for /state context",
                 args: &[],
             },
         ],

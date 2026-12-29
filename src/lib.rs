@@ -5,6 +5,7 @@ pub mod config;
 pub mod db;
 pub mod engine;
 pub mod external_files;
+pub mod file_registry;
 pub mod ipc;
 pub mod logger;
 pub mod processes;

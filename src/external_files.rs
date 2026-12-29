@@ -355,6 +355,22 @@ impl<E: PathRegistryEntry> SessionRegistryStore<E> {
         })
         .unwrap_or(false)
     }
+
+    pub(crate) fn restore(&self, session_id: &str, entries: Vec<E>) {
+        self.with_session_mut(session_id, |state| {
+            let max_id = entries.iter().map(PathRegistryEntry::id).max().unwrap_or(0);
+            state.entries = entries;
+            state.next_id = max_id + 1;
+            state.bump();
+        });
+    }
+
+    pub(crate) fn clone_session(&self, from_id: &str, to_id: &str) {
+        let entries = self.list(from_id);
+        if !entries.is_empty() {
+            self.restore(to_id, entries);
+        }
+    }
 }
 
 // ── File URI / drag-and-drop path parsing & Wayland clipboard URIs ───────────
@@ -472,7 +488,7 @@ pub fn parse_file_paths_from_text(raw: &str) -> Vec<PathBuf> {
         let unquoted = trimmed.trim_matches(['\'', '"']);
         let expanded = shellexpand::tilde(unquoted);
         let direct = PathBuf::from(expanded.as_ref());
-        if direct.is_file() {
+        if direct.exists() {
             return vec![direct];
         }
     }
@@ -488,6 +504,56 @@ pub fn parse_file_paths_from_text(raw: &str) -> Vec<PathBuf> {
             }
         })
         .collect()
+}
+
+fn looks_like_explicit_fs_path_token(raw: &str) -> bool {
+    let t = raw.trim().trim_matches(['\'', '"']);
+    t.starts_with("file://") || t.starts_with('/') || t.starts_with("~/")
+}
+
+/// If `raw` pasted text consists solely of one or more existing local files or
+/// directories specified via explicit filesystem paths (`file://`, `/...`, or
+/// `~/...` — typical terminal drag-and-drop), return those paths.
+///
+/// Requires explicit path prefixes so pasting ordinary prose or a bare word
+/// that happens to match a relative filename (e.g. `README.md`) is never hijacked.
+pub fn extract_dropped_paths(raw: &str) -> Vec<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+
+    // Check that every non-empty token/line looks like an explicit filesystem path.
+    let explicit_ok = if trimmed.lines().any(|l| l.trim().starts_with("file://")) {
+        trimmed
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .all(|l| l.starts_with("file://"))
+    } else if !trimmed.contains('\n')
+        && !trimmed.contains('\r')
+        && looks_like_explicit_fs_path_token(trimmed)
+        && PathBuf::from(shellexpand::tilde(trimmed.trim_matches(['\'', '"'])).as_ref()).exists()
+    {
+        true
+    } else {
+        let toks = split_shell_like_tokens(trimmed);
+        !toks.is_empty() && toks.iter().all(|t| looks_like_explicit_fs_path_token(t))
+    };
+
+    if !explicit_ok {
+        return Vec::new();
+    }
+
+    let paths = parse_file_paths_from_text(trimmed);
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    if paths.iter().all(|p| p.is_file() || p.is_dir()) {
+        paths
+    } else {
+        Vec::new()
+    }
 }
 
 /// If `raw` pasted text consists solely of one or more existing local image,
@@ -508,9 +574,9 @@ pub fn extract_dropped_media_paths(raw: &str) -> Vec<PathBuf> {
     }
 }
 
-/// Read copied file URIs from the Wayland clipboard (`text/uri-list`), returning
-/// any existing local image, video, or audio paths.
-pub fn read_wayland_clipboard_media_files() -> Vec<PathBuf> {
+/// Read copied file or directory URIs from the Wayland clipboard (`text/uri-list`),
+/// returning any existing local files or directories.
+pub fn read_wayland_clipboard_files() -> Vec<PathBuf> {
     let Ok((mut pipe, _)) = get_contents(
         ClipboardType::Regular,
         Seat::Unspecified,
@@ -523,6 +589,15 @@ pub fn read_wayland_clipboard_media_files() -> Vec<PathBuf> {
         return Vec::new();
     }
     parse_file_paths_from_text(&raw)
+        .into_iter()
+        .filter(|p| p.is_file() || p.is_dir())
+        .collect()
+}
+
+/// Read copied file URIs from the Wayland clipboard (`text/uri-list`), returning
+/// any existing local image, video, or audio paths.
+pub fn read_wayland_clipboard_media_files() -> Vec<PathBuf> {
+    read_wayland_clipboard_files()
         .into_iter()
         .filter(|p| p.is_file() && classify_media_path(p).is_some())
         .collect()
@@ -587,5 +662,34 @@ mod tests {
             aud.display().to_string().replace(' ', "%20"),
         );
         assert_eq!(extract_dropped_media_paths(&multi), vec![vid, img, aud]);
+    }
+
+    #[test]
+    fn extract_dropped_paths_accepts_any_file_or_dir_and_ignores_bare_relative_words() {
+        let dir = tempfile::tempdir().unwrap();
+        let txt = dir.path().join("report.md");
+        let sub = dir.path().join("external dir");
+        fs::write(&txt, b"# Report\n").unwrap();
+        fs::create_dir_all(&sub).unwrap();
+
+        // Explicit absolute paths and file:// URIs work for non-media files & directories.
+        assert_eq!(
+            extract_dropped_paths(&txt.to_string_lossy()),
+            vec![txt.clone()]
+        );
+        assert_eq!(
+            extract_dropped_paths(&format!("'{}'", sub.display())),
+            vec![sub.clone()]
+        );
+        let multi = format!(
+            "file://{}\nfile://{}",
+            txt.display(),
+            sub.display().to_string().replace(' ', "%20")
+        );
+        assert_eq!(extract_dropped_paths(&multi), vec![txt, sub]);
+
+        // Plain prose and bare relative filenames (e.g. Cargo.toml) are never hijacked.
+        assert!(extract_dropped_paths("Cargo.toml").is_empty());
+        assert!(extract_dropped_paths("read src/lib.rs please").is_empty());
     }
 }

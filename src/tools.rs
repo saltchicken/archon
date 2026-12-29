@@ -441,12 +441,20 @@ impl ToolContext {
         roots
     }
 
-    /// All readable roots: CWD (`self.root`) plus `app.write_roots` and `app.read_roots`.
+    /// All readable roots: CWD (`self.root`) plus `app.write_roots`, `app.read_roots`,
+    /// and any directories explicitly attached to the active session (`d#N`).
     pub fn all_read_roots(&self) -> Vec<PathBuf> {
         let mut roots = vec![self.root.clone()];
         for r in self.extra_read_roots() {
             if !roots.contains(&r) {
                 roots.push(r);
+            }
+        }
+        if let Some(sid) = self.session_id.as_deref() {
+            for r in crate::file_registry::session_read_roots(sid) {
+                if !roots.contains(&r) {
+                    roots.push(r);
+                }
             }
         }
         roots
@@ -651,6 +659,13 @@ impl ToolContext {
             bail!("Security violation: path cannot be empty");
         }
 
+        // Resolve session-attached file/directory handles (`f#N`, `d#N`, `d#N/subpath`).
+        if let Some(sid) = self.session_id.as_deref()
+            && let Some(resolved) = crate::file_registry::resolve_handle(sid, trimmed)?
+        {
+            return Ok(resolved);
+        }
+
         let expanded = expand_tilde(trimmed);
         let is_absolute = expanded.is_absolute();
         let candidate = if is_absolute {
@@ -686,6 +701,15 @@ impl ToolContext {
             let rel = diff_paths(&canon, &root).unwrap_or_else(|| canon.clone());
             let (exclude_set, neg_exclude_set) = self.build_exclude_globsets(&[], true)?;
             self.check_rel_path_allowed_read_root(&rel, &exclude_set, &neg_exclude_set)?;
+            return Ok((root, canon));
+        }
+
+        if let Some(sid) = self.session_id.as_deref()
+            && canon.is_file()
+            && (crate::file_registry::is_session_allowed_file_path(sid, &canon)
+                || crate::external_files::is_session_allowed_media_path(sid, &canon))
+        {
+            let root = canon.parent().unwrap_or(&canon).to_path_buf();
             return Ok((root, canon));
         }
 
@@ -909,32 +933,49 @@ impl ToolContext {
         target_path: &str,
         escape_label: &str,
     ) -> Result<(PathBuf, PathBuf)> {
+        let trimmed = target_path.trim();
+        if let Some(sid) = self.session_id.as_deref()
+            && !trimmed.is_empty()
+            && let Some(resolved) = crate::file_registry::resolve_handle(sid, trimmed)?
+        {
+            return Ok(resolved);
+        }
+
         // Allow searching an explicitly-configured extra root (read_roots or
-        // write_roots) or CWD by passing its absolute or `~/` path as `path`.
-        let expanded = expand_tilde(target_path.trim());
+        // write_roots), session-attached directory/file, or CWD by passing its
+        // absolute or `~/` path as `path`.
+        let expanded = expand_tilde(trimmed);
         if expanded.is_absolute()
             && let Ok(canon) = dunce::canonicalize(&expanded)
-            && let Some(root) = self.matching_read_root(&canon)
         {
-            // When scanning inside an extra root (not CWD), anchor `base_root`
-            // at the matched root so `diff_paths(scan_root, base_root)` stays
-            // non-empty for both single-file and directory targets.
-            // When scanning inside CWD and `git_root` is enabled, keep `.git`
-            // anchoring consistent with relative scans.
-            if root != self.root {
+            if let Some(root) = self.matching_read_root(&canon) {
+                // When scanning inside an extra root (not CWD), anchor `base_root`
+                // at the matched root so `diff_paths(scan_root, base_root)` stays
+                // non-empty for both single-file and directory targets.
+                // When scanning inside CWD and `git_root` is enabled, keep `.git`
+                // anchoring consistent with relative scans.
+                if root != self.root {
+                    return Ok((root, canon));
+                }
+                let base_root = if self.config.app.git_root {
+                    canon
+                        .ancestors()
+                        .find(|a| a.join(".git").exists())
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| self.root.clone())
+                } else {
+                    self.root.clone()
+                };
+                let base_root = dunce::canonicalize(&base_root).unwrap_or(base_root);
+                return Ok((base_root, canon));
+            }
+            if let Some(sid) = self.session_id.as_deref()
+                && canon.is_file()
+                && crate::file_registry::is_session_allowed_file_path(sid, &canon)
+            {
+                let root = canon.parent().unwrap_or(&canon).to_path_buf();
                 return Ok((root, canon));
             }
-            let base_root = if self.config.app.git_root {
-                canon
-                    .ancestors()
-                    .find(|a| a.join(".git").exists())
-                    .map(Path::to_path_buf)
-                    .unwrap_or_else(|| self.root.clone())
-            } else {
-                self.root.clone()
-            };
-            let base_root = dunce::canonicalize(&base_root).unwrap_or(base_root);
-            return Ok((base_root, canon));
         }
 
         let base_root = if self.config.app.git_root {
@@ -4063,5 +4104,87 @@ mod tests {
             &make_call("git", Some("status")),
             ["!git:*", "Git:Status"],
         ));
+    }
+
+    #[test]
+    fn attached_external_file_and_dir_grant_readonly_tool_access_and_handle_resolution() {
+        let ws = tempfile::tempdir().unwrap();
+        let ext = tempfile::tempdir().unwrap();
+        let secret = ext.path().join("secret.txt");
+        let attached_file = ext.path().join("notes.md");
+        let attached_dir = ext.path().join("repo");
+        let nested = attached_dir.join("src/main.rs");
+        std::fs::create_dir_all(nested.parent().unwrap()).unwrap();
+        std::fs::write(&secret, "do not read").unwrap();
+        std::fs::write(&attached_file, "hello external").unwrap();
+        std::fs::write(&nested, "fn main() {}\n").unwrap();
+
+        let sid = format!("sess-tools-ext-{}", std::process::id());
+        crate::file_registry::clear_session(&sid);
+
+        let ctx = ToolContext {
+            root: dunce::canonicalize(ws.path()).unwrap(),
+            max_output_size: 4096,
+            active_skill: None,
+            session_id: Some(sid.clone()),
+            session_tools: SessionToolState::default(),
+            config: Config::default(),
+            attachments: None,
+            bg_tasks: None,
+        };
+
+        // Before attaching, external paths are blocked.
+        assert!(
+            ctx.resolve_readable_path(&attached_file.to_string_lossy())
+                .is_err()
+        );
+        assert!(
+            ctx.resolve_readable_path(&nested.to_string_lossy())
+                .is_err()
+        );
+
+        // Attach external file -> f#1 and full path become readable; sibling secret stays blocked.
+        let f1 = crate::file_registry::attach_path(&sid, &attached_file).unwrap();
+        assert_eq!(f1.handle(), "f#1");
+        assert_eq!(
+            ctx.resolve_readable_path("f#1").unwrap(),
+            dunce::canonicalize(&attached_file).unwrap()
+        );
+        assert_eq!(
+            ctx.resolve_readable_path(&attached_file.to_string_lossy())
+                .unwrap(),
+            dunce::canonicalize(&attached_file).unwrap()
+        );
+        assert!(
+            ctx.resolve_readable_path(&secret.to_string_lossy())
+                .is_err()
+        );
+
+        // Attach external directory -> d#1, d#1/src/main.rs, and full path become readable & scannable.
+        let d1 = crate::file_registry::attach_path(&sid, &attached_dir).unwrap();
+        assert_eq!(d1.handle(), "d#1");
+        assert_eq!(
+            ctx.resolve_readable_path("d#1/src/main.rs").unwrap(),
+            dunce::canonicalize(&nested).unwrap()
+        );
+        assert_eq!(
+            ctx.resolve_readable_path(&nested.to_string_lossy())
+                .unwrap(),
+            dunce::canonicalize(&nested).unwrap()
+        );
+        let (scan_base, scan_root) = ctx.resolve_scan_roots("d#1", "escape").unwrap();
+        assert_eq!(scan_base, dunce::canonicalize(&attached_dir).unwrap());
+        assert_eq!(scan_root, dunce::canonicalize(&attached_dir).unwrap());
+
+        // Traversal out of d#1 is blocked, and writes to attached external files/dirs stay blocked.
+        assert!(ctx.resolve_readable_path("d#1/../secret.txt").is_err());
+        assert!(
+            ctx.resolve_existing_writable_path(&attached_file.to_string_lossy())
+                .is_err()
+        );
+        assert!(
+            ctx.resolve_existing_writable_path(&nested.to_string_lossy())
+                .is_err()
+        );
     }
 }
