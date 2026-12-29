@@ -1294,11 +1294,15 @@ impl CoreEngine {
         };
 
         let prefix = if include_in_context { "//" } else { "/" };
+        let quiet_manual = !include_in_context
+            && tools::tool_quiet_manual_on_success(&call.function.name, &call.function.arguments);
         info!("Executing manual tool call ({prefix}): {summary}");
-        let _ = self.tx.send(EngineEvent::ToolStarted {
-            summary: format!("{prefix}{summary}"),
-            label: None,
-        });
+        if !quiet_manual {
+            let _ = self.tx.send(EngineEvent::ToolStarted {
+                summary: format!("{prefix}{summary}"),
+                label: None,
+            });
+        }
 
         let cfg = self.config.clone();
         let active_skill = self.active_turn_skill().map(String::from);
