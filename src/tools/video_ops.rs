@@ -106,10 +106,11 @@ pub struct VideoOpsArgs {
     /// this session in chronological order.
     #[serde(default)]
     videos: Vec<String>,
-    /// Optional workspace-relative output path (`.mp4`, `.png`, `.wav`, etc.).
-    /// When omitted, writes a new non-destructive timestamped file into the
-    /// configured video output directory (or audio output directory for
-    /// `audio` extraction). Ignored for `info`.
+    /// Output file path — set ONLY when the user explicitly requests a specific
+    /// file path or directory (relative paths resolve against the workspace
+    /// root). When omitted (preferred), writes a new non-destructive timestamped
+    /// file into the configured video output directory (`~/.cache/archon/videos`
+    /// by default; audio output dir for `audio` extraction). Ignored for `info`.
     #[serde(default)]
     output: String,
     /// Overwrite the input video in place (via atomic temp-file swap) instead

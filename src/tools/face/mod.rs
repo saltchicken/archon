@@ -116,10 +116,13 @@ pub struct FaceArgs {
     /// (default `false`).
     #[serde(default)]
     recursive: bool,
-    /// Output file path, relative to the active workspace (`detect`/`crop`/`blur`).
-    /// Defaults to a new non-destructive file in the configured image output
-    /// directory. When cropping multiple faces (`face: "all"`), suffixes `_0`,
-    /// `_1`, ... are appended before the extension.
+    /// Output file path — set ONLY when the user explicitly requests a specific
+    /// file path or directory (`detect`/`crop`/`blur`; relative paths resolve
+    /// against the workspace root). When omitted (preferred), writes a new
+    /// non-destructive file into the configured image output directory
+    /// (`~/.cache/archon/images` by default). When cropping multiple faces
+    /// (`face: "all"`), suffixes `_0`, `_1`, ... are appended before the
+    /// extension.
     #[serde(default)]
     output: String,
     /// Overwrite the input file in place (supported for `blur` and single-face

@@ -74,9 +74,11 @@ pub struct ImageArgs {
     /// `overlay`'s base? No — this is always the base/canvas image.
     #[serde(default)]
     image: String,
-    /// Output file path, relative to the active workspace (absolute paths and
-    /// `..` traversal are rejected). Defaults to a new non-destructive file in
-    /// the configured image output directory. Ignored for `info`.
+    /// Output file path — set ONLY when the user explicitly requests a specific
+    /// file path or directory (relative paths resolve against the workspace
+    /// root; absolute paths and `..` traversal are rejected). When omitted
+    /// (preferred), writes a new non-destructive file into the configured image
+    /// output directory (`~/.cache/archon/images` by default). Ignored for `info`.
     #[serde(default)]
     output: String,
     /// Overwrite the input file in place instead of writing a new one.

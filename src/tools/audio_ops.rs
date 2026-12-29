@@ -105,9 +105,11 @@ pub struct AudioOpsArgs {
     /// selectors) for `concat` and `mix`.
     #[serde(default)]
     audios: Vec<String>,
-    /// Optional workspace-relative output path (e.g. `.wav`, `.flac`, `.mp3`).
-    /// When omitted, writes a new non-destructive timestamped file into the
-    /// configured `audio_output_dir`. Ignored for `info` and `silence` `detect`.
+    /// Output file path — set ONLY when the user explicitly requests a specific
+    /// file path or directory (relative paths resolve against the workspace
+    /// root). When omitted (preferred), writes a new non-destructive timestamped
+    /// file into the configured `audio_output_dir` (`~/.cache/archon/audio` by
+    /// default). Ignored for `info` and `silence` `detect`.
     #[serde(default)]
     output: String,
     /// Overwrite the input audio file in place (via atomic temp-file swap)
