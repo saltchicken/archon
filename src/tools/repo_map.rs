@@ -29,17 +29,27 @@ const MAX_PARSE_CACHE_ENTRIES: usize = 4096;
 
 /// Bounded probe walk size for the codebase-density guard.
 const CODEBASE_PROBE_MAX_ENTRIES: usize = 500;
-/// Minimum supported-language files required in the probe when no project
-/// marker file is present at the scan root.
+/// Minimum supported-language files required in the probe when a directory
+/// has many non-source files and no `.git` or project marker.
 const CODEBASE_MIN_SOURCE_FILES: usize = 3;
-/// Project marker files that identify a scan root as a codebase.
+/// Maximum `total_files / source_files` ratio (4 => at least 25% source files)
+/// that allows a small unmarked directory with 1–2 source files (e.g. a scratch
+/// scripts folder) while still refusing diluted non-code dirs like `~/Downloads`.
+const CODEBASE_SMALL_DIR_MAX_RATIO: usize = 4;
+/// Project marker files that identify a scan root (or ancestor up to `base_root`)
+/// as a codebase. `.git` (dir or worktree file) is also checked separately.
 const PROJECT_MARKERS: &[&str] = &[
     "Cargo.toml",
     "package.json",
+    "tsconfig.json",
     "pyproject.toml",
+    "requirements.txt",
     "go.mod",
     "CMakeLists.txt",
+    "meson.build",
     "Makefile",
+    "Justfile",
+    "justfile",
     "setup.py",
     "build.gradle",
     "pom.xml",
@@ -1336,54 +1346,124 @@ fn ensure_not_home_scan_at(scan_root: &Path, home: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Returns `true` if `scan_root` or any ancestor up to (and including)
+/// `base_root` has a `.git` entry or a project marker file. Never treats
+/// `home` itself as a project root marker.
+fn has_project_marker_up_to(scan_root: &Path, base_root: &Path, home: Option<&Path>) -> bool {
+    let mut dir = Some(scan_root);
+    while let Some(cur) = dir {
+        if !cur.starts_with(base_root) || home.is_some_and(|h| cur == h) {
+            break;
+        }
+        if cur.join(".git").exists() || PROJECT_MARKERS.iter().any(|m| cur.join(m).is_file()) {
+            return true;
+        }
+        if cur == base_root {
+            break;
+        }
+        dir = cur.parent();
+    }
+    false
+}
+
+struct CodebaseProbe {
+    source_files: usize,
+    total_files: usize,
+    hit_cap: bool,
+}
+
 /// Refuses scans of directories that don't look like codebases (e.g. `~/Music`):
-/// a project marker file at the scan root, or a minimum density of source files
-/// in a bounded probe walk, is required. File scan roots (single-file
-/// `target_path`) are exempt.
-fn ensure_codebase_scan(scan_root: &Path) -> Result<()> {
+/// requires `.git` or a project marker file on `scan_root` (or an ancestor up
+/// to `base_root`), or supported-language source files in a bounded probe walk
+/// (at least `CODEBASE_MIN_SOURCE_FILES`, or 1–2 source files making up at
+/// least 25% of a small directory). Single-file scan roots are exempt.
+fn ensure_codebase_scan(ctx: &ToolContext, base_root: &Path, scan_root: &Path) -> Result<()> {
+    let home = dirs::home_dir().map(|h| dunce::canonicalize(&h).unwrap_or(h));
+    ensure_codebase_scan_with_home(ctx, base_root, scan_root, home.as_deref())
+}
+
+fn ensure_codebase_scan_with_home(
+    ctx: &ToolContext,
+    base_root: &Path,
+    scan_root: &Path,
+    home: Option<&Path>,
+) -> Result<()> {
     if !scan_root.is_dir() {
         return Ok(());
     }
-    if PROJECT_MARKERS.iter().any(|m| scan_root.join(m).is_file()) {
+    if has_project_marker_up_to(scan_root, base_root, home) {
         return Ok(());
     }
-    let source_count = probe_source_file_count(scan_root);
-    if source_count >= CODEBASE_MIN_SOURCE_FILES {
+    let probe = probe_source_files(ctx, base_root, scan_root)?;
+    let enough_sources = probe.source_files >= CODEBASE_MIN_SOURCE_FILES
+        || (probe.source_files >= 1
+            && !probe.hit_cap
+            && probe.source_files * CODEBASE_SMALL_DIR_MAX_RATIO >= probe.total_files);
+    if enough_sources {
         return Ok(());
     }
     bail!(
-        "Refusing to scan `{}`: it doesn't look like a codebase (no project marker \
-         file and only {} source file(s) in the first {} entries). Pass `target_path` \
-         to scope the scan to a code directory.",
-        scan_root.display(),
-        source_count,
+        "Refusing to scan `{}`: it doesn't look like a codebase (no `.git` or project \
+         marker and only {} supported source file(s) out of {} file(s) in the first {} \
+         entries). Use `fs` (`action: \"list\"`) to browse non-code directories, or pass \
+         `target_path` to scope `repo_map` to a code directory.",
+        format_tilde_path(scan_root),
+        probe.source_files,
+        probe.total_files,
         CODEBASE_PROBE_MAX_ENTRIES
     );
 }
 
-/// Counts supported-language files in a bounded walk of `scan_root`, stopping
-/// early once the minimum density threshold is met. Lazy walker, so huge
-/// directories cost at most `CODEBASE_PROBE_MAX_ENTRIES` filesystem entries.
-fn probe_source_file_count(scan_root: &Path) -> usize {
-    let walker = WalkBuilder::new(scan_root)
-        .hidden(false)
-        .git_ignore(true)
-        .build()
-        .flatten();
-    let mut count = 0;
-    for entry in walker.take(CODEBASE_PROBE_MAX_ENTRIES) {
+/// Counts allowed supported-language files and total allowed files in a bounded
+/// walk of `scan_root`, reusing `ctx.build_walker` and `ctx.check_rel_path_allowed`
+/// so `.git`, hidden directories, `.gitignore`, and configured excludes match
+/// actual `repo_map` scans. Stops early once `CODEBASE_MIN_SOURCE_FILES` is met.
+fn probe_source_files(
+    ctx: &ToolContext,
+    base_root: &Path,
+    scan_root: &Path,
+) -> Result<CodebaseProbe> {
+    let (exclude_set, neg_exclude_set) = ctx.build_exclude_globsets(&[], true)?;
+    let mut probe = CodebaseProbe {
+        source_files: 0,
+        total_files: 0,
+        hit_cap: false,
+    };
+
+    for (idx, entry) in ctx.build_walker(scan_root).enumerate() {
+        if idx >= CODEBASE_PROBE_MAX_ENTRIES {
+            probe.hit_cap = true;
+            break;
+        }
         let path = entry.path();
+        if path == scan_root || has_git_dir_component(path) {
+            continue;
+        }
         let is_file = entry
             .file_type()
             .map_or_else(|| path.is_file(), |ft| ft.is_file());
-        if is_file && SupportedLang::from_path(&path).is_some() {
-            count += 1;
-            if count >= CODEBASE_MIN_SOURCE_FILES {
+        if !is_file {
+            continue;
+        }
+        let Some(rel) = diff_paths(path, base_root).or_else(|| diff_paths(path, scan_root)) else {
+            continue;
+        };
+        if ctx
+            .check_rel_path_allowed(&rel, &exclude_set, &neg_exclude_set)
+            .is_err()
+        {
+            continue;
+        }
+        probe.total_files += 1;
+        if SupportedLang::from_path(path).is_some() {
+            probe.source_files += 1;
+            if probe.source_files >= CODEBASE_MIN_SOURCE_FILES {
                 break;
             }
         }
     }
-    count
+
+    Ok(probe)
 }
 
 fn collect_candidate_files(
@@ -1406,7 +1486,7 @@ fn collect_candidate_files(
         let (base_root, scan_root) =
             ctx.resolve_scan_roots(&args.target_path, "target_path escapes workspace root")?;
         ensure_not_home_scan(&scan_root)?;
-        ensure_codebase_scan(&scan_root)?;
+        ensure_codebase_scan(ctx, &base_root, &scan_root)?;
         ctx.walk_workspace_files(&base_root, &scan_root, &args.include, &args.exclude)?
     };
 
@@ -1602,7 +1682,7 @@ fn execute_tree(args: &RepoMapArgs, ctx: &ToolContext) -> Result<String> {
             let (base_root, scan_root) =
                 ctx.resolve_scan_roots(&args.target_path, "target_path escapes workspace root")?;
             ensure_not_home_scan(&scan_root)?;
-            ensure_codebase_scan(&scan_root)?;
+            ensure_codebase_scan(ctx, &base_root, &scan_root)?;
             let (entries, truncated) = build_tree_entries(
                 ctx,
                 &base_root,
@@ -1992,7 +2072,7 @@ fn execute_references(
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "repo_map";
-    const DESCRIPTION: &'static str = "AST-accurate code intelligence and `.gitignore`-guided directory tree powered by Tree-sitter across Rust, TypeScript/JavaScript, Python, Go, and Lua. Supports four actions: `map` (default; generates a PageRank-ranked repository map of signatures and 1-based line ranges), `tree` (outputs a lightweight `.gitignore`-guided directory tree without reading file contents), `definition` (reads the exact source implementation of a symbol without needing its file path or line range), and `references` (finds all AST call sites and usages of a symbol grouped by enclosing function/scope). Pass `crate_name` (or a `~/.cargo/registry/src/...` `target_path`) to inspect installed Rust crate APIs and definitions directly, or `github_repo` (e.g. `owner/repo`) to inspect a cached GitHub repository fetched with the `github_repo` tool (`action: fetch`).";
+    const DESCRIPTION: &'static str = "AST-accurate code intelligence and `.gitignore`-guided directory tree powered by Tree-sitter across Rust, TypeScript/JavaScript, Python, Go, and Lua. Supports four actions: `map` (default; generates a PageRank-ranked repository map of signatures and 1-based line ranges), `tree` (outputs a lightweight `.gitignore`-guided directory tree without reading file contents), `definition` (reads the exact source implementation of a symbol without needing its file path or line range), and `references` (finds all AST call sites and usages of a symbol grouped by enclosing function/scope). Pass `crate_name` (or a `~/.cargo/registry/src/...` `target_path`) to inspect installed Rust crate APIs and definitions directly, or `github_repo` (e.g. `owner/repo`) to inspect a cached GitHub repository fetched with the `github_repo` tool (`action: fetch`). Refuses non-codebase directories (use `fs` `list` to browse non-code directories).";
     const SUBACTIONS: &'static [&'static str] = &["map", "tree", "definition", "references"];
     const PARAM_HINT: &'static str =
         "[map|tree|definition|references] [symbol|target_path] [target_path] [crate_name=...]";
@@ -2292,31 +2372,129 @@ bootstrap()
     }
 
     #[test]
-    fn non_codebase_scan_is_refused_but_marker_or_density_allowed() {
+    fn non_codebase_scan_is_refused_but_marker_git_subdir_and_density_allowed() {
+        // 1. Empty directory with no markers and no source files is refused and
+        //    steers callers toward `fs` (`action: "list"`).
         let tmp = tempfile::tempdir().unwrap();
         let root = dunce::canonicalize(tmp.path()).unwrap();
+        let ctx = make_tree_ctx(root.clone());
+        let err = ensure_codebase_scan(&ctx, &root, &root).unwrap_err();
+        assert!(
+            err.to_string().contains("doesn't look like a codebase"),
+            "got: {err}"
+        );
+        assert!(
+            err.to_string().contains("`fs` (`action: \"list\"`)"),
+            "expected fs:list hint, got: {err}"
+        );
 
-        // Empty directory with no markers and no source files is refused...
-        let err = ensure_codebase_scan(&root).unwrap_err();
+        // 2. A project marker file at `base_root` allows both the root and
+        //    sparse/non-code subdirectories (e.g. `scripts/` or `skills/`).
+        fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        fs::create_dir_all(root.join("scripts")).unwrap();
+        fs::write(root.join("scripts/stage.py"), "print('ok')\n").unwrap();
+        fs::create_dir_all(root.join("skills/review")).unwrap();
+        fs::write(root.join("skills/review/SKILL.md"), "# review\n").unwrap();
+        ensure_codebase_scan(&ctx, &root, &root).unwrap();
+        ensure_codebase_scan(&ctx, &root, &root.join("scripts")).unwrap();
+        ensure_codebase_scan(&ctx, &root, &root.join("skills")).unwrap();
+
+        // 3. `.git` at `base_root` also counts as a codebase marker (even for
+        //    non-Tree-sitter repos like docs or dotfiles).
+        let git_tmp = tempfile::tempdir().unwrap();
+        let git_root = dunce::canonicalize(git_tmp.path()).unwrap();
+        fs::create_dir_all(git_root.join(".git")).unwrap();
+        fs::create_dir_all(git_root.join("docs")).unwrap();
+        fs::write(git_root.join("docs/readme.md"), "# hi\n").unwrap();
+        let git_ctx = make_tree_ctx(git_root.clone());
+        ensure_codebase_scan(&git_ctx, &git_root, &git_root).unwrap();
+        ensure_codebase_scan(&git_ctx, &git_root, &git_root.join("docs")).unwrap();
+
+        // 4. A `$HOME` marker must NOT bleed into non-code child directories.
+        let home_tmp = tempfile::tempdir().unwrap();
+        let fake_home = dunce::canonicalize(home_tmp.path()).unwrap();
+        fs::write(fake_home.join("Makefile"), "all:\n").unwrap();
+        let fake_music = fake_home.join("Music");
+        fs::create_dir_all(&fake_music).unwrap();
+        fs::write(fake_music.join("track.mp3"), "audio").unwrap();
+        let home_ctx = make_tree_ctx(fake_home.clone());
+        let err =
+            ensure_codebase_scan_with_home(&home_ctx, &fake_home, &fake_music, Some(&fake_home))
+                .unwrap_err();
         assert!(
             err.to_string().contains("doesn't look like a codebase"),
             "got: {err}"
         );
 
-        // ...a project marker file allows it...
-        fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
-        ensure_codebase_scan(&root).unwrap();
+        // 5. Small unmarked scratch folder with 1–2 source files (≥ 25% source)
+        //    is allowed, while a diluted folder (e.g. 1 stray script among many
+        //    non-code files) is refused.
+        let scratch_tmp = tempfile::tempdir().unwrap();
+        let scratch = dunce::canonicalize(scratch_tmp.path()).unwrap();
+        fs::write(scratch.join("script.py"), "x = 1\n").unwrap();
+        fs::write(scratch.join("README.md"), "# scratch\n").unwrap();
+        let scratch_ctx = make_tree_ctx(scratch.clone());
+        ensure_codebase_scan(&scratch_ctx, &scratch, &scratch).unwrap();
 
-        // ...and source density alone allows it (fresh dir, no marker).
-        let tmp2 = tempfile::tempdir().unwrap();
-        let root2 = dunce::canonicalize(tmp2.path()).unwrap();
-        for i in 0..CODEBASE_MIN_SOURCE_FILES {
-            fs::write(root2.join(format!("script{i}.rs")), "fn main() {}\n").unwrap();
+        for i in 0..10 {
+            fs::write(scratch.join(format!("doc{i}.pdf")), "pdf").unwrap();
         }
-        ensure_codebase_scan(&root2).unwrap();
+        let err = ensure_codebase_scan(&scratch_ctx, &scratch, &scratch).unwrap_err();
+        assert!(
+            err.to_string().contains("doesn't look like a codebase"),
+            "diluted dir with 1 source out of 12 files should be refused, got: {err}"
+        );
 
-        // A single-file scan root is exempt.
-        ensure_codebase_scan(&root2.join("script0.rs")).unwrap();
+        // 6. Reaching `CODEBASE_MIN_SOURCE_FILES` allows even a non-code-heavy
+        //    unmarked directory, and single-file scan roots are always exempt.
+        for i in 0..CODEBASE_MIN_SOURCE_FILES {
+            fs::write(scratch.join(format!("mod{i}.rs")), "fn main() {}\n").unwrap();
+        }
+        ensure_codebase_scan(&scratch_ctx, &scratch, &scratch).unwrap();
+        ensure_codebase_scan(&scratch_ctx, &scratch, &scratch.join("doc0.pdf")).unwrap();
+    }
+
+    #[test]
+    fn codebase_probe_respects_hidden_excludes_and_standalone_gitignore() {
+        // Hidden directories and gitignored generated files must not count
+        // toward source-file density, and end-to-end Tool::execute must refuse
+        // both `tree` and `map` on the non-code directory.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        fs::create_dir_all(root.join(".hidden_cache")).unwrap();
+        fs::create_dir_all(root.join("ignored_gen")).unwrap();
+        fs::write(root.join(".gitignore"), "ignored_gen/\n").unwrap();
+        for i in 0..CODEBASE_MIN_SOURCE_FILES {
+            fs::write(
+                root.join(format!(".hidden_cache/h{i}.rs")),
+                "fn hidden() {}\n",
+            )
+            .unwrap();
+            fs::write(
+                root.join(format!("ignored_gen/g{i}.rs")),
+                "fn ignored() {}\n",
+            )
+            .unwrap();
+        }
+        fs::write(root.join("song.mp3"), "audio").unwrap();
+
+        let ctx = make_tree_ctx(root);
+
+        let tree_err = Tool::execute(make_tree_args(), &ctx).unwrap_err();
+        assert!(
+            tree_err
+                .to_string()
+                .contains("doesn't look like a codebase"),
+            "tree should refuse non-code dir with only hidden/ignored sources, got: {tree_err}"
+        );
+
+        let mut map_args = make_tree_args();
+        map_args.action = RepoMapAction::Map;
+        let map_err = Tool::execute(map_args, &ctx).unwrap_err();
+        assert!(
+            map_err.to_string().contains("doesn't look like a codebase"),
+            "map should refuse non-code dir with only hidden/ignored sources, got: {map_err}"
+        );
     }
 
     fn make_tree_ctx(root: PathBuf) -> ToolContext {
