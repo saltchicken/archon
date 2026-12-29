@@ -340,7 +340,7 @@ impl TuiApp {
         render_modal(f, 60, 20, widget);
     }
 
-    /// Computes bottom-anchored auto-growing geometry for the prompt card,
+    /// Computes center-anchored auto-growing geometry for the prompt card,
     /// floating completion popover, and optional collapsed signature bar.
     fn compute_prompt_layout(&self, screen: Rect) -> PromptLayout {
         let max_w = screen.width.saturating_sub(2).max(1);
@@ -362,14 +362,12 @@ impl TuiApp {
             .sum::<usize>()
             .max(1);
 
-        let bottom_margin = u16::from(screen.height >= 12);
         let max_inner_h = (screen.height / 3).max(3);
         let inner_h = (wrapped_lines as u16).clamp(2, max_inner_h);
-        let max_box_h = screen.height.saturating_sub(bottom_margin + 1).max(3);
+        let max_box_h = screen.height.saturating_sub(1).max(3);
         let box_h = (inner_h + 2).min(max_box_h);
 
-        let footer_y = screen.y + screen.height.saturating_sub(bottom_margin);
-        let box_y = footer_y.saturating_sub(box_h);
+        let box_y = screen.y + screen.height.saturating_sub(box_h) / 2;
 
         let prompt_box = Rect::new(x, box_y, width, box_h);
 
@@ -700,7 +698,7 @@ impl TuiApp {
         f.render_widget(Paragraph::new(Line::from(spans)), area);
     }
 
-    /// Renders the toggleable prompt input as a bottom-anchored, auto-growing
+    /// Renders the toggleable prompt input as a center-anchored, auto-growing
     /// card with floating completion popover and inline signature help.
     pub(super) fn draw_prompt_modal(&mut self, f: &mut Frame) {
         let layout = self.compute_prompt_layout(f.area());
