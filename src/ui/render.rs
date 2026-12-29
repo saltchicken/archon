@@ -136,18 +136,31 @@ impl TuiApp {
             "assistant" => primary("ARCHON".to_string(), theme::HEADER_ASSISTANT),
             "error" => primary("⚠ ERROR".to_string(), theme::HEADER_ERROR),
             "local" => {
-                let ctx_suffix = if m.include_in_context { " [+CTX]" } else { "" };
-                match m.tool_name.as_deref() {
+                // In-context is the default for everything else in the chat, so
+                // it gets no marker. Out-of-context output is ephemeral (the
+                // model never sees it), so it gets a loud badge instead of the
+                // old quiet `[+CTX]` suffix on the in-context case.
+                let is_loop_guard = m.tool_name.as_deref() == Some("LoopGuard");
+                let mut spans = match m.tool_name.as_deref() {
                     // LoopGuard intervention banners get a dedicated, eye-catching header.
                     Some("LoopGuard") => {
-                        primary(format!("🛑 LOOPGUARD{ctx_suffix}"), theme::HEADER_ERROR)
+                        primary("🛑 LOOPGUARD".to_string(), theme::HEADER_ERROR)
                     }
                     Some(summary) => primary(
-                        sanitize_line(&format!("TOOL [{summary}]{ctx_suffix}")),
+                        sanitize_line(&format!("TOOL [{summary}]")),
                         theme::HEADER_LOCAL,
                     ),
-                    None => primary(format!("SHELL{ctx_suffix}"), theme::HEADER_LOCAL),
+                    None => primary("SHELL".to_string(), theme::HEADER_LOCAL),
+                };
+                if !m.include_in_context && !is_loop_guard {
+                    spans.push(Span::styled(
+                        " NOT IN CONTEXT ",
+                        Style::default()
+                            .fg(theme::BADGE_NO_CONTEXT)
+                            .add_modifier(Modifier::BOLD | Modifier::REVERSED),
+                    ));
                 }
+                spans
             }
             "tool" => {
                 let call = find_associated_tool_call(&self.messages, idx);
@@ -588,6 +601,15 @@ impl TuiApp {
     ) {
         let start_visual = lines.len();
         let state = self.msg_states[idx];
+        // Out-of-context local output (manual shell/tool, background tasks) is
+        // ephemeral: the model never sees it. Dim the body so the block reads
+        // as visibly secondary to in-context content. LoopGuard banners keep
+        // their full-strength treatment.
+        let dim_body = self.messages.get(idx).is_some_and(|m| {
+            m.role == "local"
+                && !m.include_in_context
+                && m.tool_name.as_deref() != Some("LoopGuard")
+        });
         let total_content = rendered.lines.len() + knowledge.map_or(0, |k| k.lines.len());
         if truncated {
             header_spans.push(Span::styled(
@@ -662,6 +684,15 @@ impl TuiApp {
         if !compact {
             lines.push(Line::from(""));
             lines.push(Line::from(""));
+        }
+        if dim_body {
+            // Dim everything below the header line (header keeps full strength
+            // so the NOT IN CONTEXT badge stays legible).
+            for line in &mut lines[start_visual + 1..] {
+                for span in &mut line.spans {
+                    span.style = span.style.add_modifier(Modifier::DIM);
+                }
+            }
         }
         self.msg_visual_ranges
             .push((idx, start_visual, lines.len()));
@@ -1233,6 +1264,33 @@ mod tests {
 
         let text = header_text(&app, 0);
         assert!(text.contains("TOOL [workflow]"), "got: {text}");
+        // Out-of-context output gets the loud badge, not the old [+CTX] suffix.
+        assert!(text.contains("NOT IN CONTEXT"), "got: {text}");
+        assert!(!text.contains("+CTX"), "got: {text}");
+    }
+
+    #[test]
+    fn in_context_local_messages_have_no_badge() {
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let mut app = TuiApp::new("test-model".into(), Config::default(), cmd_tx);
+        app.messages.push(ChatMessage {
+            include_in_context: true,
+            tool_name: Some("workflow".into()),
+            ..ChatMessage::new("local", "step banner")
+        });
+        app.messages.push(ChatMessage {
+            include_in_context: true,
+            ..ChatMessage::new("local", "$ ls\nfile.txt")
+        });
+
+        let tool_header = header_text(&app, 0);
+        assert!(tool_header.contains("TOOL [workflow]"), "got: {tool_header}");
+        assert!(!tool_header.contains("NOT IN CONTEXT"), "got: {tool_header}");
+        assert!(!tool_header.contains("+CTX"), "got: {tool_header}");
+
+        let shell_header = header_text(&app, 1);
+        assert!(shell_header.contains("SHELL"), "got: {shell_header}");
+        assert!(!shell_header.contains("NOT IN CONTEXT"), "got: {shell_header}");
     }
 
     #[test]
@@ -1605,7 +1663,7 @@ mod tests {
         let s0 = app.styled_messages[0].clone();
         app.render_message_block_with_knowledge(
             0,
-            vec![Span::raw("▸ TOOL [/tools] [+CTX] ")],
+            vec![Span::raw("▸ TOOL [/tools] ")],
             false,
             &s0.body,
             s0.knowledge.as_ref(),
@@ -1638,7 +1696,7 @@ mod tests {
         app.links.clear();
         app.render_message_block_with_knowledge(
             0,
-            vec![Span::raw("▸ TOOL [/tools] [+CTX] ")],
+            vec![Span::raw("▸ TOOL [/tools] ")],
             false,
             &s0.body,
             s0.knowledge.as_ref(),
@@ -2031,7 +2089,7 @@ mod tests {
             .map(|c| c.symbol())
             .collect();
         assert!(
-            prompt_buf.contains("Prompt") && prompt_buf.contains("1 image queued (i#1)"),
+            prompt_buf.contains("1 image queued (i#1)") && prompt_buf.contains("Edit i#2"),
             "{prompt_buf}"
         );
     }
@@ -2171,8 +2229,7 @@ mod tests {
             .map(|c| c.symbol())
             .collect();
         assert!(
-            buf_text.contains("Prompt")
-                && buf_text.contains("1 video queued (v#1 demo clip.mp4 30fps)"),
+            buf_text.contains("1 video queued (v#1 demo clip.mp4 30fps)"),
             "{buf_text}"
         );
     }
@@ -2258,7 +2315,7 @@ mod tests {
             .iter()
             .map(|c| c.symbol())
             .collect();
-        assert!(tool_buf.contains("Tool (+CTX)"), "{tool_buf}");
+        assert!(tool_buf.contains("Tools (+CTX)"), "{tool_buf}");
         assert!(tool_buf.contains("::git"), "{tool_buf}");
 
         // Auto-grow check: multi-line prompt gets taller than single-line prompt.

@@ -39,6 +39,7 @@ pub const HEADER_ERROR: Color = Color::LightRed;
 pub const HEADER_SYSTEM: Color = Color::LightGreen;
 
 pub const BADGE_TRUNCATED: Color = Color::LightRed;
+pub const BADGE_NO_CONTEXT: Color = Color::LightRed;
 pub const BADGE_COLLAPSED: Color = Color::Blue;
 pub const SCROLL_ELLIPSIS: Color = Color::Blue;
 pub const BADGE_FORK: Color = Color::Yellow;
