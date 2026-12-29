@@ -17,3 +17,4 @@ pub mod subagent;
 pub mod tools;
 pub mod ui;
 pub mod video_registry;
+pub mod voice;

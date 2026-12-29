@@ -109,6 +109,7 @@ pub struct Config {
     pub browser: BrowserSettings,
     pub comfyui: ComfyUiSettings,
     pub tts: TtsSettings,
+    pub voice: VoiceSettings,
     pub face: FaceSettings,
     pub birefnet: BiRefNetSettings,
     pub knowledge: KnowledgeSettings,
@@ -863,6 +864,188 @@ impl TtsSettings {
     pub fn resolved_request_timeout_secs(&self) -> u64 {
         if self.request_timeout_secs == 0 {
             DEFAULT_TTS_REQUEST_TIMEOUT_SECS
+        } else {
+            self.request_timeout_secs
+        }
+    }
+}
+
+/// Default `speaches` (OpenAI-compatible Whisper) server base URL when
+/// `[voice].server_url` is blank.
+pub const DEFAULT_VOICE_URL: &str = "http://127.0.0.1:8000";
+/// Default Whisper model ID sent to `speaches` on `/v1/audio/transcriptions`.
+pub const DEFAULT_VOICE_MODEL: &str = "Systran/faster-whisper-large-v3-turbo";
+/// Default BCP-47 language code for voice transcription (`"auto"` omits the field).
+pub const DEFAULT_VOICE_LANGUAGE: &str = "en";
+/// Default Earshot VAD speech probability threshold (`0.0..1.0`).
+pub const DEFAULT_VOICE_VAD_THRESHOLD: f32 = 0.5;
+/// Default silence hangover in milliseconds before ending an utterance.
+pub const DEFAULT_VOICE_SILENCE_MS: u32 = 512;
+/// Default HTTP connect timeout in seconds for `speaches` requests.
+pub const DEFAULT_VOICE_CONNECT_TIMEOUT_SECS: u64 = 5;
+/// Default HTTP request timeout in seconds for `speaches` transcription calls.
+pub const DEFAULT_VOICE_REQUEST_TIMEOUT_SECS: u64 = 30;
+
+/// Listening mode for voice capture sessions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VoiceMode {
+    /// Capture a single utterance, release the mic, and transcribe.
+    #[default]
+    Oneshot,
+    /// Keep listening across utterances until explicitly stopped.
+    Continuous,
+}
+
+/// Settings for built-in voice-to-text capture backed by a `speaches`
+/// (formerly `faster-whisper-server`) OpenAI-compatible STT server.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct VoiceSettings {
+    /// Auto-start voice listening when the TUI launches. Default is `false`.
+    pub enabled: bool,
+    /// Base URL of the `speaches` server (e.g. `"http://127.0.0.1:8000"` or
+    /// `"http://10.0.0.15:8000"`). Blank falls back to [`DEFAULT_VOICE_URL`].
+    pub server_url: String,
+    /// When `true`, allows connecting to private, loopback, and reserved IP
+    /// addresses (e.g. `127.0.0.1`, `10.0.0.15`, `192.168.x.x`) for the
+    /// configured `[voice].server_url` origin without enabling
+    /// `app.http_allow_private` globally. Default is `true` because `speaches`
+    /// is typically self-hosted on localhost or LAN.
+    pub allow_private: bool,
+    /// Optional Bearer API key for authenticated `speaches` or OpenAI-compatible
+    /// STT endpoints. Blank sends no `Authorization` header.
+    pub api_key: String,
+    /// Model identifier sent in the `model` multipart field. Blank falls back
+    /// to [`DEFAULT_VOICE_MODEL`].
+    pub model: String,
+    /// Target language (BCP-47, e.g. `"en"`, `"de"`, or `"auto"` to let Whisper
+    /// auto-detect). Defaults to `"en"`.
+    pub language: String,
+    /// Default capture mode (`"oneshot"` or `"continuous"`).
+    pub mode: VoiceMode,
+    /// When `true`, auto-submit transcribed utterances when the TUI is idle
+    /// instead of staging them in the prompt box for review. Default is `false`.
+    pub submit: bool,
+    /// Optional default skill name prepended as `@<skill>` to transcripts.
+    pub skill: String,
+    /// Earshot VAD probability threshold in `(0.0, 1.0)`. Defaults to `0.5`.
+    pub vad_threshold: f32,
+    /// Silence hangover in milliseconds before closing an utterance. Defaults
+    /// to `512` ms (32 frames @ 16 ms/frame).
+    pub silence_ms: u32,
+    /// HTTP connect timeout in seconds (`0` falls back to default). Default is `5`.
+    pub connect_timeout_secs: u64,
+    /// HTTP request timeout in seconds (`0` falls back to default). Default is `30`.
+    pub request_timeout_secs: u64,
+}
+
+impl Default for VoiceSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            server_url: DEFAULT_VOICE_URL.into(),
+            allow_private: true,
+            api_key: String::new(),
+            model: DEFAULT_VOICE_MODEL.into(),
+            language: DEFAULT_VOICE_LANGUAGE.into(),
+            mode: VoiceMode::Oneshot,
+            submit: false,
+            skill: String::new(),
+            vad_threshold: DEFAULT_VOICE_VAD_THRESHOLD,
+            silence_ms: DEFAULT_VOICE_SILENCE_MS,
+            connect_timeout_secs: DEFAULT_VOICE_CONNECT_TIMEOUT_SECS,
+            request_timeout_secs: DEFAULT_VOICE_REQUEST_TIMEOUT_SECS,
+        }
+    }
+}
+
+impl VoiceSettings {
+    /// Returns the trimmed server URL, falling back to [`DEFAULT_VOICE_URL`]
+    /// when blank.
+    pub fn resolved_server_url(&self) -> &str {
+        let trimmed = self.server_url.trim();
+        if trimmed.is_empty() {
+            DEFAULT_VOICE_URL
+        } else {
+            trimmed
+        }
+    }
+
+    /// Returns the trimmed model ID, falling back to [`DEFAULT_VOICE_MODEL`]
+    /// when blank.
+    pub fn resolved_model(&self) -> &str {
+        let trimmed = self.model.trim();
+        if trimmed.is_empty() {
+            DEFAULT_VOICE_MODEL
+        } else {
+            trimmed
+        }
+    }
+
+    /// Returns `Some(lang)` for explicit BCP-47 languages, or `None` when blank
+    /// or `"auto"` (telling `speaches` to auto-detect).
+    pub fn resolved_language(&self) -> Option<&str> {
+        let trimmed = self.language.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+            None
+        } else {
+            Some(trimmed)
+        }
+    }
+
+    /// Returns the optional non-empty API key (trimmed).
+    pub fn resolved_api_key(&self) -> Option<&str> {
+        let trimmed = self.api_key.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        }
+    }
+
+    /// Returns the optional non-empty default skill name (trimmed).
+    pub fn resolved_skill(&self) -> Option<&str> {
+        let trimmed = self.skill.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        }
+    }
+
+    /// Returns a valid VAD probability threshold in `(0.0, 1.0)`.
+    pub fn resolved_vad_threshold(&self) -> f32 {
+        if self.vad_threshold.is_finite() && self.vad_threshold > 0.0 && self.vad_threshold < 1.0 {
+            self.vad_threshold
+        } else {
+            DEFAULT_VOICE_VAD_THRESHOLD
+        }
+    }
+
+    /// Converts `silence_ms` into 16 ms Earshot VAD frames (minimum 1 frame).
+    pub fn resolved_silence_hangover_frames(&self) -> usize {
+        let ms = if self.silence_ms == 0 {
+            DEFAULT_VOICE_SILENCE_MS
+        } else {
+            self.silence_ms
+        };
+        (ms as usize).div_ceil(16).max(1)
+    }
+
+    /// Effective connect timeout in seconds (`0` falls back to default).
+    pub fn resolved_connect_timeout_secs(&self) -> u64 {
+        if self.connect_timeout_secs == 0 {
+            DEFAULT_VOICE_CONNECT_TIMEOUT_SECS
+        } else {
+            self.connect_timeout_secs
+        }
+    }
+
+    /// Effective request timeout in seconds (`0` falls back to default).
+    pub fn resolved_request_timeout_secs(&self) -> u64 {
+        if self.request_timeout_secs == 0 {
+            DEFAULT_VOICE_REQUEST_TIMEOUT_SECS
         } else {
             self.request_timeout_secs
         }
@@ -1941,6 +2124,7 @@ impl Default for Config {
             browser: BrowserSettings::default(),
             comfyui: ComfyUiSettings::default(),
             tts: TtsSettings::default(),
+            voice: VoiceSettings::default(),
             face: FaceSettings::default(),
             birefnet: BiRefNetSettings::default(),
             knowledge: KnowledgeSettings::default(),
@@ -3716,5 +3900,68 @@ default_timeout_secs = 30
         assert!(app.auto_approve.iter().any(|s| s == "tts:list_speakers"));
         assert!(app.auto_approve.iter().any(|s| s == "tts:list_presets"));
         assert!(app.auto_approve.iter().any(|s| s == "tts:stop"));
+    }
+
+    #[test]
+    fn voice_settings_defaults_and_toml_deserialization() {
+        let def = VoiceSettings::default();
+        assert!(!def.enabled);
+        assert_eq!(def.server_url, DEFAULT_VOICE_URL);
+        assert!(def.allow_private);
+        assert!(def.api_key.is_empty());
+        assert_eq!(def.model, DEFAULT_VOICE_MODEL);
+        assert_eq!(def.language, DEFAULT_VOICE_LANGUAGE);
+        assert_eq!(def.resolved_language(), Some("en"));
+        assert_eq!(def.mode, VoiceMode::Oneshot);
+        assert!(!def.submit);
+        assert_eq!(def.resolved_skill(), None);
+        assert_eq!(def.resolved_vad_threshold(), DEFAULT_VOICE_VAD_THRESHOLD);
+        assert_eq!(def.resolved_silence_hangover_frames(), 32);
+        assert_eq!(
+            def.resolved_connect_timeout_secs(),
+            DEFAULT_VOICE_CONNECT_TIMEOUT_SECS
+        );
+        assert_eq!(
+            def.resolved_request_timeout_secs(),
+            DEFAULT_VOICE_REQUEST_TIMEOUT_SECS
+        );
+
+        let parsed: VoiceSettings = toml::from_str(
+            r#"
+            enabled = true
+            server_url = "http://10.0.0.15:8000"
+            allow_private = true
+            api_key = "secret"
+            model = "Systran/faster-whisper-small"
+            language = "auto"
+            mode = "continuous"
+            submit = true
+            skill = "feature"
+            vad_threshold = 0.65
+            silence_ms = 640
+            connect_timeout_secs = 0
+            request_timeout_secs = 45
+            "#,
+        )
+        .unwrap();
+        assert!(parsed.enabled);
+        assert_eq!(parsed.resolved_server_url(), "http://10.0.0.15:8000");
+        assert!(parsed.allow_private);
+        assert_eq!(parsed.resolved_api_key(), Some("secret"));
+        assert_eq!(parsed.resolved_model(), "Systran/faster-whisper-small");
+        assert_eq!(parsed.resolved_language(), None);
+        assert_eq!(parsed.mode, VoiceMode::Continuous);
+        assert!(parsed.submit);
+        assert_eq!(parsed.resolved_skill(), Some("feature"));
+        assert!((parsed.resolved_vad_threshold() - 0.65).abs() < 1e-6);
+        assert_eq!(parsed.resolved_silence_hangover_frames(), 40);
+        assert_eq!(
+            parsed.resolved_connect_timeout_secs(),
+            DEFAULT_VOICE_CONNECT_TIMEOUT_SECS
+        );
+        assert_eq!(parsed.resolved_request_timeout_secs(), 45);
+
+        let unknown = toml::from_str::<VoiceSettings>(r#"unknown_field = 123"#);
+        assert!(unknown.is_err());
     }
 }
