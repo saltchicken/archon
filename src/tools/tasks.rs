@@ -607,6 +607,70 @@ pub fn execute(config: &Config, p: ExecParams) -> Result<String> {
     }
 }
 
+/// Maps a positional CLI token to candidate argument keys for task-backed tools.
+///
+/// When `has_status` is `true` (used by `todo`, not `plan`), `list` and `clear`
+/// also accept a positional `status` filter so `/todo clear pending` maps cleanly
+/// instead of silently dropping the token.
+pub fn positional_keys(
+    token: &str,
+    map: &serde_json::Map<String, serde_json::Value>,
+    subactions: &[&str],
+    has_status: bool,
+) -> &'static [&'static str] {
+    if !map.contains_key("action")
+        && subactions
+            .iter()
+            .any(|&sub| sub.eq_ignore_ascii_case(token))
+    {
+        return &["action"];
+    }
+    match map
+        .get("action")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+    {
+        "add" => &["title", "notes"],
+        "update" => &["id", "title", "notes"],
+        "remove" => &["id"],
+        "list" | "clear" if has_status => &["status"],
+        _ => &[],
+    }
+}
+
+/// Inserts a positional CLI token into `map` using [`positional_keys`].
+///
+/// Lowercases `action` and `status`, and parses numeric `id` (accepting an
+/// optional leading `#`).
+pub fn apply_positional_arg(
+    token: &str,
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    subactions: &[&str],
+    has_status: bool,
+) {
+    if let Some(&k) = positional_keys(token, map, subactions, has_status)
+        .iter()
+        .find(|&&k| !map.contains_key(k))
+    {
+        let value = match k {
+            "action" | "status" => serde_json::Value::String(token.to_ascii_lowercase()),
+            "id" => {
+                let trimmed = token.trim();
+                trimmed
+                    .strip_prefix('#')
+                    .unwrap_or(trimmed)
+                    .parse::<i64>()
+                    .map_or_else(
+                        |_| serde_json::Value::String(token.to_string()),
+                        |n| serde_json::Value::Number(n.into()),
+                    )
+            }
+            _ => serde_json::Value::String(token.to_string()),
+        };
+        map.insert(k.into(), value);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]

@@ -455,47 +455,11 @@ impl ToolMeta for Tool {
         token: &str,
         map: &serde_json::Map<String, serde_json::Value>,
     ) -> &'static [&'static str] {
-        if !map.contains_key("action")
-            && Self::SUBACTIONS
-                .iter()
-                .any(|&sub| sub.eq_ignore_ascii_case(token))
-        {
-            return &["action"];
-        }
-        match map
-            .get("action")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("")
-        {
-            "add" => &["title", "notes"],
-            "update" => &["id", "title", "notes"],
-            "remove" => &["id"],
-            _ => &[],
-        }
+        tasks::positional_keys(token, map, Self::SUBACTIONS, false)
     }
 
     fn apply_positional_arg(token: &str, map: &mut serde_json::Map<String, serde_json::Value>) {
-        if let Some(&k) = Self::positional_keys(token, map)
-            .iter()
-            .find(|&&k| !map.contains_key(k))
-        {
-            let value = match k {
-                "action" => serde_json::Value::String(token.to_ascii_lowercase()),
-                "id" => {
-                    let trimmed = token.trim();
-                    trimmed
-                        .strip_prefix('#')
-                        .unwrap_or(trimmed)
-                        .parse::<i64>()
-                        .map_or_else(
-                            |_| serde_json::Value::String(token.to_string()),
-                            |n| serde_json::Value::Number(n.into()),
-                        )
-                }
-                _ => serde_json::Value::String(token.to_string()),
-            };
-            map.insert(k.into(), value);
-        }
+        tasks::apply_positional_arg(token, map, Self::SUBACTIONS, false);
     }
 
     fn header_label(args: &serde_json::Value) -> Option<String> {

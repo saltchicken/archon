@@ -54,10 +54,22 @@ impl ToolMeta for Tool {
     const NAME: &'static str = "todo";
     const DESCRIPTION: &'static str = "Manage a persistent global todo backlog (`list`, `add`, `update`, `remove`, `clear`). Passive tracker — does not trigger autoloop or inject into the system prompt.";
     const SUBACTIONS: &'static [&'static str] = &["list", "add", "update", "remove", "clear"];
-    const PARAM_HINT: &'static str = "<list|add|update|remove|clear> [id=...] [title=...]";
+    const DEFAULT_ACTION: Option<&'static str> = Some("list");
+    const PARAM_HINT: &'static str = "[list|add|update|remove|clear] [id=...] [title=...]";
     const SHORT_SUMMARY: &'static str = "Manage a persistent global todo backlog.";
     const NUDGE_ON_RECOVERY_BY_DEFAULT: bool = false;
     type Args = TodoArgs;
+
+    fn positional_keys(
+        token: &str,
+        map: &serde_json::Map<String, serde_json::Value>,
+    ) -> &'static [&'static str] {
+        tasks::positional_keys(token, map, Self::SUBACTIONS, true)
+    }
+
+    fn apply_positional_arg(token: &str, map: &mut serde_json::Map<String, serde_json::Value>) {
+        tasks::apply_positional_arg(token, map, Self::SUBACTIONS, true);
+    }
 }
 
 impl BlockingTool for Tool {
@@ -198,5 +210,72 @@ mod tests {
         )
         .unwrap();
         assert!(cleared.contains("Cleared 1 todo(s)."));
+    }
+
+    #[test]
+    fn positional_manual_invocations_parse_and_deserialize() {
+        let parse = |raw: &str| -> TodoArgs {
+            let (call, _) = crate::tools::parse_manual_tool_call(raw)
+                .unwrap_or_else(|e| panic!("failed to parse `{raw}`: {e}"));
+            assert_eq!(call.function.name, "todo");
+            serde_json::from_value(call.function.arguments)
+                .unwrap_or_else(|e| panic!("failed to deserialize `{raw}`: {e}"))
+        };
+
+        let default_list = parse("todo");
+        assert_eq!(default_list.action, Action::List);
+        assert_eq!(default_list.status, None);
+
+        let cleared = parse("todo clear");
+        assert_eq!(cleared.action, Action::Clear);
+        assert_eq!(cleared.status, None);
+
+        let cleared_upper = parse("todo CLEAR");
+        assert_eq!(cleared_upper.action, Action::Clear);
+
+        let cleared_status = parse("todo clear pending");
+        assert_eq!(cleared_status.action, Action::Clear);
+        assert_eq!(cleared_status.status, Some(TaskStatus::Pending));
+
+        let listed_status = parse("todo list IN_PROGRESS");
+        assert_eq!(listed_status.action, Action::List);
+        assert_eq!(listed_status.status, Some(TaskStatus::InProgress));
+
+        let added = parse(r#"todo add "Write tests" "cover edge cases""#);
+        assert_eq!(added.action, Action::Add);
+        assert_eq!(added.title.as_deref(), Some("Write tests"));
+        assert_eq!(added.notes.as_deref(), Some("cover edge cases"));
+
+        let added_named = parse(r#"todo add title="Ship fix""#);
+        assert_eq!(added_named.action, Action::Add);
+        assert_eq!(added_named.title.as_deref(), Some("Ship fix"));
+
+        let added_colon = parse(r#"todo:add "Colon todo""#);
+        assert_eq!(added_colon.action, Action::Add);
+        assert_eq!(added_colon.title.as_deref(), Some("Colon todo"));
+
+        let removed = parse("todo remove 3");
+        assert_eq!(removed.action, Action::Remove);
+        assert_eq!(removed.id, Some(3));
+
+        // Note: unquoted `#` starts a shell comment in `shlex::split`, so `#4` must be quoted.
+        let removed_hash = parse("todo remove '#4'");
+        assert_eq!(removed_hash.action, Action::Remove);
+        assert_eq!(removed_hash.id, Some(4));
+
+        let updated = parse(r#"todo update 2 "New title" "Extra note""#);
+        assert_eq!(updated.action, Action::Update);
+        assert_eq!(updated.id, Some(2));
+        assert_eq!(updated.title.as_deref(), Some("New title"));
+        assert_eq!(updated.notes.as_deref(), Some("Extra note"));
+
+        let updated_hash = parse(r#"todo update '#5' "Hash title""#);
+        assert_eq!(updated_hash.action, Action::Update);
+        assert_eq!(updated_hash.id, Some(5));
+        assert_eq!(updated_hash.title.as_deref(), Some("Hash title"));
+
+        // Invalid status filter fails deserialization instead of silently clearing all.
+        let (bad_call, _) = crate::tools::parse_manual_tool_call("todo clear typo").unwrap();
+        assert!(serde_json::from_value::<TodoArgs>(bad_call.function.arguments).is_err());
     }
 }
