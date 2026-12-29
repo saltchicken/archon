@@ -209,13 +209,20 @@ async fn run_check(config: &Config, url_override: Option<&str>) -> Result<()> {
                         Ok(models) if !models.is_empty() => {
                             let loaded = models.iter().any(|m| m == client.model());
                             println!(
-                                "Models:   {} listed (configured model {}: {})",
+                                "Models:   {} installed (configured model {}: {})",
                                 models.len(),
-                                if loaded { "present" } else { "not listed" },
+                                if loaded { "present" } else { "NOT installed" },
                                 client.model()
                             );
+                            for m in &models {
+                                let marker = if m == client.model() { "*" } else { "-" };
+                                println!("          {marker} {m}");
+                            }
+                            if !loaded {
+                                ok = false;
+                            }
                         }
-                        Ok(_) => println!("Models:   (empty list)"),
+                        Ok(_) => println!("Models:   (none installed)"),
                         Err(e) => println!("Models:   could not list ({e})"),
                     }
                 }

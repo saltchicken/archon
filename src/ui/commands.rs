@@ -1076,10 +1076,25 @@ impl TuiApp {
                     {
                         Ok(client) => match client.health_check().await {
                             Ok(()) => match client.list_models().await {
-                                Ok(models) if !models.is_empty() => format!(
-                                    "Server:   OK ({url}) — {} model(s) available",
-                                    models.len()
-                                ),
+                                Ok(models) if !models.is_empty() => {
+                                    let loaded = models.iter().any(|m| m == client.model());
+                                    let preview: Vec<&str> =
+                                        models.iter().take(5).map(String::as_str).collect();
+                                    let more = if models.len() > 5 {
+                                        format!(" (+{} more)", models.len() - 5)
+                                    } else {
+                                        String::new()
+                                    };
+                                    let warn = if loaded {
+                                        ""
+                                    } else {
+                                        " [configured model not installed!]"
+                                    };
+                                    format!(
+                                        "Server:   OK ({url}){warn}\nInstalled: {}{more}",
+                                        preview.join(", ")
+                                    )
+                                }
                                 _ => format!("Server:   OK ({url})"),
                             },
                             Err(e) => format!("Server:   UNREACHABLE ({url}) — {e}"),
