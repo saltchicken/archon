@@ -17,7 +17,7 @@ use ratatui::{
 };
 use textwrap::core::display_width;
 
-fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
+pub(super) fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
     let split = |dir, pct, rect| {
         let margin = (100 - pct) / 2;
         Layout::default()
@@ -146,7 +146,7 @@ fn render_modal<W: Widget>(f: &mut Frame, percent_x: u16, percent_y: u16, widget
     render_modal_at(f, centered_rect(percent_x, percent_y, f.area()), widget);
 }
 
-fn hint_line(text: impl Into<String>) -> Line<'static> {
+pub(super) fn hint_line(text: impl Into<String>) -> Line<'static> {
     Line::from(Span::styled(
         text.into(),
         Style::default().fg(theme::MODAL_HINT),
@@ -263,7 +263,7 @@ impl TuiApp {
             ActiveModal::State => rects.push(self.state_modal_rect(screen)),
             ActiveModal::ConfirmCancel => rects.push(centered_rect(50, 22, screen)),
             ActiveModal::Help => rects.push(centered_rect(78, 72, screen)),
-            ActiveModal::Logs => rects.push(centered_rect(82, 74, screen)),
+            ActiveModal::Logs => rects.push(centered_rect(86, 78, screen)),
         }
         if let Some(ref menu) = self.context_menu {
             rects.push(menu.rect(screen));
@@ -2259,6 +2259,7 @@ impl TuiApp {
                 "State Inspector (Config / Tools / Context — Tab or 1-3)",
             ),
             entry("^P", "Persistent memory"),
+            entry("^L", "Notices & Runtime Logs (/logs)"),
             entry("^G", "Voice input toggle (flush while speaking)"),
             entry("^T", "Toggle tools on/off"),
             entry("^V", "Paste clipboard image"),
@@ -2325,152 +2326,6 @@ impl TuiApp {
         };
         let footer_lines = vec![hint_line(format!(
             " [Esc/q/^B] Close{scroll_hint}   /help reopens this reference"
-        ))];
-        f.render_widget(Paragraph::new(footer_lines), chunks[1]);
-    }
-
-    /// In-app Activity & Logs modal (`/logs`).
-    pub(super) fn draw_logs_modal(&mut self, f: &mut Frame) {
-        use crate::engine::ActivityLogLevel;
-
-        let area = centered_rect(82, 74, f.area());
-        f.render_widget(Clear, area);
-
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Fill(1), Constraint::Length(1)])
-            .split(area);
-
-        let title = format!(
-            " Activity & Logs ({}/{}) ",
-            self.activity_logs.len(),
-            super::MAX_ACTIVITY_LOGS
-        );
-        let accent = Style::default().fg(theme::BORDER_MODAL_ACCENT);
-        let block = chat_block(title).border_style(accent);
-        let inner = block.inner(chunks[0]);
-        let inner_h = usize::from(inner.height).max(1);
-        let inner_w = usize::from(inner.width).max(1);
-
-        let mut lines: Vec<Line<'static>> = Vec::new();
-        if self.activity_logs.is_empty() {
-            let log_path = crate::config::expand_tilde(&self.config.app.history_dir)
-                .join("logs")
-                .join("archon.log");
-            lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled(
-                "  No activity recorded yet.",
-                Style::default().fg(theme::MODAL_MUTED),
-            )));
-            lines.push(Line::from(Span::styled(
-                "  Quiet tool outputs (e.g. :tts speak), background job events, and errors appear here.",
-                Style::default().fg(theme::MODAL_MUTED),
-            )));
-            lines.push(Line::from(""));
-            lines.push(Line::from(vec![
-                Span::styled(
-                    "  File log: ",
-                    Style::default().fg(theme::MODAL_SECTION_LABEL),
-                ),
-                Span::raw(sanitize_line(&log_path.display().to_string())),
-            ]));
-        } else {
-            for entry in &self.activity_logs {
-                let (level_str, level_color) = match entry.level {
-                    ActivityLogLevel::Info => ("INFO", theme::STATUS_ENABLED),
-                    ActivityLogLevel::Warn => ("WARN", theme::MODAL_HINT),
-                    ActivityLogLevel::Error => ("ERR ", theme::HEADER_ERROR),
-                };
-                let src = sanitize_line(&entry.source);
-                let prefix_plain = format!("{} {level_str} [{src}] ", entry.timestamp);
-                let prefix_w = display_width(&prefix_plain);
-                let msg_w = inner_w.saturating_sub(prefix_w).max(16);
-                let wrap_opts = textwrap::Options::new(msg_w).break_words(true);
-                let indent = " ".repeat(prefix_w.min(inner_w.saturating_sub(1)));
-
-                let mut first = true;
-                for raw_line in entry.message.lines() {
-                    let clean = sanitize_line(raw_line);
-                    let wrapped = textwrap::wrap(&clean, &wrap_opts);
-                    let iter = if wrapped.is_empty() {
-                        vec![std::borrow::Cow::Borrowed("")]
-                    } else {
-                        wrapped
-                    };
-                    for part in iter {
-                        if first {
-                            lines.push(Line::from(vec![
-                                Span::styled(
-                                    format!("{} ", entry.timestamp),
-                                    Style::default().fg(theme::MODAL_MUTED),
-                                ),
-                                Span::styled(
-                                    format!("{level_str} "),
-                                    Style::default()
-                                        .fg(level_color)
-                                        .add_modifier(Modifier::BOLD),
-                                ),
-                                Span::styled(
-                                    format!("[{src}] "),
-                                    Style::default()
-                                        .fg(theme::TOOL_PATH_LABEL)
-                                        .add_modifier(Modifier::BOLD),
-                                ),
-                                Span::raw(part.into_owned()),
-                            ]));
-                            first = false;
-                        } else {
-                            lines.push(Line::from(vec![
-                                Span::raw(indent.clone()),
-                                Span::raw(part.into_owned()),
-                            ]));
-                        }
-                    }
-                }
-                if first {
-                    lines.push(Line::from(vec![
-                        Span::styled(
-                            format!("{} ", entry.timestamp),
-                            Style::default().fg(theme::MODAL_MUTED),
-                        ),
-                        Span::styled(
-                            format!("{level_str} "),
-                            Style::default()
-                                .fg(level_color)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(
-                            format!("[{src}]"),
-                            Style::default()
-                                .fg(theme::TOOL_PATH_LABEL)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                    ]));
-                }
-            }
-        }
-
-        let max_scroll = lines.len().saturating_sub(inner_h);
-        if self.logs_follow_tail {
-            self.logs_scroll = max_scroll;
-        } else if self.logs_scroll >= max_scroll {
-            self.logs_scroll = max_scroll;
-            self.logs_follow_tail = true;
-        }
-        let visible: Vec<Line<'static>> = lines
-            .into_iter()
-            .skip(self.logs_scroll)
-            .take(inner_h)
-            .collect();
-        f.render_widget(Paragraph::new(visible).block(block), chunks[0]);
-
-        let scroll_hint = if max_scroll > 0 {
-            "   [↑/↓/PgUp/PgDn] Scroll   [Home/End] Top/Tail"
-        } else {
-            ""
-        };
-        let footer_lines = vec![hint_line(format!(
-            " [Esc/q] Close   [c] Clear{scroll_hint}   /logs"
         ))];
         f.render_widget(Paragraph::new(footer_lines), chunks[1]);
     }

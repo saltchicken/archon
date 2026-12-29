@@ -730,17 +730,9 @@ impl CoreEngine {
                     && !is_error
                     && tools::tool_quiet_manual_on_success(&tool_name, &arguments);
                 if quiet_manual {
-                    info!("Manual tool {summary} completed quietly: {output}");
-                    self.emit_activity_log(crate::engine::ActivityLogLevel::Info, summary, output);
+                    crate::logger::notice(crate::logger::LogLevel::Info, &summary, &output);
                     appended_message = false;
                 } else {
-                    if is_error {
-                        self.emit_activity_log(
-                            crate::engine::ActivityLogLevel::Error,
-                            &summary,
-                            &output,
-                        );
-                    }
                     self.session.messages.push(ChatMessage {
                         truncated,
                         include_in_context,

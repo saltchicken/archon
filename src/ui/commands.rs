@@ -321,20 +321,83 @@ impl TuiApp {
     }
 
     pub(super) fn handle_logs_slash_command(&mut self, raw_prompt: &str, args: &str) {
+        const USAGE: &str =
+            "Usage: /logs [notices | runtime | errors | warn | level <lvl> | open | clear]";
         self.record_prompt_and_clear(raw_prompt);
         let trimmed = args.trim();
-        if trimmed.eq_ignore_ascii_case("clear") {
-            self.activity_logs.clear();
-            self.logs_scroll = 0;
-            self.logs_follow_tail = true;
+        if trimmed.is_empty() {
+            self.open_logs_modal(super::logs::LogsTab::Notices, None);
             return;
         }
-        if !trimmed.is_empty() {
-            self.push_error_message("Usage: /logs [clear]".into());
-            return;
+        let (head, tail) = match trimmed.split_once(char::is_whitespace) {
+            Some((h, t)) => (h, t.trim()),
+            None => (trimmed, ""),
+        };
+        match head.to_ascii_lowercase().as_str() {
+            "notices" | "notice" if tail.is_empty() => {
+                self.open_logs_modal(
+                    super::logs::LogsTab::Notices,
+                    Some(super::logs::LogsLevelFilter::All),
+                );
+            }
+            "runtime" | "all" if tail.is_empty() => {
+                self.open_logs_modal(
+                    super::logs::LogsTab::Runtime,
+                    Some(super::logs::LogsLevelFilter::All),
+                );
+            }
+            "errors" | "error" | "err" if tail.is_empty() => {
+                self.open_logs_modal(
+                    super::logs::LogsTab::Notices,
+                    Some(super::logs::LogsLevelFilter::Error),
+                );
+            }
+            "warn" | "warnings" if tail.is_empty() => {
+                self.open_logs_modal(
+                    super::logs::LogsTab::Notices,
+                    Some(super::logs::LogsLevelFilter::Warn),
+                );
+            }
+            "clear" if tail.is_empty() => {
+                self.logs.clear();
+            }
+            "open" if tail.is_empty() => {
+                let path = crate::logger::log_file_path(&self.config.app.history_dir);
+                if let Err(e) = super::open::open_with_system(&path) {
+                    self.push_error_message(format!("Failed to open {}: {e}", path.display()));
+                }
+            }
+            "level" => {
+                if tail.is_empty() {
+                    let cur = crate::logger::current_log_filter();
+                    crate::logger::notice(
+                        crate::logger::LogLevel::Info,
+                        "logs",
+                        format!("Current log filter: {cur}"),
+                    );
+                    self.open_logs_modal(super::logs::LogsTab::Notices, None);
+                    self.logs.status_msg = Some(format!("Current log filter: {cur}"));
+                    return;
+                }
+                match crate::logger::set_log_filter(tail) {
+                    Ok(active) => {
+                        crate::logger::notice(
+                            crate::logger::LogLevel::Info,
+                            "logs",
+                            format!("Live log filter set to: {active}"),
+                        );
+                        self.open_logs_modal(super::logs::LogsTab::Runtime, None);
+                        self.logs.status_msg = Some(format!("Live log filter set to: {active}"));
+                    }
+                    Err(e) => {
+                        self.push_error_message(e);
+                    }
+                }
+            }
+            _ => {
+                self.push_error_message(USAGE.into());
+            }
         }
-        self.logs_follow_tail = true;
-        self.modal = ActiveModal::Logs;
     }
 
     /// Opens the floating state panel for a specific `/state <panel>` view.

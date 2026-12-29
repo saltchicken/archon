@@ -4,6 +4,7 @@ mod completion;
 mod events;
 mod images;
 mod input;
+mod logs;
 pub mod markdown;
 mod modals;
 mod open;
@@ -14,10 +15,7 @@ mod video_preview;
 use crate::{
     attachments::ImageAttachment,
     config::{Config, Memory},
-    engine::{
-        ActivityLogEntry, BackgroundTaskSnapshot, EngineCommand, EngineEvent, SkillState,
-        TurnConfig,
-    },
+    engine::{BackgroundTaskSnapshot, EngineCommand, EngineEvent, SkillState, TurnConfig},
     ipc::InjectMessage,
     session::{ChatMessage, PinnedPage, SessionSummary},
     tools::SessionToolState,
@@ -83,12 +81,9 @@ pub(super) enum ActiveModal {
     ConfirmCancel,
     /// Hotkey & slash-command reference (opened via Ctrl+/ or `/help`).
     Help,
-    /// In-app Activity & Logs viewer (opened via `/logs`).
+    /// In-app Notices & Runtime Logs viewer (opened via `/logs` or `^L`).
     Logs,
 }
-
-/// Maximum number of entries retained in the in-memory Activity/Logs ring buffer.
-pub(super) const MAX_ACTIVITY_LOGS: usize = 500;
 
 pub(super) struct PendingTruncatedUi {
     pub tool_name: String,
@@ -333,7 +328,6 @@ pub struct TuiApp {
     pub(super) is_streaming: bool,
     pub(super) active_tool_status: Option<String>,
     pub(super) background_tasks: Vec<BackgroundTaskSnapshot>,
-    pub(super) activity_logs: std::collections::VecDeque<ActivityLogEntry>,
 
     pub(super) model_idx: usize,
     pub(super) memory_area: TextArea<'static>,
@@ -377,8 +371,7 @@ pub struct TuiApp {
     pub(super) state_panel: StatePanel,
     pub(super) state_scroll: usize,
     pub(super) help_scroll: usize,
-    pub(super) logs_scroll: usize,
-    pub(super) logs_follow_tail: bool,
+    logs: logs::LogsModalState,
     pub(super) state_context_idx: usize,
     pub(super) state_status_msg: Option<String>,
     pub(super) state_tools_skill: Option<String>,
@@ -485,6 +478,11 @@ impl TuiApp {
         let mut inline_images = images::InlineImageCache::default();
         inline_images.set_video_preview(config.ui.video_preview.clone());
 
+        #[cfg(test)]
+        let log_store = std::sync::Arc::new(crate::logger::LogStore::new());
+        #[cfg(not(test))]
+        let log_store = crate::logger::global_store();
+
         Self {
             model,
             config,
@@ -506,7 +504,6 @@ impl TuiApp {
             is_streaming: false,
             active_tool_status: None,
             background_tasks: Vec::new(),
-            activity_logs: std::collections::VecDeque::new(),
             model_idx,
             memory_area: create_memory_area(&memory_initial),
             memory_enabled_draft,
@@ -545,8 +542,7 @@ impl TuiApp {
             state_panel: StatePanel::default(),
             state_scroll: 0,
             help_scroll: 0,
-            logs_scroll: 0,
-            logs_follow_tail: true,
+            logs: logs::LogsModalState::new(log_store),
             state_context_idx: 0,
             state_status_msg: None,
             state_tools_skill: None,
@@ -578,6 +574,12 @@ impl TuiApp {
             voice_tx,
             voice_rx: Some(voice_rx),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_log_store(mut self, store: std::sync::Arc<crate::logger::LogStore>) -> Self {
+        self.logs = logs::LogsModalState::new(store);
+        self
     }
 
     /// Starts a voice capture session using the given capture mode and the

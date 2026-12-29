@@ -1247,6 +1247,12 @@ impl TuiApp {
                     .add_modifier(Modifier::BOLD),
             ));
         }
+        if let Some((logs_label, logs_color)) = self.unread_logs_badge() {
+            title_spans.push(Span::styled(
+                format!(" [{logs_label}]"),
+                Style::default().fg(logs_color).add_modifier(Modifier::BOLD),
+            ));
+        }
         let chat_title = Line::from(title_spans);
         f.render_widget(
             Paragraph::new(visible_lines).block(self.chat_area_block(chat_title)),

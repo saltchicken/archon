@@ -221,38 +221,6 @@ pub enum EngineCommand {
     TogglePreserveOnCompact(usize),
 }
 
-/// Severity level for entries shown in the in-app Activity/Logs modal (`/logs`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ActivityLogLevel {
-    Info,
-    Warn,
-    Error,
-}
-
-/// Structured entry stored in the UI's bounded in-memory Activity/Logs buffer.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ActivityLogEntry {
-    pub timestamp: String,
-    pub level: ActivityLogLevel,
-    pub source: String,
-    pub message: String,
-}
-
-impl ActivityLogEntry {
-    pub fn now(
-        level: ActivityLogLevel,
-        source: impl Into<String>,
-        message: impl Into<String>,
-    ) -> Self {
-        Self {
-            timestamp: chrono::Local::now().format("%H:%M:%S").to_string(),
-            level,
-            source: source.into(),
-            message: message.into(),
-        }
-    }
-}
-
 /// Lightweight projection of a task in the active session plan for UI/CLI display.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanTaskItem {
@@ -415,6 +383,4 @@ pub enum EngineEvent {
     /// Emitted whenever a task starts, reports progress, finishes, or is
     /// cancelled/aborted; empty when no background tasks are active.
     BackgroundTasksUpdated(Vec<BackgroundTaskSnapshot>),
-    /// Activity/log event appended to the in-app `/logs` modal ring buffer.
-    ActivityLog(ActivityLogEntry),
 }

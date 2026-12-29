@@ -581,14 +581,15 @@ impl CoreEngine {
     pub(super) async fn handle_background_event(&mut self, ev: BackgroundTaskEvent) {
         match ev {
             BackgroundTaskEvent::Started { id } => {
-                debug!("Background task {id} started");
                 let snapshot = self.bg_spawner.snapshot();
                 if let Some(task) = snapshot.iter().find(|t| t.id == id) {
-                    self.emit_activity_log(
-                        crate::engine::ActivityLogLevel::Info,
-                        task.tool_name.clone(),
+                    crate::logger::notice(
+                        crate::logger::LogLevel::Info,
+                        &task.tool_name,
                         format!("started {} ({id})", task.label),
                     );
+                } else {
+                    debug!("Background task {id} started");
                 }
                 let _ = self.tx.send(EngineEvent::BackgroundTasksUpdated(snapshot));
             }
@@ -597,9 +598,8 @@ impl CoreEngine {
                 self.emit_background_tasks();
             }
             BackgroundTaskEvent::Removed { id } => {
-                debug!("Background task {id} removed");
-                self.emit_activity_log(
-                    crate::engine::ActivityLogLevel::Info,
+                crate::logger::notice(
+                    crate::logger::LogLevel::Info,
                     "bg",
                     format!("{id} stopped/removed"),
                 );
@@ -611,10 +611,9 @@ impl CoreEngine {
                 label,
                 output,
             } => {
-                info!("Background task {id} ({tool_name}: {label}) finished: {output}");
-                self.emit_activity_log(
-                    crate::engine::ActivityLogLevel::Info,
-                    tool_name,
+                crate::logger::notice(
+                    crate::logger::LogLevel::Info,
+                    &tool_name,
                     format!("{label} ({id}) — {output}"),
                 );
                 self.emit_background_tasks();
@@ -627,23 +626,27 @@ impl CoreEngine {
                 mut output,
                 include_in_context,
             } => {
-                info!(
-                    "Background task {id} ({tool_name}: {label}) finished (ok={})",
-                    output.is_ok()
-                );
                 if session_id == self.session.id {
                     match &output {
-                        Ok(text) => self.emit_activity_log(
-                            crate::engine::ActivityLogLevel::Info,
+                        Ok(text) => crate::logger::notice(
+                            crate::logger::LogLevel::Info,
                             &tool_name,
-                            format!("{label} ({id}) finished: {text}"),
+                            format!(
+                                "{label} ({id}) finished: {}",
+                                crate::session::truncate_str(text, 600)
+                            ),
                         ),
-                        Err(err) => self.emit_activity_log(
-                            crate::engine::ActivityLogLevel::Error,
+                        Err(err) => crate::logger::notice(
+                            crate::logger::LogLevel::Error,
                             &tool_name,
                             format!("{label} ({id}) failed: {err}"),
                         ),
                     }
+                } else {
+                    info!(
+                        "Background task {id} ({tool_name}: {label}) finished in another session (ok={})",
+                        output.is_ok()
+                    );
                 }
                 self.emit_background_tasks();
                 self.sync_attachments_if_changed().await;
@@ -1083,7 +1086,6 @@ mod tests {
                     assert!(tasks.is_empty());
                     saw_bg_updated = true;
                 }
-                EngineEvent::ActivityLog(_) => {}
                 other => panic!("unexpected event while busy: {other:?}"),
             }
         }
