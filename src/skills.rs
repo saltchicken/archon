@@ -233,9 +233,61 @@ pub fn active_skill_knowledge_collections(
     skill.knowledge.clone()
 }
 
+/// Formats the active `<workspace>` system-prompt block from `config.workspace`
+/// (plus any configured `app.read_roots` / `app.write_roots` when tools are
+/// enabled).
+///
+/// Pure and I/O-free: reads `config.workspace` directly without falling back to
+/// `std::env::current_dir()`, so callers with `Config::default()` (such as unit
+/// tests) remain deterministic while real sessions — which always populate
+/// `config.workspace` at startup and on `/cd` — expose the canonical working
+/// directory.
+#[must_use]
+pub fn format_workspace_for_prompt(config: &Config, enable_tools: bool) -> Option<String> {
+    let workspace = config
+        .workspace
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+
+    let mut lines = vec![format!("Current working directory: {workspace}")];
+    if enable_tools {
+        let read_roots: Vec<&str> = config
+            .app
+            .read_roots
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !read_roots.is_empty() {
+            lines.push(format!(
+                "Extra readable roots (`app.read_roots`): {}",
+                read_roots.join(", ")
+            ));
+        }
+        let write_roots: Vec<&str> = config
+            .app
+            .write_roots
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !write_roots.is_empty() {
+            lines.push(format!(
+                "Extra writable roots (`app.write_roots`, also readable): {}",
+                write_roots.join(", ")
+            ));
+        }
+    }
+
+    Some(format!("<workspace>\n{}\n</workspace>", lines.join("\n")))
+}
+
 /// Composes the full system prompt for a turn, incorporating the base prompt,
-/// memory blocks, pinned pages, active skill prompt, and (when applicable) the
-/// compact `<deferred_tools>` and `<knowledge>` catalogs.
+/// memory blocks, pinned pages, active skill prompt, (when applicable) the
+/// compact `<deferred_tools>` and `<knowledge>` catalogs, and the active
+/// `<workspace>` block (placed at the tail so a mid-session `/cd` preserves
+/// KV-cache prefix hits for all earlier static sections).
 ///
 /// The active `<plan>` is intentionally excluded here and appended ephemerally
 /// to the tail of the message list in `Provider::build_turn_payload` so plan
@@ -428,5 +480,88 @@ pub fn compose_system_prompt_for_session(
         }
     }
 
+    if let Some(workspace_block) = format_workspace_for_prompt(config, enable_tools) {
+        sections.push(workspace_block);
+    }
+
     sections.join("\n\n")
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+    use crate::config::Memory;
+
+    #[test]
+    fn format_workspace_for_prompt_omits_when_unset_or_blank() {
+        let mut cfg = Config::default();
+        assert_eq!(format_workspace_for_prompt(&cfg, true), None);
+        cfg.workspace = Some("   ".into());
+        assert_eq!(format_workspace_for_prompt(&cfg, true), None);
+    }
+
+    #[test]
+    fn format_workspace_for_prompt_renders_cwd_and_optional_roots() {
+        let mut cfg = Config {
+            workspace: Some("/tmp/my-project".into()),
+            ..Config::default()
+        };
+
+        // Without extra roots, only the current working directory is emitted.
+        assert_eq!(
+            format_workspace_for_prompt(&cfg, true).as_deref(),
+            Some("<workspace>\nCurrent working directory: /tmp/my-project\n</workspace>")
+        );
+
+        // With read_roots / write_roots configured, include them when tools are enabled...
+        cfg.app.read_roots = vec!["~/.cargo/registry/src".into(), "  ".into()];
+        cfg.app.write_roots = vec!["~/projects".into(), "/tmp".into()];
+        assert_eq!(
+            format_workspace_for_prompt(&cfg, true).as_deref(),
+            Some(
+                "<workspace>\n\
+                 Current working directory: /tmp/my-project\n\
+                 Extra readable roots (`app.read_roots`): ~/.cargo/registry/src\n\
+                 Extra writable roots (`app.write_roots`, also readable): ~/projects, /tmp\n\
+                 </workspace>"
+            )
+        );
+
+        // ...and omit tool-only roots when tools are disabled.
+        assert_eq!(
+            format_workspace_for_prompt(&cfg, false).as_deref(),
+            Some("<workspace>\nCurrent working directory: /tmp/my-project\n</workspace>")
+        );
+    }
+
+    #[test]
+    fn compose_system_prompt_places_workspace_at_tail_and_independent_of_memory() {
+        let mut cfg = Config {
+            memory: Memory::new(vec!["ignored".into()], false),
+            workspace: Some("/tmp/dir-a".into()),
+            ..Config::default()
+        };
+        let st = SessionToolState::default();
+        let empty = BTreeMap::new();
+
+        let prompt_a =
+            compose_system_prompt_for_turn("Base.", None, None, None, &empty, &cfg, true, &st, &[]);
+        assert!(!prompt_a.contains("<memory>"));
+        assert!(
+            prompt_a.ends_with("<workspace>\nCurrent working directory: /tmp/dir-a\n</workspace>"),
+            "expected `<workspace>` at tail of system prompt, got:\n{prompt_a}"
+        );
+
+        // Changing workspace (e.g. via `/cd`) preserves the entire preceding prefix verbatim.
+        cfg.workspace = Some("/tmp/dir-b".into());
+        let prompt_b =
+            compose_system_prompt_for_turn("Base.", None, None, None, &empty, &cfg, true, &st, &[]);
+        let prefix_a = prompt_a.split("<workspace>").next().unwrap();
+        let prefix_b = prompt_b.split("<workspace>").next().unwrap();
+        assert_eq!(prefix_a, prefix_b);
+        assert!(
+            prompt_b.ends_with("<workspace>\nCurrent working directory: /tmp/dir-b\n</workspace>")
+        );
+    }
 }
