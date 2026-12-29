@@ -2366,6 +2366,36 @@ mod tests {
     }
 
     #[test]
+    fn enter_submits_after_tab_completes_tool_with_chained_arg_popup() {
+        use crate::engine::EngineCommand;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let mut app = TuiApp::new("test-model".into(), Config::default(), cmd_tx);
+        app.modal = ActiveModal::Prompt;
+
+        // Type `:todo li` -> popup offers the `list` subaction.
+        for ch in [':', 't', 'o', 'd', 'o', ' ', 'l', 'i'] {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        // Tab accepts `list` + trailing space; the chained arg popup opens.
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.text_area.lines().join("\n"), ":todo list ");
+        assert!(app.is_completion_popup_open());
+
+        // Enter submits instead of pulling in the highlighted next-arg candidate.
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let mut got_manual = false;
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            if matches!(cmd, EngineCommand::RunManualTool { .. }) {
+                got_manual = true;
+            }
+        }
+        assert!(got_manual, "expected RunManualTool to be dispatched");
+        assert!(app.text_area.lines().join("\n").trim().is_empty());
+    }
+
+    #[test]
     fn tabbed_inspector_switches_tabs_and_drives_unified_media_and_pinned_actions() {
         use crate::engine::EngineCommand;
         use crate::video_registry::{VideoAttachment, VideoKind, VideoMetadata};

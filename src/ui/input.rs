@@ -1622,7 +1622,12 @@ impl TuiApp {
                             .unwrap_or("");
 
                         let already_exact = cur_token.eq_ignore_ascii_case(&cand.insert_text);
-                        if !already_exact {
+                        // An empty token means the current stage is already fully typed
+                        // (e.g. Tab accepted `:todo list ` and the chained arg popup is
+                        // open). Enter should submit instead of pulling in the highlighted
+                        // next-arg candidate.
+                        let nothing_to_complete = cur_token.trim().is_empty();
+                        if !already_exact && !nothing_to_complete {
                             if cand.submit_on_enter {
                                 self.accept_completion_candidate(sel, false);
                                 // Fall through to submit immediately below.
