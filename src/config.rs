@@ -811,6 +811,10 @@ pub struct TtsSettings {
     /// Seconds of audio to buffer before starting playback (`>= 0.0`).
     /// Default is `0.0` (start immediately).
     pub prebuffer_secs: f64,
+    /// Default pace steering applied when a `tts` call does not pass `pace`
+    /// (`-3..3`, negative = slower, positive = faster). `0.0` leaves pace
+    /// untouched (server default).
+    pub default_pace: f64,
     /// HTTP connect timeout in seconds. `0` falls back to
     /// [`DEFAULT_TTS_CONNECT_TIMEOUT_SECS`]. Default is `10`.
     pub connect_timeout_secs: u64,
@@ -827,6 +831,7 @@ impl Default for TtsSettings {
             default_voice: DEFAULT_TTS_VOICE.into(),
             session_id: String::new(),
             prebuffer_secs: 0.0,
+            default_pace: 0.0,
             connect_timeout_secs: DEFAULT_TTS_CONNECT_TIMEOUT_SECS,
             request_timeout_secs: DEFAULT_TTS_REQUEST_TIMEOUT_SECS,
         }

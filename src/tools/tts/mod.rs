@@ -486,7 +486,13 @@ async fn run_speak(args: &TtsArgs, ctx: &ToolContext) -> Result<String> {
     };
 
     let (speaker, used_default_voice) = resolve_speaker_source(args, ctx).await?;
-    let params = args.to_generate_params();
+    let mut params = args.to_generate_params();
+    if params.pace.is_none() {
+        let cfg_pace = ctx.config.tts.default_pace;
+        if cfg_pace != 0.0 {
+            params.pace = Some(cfg_pace);
+        }
+    }
     let mut body = build_generate_payload(&args.text, &speaker, &params)?;
 
     if args.dry_run {
