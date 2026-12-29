@@ -63,7 +63,8 @@ const IMAGE_RESIZE: Resize = Resize::Fit(Some(FilterType::Triangle));
 pub(crate) struct EmbeddedImagePlacement {
     /// Visual row index in the full (unscrolled) conversation line buffer.
     pub visual_y: usize,
-    /// Horizontal cell offset inside `chat_inner_area` (matches message indent).
+    /// Horizontal cell offset inside `chat_inner_area` (centered within the
+    /// message body width).
     pub x_offset: u16,
     /// Target cell width reserved in the conversation layout.
     pub width: u16,

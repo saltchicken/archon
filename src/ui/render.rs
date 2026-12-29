@@ -543,7 +543,9 @@ impl TuiApp {
                     lines.push(Line::from(""));
                     self.embedded_images.push(images::EmbeddedImagePlacement {
                         visual_y: img_visual_y,
-                        x_offset: MESSAGE_BODY_INDENT_WIDTH as u16,
+                        // Center the fitted image within the message body width.
+                        x_offset: MESSAGE_BODY_INDENT_WIDTH as u16
+                            + image_bounds.width.saturating_sub(size.width) / 2,
                         width: size.width,
                         height: size.height,
                         bounds: image_bounds,
@@ -1635,6 +1637,12 @@ mod tests {
 
         assert_eq!(app.embedded_images.len(), 1);
         let placement = &app.embedded_images[0];
+        let expected_x =
+            MESSAGE_BODY_INDENT_WIDTH as u16 + bounds.width.saturating_sub(placement.width) / 2;
+        assert_eq!(
+            placement.x_offset, expected_x,
+            "expected image centered within the message body width"
+        );
         let inner = app.chat_inner_area();
         let screen_x = inner.x + placement.x_offset;
         let screen_y = inner.y + (placement.visual_y - app.chat_scroll) as u16;
