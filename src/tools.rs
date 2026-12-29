@@ -43,6 +43,7 @@ mod subagent;
 mod system;
 pub mod tasks;
 pub mod todo;
+mod tts;
 mod video_gen;
 pub(crate) mod video_media;
 mod video_ops;
@@ -1934,6 +1935,7 @@ register_tools! {
     async: subagent,
     async: system,
     blocking: todo,
+    async: tts,
     async: video_gen,
     async: video_ops,
 }

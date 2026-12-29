@@ -108,6 +108,7 @@ pub struct Config {
     pub memory: Memory,
     pub browser: BrowserSettings,
     pub comfyui: ComfyUiSettings,
+    pub tts: TtsSettings,
     pub face: FaceSettings,
     pub birefnet: BiRefNetSettings,
     pub knowledge: KnowledgeSettings,
@@ -775,6 +776,91 @@ impl ArchonKnowledgeConfig {
             .into_iter()
             .next()
             .unwrap_or_else(|| ARCHON_KNOWLEDGE_COLLECTION.to_string())
+    }
+}
+
+/// Default ZONOS3 TTS server base URL when `[tts].server_url` is blank.
+pub const DEFAULT_TTS_URL: &str = "http://127.0.0.1:1919";
+/// Default voice / speaker ID or label sent as `speaker_embedding_id`.
+pub const DEFAULT_TTS_VOICE: &str = "glow";
+/// Default HTTP connect timeout in seconds for ZONOS3 requests.
+pub const DEFAULT_TTS_CONNECT_TIMEOUT_SECS: u64 = 10;
+/// Default HTTP request timeout in seconds for metadata calls (`/v2/speakers`,
+/// `POST /v2/speakers`) and per-chunk streaming reads on `/v2/generate`.
+pub const DEFAULT_TTS_REQUEST_TIMEOUT_SECS: u64 = 30;
+
+/// Settings for connecting the `tts` tool to a local or remote ZONOS3 server.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TtsSettings {
+    /// Base URL of the ZONOS3 server (e.g. `"http://127.0.0.1:1919"` or
+    /// `"http://10.0.0.15:1919"`). Blank falls back to [`DEFAULT_TTS_URL`].
+    /// A per-call `server_url` argument takes precedence over this value.
+    pub server_url: String,
+    /// When `true`, allows `tts` to connect to private, loopback, and reserved
+    /// IP addresses (e.g. `127.0.0.1`, `192.168.x.x`, Tailscale `100.64.0.0/10`)
+    /// for the configured TTS origin without enabling `app.http_allow_private`
+    /// globally. Default is `false` (matching `[comfyui]`).
+    pub allow_private: bool,
+    /// Default voice / speaker ID or label sent as `speaker_embedding_id` when
+    /// no speaker source is passed per call. Defaults to `"glow"`.
+    pub default_voice: String,
+    /// Optional `X-TTS-Session-ID` header value for session-cached cloned voices.
+    /// When blank, falls back to the active Archon session ID.
+    pub session_id: String,
+    /// Seconds of audio to buffer before starting playback (`>= 0.0`).
+    /// Default is `0.0` (start immediately).
+    pub prebuffer_secs: f64,
+    /// HTTP connect timeout in seconds. `0` falls back to
+    /// [`DEFAULT_TTS_CONNECT_TIMEOUT_SECS`]. Default is `10`.
+    pub connect_timeout_secs: u64,
+    /// HTTP timeout in seconds for metadata endpoints and streaming chunk reads.
+    /// `0` falls back to [`DEFAULT_TTS_REQUEST_TIMEOUT_SECS`]. Default is `30`.
+    pub request_timeout_secs: u64,
+}
+
+impl Default for TtsSettings {
+    fn default() -> Self {
+        Self {
+            server_url: DEFAULT_TTS_URL.into(),
+            allow_private: false,
+            default_voice: DEFAULT_TTS_VOICE.into(),
+            session_id: String::new(),
+            prebuffer_secs: 0.0,
+            connect_timeout_secs: DEFAULT_TTS_CONNECT_TIMEOUT_SECS,
+            request_timeout_secs: DEFAULT_TTS_REQUEST_TIMEOUT_SECS,
+        }
+    }
+}
+
+impl TtsSettings {
+    /// Returns the trimmed server URL, falling back to [`DEFAULT_TTS_URL`]
+    /// when blank.
+    pub fn resolved_server_url(&self) -> &str {
+        let trimmed = self.server_url.trim();
+        if trimmed.is_empty() {
+            DEFAULT_TTS_URL
+        } else {
+            trimmed
+        }
+    }
+
+    /// Effective connect timeout in seconds (`0` falls back to default).
+    pub fn resolved_connect_timeout_secs(&self) -> u64 {
+        if self.connect_timeout_secs == 0 {
+            DEFAULT_TTS_CONNECT_TIMEOUT_SECS
+        } else {
+            self.connect_timeout_secs
+        }
+    }
+
+    /// Effective request / stream-read timeout in seconds (`0` falls back to default).
+    pub fn resolved_request_timeout_secs(&self) -> u64 {
+        if self.request_timeout_secs == 0 {
+            DEFAULT_TTS_REQUEST_TIMEOUT_SECS
+        } else {
+            self.request_timeout_secs
+        }
     }
 }
 
@@ -1774,6 +1860,9 @@ impl Default for AppSettings {
                 "video_ops:info",
                 "audio_ops:info",
                 "audio_gen:list_models",
+                "tts:list_speakers",
+                "tts:list_presets",
+                "tts:stop",
                 "lua:lint",
                 "lua:fmt_check",
                 "lua:test",
@@ -1846,6 +1935,7 @@ impl Default for Config {
             memory: Memory::default(),
             browser: BrowserSettings::default(),
             comfyui: ComfyUiSettings::default(),
+            tts: TtsSettings::default(),
             face: FaceSettings::default(),
             birefnet: BiRefNetSettings::default(),
             knowledge: KnowledgeSettings::default(),
@@ -3572,5 +3662,54 @@ default_timeout_secs = 30
         assert!(paused.resolved_archon_error_collections().is_empty());
         assert!(!paused.is_collection_bound_to_archon("archon"));
         assert!(!paused.should_lookup_error_for_tool("git", true));
+    }
+
+    #[test]
+    fn tts_settings_defaults_and_toml_deserialization() {
+        let def = TtsSettings::default();
+        assert_eq!(def.server_url, DEFAULT_TTS_URL);
+        assert!(!def.allow_private);
+        assert_eq!(def.default_voice, DEFAULT_TTS_VOICE);
+        assert!(def.session_id.is_empty());
+        assert_eq!(def.prebuffer_secs, 0.0);
+        assert_eq!(
+            def.resolved_connect_timeout_secs(),
+            DEFAULT_TTS_CONNECT_TIMEOUT_SECS
+        );
+        assert_eq!(
+            def.resolved_request_timeout_secs(),
+            DEFAULT_TTS_REQUEST_TIMEOUT_SECS
+        );
+
+        let parsed: TtsSettings = toml::from_str(
+            r#"
+            server_url = "http://10.0.0.15:1919"
+            allow_private = true
+            default_voice = "AmericanFemale"
+            session_id = "my-sess"
+            prebuffer_secs = 0.25
+            connect_timeout_secs = 0
+            request_timeout_secs = 60
+            "#,
+        )
+        .unwrap();
+        assert_eq!(parsed.resolved_server_url(), "http://10.0.0.15:1919");
+        assert!(parsed.allow_private);
+        assert_eq!(parsed.default_voice, "AmericanFemale");
+        assert_eq!(parsed.session_id, "my-sess");
+        assert_eq!(parsed.prebuffer_secs, 0.25);
+        assert_eq!(
+            parsed.resolved_connect_timeout_secs(),
+            DEFAULT_TTS_CONNECT_TIMEOUT_SECS
+        );
+        assert_eq!(parsed.resolved_request_timeout_secs(), 60);
+
+        let unknown = toml::from_str::<TtsSettings>(r#"unknown_field = 123"#);
+        assert!(unknown.is_err());
+
+        let app = AppSettings::default();
+        assert!(app.auto_approve.iter().any(|s| s == "tts:list_speakers"));
+        assert!(app.auto_approve.iter().any(|s| s == "tts:list_presets"));
+        assert!(app.auto_approve.iter().any(|s| s == "tts:stop"));
     }
 }
