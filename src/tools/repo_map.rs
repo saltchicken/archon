@@ -27,6 +27,30 @@ const PAGERANK_ITERATIONS: usize = 25;
 const PAGERANK_DAMPING: f64 = 0.85;
 const MAX_PARSE_CACHE_ENTRIES: usize = 4096;
 
+/// Bounded probe walk size for the codebase-density guard.
+const CODEBASE_PROBE_MAX_ENTRIES: usize = 500;
+/// Minimum supported-language files required in the probe when no project
+/// marker file is present at the scan root.
+const CODEBASE_MIN_SOURCE_FILES: usize = 3;
+/// Project marker files that identify a scan root as a codebase.
+const PROJECT_MARKERS: &[&str] = &[
+    "Cargo.toml",
+    "package.json",
+    "pyproject.toml",
+    "go.mod",
+    "CMakeLists.txt",
+    "Makefile",
+    "setup.py",
+    "build.gradle",
+    "pom.xml",
+    "Gemfile",
+    "composer.json",
+    "deno.json",
+    "flake.nix",
+    "build.zig",
+    "mix.exs",
+];
+
 pub struct Tool;
 
 #[derive(Default, Clone, Copy, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -1312,6 +1336,56 @@ fn ensure_not_home_scan_at(scan_root: &Path, home: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Refuses scans of directories that don't look like codebases (e.g. `~/Music`):
+/// a project marker file at the scan root, or a minimum density of source files
+/// in a bounded probe walk, is required. File scan roots (single-file
+/// `target_path`) are exempt.
+fn ensure_codebase_scan(scan_root: &Path) -> Result<()> {
+    if !scan_root.is_dir() {
+        return Ok(());
+    }
+    if PROJECT_MARKERS.iter().any(|m| scan_root.join(m).is_file()) {
+        return Ok(());
+    }
+    let source_count = probe_source_file_count(scan_root);
+    if source_count >= CODEBASE_MIN_SOURCE_FILES {
+        return Ok(());
+    }
+    bail!(
+        "Refusing to scan `{}`: it doesn't look like a codebase (no project marker \
+         file and only {} source file(s) in the first {} entries). Pass `target_path` \
+         to scope the scan to a code directory.",
+        scan_root.display(),
+        source_count,
+        CODEBASE_PROBE_MAX_ENTRIES
+    );
+}
+
+/// Counts supported-language files in a bounded walk of `scan_root`, stopping
+/// early once the minimum density threshold is met. Lazy walker, so huge
+/// directories cost at most `CODEBASE_PROBE_MAX_ENTRIES` filesystem entries.
+fn probe_source_file_count(scan_root: &Path) -> usize {
+    let walker = WalkBuilder::new(scan_root)
+        .hidden(false)
+        .git_ignore(true)
+        .build()
+        .flatten();
+    let mut count = 0;
+    for entry in walker.take(CODEBASE_PROBE_MAX_ENTRIES) {
+        let path = entry.path();
+        let is_file = entry
+            .file_type()
+            .map_or_else(|| path.is_file(), |ft| ft.is_file());
+        if is_file && SupportedLang::from_path(&path).is_some() {
+            count += 1;
+            if count >= CODEBASE_MIN_SOURCE_FILES {
+                break;
+            }
+        }
+    }
+    count
+}
+
 fn collect_candidate_files(
     args: &RepoMapArgs,
     ctx: &ToolContext,
@@ -1332,6 +1406,7 @@ fn collect_candidate_files(
         let (base_root, scan_root) =
             ctx.resolve_scan_roots(&args.target_path, "target_path escapes workspace root")?;
         ensure_not_home_scan(&scan_root)?;
+        ensure_codebase_scan(&scan_root)?;
         ctx.walk_workspace_files(&base_root, &scan_root, &args.include, &args.exclude)?
     };
 
@@ -1527,6 +1602,7 @@ fn execute_tree(args: &RepoMapArgs, ctx: &ToolContext) -> Result<String> {
             let (base_root, scan_root) =
                 ctx.resolve_scan_roots(&args.target_path, "target_path escapes workspace root")?;
             ensure_not_home_scan(&scan_root)?;
+            ensure_codebase_scan(&scan_root)?;
             let (entries, truncated) = build_tree_entries(
                 ctx,
                 &base_root,
@@ -2215,6 +2291,34 @@ bootstrap()
         ensure_not_home_scan_at(&proj, &home).unwrap();
     }
 
+    #[test]
+    fn non_codebase_scan_is_refused_but_marker_or_density_allowed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+
+        // Empty directory with no markers and no source files is refused...
+        let err = ensure_codebase_scan(&root).unwrap_err();
+        assert!(
+            err.to_string().contains("doesn't look like a codebase"),
+            "got: {err}"
+        );
+
+        // ...a project marker file allows it...
+        fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        ensure_codebase_scan(&root).unwrap();
+
+        // ...and source density alone allows it (fresh dir, no marker).
+        let tmp2 = tempfile::tempdir().unwrap();
+        let root2 = dunce::canonicalize(tmp2.path()).unwrap();
+        for i in 0..CODEBASE_MIN_SOURCE_FILES {
+            fs::write(root2.join(format!("script{i}.rs")), "fn main() {}\n").unwrap();
+        }
+        ensure_codebase_scan(&root2).unwrap();
+
+        // A single-file scan root is exempt.
+        ensure_codebase_scan(&root2.join("script0.rs")).unwrap();
+    }
+
     fn make_tree_ctx(root: PathBuf) -> ToolContext {
         ToolContext {
             root,
@@ -2323,6 +2427,7 @@ bootstrap()
     fn tree_action_respects_max_files_limit() {
         let tmp = tempfile::tempdir().unwrap();
         let root = dunce::canonicalize(tmp.path()).unwrap();
+        fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
         fs::write(root.join("a.txt"), "a").unwrap();
         fs::write(root.join("b.txt"), "b").unwrap();
         fs::write(root.join("c.txt"), "c").unwrap();
