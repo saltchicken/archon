@@ -1,7 +1,7 @@
 //! Dedicated-thread `rodio` playback engine for streaming ZONOS3 float32 PCM.
 //!
-//! `rodio::OutputStream` is `!Send`, whereas Archon's `AsyncTool::execute`
-//! requires a `Send` future. Running `OutputStream` + `Arc<Sink>` on a
+//! `rodio::MixerDeviceSink` is `!Send`, whereas Archon's `AsyncTool::execute`
+//! requires a `Send` future. Running `MixerDeviceSink` + `Arc<Player>` on a
 //! dedicated OS thread fed via a bounded `tokio::sync::mpsc` channel keeps the
 //! async HTTP consumer completely `Send` and non-blocking, while allowing
 //! instant playback interruption from `tts stop`, replacing `speak` calls, or
@@ -10,8 +10,9 @@
 use super::client::GenerateStream;
 use anyhow::{Context, Result, anyhow};
 use futures_util::StreamExt;
-use rodio::{OutputStreamBuilder, Sink, buffer::SamplesBuffer};
+use rodio::{DeviceSinkBuilder, Player, buffer::SamplesBuffer, nz};
 use std::{
+    num::NonZero,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -34,7 +35,7 @@ static ACTIVE_PLAYBACK: Mutex<Option<ActivePlaybackHandle>> = Mutex::new(None);
 pub(super) struct ActivePlaybackHandle {
     id: u64,
     cancelled: Arc<AtomicBool>,
-    sink: Arc<Sink>,
+    sink: Arc<Player>,
 }
 
 impl ActivePlaybackHandle {
@@ -199,13 +200,13 @@ impl PlaybackSession {
         let cancelled_thread = Arc::clone(&cancelled);
 
         let (tx, mut rx) = mpsc::channel::<Vec<f32>>(PLAYBACK_CHANNEL_CAPACITY);
-        let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<Arc<Sink>, String>>(1);
+        let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<Arc<Player>, String>>(1);
         let (done_tx, done_rx) = oneshot::channel::<()>();
 
         std::thread::Builder::new()
             .name(format!("archon-tts-{id}"))
             .spawn(move || {
-                let mut audio_stream = match OutputStreamBuilder::open_default_stream() {
+                let mut audio_stream = match DeviceSinkBuilder::open_default_sink() {
                     Ok(stream) => stream,
                     Err(err) => {
                         let _ =
@@ -215,19 +216,22 @@ impl PlaybackSession {
                 };
                 // Suppress rodio's drop warning (never write raw messages during TUI sessions).
                 audio_stream.log_on_drop(false);
-                let sink = Arc::new(Sink::connect_new(audio_stream.mixer()));
+                let sink = Arc::new(Player::connect_new(audio_stream.mixer()));
                 if init_tx.send(Ok(Arc::clone(&sink))).is_err() {
                     return;
                 }
 
                 let mut played_any = false;
+                // rodio 0.22+ requires NonZero channel count / sample rate.
+                let channel_count = NonZero::new(channels.max(1)).unwrap_or(nz!(1));
+                let rate = NonZero::new(sample_rate.max(1)).unwrap_or(nz!(1));
                 while let Some(samples) = rx.blocking_recv() {
                     if cancelled_thread.load(Ordering::Acquire) {
                         break;
                     }
                     if !samples.is_empty() {
                         played_any = true;
-                        sink.append(SamplesBuffer::new(channels, sample_rate, samples));
+                        sink.append(SamplesBuffer::new(channel_count, rate, samples));
                     }
                 }
 
@@ -238,8 +242,8 @@ impl PlaybackSession {
                             usize::try_from(pad_frames * u64::from(channels.max(1))).unwrap_or(0);
                         if pad_samples > 0 {
                             sink.append(SamplesBuffer::new(
-                                channels,
-                                sample_rate,
+                                channel_count,
+                                rate,
                                 vec![0.0_f32; pad_samples],
                             ));
                         }

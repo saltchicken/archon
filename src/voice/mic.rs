@@ -42,12 +42,15 @@ impl MicCapture {
         let config = device
             .default_input_config()
             .context("Failed to query default microphone input config")?;
-        let name = device.name().unwrap_or_else(|_| "<unknown>".into());
+        let name = device
+            .description()
+            .map(|desc| desc.name().to_string())
+            .unwrap_or_else(|_| "<unknown>".to_string());
         Ok(format!(
             "{name} ({}, {} ch, {} Hz)",
             config.sample_format(),
             config.channels(),
-            config.sample_rate().0
+            config.sample_rate()
         ))
     }
 
@@ -127,12 +130,15 @@ fn open_default_input_stream(audio_tx: mpsc::Sender<Vec<f32>>) -> Result<(cpal::
         .default_input_config()
         .context("Failed to query default microphone input config")?;
 
-    let device_name = device.name().unwrap_or_else(|_| "<unknown>".into());
+    let device_name = device
+        .description()
+        .map(|desc| desc.name().to_string())
+        .unwrap_or_else(|_| "<unknown>".to_string());
     let desc = format!(
         "{device_name} ({}, {} ch, {} Hz)",
         config.sample_format(),
         config.channels(),
-        config.sample_rate().0
+        config.sample_rate()
     );
     tracing::info!("Using microphone: {desc}");
 
@@ -154,7 +160,7 @@ where
 {
     let stream = device
         .build_input_stream(
-            stream_config,
+            *stream_config,
             move |data: &[T], _: &cpal::InputCallbackInfo| {
                 let resampled = to_16k_mono(data, channels, sample_rate);
                 if !resampled.is_empty() {
@@ -179,7 +185,7 @@ fn build_input_stream_for_config(
     audio_tx: mpsc::Sender<Vec<f32>>,
 ) -> Result<cpal::Stream> {
     let channels = usize::from(config.channels());
-    let sample_rate = config.sample_rate().0;
+    let sample_rate = config.sample_rate();
     let sample_format = config.sample_format();
     let stream_config: StreamConfig = config.into();
 
