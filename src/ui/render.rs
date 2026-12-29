@@ -675,6 +675,7 @@ impl TuiApp {
         // Add/remove blank lines here to control the gap.
         // Consecutive tool calls are grouped tightly (no blank line) so they
         // don't carry the same visual weight as the main message headers.
+        let content_end = lines.len();
         if !compact {
             lines.push(Line::from(""));
             lines.push(Line::from(""));
@@ -682,18 +683,24 @@ impl TuiApp {
         if dim_body {
             // Out-of-context blocks get a distinct background tint across the
             // whole block (header included) so they read as visibly separate
-            // from in-context content. The header spans already carry the tint
-            // (see message_header); pad each line to the full pane width so the
-            // tint covers the entire area, not just the text.
+            // from in-context content. Keep the inter-message gap untinted.
+            // The header spans already carry the tint (see message_header);
+            // pad each line to the full pane width so the tint covers the
+            // entire area, not just the text.
             let tint = Style::default().bg(theme::BG_NO_CONTEXT);
             let full_width = usize::from(self.chat_inner_area().width);
-            for line in &mut lines[start_visual..] {
+            for line in &mut lines[start_visual..content_end] {
                 for span in &mut line.spans {
                     span.style = span.style.bg(theme::BG_NO_CONTEXT);
                 }
-                let used = line.spans.iter().map(|s| display_width(&s.content)).sum::<usize>();
+                let used = line
+                    .spans
+                    .iter()
+                    .map(|s| display_width(&s.content))
+                    .sum::<usize>();
                 if used < full_width {
-                    line.spans.push(Span::styled(" ".repeat(full_width - used), tint));
+                    line.spans
+                        .push(Span::styled(" ".repeat(full_width - used), tint));
                 }
             }
         }
@@ -1334,6 +1341,106 @@ mod tests {
         assert!(
             !shell_header.contains("NOT IN CONTEXT"),
             "got: {shell_header}"
+        );
+        assert!(
+            !app.message_header(1)
+                .iter()
+                .any(|s| s.style.bg == Some(theme::BG_NO_CONTEXT)),
+            "in-context shell header should not carry the tint"
+        );
+    }
+
+    #[test]
+    fn out_of_context_block_tints_and_pads_without_bleeding_into_gap() {
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let mut app = TuiApp::new("test-model".into(), Config::default(), cmd_tx);
+        app.chat_area = Rect::new(0, 0, 42, 20);
+        let full_width = usize::from(app.chat_inner_area().width);
+        assert!(full_width > 0);
+
+        app.messages.push(ChatMessage {
+            include_in_context: false,
+            tool_name: Some("workflow".into()),
+            truncated: true,
+            ..ChatMessage::new("local", "hello")
+        });
+        app.messages.push(ChatMessage {
+            include_in_context: false,
+            tool_name: Some("LoopGuard".into()),
+            ..ChatMessage::new("local", "blocked")
+        });
+        app.msg_states.resize(2, MsgUiState::default());
+
+        let opts = textwrap::Options::new(full_width).break_words(true);
+        let bounds = Size::new(full_width as u16, 12);
+        let ws = Path::new(".");
+
+        let rendered0 = render_markdown_with_links("hello", &opts);
+        let mut lines = Vec::new();
+        app.render_message_block_with_knowledge(
+            0,
+            app.message_header(0),
+            true,
+            &rendered0,
+            None,
+            &mut lines,
+            false,
+            bounds,
+            ws,
+        );
+
+        // Expect header + blank + body line + 2 untinted separator blank lines.
+        assert_eq!(lines.len(), 5);
+        for line in &lines[..3] {
+            assert!(!line.spans.is_empty());
+            assert!(
+                line.spans
+                    .iter()
+                    .all(|s| s.style.bg == Some(theme::BG_NO_CONTEXT)),
+                "expected every span (including badges and padding) to be tinted: {line:?}"
+            );
+            assert_eq!(spans_display_width(&line.spans), full_width);
+        }
+        assert!(
+            lines[0]
+                .spans
+                .iter()
+                .any(|s| s.content.contains("TRUNCATED")),
+            "header should keep its truncated badge"
+        );
+        for sep in &lines[3..] {
+            assert!(
+                sep.spans
+                    .iter()
+                    .all(|s| s.style.bg != Some(theme::BG_NO_CONTEXT)),
+                "inter-message separator blank lines must stay untinted: {sep:?}"
+            );
+        }
+
+        // LoopGuard out-of-context banner must remain untinted and unpadded.
+        let rendered1 = render_markdown_with_links("blocked", &opts);
+        let mut lg_lines = Vec::new();
+        app.render_message_block_with_knowledge(
+            1,
+            app.message_header(1),
+            false,
+            &rendered1,
+            None,
+            &mut lg_lines,
+            false,
+            bounds,
+            ws,
+        );
+        assert!(
+            lg_lines
+                .iter()
+                .flat_map(|l| l.spans.iter())
+                .all(|s| s.style.bg != Some(theme::BG_NO_CONTEXT)),
+            "LoopGuard block must not carry the out-of-context tint"
+        );
+        assert!(
+            spans_display_width(&lg_lines[0].spans) < full_width,
+            "LoopGuard header should not be padded to full_width"
         );
     }
 
