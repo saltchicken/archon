@@ -4163,6 +4163,7 @@ dependencies = [
  "cpal 0.16.0",
  "dasp_sample",
  "num-rational",
+ "tracing",
 ]
 
 [[package]]

@@ -22,6 +22,9 @@ use tokio::sync::{mpsc, oneshot};
 
 pub(super) const SAMPLE_BYTES: usize = 4;
 const PLAYBACK_CHANNEL_CAPACITY: usize = 64;
+/// Trailing silence appended before `Sink::sleep_until_end` so PipeWire/ALSA
+/// flushes the final hardware/daemon buffer before `OutputStream` is dropped.
+const TAIL_DRAIN_SILENCE_MS: u64 = 300;
 
 static NEXT_PLAYBACK_ID: AtomicU64 = AtomicU64::new(1);
 static ACTIVE_PLAYBACK: Mutex<Option<ActivePlaybackHandle>> = Mutex::new(None);
@@ -192,7 +195,7 @@ impl PlaybackSession {
         std::thread::Builder::new()
             .name(format!("archon-tts-{id}"))
             .spawn(move || {
-                let audio_stream = match OutputStreamBuilder::open_default_stream() {
+                let mut audio_stream = match OutputStreamBuilder::open_default_stream() {
                     Ok(stream) => stream,
                     Err(err) => {
                         let _ =
@@ -200,21 +203,37 @@ impl PlaybackSession {
                         return;
                     }
                 };
+                // Suppress rodio's drop warning (never write raw messages during TUI sessions).
+                audio_stream.log_on_drop(false);
                 let sink = Arc::new(Sink::connect_new(audio_stream.mixer()));
                 if init_tx.send(Ok(Arc::clone(&sink))).is_err() {
                     return;
                 }
 
+                let mut played_any = false;
                 while let Some(samples) = rx.blocking_recv() {
                     if cancelled_thread.load(Ordering::Acquire) {
                         break;
                     }
                     if !samples.is_empty() {
+                        played_any = true;
                         sink.append(SamplesBuffer::new(channels, sample_rate, samples));
                     }
                 }
 
                 if !cancelled_thread.load(Ordering::Acquire) {
+                    if played_any {
+                        let pad_frames = (u64::from(sample_rate) * TAIL_DRAIN_SILENCE_MS) / 1000;
+                        let pad_samples =
+                            usize::try_from(pad_frames * u64::from(channels.max(1))).unwrap_or(0);
+                        if pad_samples > 0 {
+                            sink.append(SamplesBuffer::new(
+                                channels,
+                                sample_rate,
+                                vec![0.0_f32; pad_samples],
+                            ));
+                        }
+                    }
                     sink.sleep_until_end();
                 } else {
                     sink.stop();
