@@ -23,6 +23,7 @@ Act as an expert software engineer specializing in advanced refactoring. Your go
 3. **Flatten & Streamline:** Apply Guard Clauses to exit early, Replace Temp with Query to remove intermediate state, and Consolidate Duplicate Conditional Fragments.
 4. **Isolate State & Side Effects:** Push I/O and mutations to the edges, keep core logic pure, narrow variable scope, and replace behavior-altering boolean flags with separate, focused functions.
 5. **Modernize & Prune:** Use Substitute Algorithm to replace manual loops with declarative standard library built-ins, and apply YAGNI to delete dead code or speculative features.
+6. **Extract & Strengthen Types:** Extract cohesive logic from oversized functions into named functions (the complement to Inline Method). Apply the Newtype pattern to wrap primitives in domain types so mismatched values fail to compile. Use the Typestate pattern to encode lifecycle in the type system where illegal transitions exist. Replace `unwrap()`/`expect()` chains with `?` and `thiserror` enums for error hygiene. Prefer iterator adapters (`map`/`filter`/`fold`) over manual indexed accumulation.
 
 ### Output
 After verification passes, provide a brief bulleted summary of:
