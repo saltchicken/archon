@@ -641,6 +641,111 @@ pub(in crate::tools) async fn upload_image(
         .ok_or_else(|| anyhow::anyhow!("ComfyUI /upload/image response missing 'name': {text}"))
 }
 
+/// Upload in-memory PNG bytes to ComfyUI's `/upload/image` endpoint and return
+/// the server-side filename (used for prepared inpaint crops and refined masks
+/// without leaking temporary files on disk).
+pub(in crate::tools) async fn upload_image_png_bytes(
+    client: &Client,
+    base: &Url,
+    filename: &str,
+    bytes: Vec<u8>,
+    request_timeout_secs: u64,
+) -> Result<String> {
+    let url = api_url(base, "upload/image")?;
+    let part = reqwest::multipart::Part::bytes(bytes)
+        .file_name(filename.to_string())
+        .mime_str("image/png")
+        .context("Failed to build multipart PNG part")?;
+    let form = reqwest::multipart::Form::new().part("image", part);
+    let resp = client
+        .post(url)
+        .multipart(form)
+        .timeout(Duration::from_secs(request_timeout_secs))
+        .send()
+        .await
+        .with_context(|| "Failed to POST PNG bytes to ComfyUI /upload/image")?;
+    let status = resp.status();
+    let text = resp
+        .text()
+        .await
+        .context("Failed to read /upload/image response body")?;
+    if !status.is_success() {
+        bail!("ComfyUI /upload/image returned HTTP {status}: {text}");
+    }
+    let parsed: Value = serde_json::from_str(&text)
+        .with_context(|| format!("Invalid JSON from ComfyUI /upload/image: {text}"))?;
+    parsed
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .ok_or_else(|| anyhow::anyhow!("ComfyUI /upload/image response missing 'name': {text}"))
+}
+
+/// Best-effort check for whether a ComfyUI node class exists on the target
+/// server via `GET /api/object_info/{node_name}`. Returns `false` on HTTP
+/// errors, timeouts, or unrecognized schemas so workflows can degrade cleanly.
+pub(in crate::tools) async fn check_comfy_node_exists(
+    client: &Client,
+    base: &Url,
+    node_name: &str,
+    timeout_secs: u64,
+) -> bool {
+    let Ok(url) = api_url(base, &format!("object_info/{node_name}")) else {
+        return false;
+    };
+    let Ok(resp) = client
+        .get(url)
+        .timeout(Duration::from_secs(timeout_secs.min(5)))
+        .send()
+        .await
+    else {
+        return false;
+    };
+    if !resp.status().is_success() {
+        return false;
+    }
+    let Ok(text) = resp.text().await else {
+        return false;
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(&text) else {
+        return false;
+    };
+    parsed.get(node_name).is_some_and(Value::is_object)
+}
+
+/// Download raw bytes of a ComfyUI server-side `input/` image (e.g. when a
+/// caller passes a bare server filename to `inpaint`).
+pub(in crate::tools) async fn download_server_input_image_bytes(
+    client: &Client,
+    base: &Url,
+    server_name: &str,
+    timeout_secs: u64,
+) -> Result<Vec<u8>> {
+    let (subfolder, filename) = server_name
+        .rsplit_once(['/', '\\'])
+        .unwrap_or(("", server_name));
+    let url = view_url(base, filename, subfolder, "input");
+    let resp = client
+        .get(url)
+        .timeout(Duration::from_secs(timeout_secs))
+        .send()
+        .await
+        .with_context(|| format!("Failed to fetch ComfyUI input image '{server_name}'"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        bail!("ComfyUI /view (type=input) returned HTTP {status} for '{server_name}'");
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .with_context(|| format!("Failed to read body for ComfyUI input image '{server_name}'"))?;
+    if bytes.is_empty() {
+        bail!("ComfyUI /view (type=input) returned an empty body for '{server_name}'");
+    }
+    Ok(bytes.to_vec())
+}
+
 /// Extract the most informative human-readable error message from a ComfyUI
 /// `/history` status object. Prefers the `execution_error` entry's
 /// `exception_message` (e.g. "Model not found: ..."), falling back to the raw
@@ -1059,16 +1164,13 @@ pub(in crate::tools) struct SubmitSpec<'a> {
     pub parent_image_id: Option<u64>,
 }
 
-/// Shared execution pipeline for ComfyUI workflows (`image_gen`, `video_gen`,
-/// and `audio_gen`), delivering both downloaded media and `PreviewAny` text
-/// outputs to `format_result`.
-///
-/// Submits to `/prompt` synchronously so validation/connectivity errors fail
-/// fast; when an engine [`crate::engine::BackgroundTaskSpawner`] is available
-/// and `wait != Some(true)`, hands off polling/download to a background task
-/// wired with a ComfyUI cancellation hook.
+/// Shared execution pipeline for ComfyUI workflows with an optional CPU-bound
+/// post-download hook (`post_process`, executed inside `spawn_blocking` after
+/// downloading outputs and *before* recording/registering them in the session
+/// image registry so workflows such as `image_gen inpaint` can stitch crops
+/// back onto the original image before the TUI displays or indexes the result).
 #[allow(clippy::too_many_arguments)]
-pub(in crate::tools) async fn submit_with_bg_support_full<F>(
+pub(in crate::tools) async fn submit_with_bg_support_post_process<P, F>(
     client: Client,
     base: Url,
     graph: Value,
@@ -1076,9 +1178,11 @@ pub(in crate::tools) async fn submit_with_bg_support_full<F>(
     wait: Option<bool>,
     ctx: &ToolContext,
     spec: SubmitSpec<'_>,
+    post_process: Option<P>,
     format_result: F,
 ) -> Result<String>
 where
+    P: FnOnce(&mut [SavedMedia]) -> Result<()> + Send + 'static,
     F: FnOnce(&Url, PollResult) -> Result<String> + Send + 'static,
 {
     let run_in_background = !wait.unwrap_or(false);
@@ -1124,6 +1228,17 @@ where
                     |status| progress.report(status),
                 )
                 .await?;
+                if let Some(pp) = post_process {
+                    progress.report("compositing output".to_string());
+                    let mut media = std::mem::take(&mut poll.media);
+                    media = tokio::task::spawn_blocking(move || -> Result<Vec<SavedMedia>> {
+                        pp(&mut media)?;
+                        Ok(media)
+                    })
+                    .await
+                    .map_err(|e| anyhow::anyhow!("Post-processing task panicked: {e}"))??;
+                    poll.media = media;
+                }
                 if record_last_image {
                     record_generated_images(Some(&session_id_bg), &poll.media);
                     if let Some(reg) = attachments_bg.as_deref() {
@@ -1155,6 +1270,16 @@ where
         spec.media_noun,
     )
     .await?;
+    if let Some(pp) = post_process {
+        let mut media = std::mem::take(&mut poll.media);
+        media = tokio::task::spawn_blocking(move || -> Result<Vec<SavedMedia>> {
+            pp(&mut media)?;
+            Ok(media)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("Post-processing task panicked: {e}"))??;
+        poll.media = media;
+    }
     if spec.record_last_image {
         record_generated_images(ctx.session_id.as_deref(), &poll.media);
         if let Some(reg) = ctx.attachments.as_deref() {
@@ -1167,6 +1292,42 @@ where
         }
     }
     format_result(&base, poll)
+}
+
+/// Shared execution pipeline for ComfyUI workflows (`image_gen`, `video_gen`,
+/// and `audio_gen`), delivering both downloaded media and `PreviewAny` text
+/// outputs to `format_result`.
+///
+/// Submits to `/prompt` synchronously so validation/connectivity errors fail
+/// fast; when an engine [`crate::engine::BackgroundTaskSpawner`] is available
+/// and `wait != Some(true)`, hands off polling/download to a background task
+/// wired with a ComfyUI cancellation hook.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::tools) async fn submit_with_bg_support_full<F>(
+    client: Client,
+    base: Url,
+    graph: Value,
+    timeouts: ComfyTimeouts,
+    wait: Option<bool>,
+    ctx: &ToolContext,
+    spec: SubmitSpec<'_>,
+    format_result: F,
+) -> Result<String>
+where
+    F: FnOnce(&Url, PollResult) -> Result<String> + Send + 'static,
+{
+    submit_with_bg_support_post_process(
+        client,
+        base,
+        graph,
+        timeouts,
+        wait,
+        ctx,
+        spec,
+        None::<fn(&mut [SavedMedia]) -> Result<()>>,
+        format_result,
+    )
+    .await
 }
 
 /// Shared execution pipeline for ComfyUI workflows (`image_gen` & `video_gen`).

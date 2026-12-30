@@ -20,16 +20,22 @@ use super::{
     comfyui::{
         AspectMismatchMode, ComfyTimeouts, InputImageSource, ModelScope, ModelsListRequest,
         ResolvedLora, SavedMedia, SubmitSpec, append_lora_triggers, build_client, chain_loras,
-        compute_resize_plan, format_list_models_label, format_prompt_label,
-        format_prompt_label_str, format_saved_media, insert_lanczos_center_scale,
-        list_models_for_scope, parse_aspect_ratio, probe_input_image_dims, random_seed,
-        resolve_input_image, resolve_lora_specs, snap_dim, str_or_default, submit_with_bg_support,
-        upload_source,
+        check_comfy_node_exists, compute_resize_plan, download_server_input_image_bytes,
+        format_list_models_label, format_prompt_label, format_prompt_label_str, format_saved_media,
+        insert_lanczos_center_scale, list_models_for_scope, parse_aspect_ratio,
+        probe_input_image_dims, random_seed, resolve_input_image, resolve_lora_specs, snap_dim,
+        str_or_default, submit_with_bg_support, submit_with_bg_support_post_process,
+        upload_image_png_bytes, upload_source,
     },
+    segment::ops::{MaskStats, compute_mask_stats, refine_mask},
 };
 #[cfg(test)]
 use crate::config::ComfyUiSettings;
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
+use image::{
+    DynamicImage, GrayImage, ImageFormat, Luma, Rgb, RgbImage, RgbaImage,
+    imageops::{self, FilterType},
+};
 use reqwest::Url;
 #[cfg(test)]
 use reqwest::header;
@@ -37,6 +43,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::fmt::Write as _;
+use std::io::Cursor;
 #[cfg(test)]
 use std::path::{Path, PathBuf};
 
@@ -72,6 +79,10 @@ const KREA2_DEFAULT_FILENAME_PREFIX: &str = "Krea2_turbo";
 /// the t2i default so the input image's structure is preserved rather than fully
 /// re-generated; override with `denoise=` (1.0 = full re-generation, 0.0 = no change).
 const KREA2_IMG2IMG_DEFAULT_DENOISE: f64 = 0.75;
+/// Default denoise for the `inpaint` action. Higher than `img2img` because
+/// `SetLatentNoiseMask` and pixel-exact compositing already isolate unmasked
+/// regions; override with `denoise=` (`1.0` = full replacement inside the mask).
+const KREA2_INPAINT_DEFAULT_DENOISE: f64 = 0.85;
 
 // ── MOSS-Image SFT preset defaults ───────────────────────────────────────────
 const MOSS_DEFAULT_UNET: &str = "moss_image/moss_image_sft_int8_convrot.safetensors";
@@ -85,11 +96,35 @@ const MOSS_DEFAULT_SAMPLER: &str = "er_sde";
 const MOSS_DEFAULT_SCHEDULER: &str = "simple";
 const MOSS_DEFAULT_DENOISE: f64 = 1.0;
 const MOSS_IMG2IMG_DEFAULT_DENOISE: f64 = 0.75;
+const MOSS_INPAINT_DEFAULT_DENOISE: f64 = 0.85;
 const MOSS_DEFAULT_FILENAME_PREFIX: &str = "moss_image_t2i";
 const SLG_DEFAULT_DOUBLE_LAYERS: &str = "";
 const SLG_DEFAULT_SINGLE_LAYERS: &str = "22";
 const SLG_DEFAULT_START_PERCENT: f64 = 0.0;
 const SLG_DEFAULT_END_PERCENT: f64 = 0.5;
+
+// ── Inpaint defaults ─────────────────────────────────────────────────────────
+/// Default morphological dilation (px) applied to the inpaint mask so the
+/// diffusion model has a clean transition margin around tight segmentation edges.
+const INPAINT_DEFAULT_MASK_DILATE: i32 = 8;
+/// Default Gaussian feather sigma (px) applied to the inpaint mask for seamless
+/// DifferentialDiffusion + pixel-space alpha compositing.
+const INPAINT_DEFAULT_MASK_FEATHER: f32 = 6.0;
+/// Default context expansion multiplier around the mask's tight bounding box in
+/// `crop` mode so the diffusion model sees surrounding lighting and anatomy.
+const INPAINT_DEFAULT_CONTEXT_PADDING: f32 = 2.0;
+/// Minimum crop side length (px, clamped to input image bounds) so tiny masks
+/// still carry enough surrounding visual context.
+const INPAINT_MIN_CROP_SIDE: u32 = 256;
+/// Target working pixel area (~1.05 MP) when upscaling localized crops so small
+/// targets (e.g. eyes on 16×-downsampled FLUX.2 latents) receive rich detail.
+const INPAINT_CROP_TARGET_AREA: f64 = 1024.0 * 1024.0;
+/// Maximum automatic working pixel area (~1.92 MP, matching 1200×1600) so large
+/// images do not OOM ComfyUI VRAM unless the caller requests larger explicit dims.
+const INPAINT_MAX_WORK_AREA: f64 = (DEFAULT_WIDTH as f64) * (DEFAULT_HEIGHT as f64);
+/// In `inpaint_mode="auto"`, switch to crop-and-stitch whenever the context-padded
+/// crop covers less than 60% of the full image area.
+const INPAINT_AUTO_CROP_MAX_AREA_RATIO: f64 = 0.60;
 
 // ── Presets & latent types ───────────────────────────────────────────────────
 
@@ -129,6 +164,7 @@ struct PresetSpec {
     scheduler: &'static str,
     denoise: f64,
     img2img_denoise: f64,
+    inpaint_denoise: f64,
     filename_prefix: &'static str,
     default_lora: Option<(&'static str, f64, &'static str)>,
     default_slg: bool,
@@ -149,6 +185,7 @@ const KREA2_PRESET: PresetSpec = PresetSpec {
     scheduler: KREA2_DEFAULT_SCHEDULER,
     denoise: KREA2_DEFAULT_DENOISE,
     img2img_denoise: KREA2_IMG2IMG_DEFAULT_DENOISE,
+    inpaint_denoise: KREA2_INPAINT_DEFAULT_DENOISE,
     filename_prefix: KREA2_DEFAULT_FILENAME_PREFIX,
     default_lora: Some((
         KREA2_DEFAULT_LORA,
@@ -173,6 +210,7 @@ const MOSS_IMAGE_PRESET: PresetSpec = PresetSpec {
     scheduler: MOSS_DEFAULT_SCHEDULER,
     denoise: MOSS_DEFAULT_DENOISE,
     img2img_denoise: MOSS_IMG2IMG_DEFAULT_DENOISE,
+    inpaint_denoise: MOSS_INPAINT_DEFAULT_DENOISE,
     filename_prefix: MOSS_DEFAULT_FILENAME_PREFIX,
     default_lora: None,
     default_slg: false,
@@ -214,6 +252,23 @@ fn resolve_preset(arg: Option<ImagePreset>, configured: &str) -> Result<ImagePre
 
 // ── Actions ──────────────────────────────────────────────────────────────────
 
+/// Spatial strategy for the `inpaint` action.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum InpaintMode {
+    /// Automatically choose `crop` when the context-padded mask crop covers
+    /// less than 60% of the image area (giving small regions like eyes high
+    /// latent resolution) and `full` for larger masks.
+    #[default]
+    Auto,
+    /// Crop around the mask bounding box with `context_padding`, upscale to
+    /// ~1 MP working resolution, inpaint, and stitch back onto the original.
+    Crop,
+    /// Inpaint across the full image frame (preserving the input aspect ratio)
+    /// and composite masked pixels back onto the original image.
+    Full,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 enum ImageGenAction {
@@ -225,6 +280,13 @@ enum ImageGenAction {
     /// Re-render an input image with a text prompt (image-to-image).
     #[serde(rename = "img2img")]
     Img2Img,
+    /// Mask-guided inpainting on an existing image: refines the mask locally,
+    /// auto-crops localized regions for full latent resolution, runs ComfyUI
+    /// `LoadImageMask(red) → SetLatentNoiseMask` (plus `DifferentialDiffusion`
+    /// when soft), and composites masked pixels back onto the untouched
+    /// original image so unmasked pixels remain bit-identical.
+    #[serde(rename = "inpaint")]
+    Inpaint,
     /// List installed image-generation models on ComfyUI (scoped to
     /// `[comfyui.model_prefixes].image` and grouped by model family prefix).
     #[serde(rename = "list_models")]
@@ -236,7 +298,7 @@ enum ImageGenAction {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ImageGenArgs {
-    /// The image_gen action to run (`edit`, `txt2img`, `img2img`, or `list_models`).
+    /// The image_gen action to run (`edit`, `txt2img`, `img2img`, `inpaint`, or `list_models`).
     action: ImageGenAction,
     /// Model preset for `txt2img` / `img2img`:
     /// - `"krea2"`: Krea2 Turbo (8 steps, cfg 1.0, `euler`/`simple`, `zero_out` negative, standard latent).
@@ -409,6 +471,39 @@ pub struct ImageGenArgs {
     /// For `list_models`: maximum models shown per folder (default `50`, max `500`).
     #[serde(default)]
     limit: Option<usize>,
+    // ── Inpaint-specific fields ─────────────────────────────────────────────
+    /// Mask image for `inpaint` (required for `action="inpaint"`): accepts a
+    /// session handle such as `"i#3"` (e.g. from `segment mask`), a local path,
+    /// or a ComfyUI server filename. For grayscale/RGB masks, white (`255`) is
+    /// the region to inpaint and black (`0`) is preserved untouched; for RGBA
+    /// cutouts with transparency, the alpha channel is used automatically.
+    #[serde(default)]
+    mask: String,
+    /// Morphological mask dilation in pixels for `inpaint` (positive expands
+    /// the inpaint region outward for cleaner seams, negative erodes, `0`
+    /// disables). Defaults to `8`.
+    #[serde(default)]
+    mask_dilate: Option<i32>,
+    /// Gaussian feathering sigma in pixels for `inpaint` (smooths the mask
+    /// boundary for `DifferentialDiffusion` and pixel-space alpha compositing;
+    /// `0.0` disables for a hard edge). Defaults to `6.0`.
+    #[serde(default)]
+    mask_feather: Option<f32>,
+    /// Invert the `inpaint` mask before dilation/feathering (e.g. turn a
+    /// foreground subject mask into a background-inpaint mask). Defaults to `false`.
+    #[serde(default)]
+    invert_mask: Option<bool>,
+    /// Spatial mode for `inpaint`: `"auto"` (default — crops localized masks
+    /// for higher latent resolution, full-frame for large masks), `"crop"`, or
+    /// `"full"`. Unmasked pixels outside the mask are always preserved
+    /// bit-identically via pixel-space compositing onto the original image.
+    #[serde(default)]
+    inpaint_mode: Option<InpaintMode>,
+    /// Context expansion multiplier around the mask's bounding box in `crop`
+    /// mode so the model sees surrounding lighting, skin tone, and anatomy
+    /// (clamped to `1.1..=6.0`, default `2.0`).
+    #[serde(default)]
+    context_padding: Option<f32>,
 }
 
 // ── Dimension resolution ─────────────────────────────────────────────────────
@@ -567,6 +662,20 @@ struct ResolvedTxt2Img {
     /// Optional user-facing note emitted when center-cropping is required to
     /// fit the input image to `width`×`height` without skewing.
     crop_note: Option<String>,
+    /// When set (`inpaint`), the ComfyUI server-side filename of the uploaded
+    /// 3-channel RGB mask PNG, wired through `LoadImageMask(channel="red") →
+    /// SetLatentNoiseMask`.
+    mask_image: Option<String>,
+    /// When `true` (`inpaint` with a soft/feathered mask on a server that
+    /// provides `DifferentialDiffusion`), wraps `model_out` with
+    /// `DifferentialDiffusion` before `KSampler` for seamless soft-mask blending.
+    use_differential_diffusion: bool,
+    /// Human-readable summary of the inpaint strategy (crop/full, work dims,
+    /// mask dilate/feather/invert, DifferentialDiffusion status) for display.
+    inpaint_detail: Option<String>,
+    /// Final stitched output dimensions (`(orig_w, orig_h)`) for `inpaint`,
+    /// where `width`×`height` holds ComfyUI's internal working resolution.
+    output_dims: Option<(u32, u32)>,
     width: u32,
     height: u32,
     seed: u64,
@@ -671,6 +780,10 @@ fn resolve_txt2img_params_with_default(
         input_image: None,
         input_needs_resize: true,
         crop_note: None,
+        mask_image: None,
+        use_differential_diffusion: false,
+        inpaint_detail: None,
+        output_dims: None,
         width,
         height,
         seed: args.seed.unwrap_or_else(random_seed),
@@ -711,6 +824,33 @@ fn resolve_img2img_params_with_default(
 #[cfg(test)]
 fn resolve_img2img_params(args: &ImageGenArgs) -> Result<ResolvedTxt2Img> {
     resolve_img2img_params_with_default(args, "")
+}
+
+/// Resolve inpaint parameters from args, using an optional default preset name.
+///
+/// Validates that `mask` is provided and applies the preset's `inpaint_denoise`
+/// default (`0.85`) when `denoise` is omitted. Working resolution, crop/full
+/// mode, and uploaded filenames are populated at runtime in [`run_inpaint`].
+fn resolve_inpaint_params_with_default(
+    args: &ImageGenArgs,
+    configured_preset: &str,
+) -> Result<ResolvedTxt2Img> {
+    if args.mask.trim().is_empty() {
+        bail!(
+            "A non-empty `mask` is required for `image_gen inpaint` (pass an `i#N` handle from `segment mask`, a local image path, or a ComfyUI filename)."
+        );
+    }
+    let mut p = resolve_txt2img_params_with_default(args, configured_preset)?;
+    if args.denoise.is_none() {
+        p.denoise = p.preset.spec().inpaint_denoise;
+    }
+    p.input_needs_resize = false;
+    Ok(p)
+}
+
+#[cfg(test)]
+fn resolve_inpaint_params(args: &ImageGenArgs) -> Result<ResolvedTxt2Img> {
+    resolve_inpaint_params_with_default(args, "")
 }
 
 // ── ComfyUI node graph ───────────────────────────────────────────────────────
@@ -920,6 +1060,20 @@ fn build_txt2img_graph(p: &ResolvedTxt2Img) -> Value {
         model_out = json!([slg_id, 0]);
     }
 
+    if p.use_differential_diffusion {
+        let diff_id = new_id();
+        graph.insert(
+            diff_id.clone(),
+            json!({
+                "class_type": "DifferentialDiffusion",
+                "inputs": {
+                    "model": model_out
+                }
+            }),
+        );
+        model_out = json!([diff_id, 0]);
+    }
+
     // Concatenate any non-empty trigger phrases onto the base prompt.
     let prompt_text = append_lora_triggers(&p.prompt, &p.loras);
 
@@ -988,7 +1142,33 @@ fn build_txt2img_graph(p: &ResolvedTxt2Img) -> Value {
                     "inputs": { "pixels": pixels_in, "vae": [vae_id, 0] }
                 }),
             );
-            json!([encode_id, 0])
+            if let Some(mask_filename) = &p.mask_image {
+                let load_mask_id = new_id();
+                graph.insert(
+                    load_mask_id.clone(),
+                    json!({
+                        "class_type": "LoadImageMask",
+                        "inputs": {
+                            "image": mask_filename,
+                            "channel": "red"
+                        }
+                    }),
+                );
+                let noise_mask_id = new_id();
+                graph.insert(
+                    noise_mask_id.clone(),
+                    json!({
+                        "class_type": "SetLatentNoiseMask",
+                        "inputs": {
+                            "samples": [encode_id, 0],
+                            "mask": [load_mask_id, 0]
+                        }
+                    }),
+                );
+                json!([noise_mask_id, 0])
+            } else {
+                json!([encode_id, 0])
+            }
         }
         None => {
             let latent_id = new_id();
@@ -1242,6 +1422,627 @@ async fn run_img2img(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
     .await
 }
 
+// ── Inpaint preparation, crop-and-stitch, and execution ──────────────────────
+
+/// Pixel rectangle within the original input image sent to ComfyUI for inpainting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CropRect {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+
+/// Prepared local image/mask buffers and crop geometry for an `inpaint` run.
+struct PreparedInpaint {
+    orig_image: RgbaImage,
+    stitch_mask: GrayImage,
+    crop_rect: CropRect,
+    used_crop: bool,
+    work_dims: (u32, u32),
+    work_image_png: Vec<u8>,
+    work_mask_soft: GrayImage,
+    is_soft_mask: bool,
+    coverage_pct: f32,
+    dilate: i32,
+    feather: f32,
+    inverted: bool,
+}
+
+/// Extract a single-channel grayscale mask from an uploaded mask image:
+/// - If the image carries a non-opaque alpha channel (e.g. an RGBA cutout from
+///   `image_ops background` or `segment cutout`), use its alpha channel.
+/// - Otherwise (opaque grayscale/RGB PNG such as `segment mask` output), use
+///   luma (`255` = white = inpaint region, `0` = black = preserve).
+fn extract_mask_gray(img: &DynamicImage) -> GrayImage {
+    if img.color().has_alpha() {
+        let rgba = img.to_rgba8();
+        if rgba.pixels().any(|p| p[3] < 255) {
+            let (w, h) = rgba.dimensions();
+            let raw: Vec<u8> = rgba.pixels().map(|p| p[3]).collect();
+            return GrayImage::from_raw(w, h, raw).unwrap_or_else(|| GrayImage::new(w, h));
+        }
+    }
+    img.to_luma8()
+}
+
+/// Normalize, resize to `(target_w, target_h)`, optionally invert, dilate, and
+/// feather a raw mask image. Returns the refined full-resolution mask and its
+/// statistics, failing fast when the resulting mask is completely empty.
+fn build_inpaint_mask(
+    raw_mask: &DynamicImage,
+    target_w: u32,
+    target_h: u32,
+    dilate: i32,
+    feather: f32,
+    invert: bool,
+) -> Result<(GrayImage, MaskStats)> {
+    let mut gray = extract_mask_gray(raw_mask);
+    if gray.width() != target_w || gray.height() != target_h {
+        gray = imageops::resize(&gray, target_w, target_h, FilterType::Triangle);
+    }
+    // Invert BEFORE dilation/feathering so `mask_dilate > 0` always expands the
+    // inpaint region outward regardless of `invert_mask`.
+    if invert {
+        for px in gray.as_flat_samples_mut().samples {
+            *px = 255u8.saturating_sub(*px);
+        }
+    }
+    let refined = refine_mask(&gray, dilate, feather, false);
+    let stats = compute_mask_stats(&refined);
+    if stats.tight_bbox.is_none() {
+        bail!(
+            "Inpaint mask is completely empty (0 pixels selected after refinement). Check the mask image or `invert_mask`."
+        );
+    }
+    Ok((refined, stats))
+}
+
+/// Compute the crop rectangle (full frame or context-padded mask crop) and
+/// aligned ComfyUI working resolution `(work_w, work_h)`.
+#[allow(clippy::too_many_arguments)]
+fn plan_inpaint_geometry(
+    img_w: u32,
+    img_h: u32,
+    tight_bbox: [u32; 4],
+    mode: InpaintMode,
+    context_padding: f32,
+    latent_type: LatentType,
+    explicit_width: Option<u32>,
+    explicit_height: Option<u32>,
+) -> Result<(CropRect, bool, (u32, u32))> {
+    if img_w == 0 || img_h == 0 {
+        bail!("Input image has zero dimensions ({img_w}x{img_h}).");
+    }
+    let align = match latent_type {
+        LatentType::Standard => 8,
+        LatentType::Flux2 => 16,
+    };
+
+    let [x1, y1, x2, y2] = tight_bbox;
+    let bw = x2.saturating_sub(x1).max(1);
+    let bh = y2.saturating_sub(y1).max(1);
+    let pad_factor = if context_padding.is_finite() {
+        context_padding.clamp(1.1, 6.0)
+    } else {
+        INPAINT_DEFAULT_CONTEXT_PADDING
+    };
+
+    let crop_w = ((bw as f32 * pad_factor).round() as u32)
+        .max(bw.saturating_add(128))
+        .max(INPAINT_MIN_CROP_SIDE)
+        .min(img_w);
+    let crop_h = ((bh as f32 * pad_factor).round() as u32)
+        .max(bh.saturating_add(128))
+        .max(INPAINT_MIN_CROP_SIDE)
+        .min(img_h);
+
+    let cx = x1 + bw / 2;
+    let cy = y1 + bh / 2;
+    let crop_x = cx.saturating_sub(crop_w / 2).min(img_w - crop_w);
+    let crop_y = cy.saturating_sub(crop_h / 2).min(img_h - crop_h);
+    let candidate = CropRect {
+        x: crop_x,
+        y: crop_y,
+        width: crop_w,
+        height: crop_h,
+    };
+
+    let used_crop = match mode {
+        InpaintMode::Crop => true,
+        InpaintMode::Full => false,
+        InpaintMode::Auto => {
+            let cand_area = (candidate.width as f64) * (candidate.height as f64);
+            let img_area = (img_w as f64) * (img_h as f64);
+            cand_area < img_area * INPAINT_AUTO_CROP_MAX_AREA_RATIO
+        }
+    };
+
+    let crop_rect = if used_crop {
+        candidate
+    } else {
+        CropRect {
+            x: 0,
+            y: 0,
+            width: img_w,
+            height: img_h,
+        }
+    };
+
+    let work_dims = match (explicit_width, explicit_height) {
+        (Some(w), Some(h)) => {
+            if !(64..=4096).contains(&w) || !(64..=4096).contains(&h) {
+                bail!("Invalid inpaint working dimensions {w}x{h} (expected 64..=4096).");
+            }
+            (snap_dim(f64::from(w), align), snap_dim(f64::from(h), align))
+        }
+        (Some(w), None) => {
+            if !(64..=4096).contains(&w) {
+                bail!("Invalid inpaint working width {w} (expected 64..=4096).");
+            }
+            let ratio = f64::from(crop_rect.height) / f64::from(crop_rect.width);
+            let h = (f64::from(w) * ratio).clamp(64.0, 4096.0);
+            (snap_dim(f64::from(w), align), snap_dim(h, align))
+        }
+        (None, Some(h)) => {
+            if !(64..=4096).contains(&h) {
+                bail!("Invalid inpaint working height {h} (expected 64..=4096).");
+            }
+            let ratio = f64::from(crop_rect.width) / f64::from(crop_rect.height);
+            let w = (f64::from(h) * ratio).clamp(64.0, 4096.0);
+            (snap_dim(w, align), snap_dim(f64::from(h), align))
+        }
+        (None, None) => {
+            let crop_area = f64::from(crop_rect.width) * f64::from(crop_rect.height);
+            if used_crop {
+                let target_area = crop_area.clamp(INPAINT_CROP_TARGET_AREA, INPAINT_MAX_WORK_AREA);
+                let scale = (target_area / crop_area).sqrt();
+                let w = (f64::from(crop_rect.width) * scale).clamp(64.0, 4096.0);
+                let h = (f64::from(crop_rect.height) * scale).clamp(64.0, 4096.0);
+                (snap_dim(w, align), snap_dim(h, align))
+            } else if crop_area <= INPAINT_MAX_WORK_AREA {
+                (
+                    snap_dim(f64::from(crop_rect.width.clamp(64, 4096)), align),
+                    snap_dim(f64::from(crop_rect.height.clamp(64, 4096)), align),
+                )
+            } else {
+                let scale = (INPAINT_MAX_WORK_AREA / crop_area).sqrt();
+                let w = (f64::from(crop_rect.width) * scale).clamp(64.0, 4096.0);
+                let h = (f64::from(crop_rect.height) * scale).clamp(64.0, 4096.0);
+                (snap_dim(w, align), snap_dim(h, align))
+            }
+        }
+    };
+
+    Ok((crop_rect, used_crop, work_dims))
+}
+
+/// Encode an RGB image buffer as in-memory PNG bytes for ComfyUI upload.
+fn encode_rgb_png(img: &RgbImage) -> Result<Vec<u8>> {
+    let mut buf = Cursor::new(Vec::new());
+    DynamicImage::ImageRgb8(img.clone())
+        .write_to(&mut buf, ImageFormat::Png)
+        .context("Failed to encode PNG bytes for ComfyUI upload")?;
+    Ok(buf.into_inner())
+}
+
+/// Encode a grayscale mask as a 3-channel RGB PNG (`R == G == B == mask`) so
+/// ComfyUI's `LoadImageMask(channel="red")` always finds `'R'` in PIL bands
+/// (1-channel `L` PNGs lack an `'R'` band and silently yield an all-zero mask).
+fn encode_mask_as_rgb_png(mask: &GrayImage, binarize: bool) -> Result<Vec<u8>> {
+    let (w, h) = mask.dimensions();
+    let mut rgb = RgbImage::new(w, h);
+    for (x, y, Luma([v])) in mask.enumerate_pixels() {
+        let out = if binarize {
+            if *v > 0 { 255 } else { 0 }
+        } else {
+            *v
+        };
+        rgb.put_pixel(x, y, Rgb([out, out, out]));
+    }
+    encode_rgb_png(&rgb)
+}
+
+/// Prepare original image, refined full-res stitch mask, crop/full working PNG
+/// bytes, and working mask for an `inpaint` run.
+#[allow(clippy::too_many_arguments)]
+fn prepare_inpaint_inputs(
+    image_bytes: &[u8],
+    mask_bytes: &[u8],
+    dilate: i32,
+    feather: f32,
+    invert: bool,
+    mode: InpaintMode,
+    context_padding: f32,
+    latent_type: LatentType,
+    explicit_width: Option<u32>,
+    explicit_height: Option<u32>,
+) -> Result<PreparedInpaint> {
+    let orig_dyn = image::load_from_memory(image_bytes)
+        .context("Failed to decode input image for `image_gen inpaint`")?;
+    let mask_dyn = image::load_from_memory(mask_bytes)
+        .context("Failed to decode mask image for `image_gen inpaint`")?;
+    let orig_image = orig_dyn.to_rgba8();
+    let (img_w, img_h) = orig_image.dimensions();
+
+    let (stitch_mask, stats) =
+        build_inpaint_mask(&mask_dyn, img_w, img_h, dilate, feather, invert)?;
+    let tight_bbox = stats
+        .tight_bbox
+        .ok_or_else(|| anyhow::anyhow!("Inpaint mask is empty."))?;
+
+    let (crop_rect, used_crop, work_dims) = plan_inpaint_geometry(
+        img_w,
+        img_h,
+        tight_bbox,
+        mode,
+        context_padding,
+        latent_type,
+        explicit_width,
+        explicit_height,
+    )?;
+
+    let cropped_rgba = imageops::crop_imm(
+        &orig_image,
+        crop_rect.x,
+        crop_rect.y,
+        crop_rect.width,
+        crop_rect.height,
+    )
+    .to_image();
+    let cropped_rgb = DynamicImage::ImageRgba8(cropped_rgba).to_rgb8();
+    let work_rgb = if cropped_rgb.dimensions() == work_dims {
+        cropped_rgb
+    } else {
+        imageops::resize(&cropped_rgb, work_dims.0, work_dims.1, FilterType::Lanczos3)
+    };
+    let work_image_png = encode_rgb_png(&work_rgb)?;
+
+    let cropped_mask = imageops::crop_imm(
+        &stitch_mask,
+        crop_rect.x,
+        crop_rect.y,
+        crop_rect.width,
+        crop_rect.height,
+    )
+    .to_image();
+    let work_mask_soft = if cropped_mask.dimensions() == work_dims {
+        cropped_mask
+    } else {
+        imageops::resize(
+            &cropped_mask,
+            work_dims.0,
+            work_dims.1,
+            FilterType::Triangle,
+        )
+    };
+    let is_soft_mask = work_mask_soft.as_raw().iter().any(|&v| v > 0 && v < 255);
+
+    Ok(PreparedInpaint {
+        orig_image,
+        stitch_mask,
+        crop_rect,
+        used_crop,
+        work_dims,
+        work_image_png,
+        work_mask_soft,
+        is_soft_mask,
+        coverage_pct: stats.coverage_pct,
+        dilate,
+        feather,
+        inverted: invert,
+    })
+}
+
+/// Composite an inpainted patch back onto `orig` using `stitch_mask` over
+/// `crop_rect`. Every pixel outside `crop_rect` or where `stitch_mask == 0` is
+/// preserved bit-identically from `orig` (zero VAE round-trip drift).
+fn stitch_inpaint_image(
+    orig: &RgbaImage,
+    inpainted: &DynamicImage,
+    crop_rect: CropRect,
+    stitch_mask: &GrayImage,
+) -> Result<RgbaImage> {
+    if stitch_mask.dimensions() != orig.dimensions() {
+        bail!(
+            "Stitch mask dimensions ({}x{}) do not match original image ({}x{}).",
+            stitch_mask.width(),
+            stitch_mask.height(),
+            orig.width(),
+            orig.height()
+        );
+    }
+    let patch_rgba = inpainted.to_rgba8();
+    let patch = if patch_rgba.dimensions() == (crop_rect.width, crop_rect.height) {
+        patch_rgba
+    } else {
+        imageops::resize(
+            &patch_rgba,
+            crop_rect.width,
+            crop_rect.height,
+            FilterType::Lanczos3,
+        )
+    };
+
+    let mut out = orig.clone();
+    for ly in 0..crop_rect.height {
+        let gy = crop_rect.y + ly;
+        for lx in 0..crop_rect.width {
+            let gx = crop_rect.x + lx;
+            let m = stitch_mask.get_pixel(gx, gy)[0];
+            if m == 0 {
+                continue;
+            }
+            let inp = patch.get_pixel(lx, ly);
+            let dst = out.get_pixel_mut(gx, gy);
+            if m == 255 {
+                dst[0] = inp[0];
+                dst[1] = inp[1];
+                dst[2] = inp[2];
+                dst[3] = 255;
+            } else {
+                let a = f32::from(m) / 255.0;
+                let inv = 1.0 - a;
+                for c in 0..3 {
+                    dst[c] = (f32::from(inp[c]) * a + f32::from(dst[c]) * inv)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                }
+                dst[3] = (255.0 * a + f32::from(dst[3]) * inv)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Save a stitched inpaint output as RGB PNG when fully opaque (matching
+/// ComfyUI's PNG output) or RGBA PNG if the original contained transparency.
+fn save_stitched_png(img: &RgbaImage, dest: &std::path::Path) -> Result<()> {
+    let is_opaque = img.pixels().all(|p| p[3] == 255);
+    if is_opaque {
+        let rgb = DynamicImage::ImageRgba8(img.clone()).to_rgb8();
+        DynamicImage::ImageRgb8(rgb)
+            .save_with_format(dest, ImageFormat::Png)
+            .with_context(|| format!("Failed to write stitched PNG to {}", dest.display()))?;
+    } else {
+        DynamicImage::ImageRgba8(img.clone())
+            .save_with_format(dest, ImageFormat::Png)
+            .with_context(|| format!("Failed to write stitched RGBA PNG to {}", dest.display()))?;
+    }
+    Ok(())
+}
+
+/// Load raw image bytes from an [`InputImageSource`] (either reading a local
+/// file or fetching from ComfyUI's `input/` folder).
+async fn load_source_bytes(
+    client: &reqwest::Client,
+    base: &Url,
+    source: &InputImageSource,
+    timeout_secs: u64,
+) -> Result<Vec<u8>> {
+    match source {
+        InputImageSource::LocalUpload(path) => tokio::fs::read(path)
+            .await
+            .with_context(|| format!("Failed to read local image '{}'", path.display())),
+        InputImageSource::ServerFilename(name) => {
+            download_server_input_image_bytes(client, base, name, timeout_secs).await
+        }
+    }
+}
+
+/// Run the mask-guided `inpaint` action.
+///
+/// Refines the mask locally (invert/dilate/feather), selects crop-and-stitch
+/// or full-frame mode, uploads aligned RGB PNGs for both image and mask, wires
+/// `LoadImageMask(channel="red") → SetLatentNoiseMask` (plus
+/// `DifferentialDiffusion` for soft masks when supported), and stitches the
+/// downloaded output back onto the original image pixel-identically outside
+/// the mask before registering/displaying the result.
+async fn run_inpaint(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
+    let mut params = resolve_inpaint_params_with_default(args, &ctx.config.comfyui.image_preset)?;
+
+    // Resolve both image and mask before connecting to ComfyUI so invalid
+    // selectors or missing files fail fast.
+    let img_source = resolve_input_image(&args.image, ctx).await?;
+    let mask_source = resolve_input_image(&args.mask, ctx).await?;
+    let parent_image_id = match &img_source {
+        InputImageSource::LocalUpload(p) => {
+            ctx.attachments.as_deref().and_then(|r| r.id_for_path(p))
+        }
+        InputImageSource::ServerFilename(_) => None,
+    };
+    let display_input = match &img_source {
+        InputImageSource::LocalUpload(p) => p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("image")
+            .to_string(),
+        InputImageSource::ServerFilename(s) => s.clone(),
+    };
+    let display_mask = match &mask_source {
+        InputImageSource::LocalUpload(p) => p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("mask")
+            .to_string(),
+        InputImageSource::ServerFilename(s) => s.clone(),
+    };
+
+    let timeouts = ComfyTimeouts::for_images(args.timeout_secs, &ctx.config.comfyui);
+    let (client, base) = build_client(&args.server_url, ctx).await?;
+
+    let image_bytes = load_source_bytes(&client, &base, &img_source, timeouts.request_secs).await?;
+    let mask_bytes = load_source_bytes(&client, &base, &mask_source, timeouts.request_secs).await?;
+
+    let dilate = args.mask_dilate.unwrap_or(INPAINT_DEFAULT_MASK_DILATE);
+    let feather = args.mask_feather.unwrap_or(INPAINT_DEFAULT_MASK_FEATHER);
+    let invert = args.invert_mask.unwrap_or(false);
+    let mode = args.inpaint_mode.unwrap_or_default();
+    let context_padding = args
+        .context_padding
+        .unwrap_or(INPAINT_DEFAULT_CONTEXT_PADDING);
+    let latent_type = params.latent_type;
+    let explicit_width = args.width;
+    let explicit_height = args.height;
+
+    let prepared = tokio::task::spawn_blocking(move || {
+        prepare_inpaint_inputs(
+            &image_bytes,
+            &mask_bytes,
+            dilate,
+            feather,
+            invert,
+            mode,
+            context_padding,
+            latent_type,
+            explicit_width,
+            explicit_height,
+        )
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("Inpaint preparation task panicked: {e}"))??;
+
+    // Probe DifferentialDiffusion when the mask has soft/feathered edges so
+    // ComfyUI blends smoothly instead of linear-blending ghosted halos. When
+    // absent, upload a binary mask to SetLatentNoiseMask while still using the
+    // soft feathered mask for pixel-space compositing.
+    let use_diff_diff = if prepared.is_soft_mask {
+        check_comfy_node_exists(
+            &client,
+            &base,
+            "DifferentialDiffusion",
+            timeouts.request_secs,
+        )
+        .await
+    } else {
+        false
+    };
+
+    let work_mask_for_upload = prepared.work_mask_soft.clone();
+    let binarize_for_comfy = prepared.is_soft_mask && !use_diff_diff;
+    let work_mask_png = tokio::task::spawn_blocking(move || {
+        encode_mask_as_rgb_png(&work_mask_for_upload, binarize_for_comfy)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("Inpaint mask encoding task panicked: {e}"))??;
+
+    let upload_img_name = format!("archon_inpaint_img_{}.png", params.seed);
+    let upload_mask_name = format!("archon_inpaint_mask_{}.png", params.seed);
+    let server_img = upload_image_png_bytes(
+        &client,
+        &base,
+        &upload_img_name,
+        prepared.work_image_png,
+        timeouts.request_secs,
+    )
+    .await?;
+    let server_mask = upload_image_png_bytes(
+        &client,
+        &base,
+        &upload_mask_name,
+        work_mask_png,
+        timeouts.request_secs,
+    )
+    .await?;
+
+    let (orig_w, orig_h) = prepared.orig_image.dimensions();
+    params.width = prepared.work_dims.0;
+    params.height = prepared.work_dims.1;
+    params.output_dims = Some((orig_w, orig_h));
+    params.input_image = Some(server_img);
+    params.mask_image = Some(server_mask);
+    params.input_needs_resize = false;
+    params.use_differential_diffusion = use_diff_diff;
+
+    let mode_str = if prepared.used_crop {
+        format!(
+            "crop ({}x{} @ ({},{}) -> work {}x{})",
+            prepared.crop_rect.width,
+            prepared.crop_rect.height,
+            prepared.crop_rect.x,
+            prepared.crop_rect.y,
+            prepared.work_dims.0,
+            prepared.work_dims.1
+        )
+    } else {
+        format!(
+            "full ({orig_w}x{orig_h} -> work {}x{})",
+            prepared.work_dims.0, prepared.work_dims.1
+        )
+    };
+    let mut detail = format!(
+        "{mode_str}, mask={display_mask} ({:.2}% cov, dilate={}px, feather={:.1}px",
+        prepared.coverage_pct, prepared.dilate, prepared.feather
+    );
+    if prepared.inverted {
+        detail.push_str(", inverted");
+    }
+    if use_diff_diff {
+        detail.push_str(", diff_diff=on");
+    }
+    detail.push(')');
+    params.inpaint_detail = Some(detail);
+
+    // Build graph while `params.input_image` / `params.mask_image` hold the
+    // uploaded server filenames, then display friendly input names in summary.
+    let graph = build_txt2img_graph(&params);
+    params.input_image = Some(display_input);
+
+    let action_tag = format!("inpaint ({})", params.preset.name());
+    let label = format_prompt_label_str(&action_tag, &params.prompt);
+    let queued_summary = format_txt2img_queued(&params);
+    let output_dir = resolve_image_output_dir(&ctx.config.comfyui, &ctx.root);
+
+    let orig_for_stitch = prepared.orig_image;
+    let mask_for_stitch = prepared.stitch_mask;
+    let crop_rect = prepared.crop_rect;
+
+    submit_with_bg_support_post_process(
+        client,
+        base,
+        graph,
+        timeouts,
+        args.wait,
+        ctx,
+        SubmitSpec {
+            tool_name: "image_gen:inpaint",
+            label,
+            queued_header: "Inpaint generation",
+            queued_summary,
+            completion_notice: "The inpainted image will appear in chat automatically once rendering and compositing finish.",
+            output_dir,
+            output_keys: IMAGE_OUTPUT_KEYS,
+            media_noun: "image",
+            record_last_image: true,
+            parent_image_id,
+        },
+        Some(move |media: &mut [SavedMedia]| -> Result<()> {
+            for item in media.iter() {
+                if let Some(local_path) = &item.local_path {
+                    let rendered = image::open(local_path).with_context(|| {
+                        format!(
+                            "Failed to open downloaded inpaint output '{}' for stitching",
+                            local_path.display()
+                        )
+                    })?;
+                    let stitched = stitch_inpaint_image(
+                        &orig_for_stitch,
+                        &rendered,
+                        crop_rect,
+                        &mask_for_stitch,
+                    )?;
+                    save_stitched_png(&stitched, local_path)?;
+                }
+            }
+            Ok(())
+        }),
+        move |base, poll| Ok(format_txt2img_result(base, &params, &poll.media)),
+    )
+    .await
+}
+
 fn format_edit_inputs(out: &mut String, images: &[String]) {
     if let Some((canvas, refs)) = images.split_first() {
         if refs.is_empty() {
@@ -1278,7 +2079,11 @@ fn format_txt2img_queued(p: &ResolvedTxt2Img) -> String {
     if let Some(input) = &p.input_image {
         let _ = writeln!(out, "  input_image: {input}");
     }
-    let _ = writeln!(out, "  size: {}x{}  seed: {}", p.width, p.height, p.seed);
+    if let Some(detail) = &p.inpaint_detail {
+        let _ = writeln!(out, "  inpaint: {detail}");
+    }
+    let (disp_w, disp_h) = p.output_dims.unwrap_or((p.width, p.height));
+    let _ = writeln!(out, "  size: {disp_w}x{disp_h}  seed: {}", p.seed);
     if let Some(note) = &p.crop_note {
         let _ = writeln!(out, "  note: {note}");
     }
@@ -1298,10 +2103,12 @@ fn format_txt2img_queued(p: &ResolvedTxt2Img) -> String {
     out.trim_end().to_string()
 }
 
-/// Format the result of a txt2img / img2img generation for display.
+/// Format the result of a txt2img / img2img / inpaint generation for display.
 fn format_txt2img_result(base: &Url, p: &ResolvedTxt2Img, images: &[SavedMedia]) -> String {
     let mut out = String::new();
-    if p.input_image.is_some() {
+    if p.mask_image.is_some() {
+        let _ = writeln!(out, "Inpainted {} image(s).", images.len());
+    } else if p.input_image.is_some() {
         let _ = writeln!(out, "Re-rendered {} image(s) (img2img).", images.len());
     } else {
         let _ = writeln!(out, "Generated {} image(s).", images.len());
@@ -1309,6 +2116,9 @@ fn format_txt2img_result(base: &Url, p: &ResolvedTxt2Img, images: &[SavedMedia])
     let _ = writeln!(out, "  preset: {}", p.preset.name());
     if let Some(input) = &p.input_image {
         let _ = writeln!(out, "  input_image: {input}");
+    }
+    if let Some(detail) = &p.inpaint_detail {
+        let _ = writeln!(out, "  inpaint: {detail}");
     }
     let _ = writeln!(out, "  unet: {}", p.unet_name);
     let _ = writeln!(out, "  clip: {}", p.clip_name);
@@ -1327,7 +2137,8 @@ fn format_txt2img_result(base: &Url, p: &ResolvedTxt2Img, images: &[SavedMedia])
             }
         }
     }
-    let _ = writeln!(out, "  size: {}x{}  seed: {}", p.width, p.height, p.seed);
+    let (disp_w, disp_h) = p.output_dims.unwrap_or((p.width, p.height));
+    let _ = writeln!(out, "  size: {disp_w}x{disp_h}  seed: {}", p.seed);
     if let Some(note) = &p.crop_note {
         let _ = writeln!(out, "  note: {note}");
     }
@@ -1411,11 +2222,12 @@ pub struct Tool;
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "image_gen";
-    const DESCRIPTION: &'static str = "Generate or edit images via a local or remote ComfyUI server (configured under `[comfyui]` in config). Output resolution and aspect ratio are always predetermined (default 1200x1600 portrait 3:4; pass `aspect_ratio=\"4:3\"` or `width=1600, height=1200` for landscape) — input images never dictate output dimensions. Actions: `edit` (apply an edit instruction using Qwen Image 2.1; pass `image=` as the canvas `<image1>` and optional `reference_images=[...]` for reference images `<image2>`, `<image3>`, ... — accepts local paths, ComfyUI filenames, or session selectors `attachment`, `attachment:1`, `last_generated`; in multi-image prompts refer to images as `<image1>`, `<image2>`, ...; `<image1>` is passed uncropped while sampling onto the predetermined target canvas), `txt2img` (generate an image from a text prompt using equal first-class `preset` profiles — `\"krea2\"` for Krea2 Turbo (8 steps, cfg 1.0, `euler`/`simple`, `zero_out` negative, standard latent) or `\"moss_image\"` for MOSS-Image SFT (25 steps, cfg 2.5, `er_sde`/`simple`, encoded negative prompt with recommended default, FLUX.2 latent with 16px alignment, optional `slg=true` for Skip Layer Guidance); omit `preset` to use `[comfyui] image_preset` or `\"krea2\"`; supports stacking LoRAs via `loras` and per-call overrides for `unet_name`, `clip_name`, `clip_type`, `vae_name`, `latent_type`, `negative_mode`, `negative_prompt`, and sampler settings), `img2img` (re-render an input image with a text prompt onto the predetermined target canvas using Lanczos-3 + center-crop scaling without skewing when input dimensions differ; uses the same `preset` profiles, LoRA stacking, `slg`, and overrides as `txt2img`; pass `image=` or attach in the TUI, and set `denoise` < 1.0 to preserve structure), `list_models` (list installed image models and LoRAs from ComfyUI, strictly scoped to `[comfyui.model_prefixes].image` and grouped by model family prefix; optionally filter with `folder=` and `query=`). In interactive sessions, generation/editing actions submit immediately and poll/download asynchronously in the background so the image appears in chat automatically when finished (pass `wait=true` to block until completion). Use `/jobs` to inspect or cancel Archon background tasks, or `comfyui` (`queue`, `history`, `interrupt`) to inspect/control ComfyUI directly.";
-    const SUBACTIONS: &'static [&'static str] = &["edit", "txt2img", "img2img", "list_models"];
+    const DESCRIPTION: &'static str = "Generate, edit, or inpaint images via a local or remote ComfyUI server (configured under `[comfyui]` in config). For `txt2img`, `img2img`, and `edit`, output resolution and aspect ratio are predetermined (default 1200x1600 portrait 3:4; pass `aspect_ratio=\"4:3\"` or `width=1600, height=1200` for landscape); for `inpaint`, the original image's exact dimensions and unmasked pixels are preserved bit-identically. Actions: `edit` (apply an edit instruction using Qwen Image 2.1; pass `image=` as the canvas `<image1>` and optional `reference_images=[...]` for reference images `<image2>`, `<image3>`, ... — accepts local paths, ComfyUI filenames, or session selectors `attachment`, `attachment:1`, `last_generated`; in multi-image prompts refer to images as `<image1>`, `<image2>`, ...; `<image1>` is passed uncropped while sampling onto the predetermined target canvas), `txt2img` (generate an image from a text prompt using equal first-class `preset` profiles — `\"krea2\"` for Krea2 Turbo (8 steps, cfg 1.0, `euler`/`simple`, `zero_out` negative, standard latent) or `\"moss_image\"` for MOSS-Image SFT (25 steps, cfg 2.5, `er_sde`/`simple`, encoded negative prompt with recommended default, FLUX.2 latent with 16px alignment, optional `slg=true` for Skip Layer Guidance); omit `preset` to use `[comfyui] image_preset` or `\"krea2\"`; supports stacking LoRAs via `loras` and per-call overrides for `unet_name`, `clip_name`, `clip_type`, `vae_name`, `latent_type`, `negative_mode`, `negative_prompt`, and sampler settings), `img2img` (re-render an input image with a text prompt onto the predetermined target canvas using Lanczos-3 + center-crop scaling without skewing when input dimensions differ; uses the same `preset` profiles, LoRA stacking, `slg`, and overrides as `txt2img`; pass `image=` or attach in the TUI, and set `denoise` < 1.0 to preserve structure), `inpaint` (mask-guided inpainting using the same `preset` profiles, LoRA stacking, `slg`, and overrides; pass `image=` + `mask=` — e.g. an `i#N` mask from `segment mask` — plus optional `mask_dilate` (default 8px), `mask_feather` (default 6px), `invert_mask`, `inpaint_mode=\"auto\"|\"crop\"|\"full\"`, `context_padding` (default 2.0), and `denoise` (default 0.85); automatically crops and upscales localized masks for high latent detail, wires `LoadImageMask(red) → SetLatentNoiseMask` + `DifferentialDiffusion`, and stitches masked pixels back onto the untouched original image so unmasked pixels remain bit-identical), `list_models` (list installed image models and LoRAs from ComfyUI, strictly scoped to `[comfyui.model_prefixes].image` and grouped by model family prefix; optionally filter with `folder=` and `query=`). In interactive sessions, generation/editing/inpainting actions submit immediately and poll/download asynchronously in the background so the image appears in chat automatically when finished (pass `wait=true` to block until completion). Use `/jobs` to inspect or cancel Archon background tasks, or `comfyui` (`queue`, `history`, `interrupt`) to inspect/control ComfyUI directly.";
+    const SUBACTIONS: &'static [&'static str] =
+        &["edit", "txt2img", "img2img", "inpaint", "list_models"];
     const DEFAULT_ACTION: Option<&'static str> = None;
-    const PARAM_HINT: &'static str = "<edit|txt2img|img2img|list_models> [preset=krea2|moss_image] [prompt=...] [image=...] [reference_images=[...]] [folder=loras] [query=...] [width=..] [height=..] [aspect_ratio=16:9] [seed=..] [steps=..] [cfg=..] [denoise=..] [slg=true|false] [negative_prompt=..] [lora=.. | loras=[{name,strength,trigger},...]]";
-    const SHORT_SUMMARY: &'static str = "Generate or edit images via ComfyUI (edit, txt2img, img2img, list_models; presets: krea2, moss_image).";
+    const PARAM_HINT: &'static str = "<edit|txt2img|img2img|inpaint|list_models> [preset=krea2|moss_image] [prompt=...] [image=...] [mask=i#N] [inpaint_mode=auto|crop|full] [mask_dilate=8] [mask_feather=6] [invert_mask=false] [reference_images=[...]] [folder=loras] [query=...] [width=..] [height=..] [aspect_ratio=16:9] [seed=..] [steps=..] [cfg=..] [denoise=..] [slg=true|false] [negative_prompt=..] [lora=.. | loras=[{name,strength,trigger},...]]";
+    const SHORT_SUMMARY: &'static str = "Generate, edit, or inpaint images via ComfyUI (edit, txt2img, img2img, inpaint, list_models; presets: krea2, moss_image).";
     type Args = ImageGenArgs;
 
     fn positional_keys(
@@ -1429,6 +2241,7 @@ impl ToolMeta for Tool {
             "edit" => &["prompt", "image"],
             "txt2img" => &["prompt"],
             "img2img" => &["prompt", "image"],
+            "inpaint" => &["prompt", "image", "mask"],
             "list_models" => &[],
             _ => &["prompt"],
         }
@@ -1443,7 +2256,7 @@ impl ToolMeta for Tool {
             .filter(|s| !s.is_empty());
         match action {
             "edit" => Some(format_prompt_label("edit", args)),
-            "txt2img" | "img2img" => {
+            "txt2img" | "img2img" | "inpaint" => {
                 if let Some(p) = preset {
                     Some(format_prompt_label(&format!("{action} ({p})"), args))
                 } else {
@@ -1466,6 +2279,7 @@ impl AsyncTool for Tool {
             ImageGenAction::Edit => run_edit(&args, ctx).await,
             ImageGenAction::Txt2Img => run_txt2img(&args, ctx).await,
             ImageGenAction::Img2Img => run_img2img(&args, ctx).await,
+            ImageGenAction::Inpaint => run_inpaint(&args, ctx).await,
             ImageGenAction::ListModels => run_list_models(&args, ctx).await,
         }
     }
@@ -2644,6 +3458,10 @@ mod tests {
             input_image: None,
             input_needs_resize: true,
             crop_note: None,
+            mask_image: None,
+            use_differential_diffusion: false,
+            inpaint_detail: None,
+            output_dims: None,
             width: DEFAULT_WIDTH,
             height: DEFAULT_HEIGHT,
             seed: 594361197674106,
@@ -5351,6 +6169,564 @@ mod tests {
         assert_eq!(g2["8"]["class_type"], "EmptyLatentImage");
         assert_eq!(g2["8"]["inputs"]["width"], 1200);
         assert_eq!(g2["8"]["inputs"]["height"], 1600);
+
+        handle.abort();
+    }
+
+    // ── inpaint action tests ───────────────────────────────────────────────
+
+    #[test]
+    fn inpaint_action_deserializes_and_resolves_defaults_and_requires_mask() {
+        let missing_mask: ImageGenArgs = crate::tools::parse_args(
+            &json!({
+                "action": "inpaint",
+                "prompt": "glowing cat eyes",
+                "image": "portrait.png"
+            }),
+            Tool::NAME,
+        )
+        .unwrap();
+        assert_eq!(missing_mask.action, ImageGenAction::Inpaint);
+        let err = resolve_inpaint_params(&missing_mask).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("mask"),
+            "expected missing mask error, got: {err:#}"
+        );
+
+        let args: ImageGenArgs = crate::tools::parse_args(
+            &json!({
+                "action": "inpaint",
+                "preset": "moss_image",
+                "prompt": "glowing amber cat eyes",
+                "image": "i#1",
+                "mask": "i#3",
+                "mask_dilate": "10",
+                "mask_feather": "4.5",
+                "invert_mask": false,
+                "inpaint_mode": "crop",
+                "context_padding": "2.5"
+            }),
+            Tool::NAME,
+        )
+        .unwrap();
+        assert_eq!(args.action, ImageGenAction::Inpaint);
+        assert_eq!(args.mask, "i#3");
+        assert_eq!(args.mask_dilate, Some(10));
+        assert_eq!(args.mask_feather, Some(4.5));
+        assert_eq!(args.invert_mask, Some(false));
+        assert_eq!(args.inpaint_mode, Some(InpaintMode::Crop));
+        assert_eq!(args.context_padding, Some(2.5));
+
+        let resolved = resolve_inpaint_params(&args).unwrap();
+        assert_eq!(resolved.preset, ImagePreset::MossImage);
+        assert_eq!(resolved.denoise, MOSS_INPAINT_DEFAULT_DENOISE);
+        assert!(!resolved.input_needs_resize);
+    }
+
+    #[test]
+    fn tool_meta_header_label_and_positional_keys_support_inpaint() {
+        assert!(Tool::SUBACTIONS.contains(&"inpaint"));
+        assert!(Tool::DESCRIPTION.contains("`inpaint`"));
+        assert!(Tool::PARAM_HINT.contains("inpaint"));
+        assert!(Tool::SHORT_SUMMARY.contains("inpaint"));
+
+        let empty = serde_json::Map::new();
+        assert_eq!(Tool::positional_keys("inpaint", &empty), &["action"]);
+
+        let mut inpaint_map = serde_json::Map::new();
+        inpaint_map.insert("action".into(), json!("inpaint"));
+        assert_eq!(
+            Tool::positional_keys("cat eyes", &inpaint_map),
+            &["prompt", "image", "mask"]
+        );
+
+        assert_eq!(
+            Tool::header_label(&json!({
+                "action": "inpaint",
+                "preset": "moss_image",
+                "prompt": "cat eyes"
+            })),
+            Some("inpaint (moss_image) [cat eyes]".to_string())
+        );
+        assert_eq!(
+            Tool::header_label(&json!({
+                "action": "inpaint",
+                "prompt": "cat eyes"
+            })),
+            Some("inpaint [cat eyes]".to_string())
+        );
+    }
+
+    #[test]
+    fn build_txt2img_graph_inpaint_wires_load_image_mask_red_set_latent_noise_mask_and_diff_diff() {
+        let mut p = resolved_txt2img("glowing cat eyes");
+        p.preset = ImagePreset::MossImage;
+        p.latent_type = LatentType::Flux2;
+        p.input_image = Some("archon_inpaint_img.png".into());
+        p.mask_image = Some("archon_inpaint_mask.png".into());
+        p.input_needs_resize = false;
+        p.use_differential_diffusion = true;
+        p.denoise = 0.85;
+
+        let g = build_txt2img_graph(&p);
+        let obj = g.as_object().unwrap();
+
+        let (diff_id, diff_node) = obj
+            .iter()
+            .find(|(_, v)| v["class_type"] == "DifferentialDiffusion")
+            .expect("expected DifferentialDiffusion node");
+        assert!(diff_node["inputs"]["model"].is_array());
+
+        let (load_mask_id, load_mask_node) = obj
+            .iter()
+            .find(|(_, v)| v["class_type"] == "LoadImageMask")
+            .expect("expected LoadImageMask node");
+        assert_eq!(load_mask_node["inputs"]["image"], "archon_inpaint_mask.png");
+        assert_eq!(load_mask_node["inputs"]["channel"], "red");
+
+        let (encode_id, _) = obj
+            .iter()
+            .find(|(_, v)| v["class_type"] == "VAEEncode")
+            .expect("expected VAEEncode node");
+
+        let (noise_mask_id, noise_mask_node) = obj
+            .iter()
+            .find(|(_, v)| v["class_type"] == "SetLatentNoiseMask")
+            .expect("expected SetLatentNoiseMask node");
+        assert_eq!(noise_mask_node["inputs"]["samples"], json!([encode_id, 0]));
+        assert_eq!(noise_mask_node["inputs"]["mask"], json!([load_mask_id, 0]));
+
+        let (_, sampler) = obj
+            .iter()
+            .find(|(_, v)| v["class_type"] == "KSampler")
+            .expect("expected KSampler node");
+        assert_eq!(sampler["inputs"]["model"], json!([diff_id, 0]));
+        assert_eq!(sampler["inputs"]["latent_image"], json!([noise_mask_id, 0]));
+        assert_eq!(sampler["inputs"]["denoise"], 0.85);
+
+        // When DifferentialDiffusion is disabled, no DifferentialDiffusion node is emitted.
+        p.use_differential_diffusion = false;
+        let g2 = build_txt2img_graph(&p);
+        assert!(
+            !g2.as_object()
+                .unwrap()
+                .values()
+                .any(|v| v["class_type"] == "DifferentialDiffusion")
+        );
+    }
+
+    #[test]
+    fn extract_mask_gray_handles_opaque_luma_and_rgba_alpha() {
+        // 1. Opaque grayscale mask (segment mask output) -> luma preserved.
+        let gray = GrayImage::from_raw(2, 1, vec![0, 255]).unwrap();
+        let out_gray = extract_mask_gray(&DynamicImage::ImageLuma8(gray));
+        assert_eq!(out_gray.as_raw(), &[0, 255]);
+
+        // 2. Opaque RGBA grayscale mask -> luma preserved (not all-255 alpha).
+        let mut opaque_rgba = RgbaImage::new(2, 1);
+        opaque_rgba.put_pixel(0, 0, image::Rgba([0, 0, 0, 255]));
+        opaque_rgba.put_pixel(1, 0, image::Rgba([255, 255, 255, 255]));
+        let out_opaque = extract_mask_gray(&DynamicImage::ImageRgba8(opaque_rgba));
+        assert_eq!(out_opaque.as_raw(), &[0, 255]);
+
+        // 3. RGBA cutout with transparency (image_ops background) -> alpha extracted.
+        let mut cutout = RgbaImage::new(2, 1);
+        cutout.put_pixel(0, 0, image::Rgba([250, 10, 10, 0]));
+        cutout.put_pixel(1, 0, image::Rgba([10, 10, 10, 200]));
+        let out_cutout = extract_mask_gray(&DynamicImage::ImageRgba8(cutout));
+        assert_eq!(out_cutout.as_raw(), &[0, 200]);
+    }
+
+    #[test]
+    fn build_inpaint_mask_rejects_empty_and_inverts_before_dilate() {
+        let empty = DynamicImage::ImageLuma8(GrayImage::new(32, 32));
+        let err = build_inpaint_mask(&empty, 32, 32, 4, 0.0, false).unwrap_err();
+        assert!(format!("{err:#}").contains("empty"));
+
+        // White center square on black background; with invert=true + dilate=2,
+        // the inverted (outer) region expands INWARD over the center square.
+        let mut raw = GrayImage::new(32, 32);
+        for y in 12..20 {
+            for x in 12..20 {
+                raw.put_pixel(x, y, Luma([255]));
+            }
+        }
+        let (inv_dilated, stats) =
+            build_inpaint_mask(&DynamicImage::ImageLuma8(raw), 32, 32, 2, 0.0, true).unwrap();
+        assert!(stats.tight_bbox.is_some());
+        // Corner (originally black) is now 255 (inpainted).
+        assert_eq!(inv_dilated.get_pixel(0, 0)[0], 255);
+        // Border of original square (12, 12) was eaten by dilate=2 -> 255.
+        assert_eq!(inv_dilated.get_pixel(12, 12)[0], 255);
+        // Deep center (16, 16) stays 0 (preserved).
+        assert_eq!(inv_dilated.get_pixel(16, 16)[0], 0);
+    }
+
+    #[test]
+    fn encode_mask_as_rgb_png_produces_three_channel_rgb_for_load_image_mask() {
+        let mask = GrayImage::from_raw(3, 1, vec![0, 120, 255]).unwrap();
+
+        let soft_bytes = encode_mask_as_rgb_png(&mask, false).unwrap();
+        let soft_img = image::load_from_memory(&soft_bytes).unwrap();
+        assert_eq!(soft_img.color(), image::ColorType::Rgb8);
+        let soft_rgb = soft_img.to_rgb8();
+        assert_eq!(soft_rgb.get_pixel(0, 0), &Rgb([0, 0, 0]));
+        assert_eq!(soft_rgb.get_pixel(1, 0), &Rgb([120, 120, 120]));
+        assert_eq!(soft_rgb.get_pixel(2, 0), &Rgb([255, 255, 255]));
+
+        let bin_bytes = encode_mask_as_rgb_png(&mask, true).unwrap();
+        let bin_rgb = image::load_from_memory(&bin_bytes).unwrap().to_rgb8();
+        assert_eq!(bin_rgb.get_pixel(0, 0), &Rgb([0, 0, 0]));
+        assert_eq!(bin_rgb.get_pixel(1, 0), &Rgb([255, 255, 255]));
+        assert_eq!(bin_rgb.get_pixel(2, 0), &Rgb([255, 255, 255]));
+    }
+
+    #[test]
+    fn plan_inpaint_geometry_auto_crops_small_mask_and_uses_full_for_large_mask() {
+        // Small eye mask on 1200x1600 with Flux2 (16px alignment) -> auto crop + upscale ~1 MP.
+        let (crop, used_crop, (ww, wh)) = plan_inpaint_geometry(
+            1200,
+            1600,
+            [500, 359, 690, 432],
+            InpaintMode::Auto,
+            2.0,
+            LatentType::Flux2,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(used_crop);
+        assert!(crop.x + crop.width <= 1200);
+        assert!(crop.y + crop.height <= 1600);
+        assert!(crop.x <= 500 && crop.x + crop.width >= 690);
+        assert!(crop.y <= 359 && crop.y + crop.height >= 432);
+        assert_eq!(ww % 16, 0);
+        assert_eq!(wh % 16, 0);
+        // Upscaled well above crop's raw dims so Flux2 latent gets high detail.
+        assert!(ww > crop.width && wh > crop.height);
+
+        // Large mask on 1600x1200 landscape -> auto full, preserves landscape dims!
+        let (full_rect, used_crop_large, (fw, fh)) = plan_inpaint_geometry(
+            1600,
+            1200,
+            [100, 100, 1500, 1100],
+            InpaintMode::Auto,
+            2.0,
+            LatentType::Flux2,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!used_crop_large);
+        assert_eq!(
+            full_rect,
+            CropRect {
+                x: 0,
+                y: 0,
+                width: 1600,
+                height: 1200
+            }
+        );
+        assert_eq!((fw, fh), (1600, 1200));
+    }
+
+    #[test]
+    fn stitch_inpaint_image_preserves_unmasked_pixels_bit_identically() {
+        let mut orig = RgbaImage::new(20, 16);
+        for y in 0..16 {
+            for x in 0..20 {
+                orig.put_pixel(
+                    x,
+                    y,
+                    image::Rgba([(x * 10) as u8, (y * 12) as u8, ((x + y) * 5) as u8, 255]),
+                );
+            }
+        }
+        let mut mask = GrayImage::new(20, 16);
+        mask.put_pixel(8, 6, Luma([255]));
+        mask.put_pixel(9, 6, Luma([128])); // soft edge
+
+        // Inpainted patch is solid bright green at 2x scale (verifies Lanczos downscale + blend).
+        let patch = DynamicImage::ImageRgb8(RgbImage::from_pixel(20, 16, Rgb([0, 255, 0])));
+        let crop_rect = CropRect {
+            x: 4,
+            y: 2,
+            width: 10,
+            height: 8,
+        };
+        let stitched = stitch_inpaint_image(&orig, &patch, crop_rect, &mask).unwrap();
+        assert_eq!(stitched.dimensions(), orig.dimensions());
+
+        for y in 0..16 {
+            for x in 0..20 {
+                if (x, y) == (8, 6) {
+                    assert_eq!(stitched.get_pixel(x, y), &image::Rgba([0, 255, 0, 255]));
+                } else if (x, y) == (9, 6) {
+                    let p = stitched.get_pixel(x, y);
+                    let o = orig.get_pixel(x, y);
+                    // ~50% blend between orig and green [0, 255, 0].
+                    assert!(p[1] > o[1] && p[1] < 255, "expected blended green: {p:?}");
+                    assert!(p[0] < o[0], "expected blended red: {p:?}");
+                } else {
+                    // Every single unmasked pixel (inside AND outside crop_rect) is bit-identical.
+                    assert_eq!(
+                        stitched.get_pixel(x, y),
+                        orig.get_pixel(x, y),
+                        "unmasked pixel ({x},{y}) drifted"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn run_inpaint_end_to_end_uploads_rgb_mask_probes_diff_diff_and_stitches_bit_exact() {
+        use axum::{
+            Json, Router,
+            http::StatusCode,
+            routing::{get, post},
+        };
+        use image::GenericImageView;
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+
+        /// Extract the embedded PNG file bytes from a raw multipart HTTP body
+        /// (axum's `multipart` feature is not enabled in dev-dependencies).
+        fn extract_png_from_multipart(body: &[u8]) -> Vec<u8> {
+            const PNG_SIG: &[u8] = b"\x89PNG\r\n\x1a\n";
+            const IEND_TAG: &[u8] = b"IEND";
+            let start = body
+                .windows(PNG_SIG.len())
+                .position(|w| w == PNG_SIG)
+                .expect("PNG signature in multipart upload");
+            let iend = body[start..]
+                .windows(IEND_TAG.len())
+                .position(|w| w == IEND_TAG)
+                .expect("IEND chunk in PNG");
+            // IEND chunk payload is empty; 4 bytes after "IEND" is its CRC.
+            body[start..start + iend + IEND_TAG.len() + 4].to_vec()
+        }
+
+        let uploaded_pngs: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_graphs: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let diff_diff_available = Arc::new(AtomicBool::new(true));
+        let upload_counter = Arc::new(AtomicUsize::new(0));
+
+        let up_store = uploaded_pngs.clone();
+        let up_cnt = upload_counter.clone();
+        let cap_post = captured_graphs.clone();
+        let dd_flag = diff_diff_available.clone();
+
+        let app = Router::new()
+            .route(
+                "/api/upload/image",
+                post(move |body: axum::body::Bytes| {
+                    let store = up_store.clone();
+                    let cnt = up_cnt.clone();
+                    async move {
+                        let png = extract_png_from_multipart(&body);
+                        let n = cnt.fetch_add(1, Ordering::SeqCst);
+                        store.lock().unwrap().push(png);
+                        Json(json!({ "name": format!("srv_{n}.png"), "subfolder": "", "type": "input" }))
+                    }
+                }),
+            )
+            .route(
+                "/api/object_info/DifferentialDiffusion",
+                get(move || {
+                    let flag = dd_flag.clone();
+                    async move {
+                        if flag.load(Ordering::SeqCst) {
+                            (
+                                StatusCode::OK,
+                                Json(json!({ "DifferentialDiffusion": { "input": { "required": { "model": ["MODEL"] } } } })),
+                            )
+                        } else {
+                            (StatusCode::NOT_FOUND, Json(json!({})))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/prompt",
+                post(move |body: axum::body::Bytes| {
+                    let cap = cap_post.clone();
+                    async move {
+                        let parsed: Value = serde_json::from_slice(&body).unwrap();
+                        cap.lock().unwrap().push(parsed["prompt"].clone());
+                        Json(json!({ "prompt_id": "p-inpaint-1" }))
+                    }
+                }),
+            )
+            .route(
+                "/api/history/p-inpaint-1",
+                get(|| async {
+                    Json(json!({
+                        "p-inpaint-1": {
+                            "status": { "completed": true, "status_str": "success" },
+                            "outputs": {
+                                "99": { "images": [{ "filename": "inpainted_crop.png", "subfolder": "", "type": "output" }] }
+                            }
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/api/view",
+                get(|| async {
+                    // Mock ComfyUI returns a solid magenta patch [255, 0, 255].
+                    let mut buf = Cursor::new(Vec::new());
+                    RgbImage::from_pixel(64, 64, Rgb([255, 0, 255]))
+                        .write_to(&mut buf, ImageFormat::Png)
+                        .unwrap();
+                    ([(axum::http::header::CONTENT_TYPE, "image/png")], buf.into_inner())
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let ws = tempfile::tempdir().unwrap();
+        let out_dir = tempfile::tempdir().unwrap();
+
+        // Create a 400x300 landscape original image (solid navy [10, 20, 80])
+        // and a localized 40x30 grayscale mask in the center.
+        let orig_path = ws.path().join("scene.png");
+        let orig_rgb = RgbImage::from_pixel(400, 300, Rgb([10, 20, 80]));
+        orig_rgb.save(&orig_path).unwrap();
+
+        let mask_path = ws.path().join("mask.png");
+        let mut mask_gray = GrayImage::new(400, 300);
+        for y in 135..165 {
+            for x in 180..220 {
+                mask_gray.put_pixel(x, y, Luma([255]));
+            }
+        }
+        mask_gray.save(&mask_path).unwrap();
+
+        let mut cfg = crate::config::Config::default();
+        cfg.comfyui.server_url = format!("http://{addr}");
+        cfg.comfyui.allow_private = true;
+        cfg.comfyui.output_dir = out_dir.path().to_string_lossy().into_owned();
+        let ctx = ToolContext {
+            root: ws.path().to_path_buf(),
+            active_skill: None,
+            session_id: None,
+            session_tools: crate::tools::SessionToolState::default(),
+            config: cfg,
+            attachments: None,
+            bg_tasks: None,
+            max_output_size: 16_384,
+        };
+
+        // Run 1: DifferentialDiffusion available, soft mask (feather=4.0), auto crop mode.
+        let args1: ImageGenArgs = crate::tools::parse_args(
+            &json!({
+                "action": "inpaint",
+                "preset": "moss_image",
+                "prompt": "glowing cat eyes",
+                "image": "scene.png",
+                "mask": "mask.png",
+                "mask_dilate": 4,
+                "mask_feather": 4.0,
+                "seed": 42
+            }),
+            Tool::NAME,
+        )
+        .unwrap();
+        let out1 = Tool::execute(args1, &ctx).await.unwrap();
+        assert!(out1.contains("Inpainted 1 image(s)."), "got:\n{out1}");
+        assert!(out1.contains("size: 400x300"), "got:\n{out1}");
+        assert!(out1.contains("diff_diff=on"), "got:\n{out1}");
+        assert!(out1.contains("crop ("), "got:\n{out1}");
+
+        // Verify both uploaded PNGs are 3-channel RGB of identical 16px-aligned dims.
+        {
+            let ups = uploaded_pngs.lock().unwrap();
+            assert_eq!(ups.len(), 2);
+            let up_img = image::load_from_memory(&ups[0]).unwrap();
+            let up_mask = image::load_from_memory(&ups[1]).unwrap();
+            assert_eq!(up_img.color(), image::ColorType::Rgb8);
+            assert_eq!(up_mask.color(), image::ColorType::Rgb8);
+            assert_eq!(up_img.dimensions(), up_mask.dimensions());
+            assert_eq!(up_img.width() % 16, 0);
+            assert_eq!(up_img.height() % 16, 0);
+            // Soft mask preserved when DifferentialDiffusion is available.
+            assert!(
+                up_mask.to_rgb8().pixels().any(|p| p[0] > 0 && p[0] < 255),
+                "expected soft mask values with DifferentialDiffusion"
+            );
+        }
+
+        // Verify graph wiring.
+        {
+            let g = captured_graphs.lock().unwrap()[0].clone();
+            let obj = g.as_object().unwrap();
+            assert!(
+                obj.values()
+                    .any(|v| v["class_type"] == "DifferentialDiffusion")
+            );
+            let load_mask = obj
+                .values()
+                .find(|v| v["class_type"] == "LoadImageMask")
+                .expect("LoadImageMask node");
+            assert_eq!(load_mask["inputs"]["channel"], "red");
+            assert!(
+                obj.values()
+                    .any(|v| v["class_type"] == "SetLatentNoiseMask")
+            );
+        }
+
+        // Verify final stitched PNG on disk has exact 400x300 dims and bit-exact preservation!
+        let saved_path = out_dir.path().join("inpainted_crop.png");
+        let final_img = image::open(&saved_path).unwrap().to_rgb8();
+        assert_eq!(final_img.dimensions(), (400, 300));
+        // Corners (far outside mask) must be bit-identical navy [10, 20, 80].
+        assert_eq!(final_img.get_pixel(0, 0), &Rgb([10, 20, 80]));
+        assert_eq!(final_img.get_pixel(399, 299), &Rgb([10, 20, 80]));
+        // Mask center (200, 150) must be magenta [255, 0, 255].
+        assert_eq!(final_img.get_pixel(200, 150), &Rgb([255, 0, 255]));
+
+        // Run 2: DifferentialDiffusion unavailable (404) -> omits node & binarizes uploaded mask.
+        diff_diff_available.store(false, Ordering::SeqCst);
+        let args2: ImageGenArgs = crate::tools::parse_args(
+            &json!({
+                "action": "inpaint",
+                "preset": "krea2",
+                "prompt": "glowing cat eyes",
+                "image": "scene.png",
+                "mask": "mask.png",
+                "mask_dilate": 0,
+                "mask_feather": 4.0,
+                "seed": 43
+            }),
+            Tool::NAME,
+        )
+        .unwrap();
+        let out2 = Tool::execute(args2, &ctx).await.unwrap();
+        assert!(!out2.contains("diff_diff=on"), "got:\n{out2}");
+        {
+            let ups = uploaded_pngs.lock().unwrap();
+            assert_eq!(ups.len(), 4);
+            let up_mask2 = image::load_from_memory(&ups[3]).unwrap().to_rgb8();
+            // Uploaded mask was binarized for ComfyUI because DifferentialDiffusion is absent.
+            assert!(
+                up_mask2.pixels().all(|p| p[0] == 0 || p[0] == 255),
+                "expected binarized ComfyUI mask when DifferentialDiffusion is absent"
+            );
+            let g2 = captured_graphs.lock().unwrap()[1].clone();
+            assert!(
+                !g2.as_object()
+                    .unwrap()
+                    .values()
+                    .any(|v| v["class_type"] == "DifferentialDiffusion")
+            );
+        }
 
         handle.abort();
     }
