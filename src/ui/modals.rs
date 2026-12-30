@@ -1921,8 +1921,7 @@ impl TuiApp {
                     let vid = self.video_attachments[i].clone();
                     let preview_png = self
                         .inline_images
-                        .copyable_image_path(&vid.path, super::markdown::InlineMediaKind::Video)
-                        .or_else(|| vid.last_frame_path.clone());
+                        .copyable_image_path(&vid.path, super::markdown::InlineMediaKind::Video);
                     let rendered = preview_png.as_deref().is_some_and(|p| {
                         self.inline_images
                             .render_modal_preview(p, preview_box, f.buffer_mut())

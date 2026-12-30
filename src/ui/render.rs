@@ -2407,7 +2407,6 @@ mod tests {
             name: "demo clip.mp4".into(),
             kind: VideoKind::Attached,
             parent_id: None,
-            last_frame_path: None,
             meta: VideoMetadata {
                 width: Some(1920),
                 height: Some(1080),
@@ -2611,7 +2610,6 @@ mod tests {
             name: "scene.mp4".into(),
             kind: VideoKind::Generated,
             parent_id: None,
-            last_frame_path: None,
             meta: VideoMetadata {
                 width: Some(1280),
                 height: Some(720),

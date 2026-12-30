@@ -121,7 +121,7 @@ fn coerce_positional_value(raw: &str) -> Value {
 
 /// Resolve the image source for `copy_image` via the unified session image
 /// resolver (`i#N`, `img:N`, `attachment`, `attachment:N`, `last_generated`,
-/// `last_edited`, `last_screenshot`, `last_video`, or a local path).
+/// `last_edited`, `last_screenshot`, or a local path).
 fn resolve_copy_source(raw: &str, ctx: &ToolContext) -> Result<PathBuf> {
     resolve_local_image(raw, ctx, EmptyFallback::LatestAttachment).map(|r| r.path)
 }

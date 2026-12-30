@@ -2268,7 +2268,6 @@ mod tests {
             name: "clip.mp4".into(),
             kind: VideoKind::Attached,
             parent_id: None,
-            last_frame_path: None,
             meta: VideoMetadata {
                 width: Some(1920),
                 height: Some(1080),

@@ -91,8 +91,6 @@ pub struct VideoAttachment {
     pub kind: VideoKind,
     /// Optional handle of the source video this clip was derived from.
     pub parent_id: Option<u64>,
-    /// Optional lossless final-frame PNG captured by `video_gen` for continuation.
-    pub last_frame_path: Option<PathBuf>,
     /// Cached stream metadata (dimensions, fps, duration, etc.).
     pub meta: VideoMetadata,
     /// Queued in the prompt tray for the user's next message.
@@ -178,7 +176,6 @@ pub fn attach_video(
             name,
             kind: VideoKind::Attached,
             parent_id: None,
-            last_frame_path: None,
             meta,
             queued_for_prompt: true,
             sent: false,
@@ -209,7 +206,6 @@ pub fn register_edited_video(
             name,
             kind: VideoKind::Edited,
             parent_id,
-            last_frame_path: None,
             meta,
             queued_for_prompt: false,
             sent: true,
@@ -219,30 +215,17 @@ pub fn register_edited_video(
     }))
 }
 
-/// Register a video produced by `video_gen` (including optional lossless
-/// captured final-frame PNG for `"last_video"` image continuation).
+/// Register a video produced by `video_gen` with optional source-video lineage
+/// and metadata.
 pub fn register_generated_video(
     session_id: Option<&str>,
-    raw_path: Option<PathBuf>,
-    last_frame_path: Option<PathBuf>,
+    raw_path: PathBuf,
     parent_path: Option<&Path>,
     meta: VideoMetadata,
 ) -> Option<VideoAttachment> {
     let sid = session_id?;
-    if raw_path.is_none() && last_frame_path.is_none() {
-        return None;
-    }
-    let path = raw_path
-        .map(|p| canonicalize_or_keep(&p))
-        .unwrap_or_default();
-    let name = if path.as_os_str().is_empty() {
-        last_frame_path
-            .as_deref()
-            .map(|p| basename_of(p, "video"))
-            .unwrap_or_else(|| "video".to_string())
-    } else {
-        basename_of(&path, "video")
-    };
+    let path = canonicalize_or_keep(&raw_path);
+    let name = basename_of(&path, "video");
 
     Some(SESSION_VIDEOS.with_session_mut(sid, |state| {
         let parent_id = parent_path.and_then(|p| state.find_id_for_path(p));
@@ -253,7 +236,6 @@ pub fn register_generated_video(
             name,
             kind: VideoKind::Generated,
             parent_id,
-            last_frame_path,
             meta,
             queued_for_prompt: false,
             sent: true,
@@ -314,22 +296,6 @@ pub fn latest_by_kind(session_id: &str, kind: VideoKind) -> Option<VideoAttachme
                 .iter()
                 .rev()
                 .find(|e| e.kind == kind && !e.path.as_os_str().is_empty() && e.path.is_file())
-                .cloned()
-        })
-        .flatten()
-}
-
-pub fn latest_with_last_frame(session_id: &str) -> Option<VideoAttachment> {
-    SESSION_VIDEOS
-        .with_session_ref(session_id, |state| {
-            state
-                .entries()
-                .iter()
-                .rev()
-                .find(|e| {
-                    e.kind == VideoKind::Generated
-                        && e.last_frame_path.as_ref().is_some_and(|p| p.is_file())
-                })
                 .cloned()
         })
         .flatten()
@@ -536,8 +502,7 @@ mod tests {
         // 3. Register generated clip derived from retimed -> v#3 with parent_id = Some(2).
         let v3 = register_generated_video(
             Some(&sid),
-            Some(generated.clone()),
-            None,
+            generated.clone(),
             Some(&retimed),
             VideoMetadata {
                 width: Some(1376),

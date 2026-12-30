@@ -156,7 +156,7 @@ pub enum ImageKind {
     Generated,
     /// Produced by local raster editing (`image_ops`, `face`).
     Edited,
-    /// Captured or extracted video frame (`video_gen`, `video_ops`).
+    /// Extracted video frame (`video_ops`).
     VideoFrame,
 }
 
@@ -1093,7 +1093,7 @@ impl SessionImageRegistry {
     }
 
     /// Register an existing on-disk durable image (e.g. from `image_gen`,
-    /// `image_ops`, `comfyui fetch_output`, or `video_gen` final frames) without
+    /// `image_ops`, `comfyui fetch_output`, or `video_ops extract_frame`) without
     /// duplicating its bytes into `img_dir`.
     pub fn register_external(
         &self,

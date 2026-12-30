@@ -1421,14 +1421,11 @@ pub(in crate::tools) fn last_generated_image(session_id: &str) -> Option<PathBuf
     path.is_file().then_some(path)
 }
 
-/// Metadata for a generated video in a session, including its optional lossless
-/// captured final-frame PNG and pixel dimensions so `video_gen` can continue
-/// directly from `"last_video"` and `video_ops` can extract frames, stitch, or
-/// transform session clips without resolution drift.
+/// Dimensions and frame rate recorded for a generated video in a session so
+/// `video_gen ref2vid` can preserve resolution and fps when continuing from a
+/// session-generated clip without drift.
 #[derive(Debug, Clone, PartialEq)]
 pub(in crate::tools) struct LastGeneratedVideo {
-    pub video_path: Option<PathBuf>,
-    pub last_frame_path: Option<PathBuf>,
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub fps: Option<f64>,
@@ -1438,8 +1435,6 @@ fn video_attachment_to_last_generated(
     v: crate::video_registry::VideoAttachment,
 ) -> LastGeneratedVideo {
     LastGeneratedVideo {
-        video_path: (!v.path.as_os_str().is_empty()).then_some(v.path),
-        last_frame_path: v.last_frame_path,
         width: v.meta.width,
         height: v.meta.height,
         fps: v.meta.fps,
@@ -1449,12 +1444,12 @@ fn video_attachment_to_last_generated(
 #[cfg(test)]
 pub(in crate::tools) fn record_generated_video(
     session_id: Option<&str>,
+    video_path: PathBuf,
     entry: LastGeneratedVideo,
 ) {
     let _ = crate::video_registry::register_generated_video(
         session_id,
-        entry.video_path,
-        entry.last_frame_path,
+        video_path,
         None,
         crate::video_registry::VideoMetadata {
             width: entry.width,
@@ -1463,13 +1458,6 @@ pub(in crate::tools) fn record_generated_video(
             ..Default::default()
         },
     );
-}
-
-/// Return the most recent generated video in `session_id` that has an existing
-/// captured final-frame PNG (used by `"last_video"` image selectors).
-pub(in crate::tools) fn last_generated_video(session_id: &str) -> Option<LastGeneratedVideo> {
-    crate::video_registry::latest_with_last_frame(session_id)
-        .map(video_attachment_to_last_generated)
 }
 
 /// Return the local video file path for the most recently generated video in
@@ -1617,13 +1605,6 @@ pub(in crate::tools) fn session_generated_abc_files(session_id: &str) -> Vec<Pat
     history.iter().filter(|p| p.is_file()).cloned().collect()
 }
 
-/// Returns `true` if `raw` is a `"last_video"` / `"last_video:last_frame"`
-/// session selector (with optional leading `@`, case-insensitive).
-pub(in crate::tools) fn is_last_video_selector(raw: &str) -> bool {
-    let token = raw.trim().strip_prefix('@').unwrap_or(raw.trim());
-    token.eq_ignore_ascii_case("last_video") || token.eq_ignore_ascii_case("last_video:last_frame")
-}
-
 #[derive(Debug, PartialEq, Eq)]
 pub(in crate::tools) enum InputImageSource {
     /// Local image file that must be uploaded to ComfyUI's `/upload/image`.
@@ -1713,13 +1694,12 @@ pub(in crate::tools) fn canonical_if_under_image_dirs(
 ///   back to the most recently generated image in the current session.
 /// - When `raw_image` is a session selector (`i#N`, `img:N`, `img:last`,
 ///   `attachment`, `attachment:N`, `attachment:last`, `last_generated`,
-///   `last_edited`, `last_screenshot`, `last_video`, or `last_video:last_frame`,
-///   with optional leading `@`): resolves directly from the session image
-///   registry (failing fast if absent).
+///   `last_edited`, or `last_screenshot`, with optional leading `@`): resolves
+///   directly from the session image registry (failing fast if absent).
 /// - When `raw_image` is a bare filename: checks the configured image output
-///   directory, configured video output directory (for captured video frames),
-///   system temp dir (for backward compatibility), and the workspace first so
-///   bare names like `Krea2_turbo_00151_.png` or `MiniMax_H3_lastframe_00001_.png`
+///   directory, configured video output directory (for frames extracted via
+///   `video_ops extract_frame`), system temp dir (for backward compatibility),
+///   and the workspace first so bare names like `Krea2_turbo_00151_.png`
 ///   auto-upload seamlessly; otherwise passes the filename through as a ComfyUI
 ///   server-side input filename.
 /// - When `raw_image` is a local path under the image/video output dir, temp
@@ -1753,7 +1733,7 @@ pub(in crate::tools) async fn resolve_input_image(
         {
             return Ok(InputImageSource::LocalUpload(canon));
         }
-        // Check configured video output dir (e.g. captured `*_lastframe_*.png`).
+        // Check configured video output dir (e.g. frames extracted via `video_ops extract_frame`).
         let vid_candidate = video_output_dir.join(trimmed);
         if let Some(canon) = canonical_if_under_root(&vid_candidate, &video_output_dir)
             && has_image_extension(&canon)

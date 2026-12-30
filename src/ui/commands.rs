@@ -2107,7 +2107,6 @@ mod tests {
                 name: "raw.mp4".into(),
                 kind: VideoKind::Attached,
                 parent_id: None,
-                last_frame_path: None,
                 meta: VideoMetadata {
                     width: Some(1920),
                     height: Some(1080),
@@ -2124,7 +2123,6 @@ mod tests {
                 name: "raw_24fps.mp4".into(),
                 kind: VideoKind::Edited,
                 parent_id: Some(1),
-                last_frame_path: None,
                 meta: VideoMetadata {
                     width: Some(1920),
                     height: Some(1080),

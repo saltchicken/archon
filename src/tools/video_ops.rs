@@ -2993,9 +2993,8 @@ mod tests {
         fs::write(&gen1, b"mp4-gen").unwrap();
         record_generated_video(
             Some("sess-vops-resolve"),
+            gen1.clone(),
             LastGeneratedVideo {
-                video_path: Some(gen1.clone()),
-                last_frame_path: None,
                 width: Some(640),
                 height: Some(360),
                 fps: Some(24.0),
@@ -3271,9 +3270,8 @@ mod tests {
         for path in [&clip1, &clip2] {
             record_generated_video(
                 Some("sess-vops-e2e"),
+                path.clone(),
                 LastGeneratedVideo {
-                    video_path: Some(path.clone()),
-                    last_frame_path: None,
                     width: Some(160),
                     height: Some(128),
                     fps: Some(24.0),

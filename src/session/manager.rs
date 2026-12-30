@@ -101,7 +101,6 @@ impl SessionManager {
                  name TEXT NOT NULL,
                  kind TEXT NOT NULL,
                  parent_id INTEGER,
-                 last_frame_path TEXT,
                  width INTEGER,
                  height INTEGER,
                  fps REAL,
@@ -981,7 +980,7 @@ impl SessionManager {
     pub fn load_session_videos(&self, session_id: &str) -> Vec<VideoAttachment> {
         let conn = self.lock_conn();
         let Ok(mut stmt) = conn.prepare(
-            "SELECT seq_id, path, name, kind, parent_id, last_frame_path, width, height, fps, duration, frame_count, has_audio, is_vfr, sent
+            "SELECT seq_id, path, name, kind, parent_id, width, height, fps, duration, frame_count, has_audio, is_vfr, sent
              FROM session_videos
              WHERE session_id = ?1
              ORDER BY position ASC, seq_id ASC",
@@ -994,15 +993,14 @@ impl SessionManager {
             let path_str: String = row.get(1)?;
             let kind_str: String = row.get(3)?;
             let parent_raw: Option<i64> = row.get(4)?;
-            let last_frame_raw: Option<String> = row.get(5)?;
-            let width_raw: Option<i64> = row.get(6)?;
-            let height_raw: Option<i64> = row.get(7)?;
-            let fps: Option<f64> = row.get(8)?;
-            let duration: Option<f64> = row.get(9)?;
-            let frame_count_raw: Option<i64> = row.get(10)?;
-            let has_audio_raw: Option<i64> = row.get(11)?;
-            let is_vfr_raw: i64 = row.get(12)?;
-            let sent_raw: i64 = row.get(13)?;
+            let width_raw: Option<i64> = row.get(5)?;
+            let height_raw: Option<i64> = row.get(6)?;
+            let fps: Option<f64> = row.get(7)?;
+            let duration: Option<f64> = row.get(8)?;
+            let frame_count_raw: Option<i64> = row.get(9)?;
+            let has_audio_raw: Option<i64> = row.get(10)?;
+            let is_vfr_raw: i64 = row.get(11)?;
+            let sent_raw: i64 = row.get(12)?;
 
             let kind = match kind_str.as_str() {
                 "edited" => VideoKind::Edited,
@@ -1015,7 +1013,6 @@ impl SessionManager {
                 name: row.get(2)?,
                 kind,
                 parent_id: parent_raw.and_then(|v| u64::try_from(v).ok()),
-                last_frame_path: last_frame_raw.map(PathBuf::from),
                 meta: VideoMetadata {
                     width: width_raw.and_then(|v| u32::try_from(v).ok()),
                     height: height_raw.and_then(|v| u32::try_from(v).ok()),
@@ -1032,10 +1029,7 @@ impl SessionManager {
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|v| {
-            (!v.path.as_os_str().is_empty() && v.path.is_file())
-                || v.last_frame_path.as_ref().is_some_and(|p| p.is_file())
-        })
+        .filter(|v| !v.path.as_os_str().is_empty() && v.path.is_file())
         .collect()
     }
 
@@ -1048,14 +1042,10 @@ impl SessionManager {
         )?;
         for (pos, v) in videos.iter().enumerate() {
             let path_str = v.path.to_string_lossy();
-            let last_frame = v
-                .last_frame_path
-                .as_ref()
-                .map(|p| p.to_string_lossy().into_owned());
             tx.execute(
                 "INSERT INTO session_videos
-                 (session_id, seq_id, path, name, kind, parent_id, last_frame_path, width, height, fps, duration, frame_count, has_audio, is_vfr, sent, position)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                 (session_id, seq_id, path, name, kind, parent_id, width, height, fps, duration, frame_count, has_audio, is_vfr, sent, position)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                 params![
                     session_id,
                     v.id as i64,
@@ -1063,7 +1053,6 @@ impl SessionManager {
                     v.name,
                     v.kind.as_str(),
                     v.parent_id.map(|p| p as i64),
-                    last_frame,
                     v.meta.width.map(i64::from),
                     v.meta.height.map(i64::from),
                     v.meta.fps,
@@ -1720,7 +1709,6 @@ mod tests {
             name: "clip.mp4".into(),
             kind: VideoKind::Attached,
             parent_id: None,
-            last_frame_path: None,
             meta: VideoMetadata {
                 width: Some(1920),
                 height: Some(1080),

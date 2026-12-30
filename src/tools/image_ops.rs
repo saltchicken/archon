@@ -164,8 +164,7 @@ pub struct ImageArgs {
 
 /// Resolve the input image to a readable local path via the unified session
 /// image resolver (`i#N`, `img:N`, `attachment`, `attachment:N`,
-/// `last_generated`, `last_edited`, `last_screenshot`, `last_video`, or local
-/// path).
+/// `last_generated`, `last_edited`, `last_screenshot`, or local path).
 pub(super) fn resolve_input_image(raw: &str, ctx: &ToolContext) -> Result<PathBuf> {
     resolve_local_image(raw, ctx, EmptyFallback::LatestAttachment).map(|r| r.path)
 }

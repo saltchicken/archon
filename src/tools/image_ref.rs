@@ -12,13 +12,11 @@
 //! - `last_generated` — most recent `Generated` image in the session.
 //! - `last_edited` — most recent `Edited` image in the session.
 //! - `last_screenshot` — most recent `Screenshot` in the session.
-//! - `last_video` / `last_video:last_frame` — most recent captured/extracted
-//!   `VideoFrame` in the session.
 
 use super::{
     ToolContext,
     comfyui::{
-        canonical_if_under_root, has_image_extension, last_generated_image, last_generated_video,
+        canonical_if_under_root, has_image_extension, last_generated_image,
         resolve_image_output_dir, resolve_video_output_dir,
     },
 };
@@ -69,24 +67,6 @@ fn latest_generated_in_session(ctx: &ToolContext) -> Option<ResolvedImage> {
         })
 }
 
-fn latest_video_frame_in_session(ctx: &ToolContext) -> Option<ResolvedImage> {
-    if let Some(entry) = ctx
-        .attachments
-        .as_ref()
-        .and_then(|r| r.latest_by_kind(ImageKind::VideoFrame))
-    {
-        return Some(from_entry(entry));
-    }
-    ctx.session_id
-        .as_deref()
-        .and_then(last_generated_video)
-        .and_then(|entry| entry.last_frame_path)
-        .map(|path| ResolvedImage {
-            registry_id: ctx.attachments.as_ref().and_then(|r| r.id_for_path(&path)),
-            path,
-        })
-}
-
 /// Resolve an empty image argument according to `fallback`.
 pub(in crate::tools) fn resolve_empty_selector(
     fallback: EmptyFallback,
@@ -107,15 +87,14 @@ pub(in crate::tools) fn resolve_empty_selector(
             "No input image. Pass `image=<path>` (or a selector like `i#1`, `attachment`, `last_generated`) or attach an image in the TUI first."
         ),
         EmptyFallback::LatestAttachmentOrGenerated => bail!(
-            "No attached image found. Attach an image in the TUI first, pass `i#N` / `last_generated` / `last_video`, or pass a local image path or a file already on the ComfyUI server."
+            "No attached image found. Attach an image in the TUI first, pass `i#N` / `last_generated`, or pass a local image path or a file already on the ComfyUI server."
         ),
     }
 }
 
 /// Resolve a session image selector token (`i#N`, `img:N`, `image:N`, `img:last`,
 /// `attachment`, `attachment:last`, `attachment:N`, `last_generated`,
-/// `last_edited`, `last_screenshot`, `last_video`, `last_video:last_frame`,
-/// with optional leading `@`).
+/// `last_edited`, `last_screenshot`, with optional leading `@`).
 ///
 /// Returns `None` if `trimmed` is not a recognized selector so callers can fall
 /// through to local-path or ComfyUI server-filename resolution.
@@ -223,14 +202,6 @@ pub(in crate::tools) fn resolve_session_selector(
         );
     }
 
-    if lower == "last_video" || lower == "last_video:last_frame" {
-        return Some(latest_video_frame_in_session(ctx).ok_or_else(|| {
-            anyhow::anyhow!(
-                "No previously generated video with a captured final frame found in this session for `{trimmed}`. Generate a video with `video_gen` first, or pass a local image path."
-            )
-        }));
-    }
-
     None
 }
 
@@ -320,8 +291,7 @@ fn validate_media_dir_match(canon: PathBuf, base_dir: &Path, ctx: &ToolContext) 
 /// Accepts:
 /// - Empty string -> resolved per `empty_fallback`
 /// - Any session selector (`i#N`, `img:N`, `img:last`, `attachment`,
-///   `attachment:N`, `last_generated`, `last_edited`, `last_screenshot`,
-///   `last_video`)
+///   `attachment:N`, `last_generated`, `last_edited`, `last_screenshot`)
 /// - Bare image filename present in `image_output_dir`, `video_output_dir`,
 ///   system temp dir, or workspace
 /// - Local path under `image_output_dir`, `video_output_dir`, system temp dir
@@ -344,7 +314,7 @@ pub(in crate::tools) fn resolve_local_image(
     let video_output_dir = resolve_video_output_dir(&ctx.config.comfyui, &ctx.root);
     let temp_dir = std::env::temp_dir();
 
-    // Bare image filenames (e.g. `Krea2_00001_.png` or `MiniMax_H3_lastframe_00001_.png`)
+    // Bare image filenames (e.g. `Krea2_00001_.png` or `video_ops extract_frame` PNGs)
     // resolve seamlessly against configured media dirs before falling through to workspace.
     if is_single_normal_filename(trimmed) {
         for base_dir in [&output_dir, &video_output_dir, &temp_dir] {
@@ -530,17 +500,14 @@ mod tests {
             Some(3)
         );
         assert_eq!(
-            resolve_local_image("last_video", &ctx, EmptyFallback::LatestAttachment)
-                .unwrap()
-                .registry_id,
-            Some(4)
-        );
-        assert_eq!(
             resolve_local_image("last_screenshot", &ctx, EmptyFallback::LatestAttachment)
                 .unwrap()
                 .registry_id,
             Some(5)
         );
+        // `last_video` / `last_video:last_frame` are not session image selectors.
+        assert!(resolve_session_selector("last_video", &ctx).is_none());
+        assert!(resolve_session_selector("last_video:last_frame", &ctx).is_none());
 
         // Attachment selectors only count Paste/Import/Screenshot (#1 and #5)
         assert_eq!(

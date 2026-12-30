@@ -1231,10 +1231,10 @@ impl TuiApp {
                 Some(ContextItemIdx::Video(i)) => {
                     if let Some(vid) = self.video_attachments.get(i) {
                         let id = vid.id;
-                        let preview_path = self
-                            .inline_images
-                            .copyable_image_path(&vid.path, super::markdown::InlineMediaKind::Video)
-                            .or_else(|| vid.last_frame_path.clone());
+                        let preview_path = self.inline_images.copyable_image_path(
+                            &vid.path,
+                            super::markdown::InlineMediaKind::Video,
+                        );
                         match preview_path {
                             Some(p) => match copy_image_to_clipboard(&p) {
                                 Ok(()) => {

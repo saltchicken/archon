@@ -90,7 +90,7 @@ pub struct FaceArgs {
     /// Input image (or primary reference image for `compare`/`rank`): local path
     /// (workspace, configured image output dir, temp dir, or `read_roots`) or
     /// session selector (`i#N`, `attachment`, `attachment:N`, `last_generated`,
-    /// `last_edited`, `last_video:last_frame`). Defaults to the latest attachment
+    /// `last_edited`). Defaults to the latest attachment
     /// when omitted for `detect`/`crop`/`blur` (and for `compare`/`rank` when
     /// `reference_images` is also empty).
     #[serde(default)]
