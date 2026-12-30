@@ -1198,4 +1198,44 @@ mod tests {
         spawner.abort_all();
         handle.abort();
     }
+
+    #[tokio::test]
+    async fn fetch_output_skips_input_type_previews() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = Router::new()
+            .route(
+                "/api/history/p-ref",
+                get(|| async {
+                    Json(json!({
+                        "p-ref": {
+                            "prompt": [1, "p-ref", {}],
+                            "outputs": {
+                                "6": {
+                                    "images": [{ "filename": "ref_source.mp4", "subfolder": "", "type": "input" }]
+                                },
+                                "19": {
+                                    "videos": [{ "filename": "generated_clip.mp4", "subfolder": "video", "type": "output" }]
+                                }
+                            },
+                            "status": { "status_str": "success", "completed": true, "messages": [] }
+                        }
+                    }))
+                }),
+            )
+            .route("/api/view", get(|| async { b"VIDEO-BYTES".to_vec() }));
+
+        let (base, handle) = spawn_mock_server(app).await;
+        let ctx = test_ctx(&base, tmp.path());
+        let args: ComfyUiArgs =
+            serde_json::from_value(json!({ "action": "fetch_output", "prompt_id": "p-ref" }))
+                .unwrap();
+        let out = Tool::execute(args, &ctx).await.unwrap();
+        assert!(out.contains("Fetched 1 output(s)"), "got:\n{out}");
+        assert!(out.contains("generated_clip.mp4"), "got:\n{out}");
+        assert!(!out.contains("ref_source.mp4"), "got:\n{out}");
+        assert!(tmp.path().join("videos/generated_clip.mp4").is_file());
+        assert!(!tmp.path().join("videos/ref_source.mp4").exists());
+
+        handle.abort();
+    }
 }

@@ -17,11 +17,12 @@ use super::{
         AspectMismatchMode, ComfyTimeouts, InputImageSource, LastGeneratedVideo, LoraSpec,
         ModelScope, ModelsListRequest, ResolvedLora, SavedMedia, SubmitSpec, api_url,
         append_lora_triggers, build_client, chain_loras, compute_resize_plan,
-        format_list_models_label, format_prompt_label, format_prompt_label_str, format_saved_media,
-        insert_lanczos_center_scale, last_generated_video_entry_for_path, list_models_for_scope,
-        parse_aspect_ratio, probe_input_image_dims, random_seed, resolve_input_audio_or_server,
-        resolve_input_image, resolve_input_video_or_server, resolve_lora_specs,
-        resolve_video_output_dir, snap_dim, str_or_default, submit_with_bg_support, upload_source,
+        find_node_id_by_class, format_list_models_label, format_prompt_label,
+        format_prompt_label_str, format_saved_media, insert_lanczos_center_scale,
+        last_generated_video_entry_for_path, list_models_for_scope, parse_aspect_ratio,
+        probe_input_image_dims, random_seed, resolve_input_audio_or_server, resolve_input_image,
+        resolve_input_video_or_server, resolve_lora_specs, resolve_video_output_dir, snap_dim,
+        str_or_default, submit_with_bg_support, upload_source,
     },
     video_media::{VideoProbeInfo, probe_video},
 };
@@ -31,7 +32,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 // ── MiniMax H3 defaults ──────────────────────────────────────────────────────
@@ -800,15 +801,70 @@ fn inherit_last_video_settings(
     Ok(())
 }
 
+/// Deterministically choose the generated video to register from `videos`:
+///
+/// 1. Only considers items with a downloaded `local_path` and `typ != "input"`.
+/// 2. Prefers items emitted by the workflow's `SaveVideo` node (`save_node_id`).
+/// 3. Otherwise excludes any item whose path matches an input `ref_videos` path,
+///    preferring `typ == "output"` over `"temp"` previews.
+/// 4. Never falls back to `typ == "input"` items.
+fn select_primary_video<'a>(
+    videos: &'a [SavedMedia],
+    save_node_id: Option<&str>,
+    excluded_paths: &[PathBuf],
+) -> Option<&'a SavedMedia> {
+    let candidates: Vec<&'a SavedMedia> = videos
+        .iter()
+        .filter(|v| v.local_path.is_some() && !v.typ.eq_ignore_ascii_case("input"))
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+
+    if let Some(target_id) = save_node_id
+        && let Some(matched) = candidates.iter().rev().find(|v| v.node_id == target_id)
+    {
+        return Some(*matched);
+    }
+
+    let excluded_canon: Vec<PathBuf> = excluded_paths
+        .iter()
+        .map(|p| crate::external_files::canonicalize_or_keep(p))
+        .collect();
+    let is_excluded = |v: &SavedMedia| -> bool {
+        let Some(path) = v.local_path.as_deref() else {
+            return false;
+        };
+        let canon = crate::external_files::canonicalize_or_keep(path);
+        excluded_paths.iter().any(|ex| ex == path) || excluded_canon.contains(&canon)
+    };
+
+    candidates
+        .iter()
+        .rev()
+        .find(|v| v.typ.eq_ignore_ascii_case("output") && !is_excluded(v))
+        .or_else(|| candidates.iter().rev().find(|v| !is_excluded(v)))
+        .or_else(|| {
+            candidates
+                .iter()
+                .rev()
+                .find(|v| v.typ.eq_ignore_ascii_case("output"))
+        })
+        .or_else(|| candidates.last())
+        .copied()
+}
+
 /// Record the latest generated video in session state so subsequent `video_ops`
 /// or `video_gen ref2vid` calls can reference `"last_video"` / `"v#N"`.
 fn record_video_outputs(
     session_id: Option<&str>,
     params: &ResolvedVideo,
     parent_video: Option<&Path>,
+    save_node_id: Option<&str>,
+    excluded_paths: &[PathBuf],
     videos: &[SavedMedia],
 ) {
-    let Some(primary_video) = videos.last() else {
+    let Some(primary_video) = select_primary_video(videos, save_node_id, excluded_paths) else {
         return;
     };
     let Some(video_path) = primary_video.local_path.clone() else {
@@ -843,6 +899,8 @@ fn record_video_outputs(
 async fn run_txt2vid(args: &VideoGenArgs, ctx: &ToolContext) -> Result<String> {
     let params = resolve_video_params(args)?;
     let graph = build_minimax_h3_graph(&params);
+    let save_video_node_id = find_node_id_by_class(&graph, "SaveVideo");
+    let save_video_node_id_cb = save_video_node_id.clone();
 
     let timeouts = ComfyTimeouts::for_videos(args.timeout_secs, &ctx.config.comfyui);
     let (client, base) = build_client(&args.server_url, ctx).await?;
@@ -866,12 +924,20 @@ async fn run_txt2vid(args: &VideoGenArgs, ctx: &ToolContext) -> Result<String> {
             completion_notice: "The generated video path will appear in chat automatically once rendering finishes.",
             output_dir,
             output_keys: VIDEO_OUTPUT_KEYS,
+            output_node_id: save_video_node_id,
             media_noun: "video",
             record_last_image: false,
             parent_image_id: None,
         },
         move |base, saved| {
-            record_video_outputs(session_id.as_deref(), &params, None, saved);
+            record_video_outputs(
+                session_id.as_deref(),
+                &params,
+                None,
+                save_video_node_id_cb.as_deref(),
+                &[],
+                saved,
+            );
             format_video_result(base, &params, saved)
         },
     )
@@ -937,6 +1003,8 @@ async fn run_img2vid(args: &VideoGenArgs, ctx: &ToolContext) -> Result<String> {
     }
 
     let graph = build_minimax_h3_graph(&params);
+    let save_video_node_id = find_node_id_by_class(&graph, "SaveVideo");
+    let save_video_node_id_cb = save_video_node_id.clone();
     let label = format_prompt_label_str("img2vid", &params.prompt);
     let queued_summary = format_video_queued(&params);
     let output_dir = resolve_video_output_dir(&ctx.config.comfyui, &ctx.root);
@@ -957,12 +1025,20 @@ async fn run_img2vid(args: &VideoGenArgs, ctx: &ToolContext) -> Result<String> {
             completion_notice: "The generated video path will appear in chat automatically once rendering finishes.",
             output_dir,
             output_keys: VIDEO_OUTPUT_KEYS,
+            output_node_id: save_video_node_id,
             media_noun: "video",
             record_last_image: false,
             parent_image_id: None,
         },
         move |base, saved| {
-            record_video_outputs(session_id.as_deref(), &params, None, saved);
+            record_video_outputs(
+                session_id.as_deref(),
+                &params,
+                None,
+                save_video_node_id_cb.as_deref(),
+                &[],
+                saved,
+            );
             format_video_result(base, &params, saved)
         },
     )
@@ -1509,6 +1585,13 @@ async fn run_ref2vid(args: &VideoGenArgs, ctx: &ToolContext) -> Result<String> {
 
     // Inherit dimensions & fps from the first reference video when the caller
     // did not specify explicit `width`/`height`/`aspect_ratio`/`fps`.
+    let ref_video_paths: Vec<PathBuf> = video_sources
+        .iter()
+        .filter_map(|src| match src {
+            InputImageSource::LocalUpload(p) => Some(p.clone()),
+            InputImageSource::ServerFilename(_) => None,
+        })
+        .collect();
     let first_ref_video_path = match video_sources.first() {
         Some(InputImageSource::LocalUpload(p)) => Some(p.clone()),
         _ => None,
@@ -1578,6 +1661,8 @@ async fn run_ref2vid(args: &VideoGenArgs, ctx: &ToolContext) -> Result<String> {
     };
 
     let graph = build_minimax_h3_ref_graph(&resolved);
+    let save_video_node_id = find_node_id_by_class(&graph, "SaveVideo");
+    let save_video_node_id_cb = save_video_node_id.clone();
     let label = format_prompt_label_str("ref2vid", &resolved.base.prompt);
     let queued_summary = format_ref_video_queued(&resolved);
     let output_dir = resolve_video_output_dir(&ctx.config.comfyui, &ctx.root);
@@ -1598,6 +1683,7 @@ async fn run_ref2vid(args: &VideoGenArgs, ctx: &ToolContext) -> Result<String> {
             completion_notice: "The generated video path will appear in chat automatically once rendering finishes.",
             output_dir,
             output_keys: VIDEO_OUTPUT_KEYS,
+            output_node_id: save_video_node_id,
             media_noun: "video",
             record_last_image: false,
             parent_image_id: None,
@@ -1607,6 +1693,8 @@ async fn run_ref2vid(args: &VideoGenArgs, ctx: &ToolContext) -> Result<String> {
                 session_id.as_deref(),
                 &resolved.base,
                 first_ref_video_path.as_deref(),
+                save_video_node_id_cb.as_deref(),
+                &ref_video_paths,
                 saved,
             );
             format_ref_video_result(base, &resolved, saved)
@@ -3462,6 +3550,263 @@ mod tests {
         assert!(
             !out_snap.contains("note:"),
             "tiny snapping trim must not emit a crop note:\n{out_snap}"
+        );
+
+        server.abort();
+    }
+
+    #[test]
+    fn select_primary_video_excludes_reference_and_prefers_save_node() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gen_path = tmp.path().join("MiniMax_H3_00002_.mp4");
+        let ref_path = tmp.path().join("MiniMax_H3_00022_.mp4");
+        std::fs::write(&gen_path, b"gen").unwrap();
+        std::fs::write(&ref_path, b"ref").unwrap();
+
+        // Lexicographical BTreeMap ordering puts SaveVideo ("18") before LoadVideo ("6"),
+        // so `.last()` used to pick the reference clip.
+        let videos = vec![
+            SavedMedia {
+                node_id: "18".into(),
+                filename: "MiniMax_H3_00002_.mp4".into(),
+                subfolder: "video".into(),
+                typ: "output".into(),
+                local_path: Some(gen_path.clone()),
+                download_error: None,
+                metadata: None,
+                registry_id: None,
+            },
+            SavedMedia {
+                node_id: "6".into(),
+                filename: "MiniMax_H3_00022_.mp4".into(),
+                subfolder: String::new(),
+                typ: "output".into(),
+                local_path: Some(ref_path.clone()),
+                download_error: None,
+                metadata: None,
+                registry_id: None,
+            },
+        ];
+
+        // 1. Exact SaveVideo node ID picks node "18".
+        let by_node = select_primary_video(&videos, Some("18"), &[]).unwrap();
+        assert_eq!(by_node.local_path.as_deref(), Some(gen_path.as_path()));
+
+        // 2. Even without node ID match, excluding the reference path picks the generated clip.
+        let by_excl =
+            select_primary_video(&videos, Some("999"), std::slice::from_ref(&ref_path)).unwrap();
+        assert_eq!(by_excl.local_path.as_deref(), Some(gen_path.as_path()));
+
+        // 3. `type == "input"` is never selected.
+        let input_only = vec![SavedMedia {
+            node_id: "6".into(),
+            filename: "MiniMax_H3_00022_.mp4".into(),
+            subfolder: String::new(),
+            typ: "input".into(),
+            local_path: Some(ref_path),
+            download_error: None,
+            metadata: None,
+            registry_id: None,
+        }];
+        assert!(select_primary_video(&input_only, Some("6"), &[]).is_none());
+    }
+
+    #[tokio::test]
+    async fn run_ref2vid_registers_generated_clip_not_loadvideo_reference() {
+        use axum::{
+            Json, Router,
+            extract::Query,
+            routing::{get, post},
+        };
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let video_out_dir = tmp.path().join("videos");
+        std::fs::create_dir_all(&video_out_dir).unwrap();
+
+        // Pre-existing v#1 source clip inside the video output directory.
+        let src_clip = video_out_dir.join("MiniMax_H3_00022_.mp4");
+        let original_src_bytes = b"ORIGINAL-SOURCE-VIDEO-BYTES-00022";
+        std::fs::write(&src_clip, original_src_bytes).unwrap();
+
+        let session_id = "test-ref2vid-save-node-selection";
+        let v1 = crate::video_registry::register_generated_video(
+            Some(session_id),
+            src_clip.clone(),
+            None,
+            crate::video_registry::VideoMetadata {
+                width: Some(1376),
+                height: Some(768),
+                fps: Some(24.0),
+                duration: Some(5.0),
+                frame_count: Some(124),
+                has_audio: Some(true),
+                is_vfr: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(v1.id, 1);
+
+        let last_ids: Arc<Mutex<(String, String)>> =
+            Arc::new(Mutex::new((String::new(), String::new())));
+        let viewed_files: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let ids_for_prompt = last_ids.clone();
+        let ids_for_hist = last_ids.clone();
+        let viewed_for_view = viewed_files.clone();
+
+        let app = Router::new()
+            .route(
+                "/api/object_info/UNETLoader",
+                get(|| async {
+                    Json(json!({
+                        "UNETLoader": {
+                            "input": {
+                                "required": {
+                                    "unet_name": [["minimax_h3/minimax_h3_ref2va.safetensors"]]
+                                }
+                            }
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/api/upload/image",
+                post(|_body: axum::body::Bytes| async {
+                    Json(json!({ "name": "MiniMax_H3_00022_.mp4", "subfolder": "" }))
+                }),
+            )
+            .route(
+                "/api/prompt",
+                post(move |body: String| {
+                    let ids = ids_for_prompt.clone();
+                    async move {
+                        let parsed: Value = serde_json::from_str(&body).unwrap();
+                        let prompt = parsed.get("prompt").unwrap();
+                        let load_id = find_node_id_by_class(prompt, "LoadVideo").unwrap();
+                        let save_id = find_node_id_by_class(prompt, "SaveVideo").unwrap();
+                        *ids.lock().unwrap() = (load_id, save_id);
+                        Json(json!({ "prompt_id": "h3-ref-bug" }))
+                    }
+                }),
+            )
+            .route(
+                "/api/history/h3-ref-bug",
+                get(move || {
+                    let ids = ids_for_hist.clone();
+                    async move {
+                        let (load_id, save_id) = ids.lock().unwrap().clone();
+                        // Emit BOTH LoadVideo (source clip, smaller numeric ID -> sorts AFTER
+                        // two-digit SaveVideo ID in BTreeMap!) AND SaveVideo (generated clip).
+                        let mut outputs = serde_json::Map::new();
+                        outputs.insert(
+                            load_id,
+                            json!({
+                                "images": [{
+                                    "filename": "MiniMax_H3_00022_.mp4",
+                                    "subfolder": "",
+                                    "type": "input"
+                                }]
+                            }),
+                        );
+                        outputs.insert(
+                            save_id,
+                            json!({
+                                "animated": [true],
+                                "images": [{
+                                    "filename": "MiniMax_H3_00002_.mp4",
+                                    "subfolder": "video",
+                                    "type": "output",
+                                    "metadata": {
+                                        "duration": 5.166666666666667,
+                                        "fps": 24.0,
+                                        "frame_count": 124,
+                                        "width": 1376,
+                                        "height": 768
+                                    }
+                                }]
+                            }),
+                        );
+                        Json(json!({
+                            "h3-ref-bug": {
+                                "status": { "completed": true, "status_str": "success" },
+                                "outputs": Value::Object(outputs)
+                            }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/api/view",
+                get(move |Query(params): Query<HashMap<String, String>>| {
+                    let viewed = viewed_for_view.clone();
+                    async move {
+                        let fname = params.get("filename").cloned().unwrap_or_default();
+                        viewed.lock().unwrap().push(fname);
+                        b"GENERATED-VIDEO-BYTES-00002".to_vec()
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut cfg = Config::default();
+        cfg.comfyui.server_url = format!("http://{addr}");
+        cfg.comfyui.allow_private = true;
+        cfg.comfyui.video_output_dir = video_out_dir.to_string_lossy().into_owned();
+        let ctx = ToolContext {
+            root: tmp.path().to_path_buf(),
+            active_skill: None,
+            session_id: Some(session_id.to_string()),
+            session_tools: crate::tools::SessionToolState::default(),
+            config: cfg,
+            attachments: None,
+            bg_tasks: None,
+            max_output_size: 16_384,
+        };
+
+        let args: VideoGenArgs = serde_json::from_value(json!({
+            "action": "ref2vid",
+            "prompt": "Transfer the motion from <Video 1> onto a new scene.",
+            "ref_videos": ["v#1"],
+            "wait": true,
+            "server_url": format!("http://{addr}")
+        }))
+        .unwrap();
+
+        let out = run_ref2vid(&args, &ctx).await.unwrap();
+        assert!(
+            out.contains("Generated 1 video(s) via MiniMax H3 (ref2vid / ref2va)."),
+            "expected only the SaveVideo clip:\n{out}"
+        );
+        assert!(out.contains("MiniMax_H3_00002_.mp4"), "{out}");
+        assert_eq!(
+            *viewed_files.lock().unwrap(),
+            vec!["MiniMax_H3_00002_.mp4".to_string()],
+            "must never re-download LoadVideo reference clip"
+        );
+        assert_eq!(
+            std::fs::read(&src_clip).unwrap(),
+            original_src_bytes,
+            "source reference clip on disk must remain untouched"
+        );
+
+        let expected_gen =
+            dunce::canonicalize(video_out_dir.join("MiniMax_H3_00002_.mp4")).unwrap();
+        let expected_src = dunce::canonicalize(&src_clip).unwrap();
+        let v1_after = crate::video_registry::get_by_id(session_id, 1).unwrap();
+        let v2 = crate::video_registry::get_by_id(session_id, 2).unwrap();
+        assert_eq!(v1_after.path, expected_src);
+        assert_eq!(v2.path, expected_gen);
+        assert_eq!(v2.parent_id, Some(1));
+        assert_eq!(
+            last_generated_video_file(session_id).as_deref(),
+            Some(expected_gen.as_path())
         );
 
         server.abort();

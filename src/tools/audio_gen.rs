@@ -1637,54 +1637,36 @@ fn finalize_music_poll(
     output_dir: &Path,
     session_id: Option<&str>,
 ) -> Result<String> {
-    // Filter to the SaveAudioAdvanced node when present (fall back to all media).
+    // Filter to the SaveAudioAdvanced node when present, and never treat
+    // `type == "input"` loader previews as generated audio outputs.
+    let non_input: Vec<SavedMedia> = poll
+        .media
+        .iter()
+        .filter(|m| !m.typ.eq_ignore_ascii_case("input"))
+        .cloned()
+        .collect();
     let audios: Vec<SavedMedia> = if let Some(save_id) = nodes.save_audio_node_id.as_deref() {
-        let matched: Vec<SavedMedia> = poll
-            .media
+        let matched: Vec<SavedMedia> = non_input
             .iter()
             .filter(|m| m.node_id == save_id)
-            .map(|m| SavedMedia {
-                node_id: m.node_id.clone(),
-                filename: m.filename.clone(),
-                subfolder: m.subfolder.clone(),
-                typ: m.typ.clone(),
-                local_path: m.local_path.clone(),
-                download_error: m.download_error.clone(),
-                metadata: m.metadata.clone(),
-                registry_id: m.registry_id,
-            })
+            .cloned()
             .collect();
-        if matched.is_empty() {
-            poll.media
-                .iter()
-                .map(|m| SavedMedia {
-                    node_id: m.node_id.clone(),
-                    filename: m.filename.clone(),
-                    subfolder: m.subfolder.clone(),
-                    typ: m.typ.clone(),
-                    local_path: m.local_path.clone(),
-                    download_error: m.download_error.clone(),
-                    metadata: m.metadata.clone(),
-                    registry_id: m.registry_id,
-                })
-                .collect()
-        } else {
+        if !matched.is_empty() {
             matched
+        } else {
+            let persisted: Vec<SavedMedia> = non_input
+                .iter()
+                .filter(|m| m.typ.eq_ignore_ascii_case("output"))
+                .cloned()
+                .collect();
+            if persisted.is_empty() {
+                non_input
+            } else {
+                persisted
+            }
         }
     } else {
-        poll.media
-            .iter()
-            .map(|m| SavedMedia {
-                node_id: m.node_id.clone(),
-                filename: m.filename.clone(),
-                subfolder: m.subfolder.clone(),
-                typ: m.typ.clone(),
-                local_path: m.local_path.clone(),
-                download_error: m.download_error.clone(),
-                metadata: m.metadata.clone(),
-                registry_id: m.registry_id,
-            })
-            .collect()
+        non_input
     };
 
     let duration_secs = extract_node_text(&poll, nodes.preview_seconds_node_id.as_deref())
@@ -1871,6 +1853,7 @@ async fn run_cover(args: &AudioGenArgs, ctx: &ToolContext) -> Result<String> {
             completion_notice: "The generated audio path will appear in chat automatically once rendering finishes.",
             output_dir,
             output_keys: AUDIO_OUTPUT_KEYS,
+            output_node_id: built.nodes.save_audio_node_id.clone(),
             media_noun: "audio",
             record_last_image: false,
             parent_image_id: None,
@@ -1940,6 +1923,7 @@ async fn run_txt2music(args: &AudioGenArgs, ctx: &ToolContext) -> Result<String>
             completion_notice: "The generated audio path will appear in chat automatically once rendering finishes.",
             output_dir,
             output_keys: AUDIO_OUTPUT_KEYS,
+            output_node_id: built.nodes.save_audio_node_id.clone(),
             media_noun: "audio",
             record_last_image: false,
             parent_image_id: None,
@@ -2029,6 +2013,7 @@ async fn run_transcribe(args: &AudioGenArgs, ctx: &ToolContext) -> Result<String
             completion_notice: "The transcribed `.abc` path will appear in chat automatically once transcription finishes.",
             output_dir,
             output_keys: TEXT_ONLY_OUTPUT_KEYS,
+            output_node_id: None,
             media_noun: "transcription",
             record_last_image: false,
             parent_image_id: None,
@@ -3239,5 +3224,163 @@ mod tests {
 
         let saved_abc = last_generated_abc_file("sess-yue2-comfy-e2e").unwrap();
         assert_eq!(std::fs::read_to_string(&saved_abc).unwrap(), sample_abc);
+    }
+
+    #[tokio::test]
+    async fn e2e_cover_ignores_load_audio_ui_preview_and_only_downloads_save_node() {
+        use axum::{
+            Json, Router,
+            extract::Query,
+            routing::{get, post},
+        };
+        use std::collections::HashMap;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let audio_out = tmp.path().join("audio_out");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&audio_out).unwrap();
+
+        let src_audio = audio_out.join("source_ref.flac");
+        let original_bytes = b"ORIGINAL-REF-AUDIO-BYTES";
+        std::fs::write(&src_audio, original_bytes).unwrap();
+
+        let sid = "sess-audio-cover-save-node-filter";
+        let a1 = crate::audio_registry::attach_audio(
+            sid,
+            &src_audio,
+            crate::audio_registry::AudioMetadata::default(),
+        )
+        .unwrap();
+        assert_eq!(a1.id, 1);
+
+        let node_ids: Arc<Mutex<(String, String, Option<String>)>> =
+            Arc::new(Mutex::new((String::new(), String::new(), None)));
+        let viewed_files: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let ids_prompt = node_ids.clone();
+        let ids_hist = node_ids.clone();
+        let viewed_ref = viewed_files.clone();
+
+        let app = Router::new()
+            .route(
+                "/api/upload/image",
+                post(|_body: axum::body::Bytes| async {
+                    Json(json!({ "name": "source_ref.flac", "subfolder": "" }))
+                }),
+            )
+            .route(
+                "/api/prompt",
+                post(move |body: String| {
+                    let ids = ids_prompt.clone();
+                    async move {
+                        let parsed: Value = serde_json::from_str(&body).unwrap();
+                        let prompt = parsed.get("prompt").unwrap();
+                        let obj = prompt.as_object().unwrap();
+                        let load_id = obj
+                            .iter()
+                            .find_map(|(k, v)| (v["class_type"] == "LoadAudio").then(|| k.clone()))
+                            .unwrap();
+                        let save_id = obj
+                            .iter()
+                            .find_map(|(k, v)| {
+                                (v["class_type"] == "SaveAudioAdvanced").then(|| k.clone())
+                            })
+                            .unwrap();
+                        let preview_id = obj.iter().find_map(|(k, v)| {
+                            (v["class_type"] == "PreviewAny").then(|| k.clone())
+                        });
+                        *ids.lock().unwrap() = (load_id, save_id, preview_id);
+                        Json(json!({ "prompt_id": "yue2-cover-filter" }))
+                    }
+                }),
+            )
+            .route(
+                "/api/history/yue2-cover-filter",
+                get(move || {
+                    let ids = ids_hist.clone();
+                    async move {
+                        let (load_id, save_id, preview_id) = ids.lock().unwrap().clone();
+                        let mut outputs = serde_json::Map::new();
+                        // LoadAudio emits a UI preview entry for the uploaded reference audio.
+                        outputs.insert(
+                            load_id,
+                            json!({
+                                "audio": [{
+                                    "filename": "source_ref.flac",
+                                    "subfolder": "",
+                                    "type": "input"
+                                }]
+                            }),
+                        );
+                        if let Some(pid) = preview_id {
+                            outputs.insert(pid, json!({ "text": ["X:1\nK:C\nC4 D4|\n"] }));
+                        }
+                        outputs.insert(
+                            save_id,
+                            json!({
+                                "audio": [{
+                                    "filename": "YuE2_cover_00001_.flac",
+                                    "subfolder": "audio",
+                                    "type": "output"
+                                }]
+                            }),
+                        );
+                        Json(json!({
+                            "yue2-cover-filter": {
+                                "status": { "status_str": "success", "completed": true },
+                                "outputs": Value::Object(outputs)
+                            }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/api/view",
+                get(move |Query(params): Query<HashMap<String, String>>| {
+                    let viewed = viewed_ref.clone();
+                    async move {
+                        let fname = params.get("filename").cloned().unwrap_or_default();
+                        viewed.lock().unwrap().push(fname);
+                        b"fLaC-GENERATED-COVER".to_vec()
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let ctx = test_ctx(&ws, Some(&audio_out), Some(sid));
+        let args: AudioGenArgs = serde_json::from_value(json!({
+            "action": "cover",
+            "audio": "a#1",
+            "style": "acoustic folk, warm guitar",
+            "wait": true,
+            "server_url": format!("http://{addr}")
+        }))
+        .unwrap();
+
+        let out = Tool::execute(args, &ctx).await.unwrap();
+        assert!(out.contains("YuE2_cover_00001_.flac"), "got:\n{out}");
+        assert_eq!(
+            *viewed_files.lock().unwrap(),
+            vec!["YuE2_cover_00001_.flac".to_string()],
+            "must never download LoadAudio input preview"
+        );
+        assert_eq!(
+            std::fs::read(&src_audio).unwrap(),
+            original_bytes,
+            "source reference audio on disk must remain untouched"
+        );
+
+        let expected_gen = dunce::canonicalize(audio_out.join("YuE2_cover_00001_.flac")).unwrap();
+        let a2 = crate::audio_registry::get_by_id(sid, 2).unwrap();
+        assert_eq!(a2.path, expected_gen);
+        assert_eq!(a2.parent_id, Some(1));
+
+        handle.abort();
     }
 }

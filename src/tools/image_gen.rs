@@ -21,11 +21,11 @@ use super::{
         AspectMismatchMode, ComfyTimeouts, InputImageSource, ModelScope, ModelsListRequest,
         ResolvedLora, SavedMedia, SubmitSpec, append_lora_triggers, build_client, chain_loras,
         check_comfy_node_exists, compute_resize_plan, download_server_input_image_bytes,
-        format_list_models_label, format_prompt_label, format_prompt_label_str, format_saved_media,
-        insert_lanczos_center_scale, list_models_for_scope, parse_aspect_ratio,
-        probe_input_image_dims, random_seed, resolve_input_image, resolve_lora_specs, snap_dim,
-        str_or_default, submit_with_bg_support, submit_with_bg_support_post_process,
-        upload_image_png_bytes, upload_source,
+        find_node_id_by_class, format_list_models_label, format_prompt_label,
+        format_prompt_label_str, format_saved_media, insert_lanczos_center_scale,
+        list_models_for_scope, parse_aspect_ratio, probe_input_image_dims, random_seed,
+        resolve_input_image, resolve_lora_specs, snap_dim, str_or_default, submit_with_bg_support,
+        submit_with_bg_support_post_process, upload_image_png_bytes, upload_source,
     },
     segment::ops::{MaskStats, compute_mask_stats, refine_mask},
 };
@@ -1287,6 +1287,7 @@ async fn run_edit(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
     }
 
     let graph = build_edit_graph(&params)?;
+    let save_image_node_id = find_node_id_by_class(&graph, "SaveImage");
     let label = format_prompt_label_str("edit", &params.prompt);
     let queued_summary = format_edit_queued(&params);
     let output_dir = resolve_image_output_dir(&ctx.config.comfyui, &ctx.root);
@@ -1305,6 +1306,7 @@ async fn run_edit(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
             completion_notice: "The generated image will appear in chat automatically once rendering finishes.",
             output_dir,
             output_keys: IMAGE_OUTPUT_KEYS,
+            output_node_id: save_image_node_id,
             media_noun: "image",
             record_last_image: true,
             parent_image_id,
@@ -1324,6 +1326,7 @@ async fn run_edit(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
 async fn run_txt2img(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
     let params = resolve_txt2img_params_with_default(args, &ctx.config.comfyui.image_preset)?;
     let graph = build_txt2img_graph(&params);
+    let save_image_node_id = find_node_id_by_class(&graph, "SaveImage");
 
     let timeouts = ComfyTimeouts::for_images(args.timeout_secs, &ctx.config.comfyui);
     let (client, base) = build_client(&args.server_url, ctx).await?;
@@ -1346,6 +1349,7 @@ async fn run_txt2img(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
             completion_notice: "The generated image will appear in chat automatically once rendering finishes.",
             output_dir,
             output_keys: IMAGE_OUTPUT_KEYS,
+            output_node_id: save_image_node_id,
             media_noun: "image",
             record_last_image: true,
             parent_image_id: None,
@@ -1394,6 +1398,7 @@ async fn run_img2img(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
     params.input_image = Some(upload_source(&client, &base, source, timeouts.request_secs).await?);
 
     let graph = build_txt2img_graph(&params);
+    let save_image_node_id = find_node_id_by_class(&graph, "SaveImage");
     let action_tag = format!("img2img ({})", params.preset.name());
     let label = format_prompt_label_str(&action_tag, &params.prompt);
     let queued_summary = format_txt2img_queued(&params);
@@ -1413,6 +1418,7 @@ async fn run_img2img(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
             completion_notice: "The generated image will appear in chat automatically once rendering finishes.",
             output_dir,
             output_keys: IMAGE_OUTPUT_KEYS,
+            output_node_id: save_image_node_id,
             media_noun: "image",
             record_last_image: true,
             parent_image_id,
@@ -1988,6 +1994,7 @@ async fn run_inpaint(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
     // Build graph while `params.input_image` / `params.mask_image` hold the
     // uploaded server filenames, then display friendly input names in summary.
     let graph = build_txt2img_graph(&params);
+    let save_image_node_id = find_node_id_by_class(&graph, "SaveImage");
     params.input_image = Some(display_input);
 
     let action_tag = format!("inpaint ({})", params.preset.name());
@@ -2014,6 +2021,7 @@ async fn run_inpaint(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
             completion_notice: "The inpainted image will appear in chat automatically once rendering and compositing finish.",
             output_dir,
             output_keys: IMAGE_OUTPUT_KEYS,
+            output_node_id: save_image_node_id,
             media_noun: "image",
             record_last_image: true,
             parent_image_id,
@@ -6727,6 +6735,162 @@ mod tests {
                     .any(|v| v["class_type"] == "DifferentialDiffusion")
             );
         }
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn run_edit_ignores_load_image_ui_preview_and_registers_save_image_only() {
+        use axum::{
+            Json, Router,
+            extract::Query,
+            routing::{get, post},
+        };
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+
+        let ws = tempfile::tempdir().unwrap();
+        let out_dir = tempfile::tempdir().unwrap();
+
+        let src_png = out_dir.path().join("canvas_src.png");
+        let mut src_buf = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_pixel(64, 64, image::Rgb([10, 20, 30]))
+            .write_to(&mut src_buf, image::ImageFormat::Png)
+            .unwrap();
+        let original_src_bytes = src_buf.into_inner();
+        std::fs::write(&src_png, &original_src_bytes).unwrap();
+
+        let mut gen_buf = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_pixel(64, 64, image::Rgb([200, 100, 50]))
+            .write_to(&mut gen_buf, image::ImageFormat::Png)
+            .unwrap();
+        let generated_bytes = gen_buf.into_inner();
+
+        let sid = "sess-image-edit-save-node-filter";
+        let reg = Arc::new(crate::attachments::SessionImageRegistry::new().unwrap());
+        let i1 = reg
+            .register_external_for_session(
+                Some(sid),
+                &src_png,
+                crate::attachments::ImageKind::Generated,
+                None,
+            )
+            .unwrap();
+        assert_eq!(i1.id, 1);
+
+        let viewed_files: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let viewed_ref = viewed_files.clone();
+        let gen_bytes_for_view = generated_bytes.clone();
+
+        let app = Router::new()
+            .route(
+                "/api/upload/image",
+                post(|_body: axum::body::Bytes| async {
+                    Json(json!({ "name": "canvas_src.png", "subfolder": "" }))
+                }),
+            )
+            .route(
+                "/api/prompt",
+                post(|| async { Json(json!({ "prompt_id": "edit-filter-1" })) }),
+            )
+            .route(
+                "/api/history/edit-filter-1",
+                get(|| async {
+                    // Node "4" (LoadImage) sorts AFTER node "10" (SaveImage) in BTreeMap.
+                    Json(json!({
+                        "edit-filter-1": {
+                            "status": { "completed": true, "status_str": "success" },
+                            "outputs": {
+                                "4": {
+                                    "images": [{
+                                        "filename": "canvas_src.png",
+                                        "subfolder": "",
+                                        "type": "input"
+                                    }]
+                                },
+                                "10": {
+                                    "images": [{
+                                        "filename": "edited_00001_.png",
+                                        "subfolder": "",
+                                        "type": "output"
+                                    }]
+                                }
+                            }
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/api/view",
+                get(move |Query(params): Query<HashMap<String, String>>| {
+                    let viewed = viewed_ref.clone();
+                    let bytes = gen_bytes_for_view.clone();
+                    async move {
+                        let fname = params.get("filename").cloned().unwrap_or_default();
+                        viewed.lock().unwrap().push(fname);
+                        bytes
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut cfg = crate::config::Config::default();
+        cfg.comfyui.server_url = format!("http://{addr}");
+        cfg.comfyui.allow_private = true;
+        cfg.comfyui.output_dir = out_dir.path().to_string_lossy().into_owned();
+        let ctx = ToolContext {
+            root: ws.path().to_path_buf(),
+            active_skill: None,
+            session_id: Some(sid.to_string()),
+            session_tools: crate::tools::SessionToolState::default(),
+            config: cfg,
+            attachments: Some(reg.clone()),
+            bg_tasks: None,
+            max_output_size: 16_384,
+        };
+
+        let args: ImageGenArgs = crate::tools::parse_args(
+            &json!({
+                "action": "edit",
+                "prompt": "make the lighting warmer",
+                "image": "i#1",
+                "wait": true
+            }),
+            Tool::NAME,
+        )
+        .unwrap();
+
+        let out = Tool::execute(args, &ctx).await.unwrap();
+        assert!(out.contains("(1 output(s))"), "got:\n{out}");
+        assert!(out.contains("edited_00001_.png"), "got:\n{out}");
+        assert_eq!(
+            *viewed_files.lock().unwrap(),
+            vec!["edited_00001_.png".to_string()],
+            "must never download LoadImage preview"
+        );
+        assert_eq!(
+            std::fs::read(&src_png).unwrap(),
+            original_src_bytes,
+            "source canvas PNG on disk must remain untouched"
+        );
+
+        let expected_gen = out_dir.path().join("edited_00001_.png");
+        assert_eq!(
+            crate::tools::comfyui::last_generated_image(sid).as_deref(),
+            Some(expected_gen.as_path())
+        );
+        let i2 = reg.get_by_id(2).expect("expected i#2 to be registered");
+        assert_eq!(i2.path, expected_gen);
+        assert_eq!(i2.parent_id, Some(1));
+        assert!(
+            reg.get_by_id(3).is_none(),
+            "LoadImage preview must not register a duplicate handle"
+        );
 
         handle.abort();
     }

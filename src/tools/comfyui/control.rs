@@ -335,7 +335,13 @@ pub(super) async fn run_fetch_output(args: &ComfyUiArgs, ctx: &ToolContext) -> R
         latest
     };
 
-    if run.outputs.is_empty() {
+    let downloadable: Vec<_> = run
+        .outputs
+        .into_iter()
+        .filter(|item| !item.typ.eq_ignore_ascii_case("input"))
+        .collect();
+
+    if downloadable.is_empty() {
         return Ok(format!(
             "ComfyUI run prompt_id={} (status={}) produced no downloadable outputs.",
             run.prompt_id, run.status_str
@@ -350,7 +356,7 @@ pub(super) async fn run_fetch_output(args: &ComfyUiArgs, ctx: &ToolContext) -> R
     let mut saved_videos: Vec<SavedMedia> = Vec::new();
     let mut saved_other: Vec<(String, SavedMedia)> = Vec::new();
 
-    for item in run.outputs {
+    for item in downloadable {
         let kind = classify_output(&item.filename);
         let dest_dir = match kind {
             OutputKind::Image | OutputKind::Other => &image_dir,

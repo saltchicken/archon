@@ -128,7 +128,7 @@ pub(in crate::tools) struct OutputItem {
 }
 
 /// A single generated image or video plus where (if anywhere) it was saved locally.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(in crate::tools) struct SavedMedia {
     pub node_id: String,
     pub filename: String,
@@ -866,6 +866,75 @@ pub(in crate::tools) fn extract_outputs(outputs: &Value, keys: &[&str]) -> Vec<O
     out
 }
 
+/// Find the node ID of the first node with `class_type` in a ComfyUI prompt graph.
+///
+/// Used by `image_gen`, `video_gen`, and `audio_gen` to pass the exact `Save*`
+/// node ID into [`SubmitSpec::output_node_id`] so UI previews emitted by loader
+/// nodes (`LoadVideo`, `LoadAudio`, `LoadImage`, `LoadImageMask`) are never
+/// confused with generated outputs.
+pub(in crate::tools) fn find_node_id_by_class(graph: &Value, class_type: &str) -> Option<String> {
+    let nodes = graph.as_object()?;
+    nodes.iter().find_map(|(id, node)| {
+        node.get("class_type")
+            .and_then(Value::as_str)
+            .filter(|ct| *ct == class_type)
+            .map(|_| id.clone())
+    })
+}
+
+/// Select generated media outputs from a ComfyUI `/history` `outputs` object.
+///
+/// 1. Always excludes items with `type == "input"` (those are uploaded input
+///    files echoed by loader nodes such as `LoadVideo`, `LoadAudio`, or
+///    `LoadImage`, never generated outputs).
+/// 2. When `output_node_id` is `Some(target_id)`, returns only items emitted by
+///    that exact save node when present. If the target node has not emitted
+///    anything yet and `allow_fallback` is `false` (the prompt's `status`
+///    reports `completed: false`), returns an empty vec so polling continues.
+/// 3. Otherwise (when `output_node_id` is `None`, or when `allow_fallback` is
+///    `true` and `target_id` is absent from `outputs`), falls back to all
+///    non-`"input"` items, preferring `type == "output"` over `"temp"` previews
+///    whenever any `"output"` item is present.
+pub(in crate::tools) fn select_generated_outputs(
+    outputs: &Value,
+    keys: &[&str],
+    output_node_id: Option<&str>,
+    allow_fallback: bool,
+) -> Vec<OutputItem> {
+    let all: Vec<OutputItem> = extract_outputs(outputs, keys)
+        .into_iter()
+        .filter(|item| !item.typ.eq_ignore_ascii_case("input"))
+        .collect();
+    if all.is_empty() {
+        return all;
+    }
+
+    if let Some(target_id) = output_node_id {
+        let matched: Vec<OutputItem> = all
+            .iter()
+            .filter(|item| item.node_id == target_id)
+            .cloned()
+            .collect();
+        if !matched.is_empty() {
+            return matched;
+        }
+        if !allow_fallback {
+            return Vec::new();
+        }
+    }
+
+    let persisted: Vec<OutputItem> = all
+        .iter()
+        .filter(|item| item.typ.eq_ignore_ascii_case("output"))
+        .cloned()
+        .collect();
+    if !persisted.is_empty() {
+        persisted
+    } else {
+        all
+    }
+}
+
 /// Combined media + text outputs returned from a completed ComfyUI `/history`
 /// poll (e.g. `SaveAudioAdvanced` audio files plus `PreviewAny` text nodes such
 /// as SheetSage2 ABC notation or YuE2 generated duration).
@@ -916,6 +985,7 @@ pub(in crate::tools) async fn poll_history_and_download<F>(
     timeouts: ComfyTimeouts,
     output_dir: &Path,
     output_keys: &[&str],
+    output_node_id: Option<&str>,
     media_noun: &str,
     mut on_progress: F,
 ) -> Result<PollResult>
@@ -956,6 +1026,7 @@ where
                 };
                 bail!("ComfyUI generation failed (prompt_id={prompt_id}): {detail}");
             }
+            let has_status = entry.get("status").is_some();
             let completed = entry
                 .get("status")
                 .and_then(|s| s.get("completed"))
@@ -971,7 +1042,12 @@ where
                         });
                     }
                 } else {
-                    let items = extract_outputs(outputs, output_keys);
+                    let items = select_generated_outputs(
+                        outputs,
+                        output_keys,
+                        output_node_id,
+                        completed || !has_status,
+                    );
                     if !items.is_empty() {
                         let mut saved: Vec<SavedMedia> = Vec::with_capacity(items.len());
                         for item in items {
@@ -1036,6 +1112,7 @@ where
 
 /// Submit a workflow graph to ComfyUI, poll until completion, and return both
 /// downloaded media and any `PreviewAny` text outputs synchronously.
+#[allow(clippy::too_many_arguments)]
 pub(in crate::tools) async fn submit_and_collect_full(
     client: &Client,
     base: &Url,
@@ -1043,6 +1120,7 @@ pub(in crate::tools) async fn submit_and_collect_full(
     timeouts: ComfyTimeouts,
     output_dir: &Path,
     output_keys: &[&str],
+    output_node_id: Option<&str>,
     media_noun: &str,
 ) -> Result<PollResult> {
     let prompt_id = submit_prompt(client, base, graph, timeouts.request_secs).await?;
@@ -1054,6 +1132,7 @@ pub(in crate::tools) async fn submit_and_collect_full(
         timeouts,
         output_dir,
         output_keys,
+        output_node_id,
         media_noun,
         emit_progress,
     )
@@ -1157,6 +1236,12 @@ pub(in crate::tools) struct SubmitSpec<'a> {
     pub completion_notice: &'a str,
     pub output_dir: PathBuf,
     pub output_keys: &'static [&'static str],
+    /// Optional ComfyUI graph node ID of the terminal `Save*` node (`SaveImage`,
+    /// `SaveVideo`, `SaveAudioAdvanced`). When set, polling extracts and
+    /// downloads only that node's outputs so UI previews emitted by loader
+    /// nodes (`LoadVideo`, `LoadAudio`, `LoadImage`, `LoadImageMask`) are never
+    /// downloaded, displayed, or registered as generated outputs.
+    pub output_node_id: Option<String>,
     pub media_noun: &'static str,
     pub record_last_image: bool,
     /// Optional `#id` of the primary input image used to produce this output
@@ -1197,6 +1282,7 @@ where
         let cancel_prompt_id = prompt_id.clone();
         let output_dir_bg = spec.output_dir.clone();
         let output_keys = spec.output_keys;
+        let output_node_id_bg = spec.output_node_id.clone();
         let media_noun = spec.media_noun;
         let record_last_image = spec.record_last_image;
         let parent_image_id = spec.parent_image_id;
@@ -1224,6 +1310,7 @@ where
                     timeouts,
                     &output_dir_bg,
                     output_keys,
+                    output_node_id_bg.as_deref(),
                     media_noun,
                     |status| progress.report(status),
                 )
@@ -1267,6 +1354,7 @@ where
         timeouts,
         &spec.output_dir,
         spec.output_keys,
+        spec.output_node_id.as_deref(),
         spec.media_noun,
     )
     .await?;
@@ -1384,7 +1472,16 @@ pub(in crate::tools) fn record_generated_image_path(session_id: Option<&str>, pa
 }
 
 pub(in crate::tools) fn record_generated_images(session_id: Option<&str>, saved: &[SavedMedia]) {
-    let Some(path) = saved.iter().rev().find_map(|img| img.local_path.as_ref()) else {
+    let generated_iter = saved
+        .iter()
+        .rev()
+        .filter(|img| !img.typ.eq_ignore_ascii_case("input"));
+    let path = generated_iter
+        .clone()
+        .find(|img| img.typ.eq_ignore_ascii_case("output") && img.local_path.is_some())
+        .or_else(|| generated_iter.clone().find(|img| img.local_path.is_some()))
+        .and_then(|img| img.local_path.as_ref());
+    let Some(path) = path else {
         return;
     };
     record_generated_image_path(session_id, path.clone());
@@ -1401,6 +1498,9 @@ pub(in crate::tools) fn register_generated_images_in_registry(
     parent_id: Option<u64>,
 ) {
     for img in saved {
+        if img.typ.eq_ignore_ascii_case("input") {
+            continue;
+        }
         if let Some(path) = img.local_path.as_ref()
             && let Some(entry) = registry.register_external_for_session(
                 session_id,
@@ -2803,5 +2903,166 @@ mod tests {
             canon_gen
         );
         assert_eq!(resolve_input_audio_local("a#3", &ctx).unwrap(), canon_gen);
+    }
+
+    #[test]
+    fn find_node_id_by_class_locates_save_nodes() {
+        let graph = json!({
+            "4": { "class_type": "LoadImage", "inputs": { "image": "src.png" } },
+            "10": { "class_type": "SaveImage", "inputs": { "filename_prefix": "out" } },
+            "19": { "class_type": "SaveVideo", "inputs": { "filename_prefix": "vid" } }
+        });
+        assert_eq!(
+            find_node_id_by_class(&graph, "SaveImage").as_deref(),
+            Some("10")
+        );
+        assert_eq!(
+            find_node_id_by_class(&graph, "SaveVideo").as_deref(),
+            Some("19")
+        );
+        assert_eq!(find_node_id_by_class(&graph, "SaveAudioAdvanced"), None);
+    }
+
+    #[test]
+    fn select_generated_outputs_prefers_save_node_and_excludes_input_previews() {
+        // BTreeMap iterates "19" before "6" lexicographically — exactly the
+        // ordering that made `.last()` pick LoadVideo ("6") over SaveVideo ("19").
+        let outputs = json!({
+            "6": {
+                "images": [{
+                    "filename": "MiniMax_H3_00022_.mp4",
+                    "subfolder": "",
+                    "type": "input"
+                }]
+            },
+            "7": {
+                "images": [{
+                    "filename": "preview_tmp.mp4",
+                    "subfolder": "",
+                    "type": "temp"
+                }]
+            },
+            "19": {
+                "images": [{
+                    "filename": "MiniMax_H3_00002_.mp4",
+                    "subfolder": "video",
+                    "type": "output"
+                }]
+            }
+        });
+
+        let matched =
+            select_generated_outputs(&outputs, &["images", "videos", "gifs"], Some("19"), true);
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].node_id, "19");
+        assert_eq!(matched[0].filename, "MiniMax_H3_00002_.mp4");
+
+        // Even if a non-save node somehow emitted `type: "output"`, targeting the
+        // save node ID still returns ONLY the save node's output.
+        let both_output = json!({
+            "6": {
+                "images": [{
+                    "filename": "MiniMax_H3_00022_.mp4",
+                    "subfolder": "",
+                    "type": "output"
+                }]
+            },
+            "19": {
+                "images": [{
+                    "filename": "MiniMax_H3_00002_.mp4",
+                    "subfolder": "video",
+                    "type": "output"
+                }]
+            }
+        });
+        let matched_strict =
+            select_generated_outputs(&both_output, &["images", "videos"], Some("19"), true);
+        assert_eq!(matched_strict.len(), 1);
+        assert_eq!(matched_strict[0].filename, "MiniMax_H3_00002_.mp4");
+
+        // While still running (`allow_fallback = false`) and target save node
+        // hasn't emitted yet, do not prematurely return another node's output.
+        let partial = json!({
+            "7": {
+                "images": [{
+                    "filename": "preview_tmp.mp4",
+                    "subfolder": "",
+                    "type": "temp"
+                }]
+            }
+        });
+        assert!(
+            select_generated_outputs(&partial, &["images"], Some("19"), false).is_empty(),
+            "must keep polling while target save node is pending"
+        );
+
+        // Fallback (e.g. mock server with hardcoded node ID "92") excludes
+        // `type == "input"` and prefers `type == "output"` over `"temp"`.
+        let fallback_outputs = json!({
+            "6": {
+                "images": [{ "filename": "ref.png", "subfolder": "", "type": "input" }]
+            },
+            "7": {
+                "images": [{ "filename": "preview.png", "subfolder": "", "type": "temp" }]
+            },
+            "92": {
+                "images": [{ "filename": "gen.png", "subfolder": "", "type": "output" }]
+            }
+        });
+        let fallback = select_generated_outputs(&fallback_outputs, &["images"], Some("10"), true);
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].filename, "gen.png");
+
+        // Input-only outputs never count as generated outputs.
+        let input_only = json!({
+            "6": {
+                "images": [{ "filename": "ref.png", "subfolder": "", "type": "input" }]
+            }
+        });
+        assert!(select_generated_outputs(&input_only, &["images"], None, true).is_empty());
+    }
+
+    #[test]
+    fn record_and_register_generated_images_ignore_input_items() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gen_path = tmp.path().join("gen.png");
+        let ref_path = tmp.path().join("ref.png");
+        image::RgbImage::new(8, 8).save(&gen_path).unwrap();
+        image::RgbImage::new(8, 8).save(&ref_path).unwrap();
+
+        let mut saved = vec![
+            SavedMedia {
+                node_id: "10".into(),
+                filename: "gen.png".into(),
+                subfolder: String::new(),
+                typ: "output".into(),
+                local_path: Some(gen_path.clone()),
+                download_error: None,
+                metadata: None,
+                registry_id: None,
+            },
+            SavedMedia {
+                node_id: "4".into(),
+                filename: "ref.png".into(),
+                subfolder: String::new(),
+                typ: "input".into(),
+                local_path: Some(ref_path.clone()),
+                download_error: None,
+                metadata: None,
+                registry_id: None,
+            },
+        ];
+
+        let sid = "test-ignore-input-images";
+        record_generated_images(Some(sid), &saved);
+        assert_eq!(
+            last_generated_image(sid).as_deref(),
+            Some(gen_path.as_path())
+        );
+
+        let reg = crate::attachments::SessionImageRegistry::new().unwrap();
+        register_generated_images_in_registry(&reg, Some(sid), &mut saved, None);
+        assert!(saved[0].registry_id.is_some());
+        assert!(saved[1].registry_id.is_none());
     }
 }
