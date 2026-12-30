@@ -127,6 +127,13 @@ const INPAINT_MAX_WORK_AREA: f64 = (DEFAULT_WIDTH as f64) * (DEFAULT_HEIGHT as f
 const INPAINT_AUTO_CROP_MAX_AREA_RATIO: f64 = 0.60;
 
 // ── Outpaint defaults ────────────────────────────────────────────────────────
+/// Default denoise for `outpaint`: `1.0` so `SetLatentNoiseMask` generates the
+/// newly padded border from full noise (the padded region is blurred edge fill,
+/// not real image content to preserve).
+const OUTPAINT_DEFAULT_DENOISE: f64 = 1.0;
+/// Default inward feather band width (px) along expanded seams for seamless
+/// `DifferentialDiffusion` + pixel-space alpha compositing.
+const OUTPAINT_DEFAULT_MASK_FEATHER: f32 = 32.0;
 /// Maximum allowed outpainted canvas side length (px).
 const OUTPAINT_MAX_CANVAS_DIM: u32 = 8192;
 
@@ -882,6 +889,28 @@ fn resolve_inpaint_params_with_default(
 #[cfg(test)]
 fn resolve_inpaint_params(args: &ImageGenArgs) -> Result<ResolvedTxt2Img> {
     resolve_inpaint_params_with_default(args, "")
+}
+
+/// Resolve outpaint parameters from args, using an optional default preset name.
+///
+/// Applies `OUTPAINT_DEFAULT_DENOISE` (`1.0`) when `denoise` is omitted so the
+/// padded border generates from pure noise while unmasked pixels stay untouched.
+fn resolve_outpaint_params_with_default(
+    args: &ImageGenArgs,
+    configured_preset: &str,
+) -> Result<ResolvedTxt2Img> {
+    let mut p = resolve_txt2img_params_with_default(args, configured_preset)?;
+    if args.denoise.is_none() {
+        p.denoise = OUTPAINT_DEFAULT_DENOISE;
+    }
+    p.input_needs_resize = false;
+    p.is_outpaint = true;
+    Ok(p)
+}
+
+#[cfg(test)]
+fn resolve_outpaint_params(args: &ImageGenArgs) -> Result<ResolvedTxt2Img> {
+    resolve_outpaint_params_with_default(args, "")
 }
 
 // ── ComfyUI node graph ───────────────────────────────────────────────────────
@@ -2091,6 +2120,23 @@ impl OutpaintPadding {
     }
 }
 
+/// Prepared local buffers and geometry for an `outpaint` run.
+struct PreparedOutpaint {
+    /// Padded canvas holding the untouched original image at `(pad.left, pad.top)`
+    /// and mirror+blurred border filler outside (used as base for stitching).
+    canvas_rgba: RgbaImage,
+    /// Full-resolution `(out_w, out_h)` stitch mask (`255` outside original,
+    /// smoothstep inward ramp on expanded edges only, `0` in original interior).
+    stitch_mask: GrayImage,
+    padding: OutpaintPadding,
+    out_dims: (u32, u32),
+    work_dims: (u32, u32),
+    work_image_png: Vec<u8>,
+    work_mask_soft: GrayImage,
+    is_soft_mask: bool,
+    feather_px: u32,
+}
+
 /// Resolved outpaint canvas geometry and aligned ComfyUI working dimensions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct OutpaintGeometry {
@@ -2230,17 +2276,193 @@ fn plan_outpaint_geometry(
     })
 }
 
-/// Run the canvas-expanding `outpaint` action via the Qwen Image 2.1 edit pipeline.
-///
-/// Computes the expanded target canvas from `pad_*` margins, `aspect_ratio`, or
-/// `width`×`height`, passes the input image uncropped to Qwen Image 2.1, and
-/// samples onto an `EmptyLatentImage` sized to the expanded canvas so Qwen
-/// reframes and fills the new region. The whole frame is re-rendered, so the
-/// interior is not preserved bit-identically.
-async fn run_outpaint(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
-    if args.prompt.trim().is_empty() {
-        bail!("A non-empty `prompt` is required for image_gen outpaint.");
+/// Mirror-reflect a signed coordinate into `[0, len - 1]` (safe for padding
+/// wider than the source dimension).
+fn reflect_coord(i: i64, len: u32) -> u32 {
+    if len <= 1 {
+        return 0;
     }
+    let max = i64::from(len - 1);
+    let period = 2 * max;
+    let m = i.rem_euclid(period);
+    if m <= max {
+        m as u32
+    } else {
+        (period - m) as u32
+    }
+}
+
+/// Build an expanded `(out_w, out_h)` canvas where the padded exterior is
+/// pre-filled with a smoothly blurred mirror-reflection of `orig` (avoiding
+/// black/white VAE boundary halos) and the original pixels sit crisply at
+/// `(pad.left, pad.top)`.
+fn build_outpaint_canvas(orig: &RgbaImage, pad: OutpaintPadding) -> RgbaImage {
+    let (img_w, img_h) = orig.dimensions();
+    let out_w = img_w + pad.left + pad.right;
+    let out_h = img_h + pad.top + pad.bottom;
+
+    let mut reflected = RgbaImage::new(out_w, out_h);
+    let pl = i64::from(pad.left);
+    let pt = i64::from(pad.top);
+    for y in 0..out_h {
+        let sy = reflect_coord(i64::from(y) - pt, img_h);
+        for x in 0..out_w {
+            let sx = reflect_coord(i64::from(x) - pl, img_w);
+            reflected.put_pixel(x, y, *orig.get_pixel(sx, sy));
+        }
+    }
+
+    // Fast 4x-downscaled Gaussian blur (~sigma 16 at full res) for the border
+    // backdrop so the VAE sees smooth color/luminance continuity without
+    // mirrored structure or sharp black/white discontinuities.
+    let small_w = (out_w / 4).max(1);
+    let small_h = (out_h / 4).max(1);
+    let small = imageops::resize(&reflected, small_w, small_h, FilterType::Triangle);
+    let blurred_small = imageops::blur(&small, 4.0);
+    let mut canvas = imageops::resize(&blurred_small, out_w, out_h, FilterType::Triangle);
+
+    // Paste crisp untouched original pixels back into the interior.
+    imageops::replace(&mut canvas, orig, pl, pt);
+    canvas
+}
+
+/// Build the full-resolution outpaint mask:
+/// - Newly padded exterior pixels = `255` (100% generated).
+/// - Original interior beyond `feather_px` from any *expanded* edge = `0`
+///   (preserved bit-identically).
+/// - Within `feather_px` inward from any expanded edge (`pad > 0`), C1-smooth
+///   smoothstep ramp from `255` at the seam to `0` inside. Unexpanded edges
+///   stay `0` all the way to the border.
+fn build_outpaint_mask(img_w: u32, img_h: u32, pad: OutpaintPadding, feather_px: u32) -> GrayImage {
+    let out_w = img_w + pad.left + pad.right;
+    let out_h = img_h + pad.top + pad.bottom;
+    let mut mask = GrayImage::new(out_w, out_h);
+
+    let smoothstep = |dist: u32| -> f32 {
+        if feather_px == 0 || dist >= feather_px {
+            return 0.0;
+        }
+        let t = 1.0 - (dist as f32 / feather_px as f32);
+        t * t * (3.0 - 2.0 * t)
+    };
+
+    let x_end = pad.left + img_w;
+    let y_end = pad.top + img_h;
+    for y in 0..out_h {
+        let in_y = y >= pad.top && y < y_end;
+        for x in 0..out_w {
+            let in_x = x >= pad.left && x < x_end;
+            if !in_x || !in_y {
+                mask.put_pixel(x, y, Luma([255]));
+                continue;
+            }
+            let mut w = 0.0f32;
+            if feather_px > 0 {
+                if pad.left > 0 {
+                    w = w.max(smoothstep(x - pad.left));
+                }
+                if pad.right > 0 {
+                    w = w.max(smoothstep((x_end - 1) - x));
+                }
+                if pad.top > 0 {
+                    w = w.max(smoothstep(y - pad.top));
+                }
+                if pad.bottom > 0 {
+                    w = w.max(smoothstep((y_end - 1) - y));
+                }
+            }
+            let v = (w * 255.0).round().clamp(0.0, 255.0) as u8;
+            mask.put_pixel(x, y, Luma([v]));
+        }
+    }
+    mask
+}
+
+/// Prepare padded canvas, inward-feathered mask, and aligned working PNG bytes
+/// for an `outpaint` run.
+#[allow(clippy::too_many_arguments)]
+fn prepare_outpaint_inputs(
+    image_bytes: &[u8],
+    pad_left: Option<u32>,
+    pad_right: Option<u32>,
+    pad_top: Option<u32>,
+    pad_bottom: Option<u32>,
+    aspect_ratio: &str,
+    target_width: Option<u32>,
+    target_height: Option<u32>,
+    feather: f32,
+    latent_type: LatentType,
+) -> Result<PreparedOutpaint> {
+    let orig_dyn = image::load_from_memory(image_bytes)
+        .context("Failed to decode input image for `image_gen outpaint`")?;
+    let orig_rgba = orig_dyn.to_rgba8();
+    let (img_w, img_h) = orig_rgba.dimensions();
+
+    let OutpaintGeometry {
+        padding,
+        out_dims,
+        work_dims,
+    } = plan_outpaint_geometry(
+        img_w,
+        img_h,
+        pad_left,
+        pad_right,
+        pad_top,
+        pad_bottom,
+        aspect_ratio,
+        target_width,
+        target_height,
+        latent_type,
+    )?;
+
+    let max_feather = (img_w.min(img_h) / 2) as f32;
+    let feather_px = if feather.is_finite() {
+        feather.clamp(0.0, max_feather).round() as u32
+    } else {
+        OUTPAINT_DEFAULT_MASK_FEATHER.min(max_feather).round() as u32
+    };
+
+    let canvas_rgba = build_outpaint_canvas(&orig_rgba, padding);
+    let stitch_mask = build_outpaint_mask(img_w, img_h, padding, feather_px);
+
+    let canvas_rgb = DynamicImage::ImageRgba8(canvas_rgba.clone()).to_rgb8();
+    let work_rgb = if canvas_rgb.dimensions() == work_dims {
+        canvas_rgb
+    } else {
+        imageops::resize(&canvas_rgb, work_dims.0, work_dims.1, FilterType::Lanczos3)
+    };
+    let work_image_png = encode_rgb_png(&work_rgb)?;
+
+    let work_mask_soft = if stitch_mask.dimensions() == work_dims {
+        stitch_mask.clone()
+    } else {
+        imageops::resize(&stitch_mask, work_dims.0, work_dims.1, FilterType::Triangle)
+    };
+    let is_soft_mask = work_mask_soft.as_raw().iter().any(|&v| v > 0 && v < 255);
+
+    Ok(PreparedOutpaint {
+        canvas_rgba,
+        stitch_mask,
+        padding,
+        out_dims,
+        work_dims,
+        work_image_png,
+        work_mask_soft,
+        is_soft_mask,
+        feather_px,
+    })
+}
+
+/// Run the canvas-expanding `outpaint` action.
+///
+/// Expands the input image by explicit `pad_*` margins or to a target
+/// `aspect_ratio`/`width`×`height`, pre-fills the padded border with a
+/// mirror+blurred continuation, feathers inward along expanded seams only,
+/// runs ComfyUI `LoadImageMask(red) → SetLatentNoiseMask` (+ `DifferentialDiffusion`
+/// when available), and stitches the result back onto the padded canvas so the
+/// original interior stays bit-identical.
+async fn run_outpaint(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
+    let mut params = resolve_outpaint_params_with_default(args, &ctx.config.comfyui.image_preset)?;
 
     let img_source = resolve_input_image(&args.image, ctx).await?;
     let parent_image_id = match &img_source {
@@ -2249,64 +2471,130 @@ async fn run_outpaint(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> 
         }
         InputImageSource::ServerFilename(_) => None,
     };
+    let display_input = match &img_source {
+        InputImageSource::LocalUpload(p) => p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("image")
+            .to_string(),
+        InputImageSource::ServerFilename(s) => s.clone(),
+    };
 
     let timeouts = ComfyTimeouts::for_images(args.timeout_secs, &ctx.config.comfyui);
     let (client, base) = build_client(&args.server_url, ctx).await?;
+    let image_bytes = load_source_bytes(&client, &base, &img_source, timeouts.request_secs).await?;
 
-    // Probe input dims to compute the expanded target canvas.
-    let canvas_dims = probe_input_image_dims(&client, &base, &img_source).await;
-    let (img_w, img_h) = canvas_dims
-        .ok_or_else(|| anyhow::anyhow!("Could not probe input image dimensions for outpaint."))?;
+    let pad_left = args.pad_left;
+    let pad_right = args.pad_right;
+    let pad_top = args.pad_top;
+    let pad_bottom = args.pad_bottom;
+    let aspect_ratio = args.aspect_ratio.clone();
+    let target_width = args.width;
+    let target_height = args.height;
+    let feather = args.mask_feather.unwrap_or(OUTPAINT_DEFAULT_MASK_FEATHER);
+    let latent_type = params.latent_type;
 
-    let OutpaintGeometry { out_dims, .. } = plan_outpaint_geometry(
-        img_w,
-        img_h,
-        args.pad_left,
-        args.pad_right,
-        args.pad_top,
-        args.pad_bottom,
-        &args.aspect_ratio,
-        args.width,
-        args.height,
-        LatentType::Flux2,
-    )?;
-    let (out_w, out_h) = out_dims;
+    let prepared = tokio::task::spawn_blocking(move || {
+        prepare_outpaint_inputs(
+            &image_bytes,
+            pad_left,
+            pad_right,
+            pad_top,
+            pad_bottom,
+            &aspect_ratio,
+            target_width,
+            target_height,
+            feather,
+            latent_type,
+        )
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("Outpaint preparation task panicked: {e}"))??;
 
-    // Reframe note: input aspect vs expanded target.
-    let plan = compute_resize_plan(
-        canvas_dims,
-        (out_w, out_h),
-        "canvas (<image1>)",
-        AspectMismatchMode::Reframe,
-    );
-
-    // Upload the input image as the Qwen canvas.
-    let canvas = upload_source(&client, &base, img_source, timeouts.request_secs).await?;
-
-    let params = ResolvedEdit {
-        unet_name: str_or_default(&args.unet_name, EDIT_DEFAULT_UNET),
-        clip_name: str_or_default(&args.clip_name, EDIT_DEFAULT_CLIP),
-        vae_name: str_or_default(&args.vae_name, EDIT_DEFAULT_VAE),
-        images: vec![canvas],
-        prompt: args.prompt.trim().to_string(),
-        negative_prompt: args.negative_prompt.as_deref().unwrap_or("").trim().to_string(),
-        width: out_w,
-        height: out_h,
-        crop_note: plan.crop_note,
-        seed: args.seed.unwrap_or_else(random_seed),
-        steps: args.steps.unwrap_or(EDIT_DEFAULT_STEPS),
-        cfg: args.cfg.unwrap_or(EDIT_DEFAULT_CFG),
-        sampler_name: str_or_default(&args.sampler_name, EDIT_DEFAULT_SAMPLER),
-        scheduler: str_or_default(&args.scheduler, EDIT_DEFAULT_SCHEDULER),
-        denoise: args.denoise.unwrap_or(EDIT_DEFAULT_DENOISE),
-        filename_prefix: str_or_default(&args.filename_prefix, "image_outpaint"),
+    let use_diff_diff = if prepared.is_soft_mask {
+        check_comfy_node_exists(
+            &client,
+            &base,
+            "DifferentialDiffusion",
+            timeouts.request_secs,
+        )
+        .await
+    } else {
+        false
     };
 
-    let graph = build_edit_graph(&params)?;
-    let label = format_prompt_label_str("outpaint", &params.prompt);
-    let queued_summary = format_edit_queued(&params);
+    let work_mask_for_upload = prepared.work_mask_soft.clone();
+    let binarize_for_comfy = prepared.is_soft_mask && !use_diff_diff;
+    let work_mask_png = tokio::task::spawn_blocking(move || {
+        encode_mask_as_rgb_png(&work_mask_for_upload, binarize_for_comfy)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("Outpaint mask encoding task panicked: {e}"))??;
+
+    let upload_img_name = format!("archon_outpaint_img_{}.png", params.seed);
+    let upload_mask_name = format!("archon_outpaint_mask_{}.png", params.seed);
+    let server_img = upload_image_png_bytes(
+        &client,
+        &base,
+        &upload_img_name,
+        prepared.work_image_png,
+        timeouts.request_secs,
+    )
+    .await?;
+    let server_mask = upload_image_png_bytes(
+        &client,
+        &base,
+        &upload_mask_name,
+        work_mask_png,
+        timeouts.request_secs,
+    )
+    .await?;
+
+    let (out_w, out_h) = prepared.out_dims;
+    let orig_w = out_w - prepared.padding.left - prepared.padding.right;
+    let orig_h = out_h - prepared.padding.top - prepared.padding.bottom;
+    params.width = prepared.work_dims.0;
+    params.height = prepared.work_dims.1;
+    params.output_dims = Some((out_w, out_h));
+    params.input_image = Some(server_img);
+    params.mask_image = Some(server_mask);
+    params.input_needs_resize = false;
+    params.use_differential_diffusion = use_diff_diff;
+
+    let mut detail = format!(
+        "{orig_w}x{orig_h} -> {out_w}x{out_h} (pad L={} R={} T={} B={}, work {}x{}, feather={}px",
+        prepared.padding.left,
+        prepared.padding.right,
+        prepared.padding.top,
+        prepared.padding.bottom,
+        prepared.work_dims.0,
+        prepared.work_dims.1,
+        prepared.feather_px
+    );
+    if use_diff_diff {
+        detail.push_str(", diff_diff=on");
+    }
+    detail.push(')');
+    params.inpaint_detail = Some(detail);
+
+    let graph = build_txt2img_graph(&params);
+    params.input_image = Some(display_input);
+
+    let action_tag = format!("outpaint ({})", params.preset.name());
+    let label = format_prompt_label_str(&action_tag, &params.prompt);
+    let queued_summary = format_txt2img_queued(&params);
     let output_dir = resolve_image_output_dir(&ctx.config.comfyui, &ctx.root);
-    submit_with_bg_support(
+
+    let canvas_for_stitch = prepared.canvas_rgba;
+    let mask_for_stitch = prepared.stitch_mask;
+    let full_rect = CropRect {
+        x: 0,
+        y: 0,
+        width: out_w,
+        height: out_h,
+    };
+
+    submit_with_bg_support_post_process(
         client,
         base,
         graph,
@@ -2316,16 +2604,36 @@ async fn run_outpaint(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> 
         SubmitSpec {
             tool_name: "image_gen:outpaint",
             label,
-            queued_header: "Qwen Image 2.1 outpaint",
+            queued_header: "Outpaint generation",
             queued_summary,
-            completion_notice: "The outpainted image will appear in chat automatically once rendering finishes.",
+            completion_notice: "The outpainted image will appear in chat automatically once rendering and compositing finish.",
             output_dir,
             output_keys: IMAGE_OUTPUT_KEYS,
             media_noun: "image",
             record_last_image: true,
             parent_image_id,
         },
-        move |base, saved| format_edit_result(base, &params, saved),
+        Some(move |media: &mut [SavedMedia]| -> Result<()> {
+            for item in media.iter() {
+                if let Some(local_path) = &item.local_path {
+                    let rendered = image::open(local_path).with_context(|| {
+                        format!(
+                            "Failed to open downloaded outpaint output '{}' for stitching",
+                            local_path.display()
+                        )
+                    })?;
+                    let stitched = stitch_inpaint_image(
+                        &canvas_for_stitch,
+                        &rendered,
+                        full_rect,
+                        &mask_for_stitch,
+                    )?;
+                    save_stitched_png(&stitched, local_path)?;
+                }
+            }
+            Ok(())
+        }),
+        move |base, poll| Ok(format_txt2img_result(base, &params, &poll.media)),
     )
     .await
 }
@@ -2513,7 +2821,7 @@ pub struct Tool;
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "image_gen";
-    const DESCRIPTION: &'static str = "Generate, edit, inpaint, or outpaint images via a local or remote ComfyUI server (configured under `[comfyui]` in config). For `txt2img`, `img2img`, and `edit`, output resolution and aspect ratio are predetermined (default 1200x1600 portrait 3:4; pass `aspect_ratio=\"4:3\"` or `width=1600, height=1200` for landscape); for `inpaint`, the original image's exact dimensions and unmasked pixels are preserved bit-identically; for `outpaint`, the canvas expands outward via the Qwen Image 2.1 edit pipeline (the whole frame is re-rendered, so the interior is not preserved bit-identically). Actions: `edit` (apply an edit instruction using Qwen Image 2.1; pass `image=` as the canvas `<image1>` and optional `reference_images=[...]` for reference images `<image2>`, `<image3>`, ... — accepts local paths, ComfyUI filenames, or session selectors `attachment`, `attachment:1`, `last_generated`; in multi-image prompts refer to images as `<image1>`, `<image2>`, ...; `<image1>` is passed uncropped while sampling onto the predetermined target canvas), `txt2img` (generate an image from a text prompt using equal first-class `preset` profiles — `\"krea2\"` for Krea2 Turbo (8 steps, cfg 1.0, `euler`/`simple`, `zero_out` negative, standard latent) or `\"moss_image\"` for MOSS-Image SFT (25 steps, cfg 2.5, `er_sde`/`simple`, encoded negative prompt with recommended default, FLUX.2 latent with 16px alignment, optional `slg=true` for Skip Layer Guidance); omit `preset` to use `[comfyui] image_preset` or `\"krea2\"`; supports stacking LoRAs via `loras` and per-call overrides for `unet_name`, `clip_name`, `clip_type`, `vae_name`, `latent_type`, `negative_mode`, `negative_prompt`, and sampler settings), `img2img` (re-render an input image with a text prompt onto the predetermined target canvas using Lanczos-3 + center-crop scaling without skewing when input dimensions differ; uses the same `preset` profiles, LoRA stacking, `slg`, and overrides as `txt2img`; pass `image=` or attach in the TUI, and set `denoise` < 1.0 to preserve structure), `inpaint` (mask-guided inpainting using the same `preset` profiles, LoRA stacking, `slg`, and overrides; pass `image=` + `mask=` — e.g. an `i#N` mask from `segment mask` — plus optional `mask_dilate` (default 8px), `mask_feather` (default 6px), `invert_mask`, `inpaint_mode=\"auto\"|\"crop\"|\"full\"`, `context_padding` (default 2.0), and `denoise` (default 0.85); automatically crops and upscales localized masks for high latent detail, wires `LoadImageMask(red) → SetLatentNoiseMask` + `DifferentialDiffusion`, and stitches masked pixels back onto the untouched original image so unmasked pixels remain bit-identical), `outpaint` (expand an existing image's canvas outward using the Qwen Image 2.1 edit pipeline; pass `image=` + `prompt=` describing the full scene plus explicit `pad_left`/`pad_right`/`pad_top`/`pad_bottom` pixels OR a wider/taller `aspect_ratio` / `width`×`height`; the input is passed uncropped and sampled onto an `EmptyLatentImage` sized to the expanded canvas so Qwen reframes and fills the new region; the whole frame is re-rendered, so the interior is not preserved bit-identically), `list_models` (list installed image models and LoRAs from ComfyUI, strictly scoped to `[comfyui.model_prefixes].image` and grouped by model family prefix; optionally filter with `folder=` and `query=`). In interactive sessions, generation/editing/inpainting/outpainting actions submit immediately and poll/download asynchronously in the background so the image appears in chat automatically when finished (pass `wait=true` to block until completion). Use `/jobs` to inspect or cancel Archon background tasks, or `comfyui` (`queue`, `history`, `interrupt`) to inspect/control ComfyUI directly.";
+    const DESCRIPTION: &'static str = "Generate, edit, inpaint, or outpaint images via a local or remote ComfyUI server (configured under `[comfyui]` in config). For `txt2img`, `img2img`, and `edit`, output resolution and aspect ratio are predetermined (default 1200x1600 portrait 3:4; pass `aspect_ratio=\"4:3\"` or `width=1600, height=1200` for landscape); for `inpaint`, the original image's exact dimensions and unmasked pixels are preserved bit-identically; for `outpaint`, the canvas expands outward while preserving the original interior bit-identically. Actions: `edit` (apply an edit instruction using Qwen Image 2.1; pass `image=` as the canvas `<image1>` and optional `reference_images=[...]` for reference images `<image2>`, `<image3>`, ... — accepts local paths, ComfyUI filenames, or session selectors `attachment`, `attachment:1`, `last_generated`; in multi-image prompts refer to images as `<image1>`, `<image2>`, ...; `<image1>` is passed uncropped while sampling onto the predetermined target canvas), `txt2img` (generate an image from a text prompt using equal first-class `preset` profiles — `\"krea2\"` for Krea2 Turbo (8 steps, cfg 1.0, `euler`/`simple`, `zero_out` negative, standard latent) or `\"moss_image\"` for MOSS-Image SFT (25 steps, cfg 2.5, `er_sde`/`simple`, encoded negative prompt with recommended default, FLUX.2 latent with 16px alignment, optional `slg=true` for Skip Layer Guidance); omit `preset` to use `[comfyui] image_preset` or `\"krea2\"`; supports stacking LoRAs via `loras` and per-call overrides for `unet_name`, `clip_name`, `clip_type`, `vae_name`, `latent_type`, `negative_mode`, `negative_prompt`, and sampler settings), `img2img` (re-render an input image with a text prompt onto the predetermined target canvas using Lanczos-3 + center-crop scaling without skewing when input dimensions differ; uses the same `preset` profiles, LoRA stacking, `slg`, and overrides as `txt2img`; pass `image=` or attach in the TUI, and set `denoise` < 1.0 to preserve structure), `inpaint` (mask-guided inpainting using the same `preset` profiles, LoRA stacking, `slg`, and overrides; pass `image=` + `mask=` — e.g. an `i#N` mask from `segment mask` — plus optional `mask_dilate` (default 8px), `mask_feather` (default 6px), `invert_mask`, `inpaint_mode=\"auto\"|\"crop\"|\"full\"`, `context_padding` (default 2.0), and `denoise` (default 0.85); automatically crops and upscales localized masks for high latent detail, wires `LoadImageMask(red) → SetLatentNoiseMask` + `DifferentialDiffusion`, and stitches masked pixels back onto the untouched original image so unmasked pixels remain bit-identical), `outpaint` (expand an existing image's canvas outward using the same `preset` profiles, LoRA stacking, `slg`, and overrides; pass `image=` + `prompt=` describing the full scene plus explicit `pad_left`/`pad_right`/`pad_top`/`pad_bottom` pixels OR a wider/taller `aspect_ratio` / `width`×`height`, and optional `mask_feather` (default 32px inward seam blend on expanded edges only) and `denoise` (default 1.0); pre-fills borders with mirror+blurred edge color before `VAEEncode`, wires `LoadImageMask(red) → SetLatentNoiseMask` + `DifferentialDiffusion`, and stitches the untouched original interior back bit-identically), `list_models` (list installed image models and LoRAs from ComfyUI, strictly scoped to `[comfyui.model_prefixes].image` and grouped by model family prefix; optionally filter with `folder=` and `query=`). In interactive sessions, generation/editing/inpainting/outpainting actions submit immediately and poll/download asynchronously in the background so the image appears in chat automatically when finished (pass `wait=true` to block until completion). Use `/jobs` to inspect or cancel Archon background tasks, or `comfyui` (`queue`, `history`, `interrupt`) to inspect/control ComfyUI directly.";
     const SUBACTIONS: &'static [&'static str] = &[
         "edit",
         "txt2img",
@@ -7078,6 +7386,12 @@ mod tests {
         assert_eq!(args.pad_top, None);
         assert_eq!(args.pad_bottom, None);
         assert_eq!(args.mask_feather, Some(24.0));
+
+        let resolved = resolve_outpaint_params(&args).unwrap();
+        assert_eq!(resolved.preset, ImagePreset::MossImage);
+        assert_eq!(resolved.denoise, OUTPAINT_DEFAULT_DENOISE);
+        assert!(resolved.is_outpaint);
+        assert!(!resolved.input_needs_resize);
     }
 
     #[test]
@@ -7216,10 +7530,77 @@ mod tests {
         );
     }
 
+    #[test]
+    fn build_outpaint_mask_feathers_inward_only_on_expanded_sides() {
+        // Expand ONLY the left side by 20px on a 60x40 image with 10px inward feather.
+        let pad = OutpaintPadding {
+            left: 20,
+            right: 0,
+            top: 0,
+            bottom: 0,
+        };
+        let mask = build_outpaint_mask(60, 40, pad, 10);
+        assert_eq!(mask.dimensions(), (80, 40));
+
+        // Padded left exterior (x < 20) is 255.
+        assert_eq!(mask.get_pixel(0, 20)[0], 255);
+        assert_eq!(mask.get_pixel(19, 20)[0], 255);
+
+        // Inward feather band on expanded left seam (x in 20..30) ramps smoothly down.
+        let at_seam = mask.get_pixel(20, 20)[0];
+        let mid_ramp = mask.get_pixel(25, 20)[0];
+        let past_ramp = mask.get_pixel(30, 20)[0];
+        assert_eq!(at_seam, 255);
+        assert!(mid_ramp > 0 && mid_ramp < 255, "mid_ramp={mid_ramp}");
+        assert_eq!(past_ramp, 0);
+
+        // Unexpanded edges (right x=79, top y=0, bottom y=39 inside x>=30) stay strictly 0!
+        assert_eq!(mask.get_pixel(79, 20)[0], 0);
+        assert_eq!(mask.get_pixel(50, 0)[0], 0);
+        assert_eq!(mask.get_pixel(50, 39)[0], 0);
+
+        // Zero feather produces a strict binary mask (all original pixels 0).
+        let hard = build_outpaint_mask(60, 40, pad, 0);
+        assert_eq!(hard.get_pixel(19, 20)[0], 255);
+        assert_eq!(hard.get_pixel(20, 20)[0], 0);
+    }
+
+    #[test]
+    fn build_outpaint_canvas_preserves_original_interior_and_prefills_borders() {
+        let mut orig = RgbaImage::new(32, 24);
+        for y in 0..24 {
+            for x in 0..32 {
+                orig.put_pixel(x, y, image::Rgba([200, 100, 50, 255]));
+            }
+        }
+        orig.put_pixel(5, 7, image::Rgba([12, 34, 56, 255]));
+
+        // Padding larger than source width exercises multi-period reflect_coord safely.
+        let pad = OutpaintPadding {
+            left: 48,
+            right: 16,
+            top: 12,
+            bottom: 12,
+        };
+        let canvas = build_outpaint_canvas(&orig, pad);
+        assert_eq!(canvas.dimensions(), (96, 48));
+
+        // Original interior pixel at (5, 7) sits bit-identically at (48+5, 12+7).
+        assert_eq!(canvas.get_pixel(53, 19), &image::Rgba([12, 34, 56, 255]));
+
+        // Padded exterior is color-matched warm tone (NOT black [0,0,0] or white [255,255,255]).
+        let border = canvas.get_pixel(4, 4);
+        assert!(
+            border[0] > 150 && border[1] > 70 && border[2] > 30,
+            "got {border:?}"
+        );
+    }
+
     #[tokio::test]
     async fn run_outpaint_end_to_end_expands_canvas_and_preserves_interior_bit_exact() {
         use axum::{
             Json, Router,
+            http::StatusCode,
             routing::{get, post},
         };
         use image::GenericImageView;
@@ -7262,6 +7643,15 @@ mod tests {
                         store.lock().unwrap().push(png);
                         Json(json!({ "name": format!("out_srv_{n}.png"), "subfolder": "", "type": "input" }))
                     }
+                }),
+            )
+            .route(
+                "/api/object_info/DifferentialDiffusion",
+                get(|| async {
+                    (
+                        StatusCode::OK,
+                        Json(json!({ "DifferentialDiffusion": { "input": { "required": { "model": ["MODEL"] } } } })),
+                    )
                 }),
             )
             .route(
@@ -7344,50 +7734,57 @@ mod tests {
         )
         .unwrap();
         let out = Tool::execute(args, &ctx).await.unwrap();
-        assert!(out.contains("Edited image via Qwen Image 2.1 (1 output(s))."), "got:\n{out}");
+        assert!(out.contains("Outpainted 1 image(s)."), "got:\n{out}");
         assert!(out.contains("size: 400x300"), "got:\n{out}");
+        assert!(out.contains("outpaint: 300x300 -> 400x300"), "got:\n{out}");
+        assert!(out.contains("diff_diff=on"), "got:\n{out}");
         assert!(out.contains("denoise=1"), "got:\n{out}");
 
-        // Verify the input canvas was uploaded exactly once (no mask upload).
+        // Verify uploaded RGB image + RGB soft mask have identical 16px-aligned dims.
         {
             let ups = uploaded_pngs.lock().unwrap();
-            assert_eq!(ups.len(), 1);
+            assert_eq!(ups.len(), 2);
             let up_img = image::load_from_memory(&ups[0]).unwrap();
-            assert_eq!(up_img.dimensions(), (300, 300));
+            let up_mask = image::load_from_memory(&ups[1]).unwrap();
+            assert_eq!(up_img.color(), image::ColorType::Rgb8);
+            assert_eq!(up_mask.color(), image::ColorType::Rgb8);
+            assert_eq!(up_img.dimensions(), up_mask.dimensions());
+            assert_eq!(up_img.width() % 16, 0);
+            assert_eq!(up_img.height() % 16, 0);
         }
 
-        // Verify graph wiring: Qwen edit graph with expanded EmptyLatentImage.
+        // Verify graph wiring & denoise=1.0.
         {
             let g = captured_graphs.lock().unwrap()[0].clone();
             let obj = g.as_object().unwrap();
             assert!(
                 obj.values()
-                    .any(|v| v["class_type"] == "TextEncodeQwenImage21")
+                    .any(|v| v["class_type"] == "DifferentialDiffusion")
             );
-            assert!(
-                obj.values()
-                    .any(|v| v["class_type"] == "QwenImage21Cache")
-            );
-            let empty = obj
+            let load_mask = obj
                 .values()
-                .find(|v| v["class_type"] == "EmptyLatentImage")
-                .expect("EmptyLatentImage node");
-            assert_eq!(empty["inputs"]["width"], 400);
-            assert_eq!(empty["inputs"]["height"], 300);
+                .find(|v| v["class_type"] == "LoadImageMask")
+                .expect("LoadImageMask node");
+            assert_eq!(load_mask["inputs"]["channel"], "red");
             let sampler = obj
                 .values()
                 .find(|v| v["class_type"] == "KSampler")
                 .expect("KSampler node");
             assert_eq!(sampler["inputs"]["denoise"], 1.0);
-            assert_eq!(sampler["inputs"]["seed"], 77);
         }
 
-        // Verify final PNG on disk: 64x64 cyan (mock render), saved under filename_prefix.
+        // Verify final stitched PNG on disk: 400x300, exterior is cyan, interior is bit-exact navy!
         let saved = image::open(out_dir.path().join("outpainted.png"))
             .unwrap()
             .to_rgb8();
-        assert_eq!(saved.dimensions(), (64, 64));
-        assert_eq!(saved.get_pixel(0, 0), &Rgb([0, 220, 240]));
+        assert_eq!(saved.dimensions(), (400, 300));
+        // Left/right padded borders -> cyan [0, 220, 240].
+        assert_eq!(saved.get_pixel(10, 150), &Rgb([0, 220, 240]));
+        assert_eq!(saved.get_pixel(390, 150), &Rgb([0, 220, 240]));
+        // Original interior (including unexpanded top & bottom edges at x=200) -> bit-exact navy [30, 40, 90]!
+        assert_eq!(saved.get_pixel(200, 150), &Rgb([30, 40, 90]));
+        assert_eq!(saved.get_pixel(200, 0), &Rgb([30, 40, 90]));
+        assert_eq!(saved.get_pixel(200, 299), &Rgb([30, 40, 90]));
 
         handle.abort();
     }
