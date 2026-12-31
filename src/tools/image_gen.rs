@@ -397,6 +397,20 @@ pub struct ImageGenArgs {
     /// Accepts a single string or an array of strings.
     #[serde(default)]
     reference_images: Vec<String>,
+    /// Optional starting latent image for `edit` (local path, `i#N` handle,
+    /// attachment selector, or ComfyUI server filename). When set, uploads the
+    /// image and wires `LoadImage → VAEEncode` into `KSampler.latent_image`
+    /// instead of `EmptyLatentImage`, enabling Qwen Image 2.1 reference-guided
+    /// img2img / refinement passes (e.g. `denoise=0.4` on an upscaled draft
+    /// tile while conditioned on the original photo as `image` / `<image1>`).
+    /// Output dimensions follow `latent_image` directly.
+    #[serde(default)]
+    latent_image: String,
+    /// Optional `resolution` parameter for `TextEncodeQwenImage21` in `edit`
+    /// (default `0`, i.e. automatic; set e.g. `1024` for Redraw passes or
+    /// `1536` for high-resolution conditioning).
+    #[serde(default)]
+    encode_resolution: Option<u32>,
     /// UNET model filename for `edit` or `txt2img` / `img2img` (defaults from the active `preset` or `edit` workflow).
     #[serde(default)]
     unet_name: String,
@@ -585,6 +599,13 @@ struct ResolvedEdit {
     /// upload): index 0 is the canvas/subject (→ `images.image_1`), the rest are
     /// references (→ `images.image_2`, `image_3`, ...). Always non-empty for edit.
     images: Vec<String>,
+    /// Optional ComfyUI server-side filename of a starting pixel image to
+    /// `VAEEncode` into `KSampler.latent_image` (instead of `EmptyLatentImage`).
+    latent_image: Option<String>,
+    /// Probed `(width, height)` of `latent_image` when present (for display).
+    latent_dims: Option<(u32, u32)>,
+    /// `resolution` parameter passed to `TextEncodeQwenImage21` (default `0`).
+    encode_resolution: u32,
     prompt: String,
     negative_prompt: String,
     width: u32,
@@ -606,13 +627,22 @@ fn resolve_edit_params(args: &ImageGenArgs) -> Result<ResolvedEdit> {
     if args.prompt.trim().is_empty() {
         bail!("A non-empty `prompt` (edit instruction) is required for image_gen edit.");
     }
+    let has_latent = !args.latent_image.trim().is_empty();
     let (width, height) = resolve_dimensions(args.width, args.height, &args.aspect_ratio)?;
+    let default_denoise = if has_latent {
+        KREA2_IMG2IMG_DEFAULT_DENOISE
+    } else {
+        EDIT_DEFAULT_DENOISE
+    };
     Ok(ResolvedEdit {
         unet_name: str_or_default(&args.unet_name, EDIT_DEFAULT_UNET),
         clip_name: str_or_default(&args.clip_name, EDIT_DEFAULT_CLIP),
         vae_name: str_or_default(&args.vae_name, EDIT_DEFAULT_VAE),
         loras: resolve_loras_for(args, None, "Action 'edit'")?,
         images: Vec::new(), // filled in at runtime after upload
+        latent_image: None, // filled in at runtime after upload
+        latent_dims: None,
+        encode_resolution: args.encode_resolution.unwrap_or(0),
         prompt: args.prompt.trim().to_string(),
         negative_prompt: args
             .negative_prompt
@@ -628,7 +658,7 @@ fn resolve_edit_params(args: &ImageGenArgs) -> Result<ResolvedEdit> {
         cfg: args.cfg.unwrap_or(EDIT_DEFAULT_CFG),
         sampler_name: str_or_default(&args.sampler_name, EDIT_DEFAULT_SAMPLER),
         scheduler: str_or_default(&args.scheduler, EDIT_DEFAULT_SCHEDULER),
-        denoise: args.denoise.unwrap_or(EDIT_DEFAULT_DENOISE),
+        denoise: args.denoise.unwrap_or(default_denoise),
         filename_prefix: str_or_default(&args.filename_prefix, "image_edit"),
     })
 }
@@ -952,7 +982,7 @@ fn build_edit_graph(p: &ResolvedEdit) -> Result<Value> {
     let mut te_inputs = serde_json::Map::new();
     te_inputs.insert("prompt".to_string(), json!(prompt_text));
     te_inputs.insert("negative_prompt".to_string(), json!(p.negative_prompt));
-    te_inputs.insert("resolution".to_string(), json!(0));
+    te_inputs.insert("resolution".to_string(), json!(p.encode_resolution));
     te_inputs.insert("clip".to_string(), json!([clip_id, 0]));
     te_inputs.insert("images.image_1".to_string(), json!([canvas_id, 0]));
     te_inputs.insert("vae".to_string(), json!([vae_id, 0]));
@@ -979,7 +1009,7 @@ fn build_edit_graph(p: &ResolvedEdit) -> Result<Value> {
         }),
     );
 
-    // Cache → sampler → empty latent → decode → save.
+    // Cache → sampler → (empty latent OR VAEEncode(latent_image)) → decode → save.
     let cache_id = new_id();
     graph.insert(
         cache_id.clone(),
@@ -989,7 +1019,35 @@ fn build_edit_graph(p: &ResolvedEdit) -> Result<Value> {
         }),
     );
     let sampler_id = new_id();
-    let latent_id = new_id();
+    let latent_ref = if let Some(latent_file) = &p.latent_image {
+        let load_latent_id = new_id();
+        graph.insert(
+            load_latent_id.clone(),
+            json!({
+                "class_type": "LoadImage",
+                "inputs": { "image": latent_file }
+            }),
+        );
+        let encode_id = new_id();
+        graph.insert(
+            encode_id.clone(),
+            json!({
+                "class_type": "VAEEncode",
+                "inputs": { "pixels": [load_latent_id, 0], "vae": [vae_id, 0] }
+            }),
+        );
+        json!([encode_id, 0])
+    } else {
+        let latent_id = new_id();
+        graph.insert(
+            latent_id.clone(),
+            json!({
+                "class_type": "EmptyLatentImage",
+                "inputs": { "width": p.width, "height": p.height, "batch_size": 1 }
+            }),
+        );
+        json!([latent_id, 0])
+    };
     graph.insert(
         sampler_id.clone(),
         json!({
@@ -1004,15 +1062,8 @@ fn build_edit_graph(p: &ResolvedEdit) -> Result<Value> {
                 "model": [cache_id, 0],
                 "positive": [te_id, 0],
                 "negative": [te_id, 1],
-                "latent_image": [latent_id, 0]
+                "latent_image": latent_ref
             }
-        }),
-    );
-    graph.insert(
-        latent_id,
-        json!({
-            "class_type": "EmptyLatentImage",
-            "inputs": { "width": p.width, "height": p.height, "batch_size": 1 }
         }),
     );
     let decode_id = new_id();
@@ -1299,6 +1350,13 @@ async fn run_edit(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
         sources.push(resolve_input_image(ref_raw, ctx).await?);
     }
 
+    let latent_raw = args.latent_image.trim();
+    let latent_source = if latent_raw.is_empty() {
+        None
+    } else {
+        Some(resolve_input_image(latent_raw, ctx).await?)
+    };
+
     let parent_image_id = match &sources[0] {
         InputImageSource::LocalUpload(p) => {
             ctx.attachments.as_deref().and_then(|r| r.id_for_path(p))
@@ -1309,23 +1367,31 @@ async fn run_edit(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
     let timeouts = ComfyTimeouts::for_images(args.timeout_secs, &ctx.config.comfyui);
     let (client, base) = build_client(&args.server_url, ctx).await?;
 
-    // Probe canvas (<image1>) dimensions solely to notify the user when its
-    // aspect ratio differs meaningfully from the predetermined output canvas
-    // (the canvas itself is passed uncropped to Qwen Image 2.1).
-    let canvas_dims = probe_input_image_dims(&client, &base, &sources[0]).await;
-    let plan = compute_resize_plan(
-        canvas_dims,
-        (params.width, params.height),
-        "canvas (<image1>)",
-        AspectMismatchMode::Reframe,
-    );
-    params.crop_note = plan.crop_note;
+    if let Some(ref ls) = latent_source {
+        // Output dimensions follow the starting latent image directly.
+        params.latent_dims = probe_input_image_dims(&client, &base, ls).await;
+    } else {
+        // Probe canvas (<image1>) dimensions solely to notify the user when its
+        // aspect ratio differs meaningfully from the predetermined output canvas
+        // (the canvas itself is passed uncropped to Qwen Image 2.1).
+        let canvas_dims = probe_input_image_dims(&client, &base, &sources[0]).await;
+        let plan = compute_resize_plan(
+            canvas_dims,
+            (params.width, params.height),
+            "canvas (<image1>)",
+            AspectMismatchMode::Reframe,
+        );
+        params.crop_note = plan.crop_note;
+    }
 
     // Upload local files (canvas → `images.image_1`, refs → `image_2`, ...).
     for source in sources {
         params
             .images
             .push(upload_source(&client, &base, source, timeouts.request_secs).await?);
+    }
+    if let Some(ls) = latent_source {
+        params.latent_image = Some(upload_source(&client, &base, ls, timeouts.request_secs).await?);
     }
 
     let graph = build_edit_graph(&params)?;
@@ -2124,13 +2190,30 @@ fn format_loras(out: &mut String, loras: &[ResolvedLora]) {
     }
 }
 
+fn format_edit_size(p: &ResolvedEdit) -> String {
+    if p.latent_image.is_some() {
+        match p.latent_dims {
+            Some((w, h)) => format!("{w}x{h}"),
+            None => "from latent_image".to_string(),
+        }
+    } else {
+        format!("{}x{}", p.width, p.height)
+    }
+}
+
 fn format_edit_queued(p: &ResolvedEdit) -> String {
     let mut out = String::new();
     format_edit_inputs(&mut out, &p.images);
+    if let Some(latent) = &p.latent_image {
+        let _ = writeln!(out, "  latent_image: {latent}");
+    }
     format_loras(&mut out, &p.loras);
-    let _ = writeln!(out, "  size: {}x{}  seed: {}", p.width, p.height, p.seed);
+    let _ = writeln!(out, "  size: {}  seed: {}", format_edit_size(p), p.seed);
     if let Some(note) = &p.crop_note {
         let _ = writeln!(out, "  note: {note}");
+    }
+    if p.encode_resolution > 0 {
+        let _ = writeln!(out, "  encode_resolution: {}", p.encode_resolution);
     }
     let _ = writeln!(
         out,
@@ -2228,13 +2311,19 @@ fn format_edit_result(base: &Url, p: &ResolvedEdit, images: &[SavedMedia]) -> St
         images.len()
     );
     format_edit_inputs(&mut out, &p.images);
+    if let Some(latent) = &p.latent_image {
+        let _ = writeln!(out, "  latent_image: {latent}");
+    }
     let _ = writeln!(out, "  unet: {}", p.unet_name);
     let _ = writeln!(out, "  clip: {}", p.clip_name);
     let _ = writeln!(out, "  vae: {}", p.vae_name);
     format_loras(&mut out, &p.loras);
-    let _ = writeln!(out, "  size: {}x{}  seed: {}", p.width, p.height, p.seed);
+    let _ = writeln!(out, "  size: {}  seed: {}", format_edit_size(p), p.seed);
     if let Some(note) = &p.crop_note {
         let _ = writeln!(out, "  note: {note}");
+    }
+    if p.encode_resolution > 0 {
+        let _ = writeln!(out, "  encode_resolution: {}", p.encode_resolution);
     }
     let _ = writeln!(
         out,
@@ -2278,7 +2367,7 @@ pub struct Tool;
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "image_gen";
-    const DESCRIPTION: &'static str = "Generate, edit, or inpaint images via a local or remote ComfyUI server (configured under `[comfyui]` in config). For `txt2img`, `img2img`, and `edit`, output resolution and aspect ratio are predetermined (default 1200x1600 portrait 3:4; pass `aspect_ratio=\"4:3\"` or `width=1600, height=1200` for landscape); for `inpaint`, the original image's exact dimensions and unmasked pixels are preserved bit-identically. Actions: `edit` (apply an edit instruction using Qwen Image 2.1; pass `image=` as the canvas `<image1>` and optional `reference_images=[...]` for reference images `<image2>`, `<image3>`, ... — accepts local paths, ComfyUI filenames, or session selectors `attachment`, `attachment:1`, `last_generated`; in multi-image prompts refer to images as `<image1>`, `<image2>`, ...; `<image1>` is passed uncropped while sampling onto the predetermined target canvas; supports stacking LoRAs via `loras` or `lora_name`/`lora_strength`/`lora_trigger`), `txt2img` (generate an image from a text prompt using equal first-class `preset` profiles — `\"krea2\"` for Krea2 Turbo (8 steps, cfg 1.0, `euler`/`simple`, `zero_out` negative, standard latent) or `\"moss_image\"` for MOSS-Image SFT (25 steps, cfg 2.5, `er_sde`/`simple`, encoded negative prompt with recommended default, FLUX.2 latent with 16px alignment, optional `slg=true` for Skip Layer Guidance); omit `preset` to use `[comfyui] image_preset` or `\"krea2\"`; supports stacking LoRAs via `loras` and per-call overrides for `unet_name`, `clip_name`, `clip_type`, `vae_name`, `latent_type`, `negative_mode`, `negative_prompt`, and sampler settings), `img2img` (re-render an input image with a text prompt onto the predetermined target canvas using Lanczos-3 + center-crop scaling without skewing when input dimensions differ; uses the same `preset` profiles, LoRA stacking, `slg`, and overrides as `txt2img`; pass `image=` or attach in the TUI, and set `denoise` < 1.0 to preserve structure), `inpaint` (mask-guided inpainting using the same `preset` profiles, LoRA stacking, `slg`, and overrides; pass `image=` + `mask=` — e.g. an `i#N` mask from `segment mask` — plus optional `mask_dilate` (default 8px), `mask_feather` (default 6px), `invert_mask`, `inpaint_mode=\"auto\"|\"crop\"|\"full\"`, `context_padding` (default 2.0), and `denoise` (default 0.85); automatically crops and upscales localized masks for high latent detail, wires `LoadImageMask(red) → SetLatentNoiseMask` + `DifferentialDiffusion`, and stitches masked pixels back onto the untouched original image so unmasked pixels remain bit-identical), `list_models` (list installed image models and LoRAs from ComfyUI, strictly scoped to `[comfyui.model_prefixes].image` and grouped by model family prefix; optionally filter with `folder=` and `query=`). In interactive sessions, generation/editing/inpainting actions submit immediately and poll/download asynchronously in the background so the image appears in chat automatically when finished (pass `wait=true` to block until completion). Use `/jobs` to inspect or cancel Archon background tasks, or `comfyui` (`queue`, `history`, `interrupt`) to inspect/control ComfyUI directly.";
+    const DESCRIPTION: &'static str = "Generate, edit, or inpaint images via a local or remote ComfyUI server (configured under `[comfyui]` in config). For `txt2img`, `img2img`, and `edit`, output resolution and aspect ratio are predetermined (default 1200x1600 portrait 3:4; pass `aspect_ratio=\"4:3\"` or `width=1600, height=1200` for landscape); for `inpaint`, the original image's exact dimensions and unmasked pixels are preserved bit-identically. Actions: `edit` (apply an edit instruction using Qwen Image 2.1; pass `image=` as the canvas `<image1>` and optional `reference_images=[...]` for reference images `<image2>`, `<image3>`, ... — accepts local paths, ComfyUI filenames, or session selectors `attachment`, `attachment:1`, `last_generated`; in multi-image prompts refer to images as `<image1>`, `<image2>`, ...; `<image1>` is passed uncropped while sampling onto the predetermined target canvas; optionally pass `latent_image=` + `denoise < 1.0` to `VAEEncode` a starting latent for reference-guided refinement, and `encode_resolution=` for `TextEncodeQwenImage21`'s `resolution` input; supports stacking LoRAs via `loras` or `lora_name`/`lora_strength`/`lora_trigger`), `txt2img` (generate an image from a text prompt using equal first-class `preset` profiles — `\"krea2\"` for Krea2 Turbo (8 steps, cfg 1.0, `euler`/`simple`, `zero_out` negative, standard latent) or `\"moss_image\"` for MOSS-Image SFT (25 steps, cfg 2.5, `er_sde`/`simple`, encoded negative prompt with recommended default, FLUX.2 latent with 16px alignment, optional `slg=true` for Skip Layer Guidance); omit `preset` to use `[comfyui] image_preset` or `\"krea2\"`; supports stacking LoRAs via `loras` and per-call overrides for `unet_name`, `clip_name`, `clip_type`, `vae_name`, `latent_type`, `negative_mode`, `negative_prompt`, and sampler settings), `img2img` (re-render an input image with a text prompt onto the predetermined target canvas using Lanczos-3 + center-crop scaling without skewing when input dimensions differ; uses the same `preset` profiles, LoRA stacking, `slg`, and overrides as `txt2img`; pass `image=` or attach in the TUI, and set `denoise` < 1.0 to preserve structure), `inpaint` (mask-guided inpainting using the same `preset` profiles, LoRA stacking, `slg`, and overrides; pass `image=` + `mask=` — e.g. an `i#N` mask from `segment mask` — plus optional `mask_dilate` (default 8px), `mask_feather` (default 6px), `invert_mask`, `inpaint_mode=\"auto\"|\"crop\"|\"full\"`, `context_padding` (default 2.0), and `denoise` (default 0.85); automatically crops and upscales localized masks for high latent detail, wires `LoadImageMask(red) → SetLatentNoiseMask` + `DifferentialDiffusion`, and stitches masked pixels back onto the untouched original image so unmasked pixels remain bit-identical), `list_models` (list installed image models and LoRAs from ComfyUI, strictly scoped to `[comfyui.model_prefixes].image` and grouped by model family prefix; optionally filter with `folder=` and `query=`). In interactive sessions, generation/editing/inpainting actions submit immediately and poll/download asynchronously in the background so the image appears in chat automatically when finished (pass `wait=true` to block until completion). Use `/jobs` to inspect or cancel Archon background tasks, or `comfyui` (`queue`, `history`, `interrupt`) to inspect/control ComfyUI directly.";
     const SUBACTIONS: &'static [&'static str] =
         &["edit", "txt2img", "img2img", "inpaint", "list_models"];
     const DEFAULT_ACTION: Option<&'static str> = None;
@@ -2825,6 +2914,9 @@ mod tests {
             vae_name: EDIT_DEFAULT_VAE.to_string(),
             loras: Vec::new(),
             images: vec![input_image.to_string()],
+            latent_image: None,
+            latent_dims: None,
+            encode_resolution: 0,
             prompt: prompt.into(),
             negative_prompt: String::new(),
             width: DEFAULT_WIDTH,
@@ -7168,5 +7260,85 @@ mod tests {
         );
 
         handle.abort();
+    }
+
+    #[test]
+    fn build_edit_graph_with_latent_image_wires_vae_encode_and_encode_resolution() {
+        let mut p = resolved_edit("photo.png", "refine detail from the front");
+        p.latent_image = Some("tile_banded.png".into());
+        p.latent_dims = Some((672, 2048));
+        p.encode_resolution = 1024;
+        p.denoise = 0.4;
+
+        let g = build_edit_graph(&p).unwrap();
+        let obj = g.as_object().unwrap();
+
+        // Must NOT emit EmptyLatentImage when latent_image is set.
+        assert!(
+            !obj.values().any(|n| n["class_type"] == "EmptyLatentImage"),
+            "EmptyLatentImage should not be present when latent_image is provided"
+        );
+
+        // TextEncodeQwenImage21 receives encode_resolution=1024.
+        let te = obj
+            .values()
+            .find(|n| n["class_type"] == "TextEncodeQwenImage21")
+            .unwrap();
+        assert_eq!(te["inputs"]["resolution"], 1024);
+
+        // VAEEncode loads tile_banded.png and feeds KSampler.latent_image.
+        let (vae_encode_id, vae_encode) = obj
+            .iter()
+            .find(|(_, n)| n["class_type"] == "VAEEncode")
+            .expect("VAEEncode node expected");
+        let load_latent_id = vae_encode["inputs"]["pixels"][0].as_str().unwrap();
+        assert_eq!(obj[load_latent_id]["class_type"], "LoadImage");
+        assert_eq!(obj[load_latent_id]["inputs"]["image"], "tile_banded.png");
+
+        let sampler = obj
+            .values()
+            .find(|n| n["class_type"] == "KSampler")
+            .unwrap();
+        assert_eq!(sampler["inputs"]["latent_image"], json!([vae_encode_id, 0]));
+        assert_eq!(sampler["inputs"]["denoise"], 0.4);
+
+        // Display helpers report latent_image, latent_dims, and encode_resolution.
+        let queued = format_edit_queued(&p);
+        assert!(queued.contains("latent_image: tile_banded.png"), "{queued}");
+        assert!(queued.contains("size: 672x2048"), "{queued}");
+        assert!(queued.contains("encode_resolution: 1024"), "{queued}");
+    }
+
+    #[test]
+    fn resolve_edit_params_handles_latent_image_denoise_and_encode_resolution() {
+        let args: ImageGenArgs = crate::tools::parse_args(
+            &json!({
+                "action": "edit",
+                "prompt": "sharpen face",
+                "image": "photo.png",
+                "latent_image": "tile.png",
+                "encode_resolution": 1024
+            }),
+            Tool::NAME,
+        )
+        .unwrap();
+        let p = resolve_edit_params(&args).unwrap();
+        assert_eq!(p.encode_resolution, 1024);
+        assert!((p.denoise - KREA2_IMG2IMG_DEFAULT_DENOISE).abs() < 1e-9);
+
+        let args_explicit: ImageGenArgs = crate::tools::parse_args(
+            &json!({
+                "action": "edit",
+                "prompt": "sharpen face",
+                "image": "photo.png",
+                "latent_image": "tile.png",
+                "denoise": 0.4
+            }),
+            Tool::NAME,
+        )
+        .unwrap();
+        let p2 = resolve_edit_params(&args_explicit).unwrap();
+        assert_eq!(p2.encode_resolution, 0);
+        assert!((p2.denoise - 0.4).abs() < 1e-9);
     }
 }
