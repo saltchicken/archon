@@ -58,6 +58,13 @@ enum ImageAction {
     Overlay,
     /// Remove (or replace) the background via BiRefNet foreground segmentation.
     Background,
+    /// Scale an image to fit within `width`×`height` (preserving aspect ratio)
+    /// and center it on a solid or transparent canvas.
+    Pad,
+    /// Concatenate `image` with one or more `stitch_images` horizontally
+    /// (`right`/`left`) or vertically (`down`/`up`), optionally matching their
+    /// cross-axis size and inserting pixel `spacing`.
+    Stitch,
 }
 
 // ── Args ─────────────────────────────────────────────────────────────────────
@@ -85,11 +92,11 @@ pub struct ImageArgs {
     #[serde(default)]
     in_place: bool,
 
-    // ── resize / crop ───────────────────────────────────────────────────────
-    /// Target width in pixels for `resize`, or the crop region width for `crop`.
+    // ── resize / crop / pad ─────────────────────────────────────────────────
+    /// Target width in pixels for `resize`/`pad`, or the crop region width for `crop`.
     #[serde(default)]
     width: Option<u32>,
-    /// Target height in pixels for `resize`, or the crop region height for `crop`.
+    /// Target height in pixels for `resize`/`pad`, or the crop region height for `crop`.
     #[serde(default)]
     height: Option<u32>,
     /// Preserve aspect ratio when resizing (fit within `width`×`height`).
@@ -113,15 +120,19 @@ pub struct ImageArgs {
     /// corners with `background`.
     #[serde(default)]
     degrees: Option<u32>,
-    /// Background fill for non-90° rotations: `"transparent"` (default) or a
-    /// hex color like `"#ffffff"`. For `background`, this is the composite
-    /// color behind the segmented foreground (`"transparent"` keeps the alpha
-    /// channel instead).
+    /// Background fill color: `"transparent"` (default), named color
+    /// (`"white"`, `"black"`, `"gray"`/`"grey"`), or hex (`"#ffffff"`,
+    /// `"#808080"`). Used by non-90° `rotate`, `background` (fill behind the
+    /// foreground cutout), `pad` (canvas letterbox color), and `stitch`
+    /// (spacing / cross-axis fill).
     #[serde(default)]
     background: String,
 
-    // ── flip ────────────────────────────────────────────────────────────────
-    /// Flip direction for `flip`: `horizontal` or `vertical`.
+    // ── flip / stitch ───────────────────────────────────────────────────────
+    /// Direction: for `flip`, `horizontal` or `vertical`; for `stitch`,
+    /// `right` (default — append to right of `image`), `left` (prepend to
+    /// left of `image`), `down` (append below `image`), or `up` (prepend above
+    /// `image`).
     #[serde(default)]
     direction: String,
 
@@ -158,6 +169,23 @@ pub struct ImageArgs {
     /// the model's soft alpha values are kept.
     #[serde(default)]
     threshold: Option<f64>,
+
+    // ── stitch ──────────────────────────────────────────────────────────────
+    /// Additional image(s) to concatenate with `image` for `stitch` (local
+    /// paths, `i#N` handles, or attachment selectors). Accepts a single string
+    /// or an array of strings.
+    #[serde(default)]
+    stitch_images: Vec<String>,
+    /// For `stitch`: when `true` (default), proportionally resize each entry in
+    /// `stitch_images` so its cross-axis dimension matches `image` (height for
+    /// `right`/`left`, width for `down`/`up`). Set `false` to preserve native
+    /// pixel sizes and center smaller images on the cross axis.
+    #[serde(default)]
+    match_size: Option<bool>,
+    /// Gap in pixels inserted between stitched images (default `0`), filled
+    /// with `background`.
+    #[serde(default)]
+    spacing: Option<u32>,
 }
 
 // ── Input resolution ─────────────────────────────────────────────────────────
@@ -375,9 +403,19 @@ fn parse_background(s: &str) -> Result<Rgba<u8>> {
     if t.is_empty() || t.eq_ignore_ascii_case("transparent") || t.eq_ignore_ascii_case("none") {
         return Ok(Rgba([0, 0, 0, 0]));
     }
+    if t.eq_ignore_ascii_case("white") {
+        return Ok(Rgba([255, 255, 255, 255]));
+    }
+    if t.eq_ignore_ascii_case("black") {
+        return Ok(Rgba([0, 0, 0, 255]));
+    }
+    if t.eq_ignore_ascii_case("gray") || t.eq_ignore_ascii_case("grey") {
+        return Ok(Rgba([128, 128, 128, 255]));
+    }
     let hex = t.strip_prefix('#').unwrap_or(t);
-    let value = u64::from_str_radix(hex, 16)
-        .with_context(|| format!("Invalid color '{t}'. Use 'transparent' or '#rrggbb'."))?;
+    let value = u64::from_str_radix(hex, 16).with_context(|| {
+        format!("Invalid color '{t}'. Use 'transparent', 'white', 'black', 'gray', or '#rrggbb'.")
+    })?;
     match hex.len() {
         6 => Ok(Rgba([
             ((value >> 16) & 0xff) as u8,
@@ -391,8 +429,174 @@ fn parse_background(s: &str) -> Result<Rgba<u8>> {
             ((value & 0xf) * 17) as u8,
             255,
         ])),
-        _ => bail!("Invalid color '{t}'. Use 'transparent' or '#rrggbb'."),
+        _ => {
+            bail!("Invalid color '{t}'. Use 'transparent', 'white', 'black', 'gray', or '#rrggbb'.")
+        }
     }
+}
+
+/// Scale `img` preserving aspect ratio to fit within `(tw, th)` and center it
+/// on a `tw`×`th` canvas filled with `bg`.
+fn pad_image(
+    img: &DynamicImage,
+    tw: u32,
+    th: u32,
+    bg: Rgba<u8>,
+    filter: FilterType,
+) -> DynamicImage {
+    let (ow, oh) = img.dimensions();
+    let scale = (f64::from(tw) / f64::from(ow)).min(f64::from(th) / f64::from(oh));
+    let rw = (f64::from(ow) * scale).round().clamp(1.0, f64::from(tw)) as u32;
+    let rh = (f64::from(oh) * scale).round().clamp(1.0, f64::from(th)) as u32;
+    let fitted = if (rw, rh) == (ow, oh) {
+        img.clone()
+    } else {
+        DynamicImage::ImageRgba8(imageops::resize(img, rw, rh, filter))
+    };
+    let mut canvas = image::ImageBuffer::from_pixel(tw, th, bg);
+    let ox = ((tw - rw) / 2) as i32;
+    let oy = ((th - rh) / 2) as i32;
+    apply_overlay(&mut canvas, &fitted, ox, oy, 1.0);
+    DynamicImage::ImageRgba8(canvas)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StitchDir {
+    Right,
+    Left,
+    Down,
+    Up,
+}
+
+impl StitchDir {
+    fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "right" | "horizontal" | "h" => Ok(Self::Right),
+            "left" => Ok(Self::Left),
+            "down" | "vertical" | "v" => Ok(Self::Down),
+            "up" => Ok(Self::Up),
+            other => {
+                bail!("Unknown stitch direction '{other}'. Use `right`, `left`, `down`, or `up`.")
+            }
+        }
+    }
+
+    fn is_horizontal(self) -> bool {
+        matches!(self, Self::Right | Self::Left)
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Right => "right",
+            Self::Left => "left",
+            Self::Down => "down",
+            Self::Up => "up",
+        }
+    }
+}
+
+/// Concatenate `base` and `others` along `dir`, optionally matching cross-axis
+/// dimensions to `base` and inserting `spacing` pixels filled with `bg`.
+fn stitch_images(
+    base: DynamicImage,
+    others: Vec<DynamicImage>,
+    dir: StitchDir,
+    match_size: bool,
+    spacing: u32,
+    bg: Rgba<u8>,
+    filter: FilterType,
+) -> Result<DynamicImage> {
+    if others.is_empty() {
+        bail!("`stitch` requires at least one entry in `stitch_images`.");
+    }
+    let (bw, bh) = base.dimensions();
+    let horizontal = dir.is_horizontal();
+
+    let resized_others: Vec<DynamicImage> = others
+        .into_iter()
+        .map(|img| {
+            if !match_size {
+                return img;
+            }
+            let (ow, oh) = img.dimensions();
+            if horizontal {
+                if oh == bh {
+                    return img;
+                }
+                let nw = ((f64::from(ow)) * (f64::from(bh) / f64::from(oh)))
+                    .round()
+                    .max(1.0) as u32;
+                DynamicImage::ImageRgba8(imageops::resize(&img, nw, bh, filter))
+            } else {
+                if ow == bw {
+                    return img;
+                }
+                let nh = ((f64::from(oh)) * (f64::from(bw) / f64::from(ow)))
+                    .round()
+                    .max(1.0) as u32;
+                DynamicImage::ImageRgba8(imageops::resize(&img, bw, nh, filter))
+            }
+        })
+        .collect();
+
+    let mut ordered = Vec::with_capacity(1 + resized_others.len());
+    match dir {
+        StitchDir::Right | StitchDir::Down => {
+            ordered.push(base);
+            ordered.extend(resized_others);
+        }
+        StitchDir::Left | StitchDir::Up => {
+            ordered.extend(resized_others);
+            ordered.push(base);
+        }
+    }
+
+    let gaps = spacing
+        .checked_mul((ordered.len() - 1) as u32)
+        .ok_or_else(|| anyhow::anyhow!("Stitch spacing overflows image dimensions."))?;
+
+    let (total_w, total_h) = if horizontal {
+        let mut sum_w: u32 = gaps;
+        let mut max_h: u32 = 0;
+        for img in &ordered {
+            let (w, h) = img.dimensions();
+            sum_w = sum_w
+                .checked_add(w)
+                .ok_or_else(|| anyhow::anyhow!("Stitched width overflows u32."))?;
+            max_h = max_h.max(h);
+        }
+        (sum_w, max_h)
+    } else {
+        let mut max_w: u32 = 0;
+        let mut sum_h: u32 = gaps;
+        for img in &ordered {
+            let (w, h) = img.dimensions();
+            max_w = max_w.max(w);
+            sum_h = sum_h
+                .checked_add(h)
+                .ok_or_else(|| anyhow::anyhow!("Stitched height overflows u32."))?;
+        }
+        (max_w, sum_h)
+    };
+
+    let mut canvas = image::ImageBuffer::from_pixel(total_w, total_h, bg);
+    let mut cursor: u32 = 0;
+    for img in &ordered {
+        let (w, h) = img.dimensions();
+        let (ox, oy) = if horizontal {
+            let y = ((total_h - h) / 2) as i32;
+            (cursor as i32, y)
+        } else {
+            let x = ((total_w - w) / 2) as i32;
+            (x, cursor as i32)
+        };
+        apply_overlay(&mut canvas, img, ox, oy, 1.0);
+        cursor = cursor
+            .saturating_add(if horizontal { w } else { h })
+            .saturating_add(spacing);
+    }
+
+    Ok(DynamicImage::ImageRgba8(canvas))
 }
 
 /// Rotate `src` by `degrees`. 90/180/270 use the exact lossless ops; other
@@ -600,6 +804,7 @@ fn perform(
     args: &ImageArgs,
     input: &Path,
     overlay: Option<&Path>,
+    stitch: &[PathBuf],
     ctx: &ToolContext,
 ) -> Result<String> {
     match args.action {
@@ -733,6 +938,49 @@ fn perform(
                 ctx,
             )
         }
+
+        ImageAction::Pad => {
+            let tw = args
+                .width
+                .ok_or_else(|| anyhow::anyhow!("`pad` requires `width`."))?;
+            let th = args
+                .height
+                .ok_or_else(|| anyhow::anyhow!("`pad` requires `height`."))?;
+            if tw == 0 || th == 0 {
+                bail!("`pad` requires positive `width` and `height`.");
+            }
+            let img = open_image(input)?;
+            let filter = parse_filter(&args.filter)?;
+            let bg = parse_background(&args.background)?;
+            let out = pad_image(&img, tw, th, bg, filter);
+            finish(args, input, out, "Padded", format!("{tw}x{th}"), ctx)
+        }
+
+        ImageAction::Stitch => {
+            if stitch.is_empty() {
+                bail!("`stitch` requires at least one entry in `stitch_images`.");
+            }
+            let base = open_image(input)?;
+            let mut others = Vec::with_capacity(stitch.len());
+            for path in stitch {
+                others.push(open_image(path)?);
+            }
+            let dir = StitchDir::parse(&args.direction)?;
+            let match_size = args.match_size.unwrap_or(true);
+            let spacing = args.spacing.unwrap_or(0);
+            let filter = parse_filter(&args.filter)?;
+            let bg = parse_background(&args.background)?;
+            let count = 1 + others.len();
+            let out = stitch_images(base, others, dir, match_size, spacing, bg, filter)?;
+            finish(
+                args,
+                input,
+                out,
+                "Stitched",
+                format!("{count} images {}", dir.as_str()),
+                ctx,
+            )
+        }
     }
 }
 
@@ -795,7 +1043,7 @@ fn apply_alpha_matte(
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "image_ops";
-    const DESCRIPTION: &'static str = "Deterministic local image manipulation: resize, crop, rotate, flip, convert format, overlay/composite one image onto another, or remove/replace an image background via BiRefNet ONNX segmentation. Works offline with no GPU; the result is written to a new file (or in place) and rendered inline in the TUI.";
+    const DESCRIPTION: &'static str = "Deterministic local image manipulation: resize, crop, rotate, flip, convert format, overlay/composite one image onto another, pad/letterbox onto a canvas, stitch/concatenate multiple images horizontally or vertically, or remove/replace an image background via BiRefNet ONNX segmentation. Works offline with no GPU; the result is written to a new file (or in place) and rendered inline in the TUI.";
     const SUBACTIONS: &'static [&'static str] = &[
         "info",
         "resize",
@@ -805,11 +1053,12 @@ impl ToolMeta for Tool {
         "convert",
         "overlay",
         "background",
+        "pad",
+        "stitch",
     ];
     const DEFAULT_ACTION: Option<&'static str> = Some("info");
-    const PARAM_HINT: &'static str =
-        "<info|resize|crop|rotate|flip|convert|overlay|background> [image] [key=value ...]";
-    const SHORT_SUMMARY: &'static str = "Resize, crop, rotate, flip, convert, overlay, or background-remove local images (deterministic, offline).";
+    const PARAM_HINT: &'static str = "<info|resize|crop|rotate|flip|convert|overlay|background|pad|stitch> [image] [key=value ...]";
+    const SHORT_SUMMARY: &'static str = "Resize, crop, rotate, flip, convert, overlay, pad, stitch, or background-remove local images (deterministic, offline).";
     type Args = ImageArgs;
 
     fn positional_keys(
@@ -826,7 +1075,19 @@ impl BlockingTool for Tool {
         let overlay = (args.action == ImageAction::Overlay)
             .then(|| resolve_input_image(&args.overlay_image, ctx))
             .transpose()?;
-        perform(&args, &input, overlay.as_deref(), ctx)
+        let stitch = if args.action == ImageAction::Stitch {
+            let mut paths = Vec::with_capacity(args.stitch_images.len());
+            for raw in &args.stitch_images {
+                if raw.trim().is_empty() {
+                    continue;
+                }
+                paths.push(resolve_input_image(raw, ctx)?);
+            }
+            paths
+        } else {
+            Vec::new()
+        };
+        perform(&args, &input, overlay.as_deref(), &stitch, ctx)
     }
 }
 
@@ -870,6 +1131,9 @@ mod tests {
             overlay_y: None,
             opacity: None,
             threshold: None,
+            stitch_images: Vec::new(),
+            match_size: None,
+            spacing: None,
         }
     }
 
@@ -904,7 +1168,7 @@ mod tests {
         let mut a = args(ImageAction::Resize);
         a.width = Some(100); // height auto -> 50 (aspect)
         a.output = "out.png".into();
-        let out = perform(&a, &src, None, &ctx).unwrap();
+        let out = perform(&a, &src, None, &[], &ctx).unwrap();
         let p = output_path_from(&out);
         assert_eq!(image::image_dimensions(&p).unwrap(), (100, 50));
     }
@@ -919,7 +1183,7 @@ mod tests {
         a.height = Some(50);
         a.keep_aspect = Some(false);
         a.output = "out.png".into();
-        let out = perform(&a, &src, None, &ctx).unwrap();
+        let out = perform(&a, &src, None, &[], &ctx).unwrap();
         assert_eq!(
             image::image_dimensions(output_path_from(&out)).unwrap(),
             (50, 50)
@@ -937,7 +1201,7 @@ mod tests {
         a.width = Some(30);
         a.height = Some(40);
         a.output = "out.png".into();
-        let out = perform(&a, &src, None, &ctx).unwrap();
+        let out = perform(&a, &src, None, &[], &ctx).unwrap();
         assert_eq!(
             image::image_dimensions(output_path_from(&out)).unwrap(),
             (30, 40)
@@ -952,7 +1216,7 @@ mod tests {
         let mut a = args(ImageAction::Crop);
         a.x = Some(90);
         a.width = Some(30); // 90 + 30 > 100
-        assert!(perform(&a, &src, None, &ctx).is_err());
+        assert!(perform(&a, &src, None, &[], &ctx).is_err());
     }
 
     #[test]
@@ -963,7 +1227,7 @@ mod tests {
         let mut a = args(ImageAction::Rotate);
         a.degrees = Some(90);
         a.output = "out.png".into();
-        let out = perform(&a, &src, None, &ctx).unwrap();
+        let out = perform(&a, &src, None, &[], &ctx).unwrap();
         assert_eq!(
             image::image_dimensions(output_path_from(&out)).unwrap(),
             (40, 60)
@@ -979,7 +1243,7 @@ mod tests {
         a.degrees = Some(45);
         a.background = "#ff0000".into();
         a.output = "out.png".into();
-        let out = perform(&a, &src, None, &ctx).unwrap();
+        let out = perform(&a, &src, None, &[], &ctx).unwrap();
         let (w, h) = image::image_dimensions(output_path_from(&out)).unwrap();
         // A 45° rotation of a square is strictly larger than the original.
         assert!(w > 40 && h > 40);
@@ -993,7 +1257,7 @@ mod tests {
         let mut a = args(ImageAction::Flip);
         a.direction = "horizontal".into();
         a.output = "out.png".into();
-        let out = perform(&a, &src, None, &ctx).unwrap();
+        let out = perform(&a, &src, None, &[], &ctx).unwrap();
         let img = image::open(output_path_from(&out)).unwrap().to_rgba8();
         // Source row is [0,1,2,...,7]; flipped it must be reversed.
         assert_eq!(img.get_pixel(0, 0)[0], 7);
@@ -1009,7 +1273,7 @@ mod tests {
         a.format = "jpeg".into();
         a.quality = Some(85);
         a.output = "out.jpg".into();
-        let out = perform(&a, &src, None, &ctx).unwrap();
+        let out = perform(&a, &src, None, &[], &ctx).unwrap();
         let p = output_path_from(&out);
         assert_eq!(p.extension().and_then(|e| e.to_str()), Some("jpg"));
         let _ = image::open(&p).unwrap(); // decodes cleanly
@@ -1025,7 +1289,7 @@ mod tests {
         a.overlay_x = Some(10);
         a.overlay_y = Some(10);
         a.output = "out.png".into();
-        let out = perform(&a, &base, Some(&top), &ctx).unwrap();
+        let out = perform(&a, &base, Some(&top), &[], &ctx).unwrap();
         assert_eq!(
             image::image_dimensions(output_path_from(&out)).unwrap(),
             (50, 50)
@@ -1038,7 +1302,7 @@ mod tests {
         let src = make_png(dir.path(), "in.png", 64, 32);
         let ctx = ctx_for(dir.path());
         let a = args(ImageAction::Info);
-        let out = perform(&a, &src, None, &ctx).unwrap();
+        let out = perform(&a, &src, None, &[], &ctx).unwrap();
         assert!(out.contains("dimensions: 64x32"), "got: {out}");
     }
 
@@ -1099,7 +1363,7 @@ mod tests {
 
         let mut a = args(ImageAction::Resize);
         a.width = Some(8);
-        let out = perform(&a, &src, None, &ctx).unwrap();
+        let out = perform(&a, &src, None, &[], &ctx).unwrap();
         let saved = output_path_from(&out);
 
         assert!(missing_out_dir.is_dir());
@@ -1187,5 +1451,128 @@ mod tests {
             p
         );
         assert_eq!(p[3], 255);
+    }
+
+    #[test]
+    fn pad_fits_and_centers_on_colored_canvas() {
+        let dir = tempfile::tempdir().unwrap();
+        // 20x40 portrait image padded onto 100x40 landscape grey canvas:
+        // stays 20x40, centered at x=40..60, grey margins at x=0..40 and 60..100.
+        let src = dir.path().join("portrait.png");
+        ImageBuffer::from_pixel(20, 40, Rgba([200u8, 10, 20, 255]))
+            .save(&src)
+            .unwrap();
+        let mut a = args(ImageAction::Pad);
+        a.image = src.to_string_lossy().into();
+        a.width = Some(100);
+        a.height = Some(40);
+        a.background = "#808080".into();
+        let out = Tool::execute(a, &ctx_for(dir.path())).unwrap();
+        let img = image::open(output_path_from(&out)).unwrap().to_rgba8();
+        assert_eq!(img.dimensions(), (100, 40));
+        assert_eq!(img.get_pixel(0, 20), &Rgba([128, 128, 128, 255]));
+        assert_eq!(img.get_pixel(50, 20), &Rgba([200, 10, 20, 255]));
+        assert_eq!(img.get_pixel(99, 20), &Rgba([128, 128, 128, 255]));
+    }
+
+    #[test]
+    fn pad_requires_width_and_height() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = make_png(dir.path(), "a.png", 16, 16);
+        let mut a = args(ImageAction::Pad);
+        a.image = src.to_string_lossy().into();
+        a.width = Some(64);
+        assert!(Tool::execute(a, &ctx_for(dir.path())).is_err());
+    }
+
+    #[test]
+    fn stitch_left_matches_height_and_inserts_white_spacing() {
+        let dir = tempfile::tempdir().unwrap();
+        // Sheet 80x40 (red), photo 10x20 (blue) stitched on the left with
+        // match_size=true and spacing=8 white -> photo scales to 20x40, total
+        // width = 20 + 8 + 80 = 108, height = 40.
+        let sheet = dir.path().join("sheet.png");
+        let photo = dir.path().join("photo.png");
+        ImageBuffer::from_pixel(80, 40, Rgba([220u8, 0, 0, 255]))
+            .save(&sheet)
+            .unwrap();
+        ImageBuffer::from_pixel(10, 20, Rgba([0u8, 0, 220, 255]))
+            .save(&photo)
+            .unwrap();
+
+        let mut a = args(ImageAction::Stitch);
+        a.image = sheet.to_string_lossy().into();
+        a.stitch_images = vec![photo.to_string_lossy().into()];
+        a.direction = "left".into();
+        a.match_size = Some(true);
+        a.spacing = Some(8);
+        a.background = "white".into();
+
+        let out = Tool::execute(a, &ctx_for(dir.path())).unwrap();
+        let img = image::open(output_path_from(&out)).unwrap().to_rgba8();
+        assert_eq!(img.dimensions(), (108, 40));
+        assert_eq!(img.get_pixel(5, 20), &Rgba([0, 0, 220, 255]));
+        assert_eq!(img.get_pixel(24, 20), &Rgba([255, 255, 255, 255]));
+        assert_eq!(img.get_pixel(60, 20), &Rgba([220, 0, 0, 255]));
+    }
+
+    #[test]
+    fn stitch_down_matches_width_for_closeups_under_sheet() {
+        let dir = tempfile::tempdir().unwrap();
+        // Sheet 100x50 (green), closeups 200x50 (yellow) stitched below with
+        // match_size=true -> closeups scale to 100x25, total = 100x75.
+        let sheet = dir.path().join("sheet.png");
+        let closeups = dir.path().join("closeups.png");
+        ImageBuffer::from_pixel(100, 50, Rgba([0u8, 200, 0, 255]))
+            .save(&sheet)
+            .unwrap();
+        ImageBuffer::from_pixel(200, 50, Rgba([220u8, 220, 0, 255]))
+            .save(&closeups)
+            .unwrap();
+
+        let mut a = args(ImageAction::Stitch);
+        a.image = sheet.to_string_lossy().into();
+        a.stitch_images = vec![closeups.to_string_lossy().into()];
+        a.direction = "down".into();
+        a.match_size = Some(true);
+
+        let out = Tool::execute(a, &ctx_for(dir.path())).unwrap();
+        let img = image::open(output_path_from(&out)).unwrap().to_rgba8();
+        assert_eq!(img.dimensions(), (100, 75));
+        assert_eq!(img.get_pixel(50, 25), &Rgba([0, 200, 0, 255]));
+        assert_eq!(img.get_pixel(50, 62), &Rgba([220, 220, 0, 255]));
+    }
+
+    #[test]
+    fn stitch_right_merges_four_tiles_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let colors: [Rgba<u8>; 4] = [
+            Rgba([255, 0, 0, 255]),
+            Rgba([0, 255, 0, 255]),
+            Rgba([0, 0, 255, 255]),
+            Rgba([255, 255, 0, 255]),
+        ];
+        let mut paths = Vec::new();
+        for (i, c) in colors.iter().enumerate() {
+            let p = dir.path().join(format!("tile_{i}.png"));
+            ImageBuffer::from_pixel(16, 32, *c).save(&p).unwrap();
+            paths.push(p);
+        }
+
+        let mut a = args(ImageAction::Stitch);
+        a.image = paths[0].to_string_lossy().into();
+        a.stitch_images = paths[1..]
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        a.direction = "right".into();
+        a.match_size = Some(false);
+
+        let out = Tool::execute(a, &ctx_for(dir.path())).unwrap();
+        let img = image::open(output_path_from(&out)).unwrap().to_rgba8();
+        assert_eq!(img.dimensions(), (64, 32));
+        for (i, c) in colors.iter().enumerate() {
+            assert_eq!(img.get_pixel((i as u32) * 16 + 8, 16), c);
+        }
     }
 }
