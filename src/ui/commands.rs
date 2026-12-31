@@ -721,7 +721,147 @@ impl TuiApp {
         }
     }
 
-    fn handle_slash_command(&mut self, raw_prompt: &str, rest: &str) -> bool {
+    fn latest_session_media_target(&self) -> Option<crate::engine::SaveMediaTarget> {
+        use crate::engine::SaveMediaTarget;
+        use std::time::SystemTime;
+
+        let mut best: Option<(SystemTime, SaveMediaTarget)> = None;
+        let mut consider = |path: &std::path::Path, target: SaveMediaTarget| {
+            let mtime = std::fs::metadata(path)
+                .and_then(|m| m.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            if best.as_ref().is_none_or(|(best_t, _)| mtime >= *best_t) {
+                best = Some((mtime, target));
+            }
+        };
+
+        if let Some(img) = self.attachments.iter().rev().find(|a| a.path.is_file()) {
+            consider(&img.path, SaveMediaTarget::ImageHandle(img.id));
+        }
+        if let Some(vid) = self
+            .video_attachments
+            .iter()
+            .rev()
+            .find(|v| v.path.is_file())
+        {
+            consider(&vid.path, SaveMediaTarget::VideoHandle(vid.id));
+        }
+        if let Some(aud) = self
+            .audio_attachments
+            .iter()
+            .rev()
+            .find(|a| a.path.is_file())
+        {
+            consider(&aud.path, SaveMediaTarget::AudioHandle(aud.id));
+        }
+        best.map(|(_, t)| t)
+    }
+
+    fn handle_save_slash_command(&mut self, raw_prompt: &str, args: &str) {
+        use crate::engine::SaveMediaTarget;
+
+        self.record_prompt_and_clear(raw_prompt);
+        self.scroll_to_bottom();
+
+        let trimmed = args.trim();
+        let (target_tok, custom_name) = if trimmed.is_empty() {
+            (None, None)
+        } else {
+            match trimmed.find(char::is_whitespace) {
+                Some(idx) => {
+                    let first = trimmed[..idx].trim();
+                    let rest = trimmed[idx..]
+                        .trim()
+                        .trim_matches(|c| c == '"' || c == '\'')
+                        .trim();
+                    let name = (!rest.is_empty()).then(|| rest.to_string());
+                    (Some(first), name)
+                }
+                None => (Some(trimmed), None),
+            }
+        };
+
+        let target = match target_tok {
+            None => match self.latest_session_media_target() {
+                Some(t) => t,
+                None => {
+                    self.push_error_message(
+                        "No media tracked in this session to save. Usage: /save [i#N | v#N | a#N] [name]"
+                            .into(),
+                    );
+                    return;
+                }
+            },
+            Some(raw_tok) => {
+                let tok = raw_tok.strip_prefix('@').unwrap_or(raw_tok).trim();
+                let lower = tok.to_ascii_lowercase();
+                if let Some(id_str) = lower
+                    .strip_prefix("i#")
+                    .or_else(|| lower.strip_prefix("img#"))
+                    .or_else(|| lower.strip_prefix("image#"))
+                    .or_else(|| lower.strip_prefix("img:"))
+                    .or_else(|| lower.strip_prefix("image:"))
+                {
+                    let Some(id) = id_str.trim().parse::<u64>().ok().filter(|&n| n >= 1) else {
+                        self.push_error_message(format!(
+                            "Invalid image handle `{raw_tok}`. Usage: /save [i#N | v#N | a#N] [name]"
+                        ));
+                        return;
+                    };
+                    SaveMediaTarget::ImageHandle(id)
+                } else if let Some(id_str) = lower
+                    .strip_prefix("v#")
+                    .or_else(|| lower.strip_prefix("vid#"))
+                    .or_else(|| lower.strip_prefix("video#"))
+                {
+                    let Some(id) = id_str.trim().parse::<u64>().ok().filter(|&n| n >= 1) else {
+                        self.push_error_message(format!(
+                            "Invalid video handle `{raw_tok}`. Usage: /save [i#N | v#N | a#N] [name]"
+                        ));
+                        return;
+                    };
+                    SaveMediaTarget::VideoHandle(id)
+                } else if let Some(id_str) = lower
+                    .strip_prefix("a#")
+                    .or_else(|| lower.strip_prefix("audio#"))
+                {
+                    let Some(id) = id_str.trim().parse::<u64>().ok().filter(|&n| n >= 1) else {
+                        self.push_error_message(format!(
+                            "Invalid audio handle `{raw_tok}`. Usage: /save [i#N | v#N | a#N] [name]"
+                        ));
+                        return;
+                    };
+                    SaveMediaTarget::AudioHandle(id)
+                } else {
+                    let expanded = crate::config::expand_tilde(tok);
+                    let resolved = if expanded.is_absolute() {
+                        expanded
+                    } else {
+                        self.workspace_root().join(expanded)
+                    };
+                    if let Some(kind) = crate::external_files::classify_media_path(&resolved) {
+                        SaveMediaTarget::Path {
+                            path: resolved,
+                            kind: Some(kind),
+                        }
+                    } else {
+                        self.push_error_message(format!(
+                            "Unrecognized media handle or file `{raw_tok}`. Usage: /save [i#N | v#N | a#N] [name]"
+                        ));
+                        return;
+                    }
+                }
+            }
+        };
+
+        let _ = self.cmd_tx.send(EngineCommand::SaveMedia {
+            target,
+            custom_name,
+            from_modal: false,
+        });
+    }
+
+    pub(super) fn handle_slash_command(&mut self, raw_prompt: &str, rest: &str) -> bool {
         let (cmd_token, args) = match rest.find(char::is_whitespace) {
             Some(idx) => (&rest[..idx], rest[idx..].trim()),
             None => (rest, ""),
@@ -850,6 +990,10 @@ impl TuiApp {
             }
             Some(SlashCommand::Audio) => {
                 self.handle_audio_slash_command(raw_prompt, args);
+                false
+            }
+            Some(SlashCommand::Save) => {
+                self.handle_save_slash_command(raw_prompt, args);
                 false
             }
             Some(SlashCommand::Voice) => {

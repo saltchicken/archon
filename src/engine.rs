@@ -15,8 +15,9 @@ pub use background::{
     cancel_hook,
 };
 pub use protocol::{
-    EngineCommand, EngineEvent, PlanSource, PlanTaskItem, PlanUpdateKind, SessionKnowledgeAction,
-    SessionToolsAction, SkillState, ToolExecSource, TruncatedToolAction, TurnConfig,
+    EngineCommand, EngineEvent, PlanSource, PlanTaskItem, PlanUpdateKind, SaveMediaTarget,
+    SessionKnowledgeAction, SessionToolsAction, SkillState, ToolExecSource, TruncatedToolAction,
+    TurnConfig,
 };
 
 use crate::attachments::ImageStaging;
@@ -639,6 +640,7 @@ impl CoreEngine {
             | EngineCommand::RemoveVideo(_)
             | EngineCommand::ToggleAudioQueued(_)
             | EngineCommand::RemoveAudio(_)
+            | EngineCommand::SaveMedia { .. }
             | EngineCommand::ToggleFileInline(_)
             | EngineCommand::RemoveFile { .. }
             | EngineCommand::PinPage { .. }
@@ -811,6 +813,13 @@ impl CoreEngine {
             EngineCommand::RemoveAudio(id) => {
                 info!("Removing audio a#{id}");
                 self.handle_remove_audio(id).await;
+            }
+            EngineCommand::SaveMedia {
+                target,
+                custom_name,
+                from_modal,
+            } => {
+                self.handle_save_media(target, custom_name, from_modal);
             }
             EngineCommand::ToggleFileInline(id) => {
                 info!("Toggling inline content pin for file f#{id}");

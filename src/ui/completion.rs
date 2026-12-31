@@ -1263,6 +1263,91 @@ fn candidates_for_arg_kind(
             }
             (out, "Session Audio".into())
         }
+        ArgKind::MediaHandle => {
+            let mut out = Vec::new();
+            for img in ctx.attachments {
+                let label = format!("i#{}", img.id);
+                let matched = fuzzy_match(query, &label)
+                    .map(|(sc, idx)| (sc + 30, idx))
+                    .or_else(|| fuzzy_match(query, &img.name).map(|(sc, _)| (sc, Vec::new())));
+                if let Some((score, indices)) = matched {
+                    let (w, h) = img.dimensions;
+                    let desc = if w > 0 && h > 0 {
+                        format!("{} ({w}x{h})", img.name)
+                    } else {
+                        img.name.clone()
+                    };
+                    out.push(CompletionCandidate {
+                        label: label.clone(),
+                        insert_text: label,
+                        append_space: true,
+                        kind: CandidateKind::Image,
+                        description: desc,
+                        shortcut: None,
+                        detail: (!img.path.as_os_str().is_empty())
+                            .then(|| img.path.display().to_string()),
+                        match_indices: indices,
+                        score,
+                        submit_on_enter: false,
+                    });
+                }
+            }
+            for v in ctx.video_attachments {
+                let label = format!("v#{}", v.id);
+                let matched = fuzzy_match(query, &label)
+                    .map(|(sc, idx)| (sc + 30, idx))
+                    .or_else(|| fuzzy_match(query, &v.name).map(|(sc, _)| (sc, Vec::new())));
+                if let Some((score, indices)) = matched {
+                    let meta = v.meta.format_compact();
+                    let desc = if meta.is_empty() {
+                        v.name.clone()
+                    } else {
+                        format!("{} ({meta})", v.name)
+                    };
+                    out.push(CompletionCandidate {
+                        label: label.clone(),
+                        insert_text: label,
+                        append_space: true,
+                        kind: CandidateKind::Video,
+                        description: desc,
+                        shortcut: None,
+                        detail: (!v.path.as_os_str().is_empty())
+                            .then(|| v.path.display().to_string()),
+                        match_indices: indices,
+                        score,
+                        submit_on_enter: false,
+                    });
+                }
+            }
+            for a in ctx.audio_attachments {
+                let label = format!("a#{}", a.id);
+                let matched = fuzzy_match(query, &label)
+                    .map(|(sc, idx)| (sc + 30, idx))
+                    .or_else(|| fuzzy_match(query, &a.name).map(|(sc, _)| (sc, Vec::new())));
+                if let Some((score, indices)) = matched {
+                    let meta = a.meta.format_compact();
+                    let desc = if meta.is_empty() {
+                        a.name.clone()
+                    } else {
+                        format!("{} ({meta})", a.name)
+                    };
+                    out.push(CompletionCandidate {
+                        label: label.clone(),
+                        insert_text: label,
+                        append_space: true,
+                        kind: CandidateKind::Audio,
+                        description: desc,
+                        shortcut: None,
+                        detail: (!a.path.as_os_str().is_empty())
+                            .then(|| a.path.display().to_string()),
+                        match_indices: indices,
+                        score,
+                        submit_on_enter: false,
+                    });
+                }
+            }
+            (out, "Session Media".into())
+        }
         ArgKind::FreeText => (Vec::new(), String::new()),
     }
 }

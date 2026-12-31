@@ -1819,6 +1819,14 @@ pub struct AppSettings {
     /// Example: `write_roots = ["~/projects", "/tmp"]`
     #[serde(default)]
     pub write_roots: Vec<String>,
+    /// Directory where explicitly saved media (via `/save`, the Context modal,
+    /// right-click, or the `save_media` tool) are copied under `images/`,
+    /// `videos/`, and `audio/` subdirectories. Blank (default) resolves to
+    /// `$XDG_DATA_HOME/archon/output` or `~/.local/share/archon/output`.
+    /// Supports `~/...` and `$VAR` expansion; relative paths are resolved
+    /// against the active workspace root.
+    #[serde(default)]
+    pub media_save_dir: String,
 
     /// Fine-grained CIDR ranges to allow (e.g. `["192.168.1.0/24", "10.0.0.0/8"]`).
     /// When non-empty, only IPs within these ranges are permitted;
@@ -2164,6 +2172,7 @@ impl Default for AppSettings {
             http_allow_private: false,
             read_roots: Vec::new(),
             write_roots: Vec::new(),
+            media_save_dir: String::new(),
             http_allowed_cidrs: Vec::new(),
             plan_autoloop: true,
             plan_autoloop_max_turns: 25,

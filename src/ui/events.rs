@@ -218,6 +218,28 @@ impl TuiApp {
             EngineEvent::BackgroundTasksUpdated(tasks) => {
                 self.background_tasks = tasks;
             }
+            EngineEvent::MediaSaved {
+                label,
+                result,
+                from_modal,
+            } => match result {
+                Ok(saved) => {
+                    let msg = crate::media_save::format_save_summary(&label, &saved);
+                    if from_modal && self.modal == ActiveModal::State {
+                        self.state_status_msg = Some(msg);
+                    } else {
+                        self.push_local_message("/save", msg);
+                    }
+                }
+                Err(err) => {
+                    let msg = format!("Save failed ({label}): {err}");
+                    if from_modal && self.modal == ActiveModal::State {
+                        self.state_status_msg = Some(msg);
+                    } else {
+                        self.push_error_message(msg);
+                    }
+                }
+            },
         }
     }
 
@@ -678,5 +700,232 @@ mod tests {
         app.prompt_history_idx = Some(0);
         app.handle_engine_event(EngineEvent::PromptHistoryLoaded(vec!["new-only".into()]));
         assert_eq!(app.prompt_history, vec!["from-a", "from-b"]);
+    }
+
+    #[test]
+    fn save_slash_command_dispatches_handles_custom_names_and_latest_fallback() {
+        use crate::attachments::{ImageAttachment, ImageKind};
+        use crate::audio_registry::{AudioAttachment, AudioKind};
+        use crate::engine::SaveMediaTarget;
+        use crate::video_registry::{VideoAttachment, VideoKind};
+        use std::fs;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let img_path = tmp.path().join("gen.png");
+        let vid_path = tmp.path().join("clip.mp4");
+        let aud_path = tmp.path().join("track.flac");
+        fs::write(&img_path, b"png").unwrap();
+        fs::write(&vid_path, b"mp4").unwrap();
+        fs::write(&aud_path, b"flac").unwrap();
+
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let mut app = TuiApp::new("test-model".into(), Config::default(), cmd_tx);
+        app.attachments.push(ImageAttachment {
+            id: 1,
+            path: img_path.clone(),
+            name: "gen.png".into(),
+            kind: ImageKind::Generated,
+            mime: "image/png".into(),
+            dimensions: (64, 64),
+            size_kb: 1,
+            parent_id: None,
+            is_external: true,
+            content_hash: String::new(),
+            queued_for_prompt: false,
+            sent: true,
+            pinned: false,
+        });
+        app.video_attachments.push(VideoAttachment {
+            id: 2,
+            path: vid_path.clone(),
+            name: "clip.mp4".into(),
+            kind: VideoKind::Generated,
+            parent_id: None,
+            meta: Default::default(),
+            queued_for_prompt: false,
+            sent: true,
+        });
+        app.audio_attachments.push(AudioAttachment {
+            id: 3,
+            path: aud_path.clone(),
+            name: "track.flac".into(),
+            kind: AudioKind::Generated,
+            parent_id: None,
+            meta: Default::default(),
+            queued_for_prompt: false,
+            sent: true,
+        });
+
+        let next_save = |rx: &mut mpsc::UnboundedReceiver<EngineCommand>| loop {
+            match rx.try_recv().expect("expected SaveMedia command") {
+                EngineCommand::RecordPromptHistory(_) => continue,
+                other => return other,
+            }
+        };
+
+        // Explicit image handle + custom name
+        assert!(!app.handle_slash_command("/save i#1 hero_banner", "save i#1 hero_banner"));
+        match next_save(&mut cmd_rx) {
+            EngineCommand::SaveMedia {
+                target,
+                custom_name,
+                from_modal,
+            } => {
+                assert_eq!(target, SaveMediaTarget::ImageHandle(1));
+                assert_eq!(custom_name.as_deref(), Some("hero_banner"));
+                assert!(!from_modal);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Video handle
+        assert!(!app.handle_slash_command("/save v#2", "save v#2"));
+        match next_save(&mut cmd_rx) {
+            EngineCommand::SaveMedia {
+                target,
+                custom_name,
+                from_modal,
+            } => {
+                assert_eq!(target, SaveMediaTarget::VideoHandle(2));
+                assert!(custom_name.is_none());
+                assert!(!from_modal);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Audio handle with quoted name
+        assert!(!app.handle_slash_command("/save a#3 \"theme song\"", "save a#3 \"theme song\""));
+        match next_save(&mut cmd_rx) {
+            EngineCommand::SaveMedia {
+                target,
+                custom_name,
+                ..
+            } => {
+                assert_eq!(target, SaveMediaTarget::AudioHandle(3));
+                assert_eq!(custom_name.as_deref(), Some("theme song"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Bare `/save` picks one of the existing session media items instead of erroring
+        assert!(!app.handle_slash_command("/save", "save"));
+        assert!(matches!(
+            next_save(&mut cmd_rx),
+            EngineCommand::SaveMedia { .. }
+        ));
+    }
+
+    #[test]
+    fn context_modal_s_key_and_media_saved_event_feedback() {
+        use crate::engine::SaveMediaTarget;
+        use crate::external_files::MediaFileKind;
+        use crate::media_save::SaveMediaResult;
+        use crate::video_registry::{VideoAttachment, VideoKind};
+
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let mut app = TuiApp::new("test-model".into(), Config::default(), cmd_tx);
+        app.video_attachments.push(VideoAttachment {
+            id: 4,
+            path: std::path::PathBuf::from("/tmp/clip.mp4"),
+            name: "clip.mp4".into(),
+            kind: VideoKind::Generated,
+            parent_id: None,
+            meta: Default::default(),
+            queued_for_prompt: false,
+            sent: true,
+        });
+        app.modal = ActiveModal::State;
+        app.state_panel = super::super::StatePanel::Context;
+        app.state_context_idx = 0;
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+        assert_eq!(app.state_status_msg.as_deref(), Some("Saving v#4..."));
+        match cmd_rx.try_recv().unwrap() {
+            EngineCommand::SaveMedia {
+                target,
+                custom_name,
+                from_modal,
+            } => {
+                assert_eq!(target, SaveMediaTarget::VideoHandle(4));
+                assert!(custom_name.is_none());
+                assert!(from_modal);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Result arriving while modal is still open updates `state_status_msg`.
+        app.handle_engine_event(EngineEvent::MediaSaved {
+            label: "v#4".into(),
+            result: Ok(SaveMediaResult {
+                dest_path: std::path::PathBuf::from("/saved/videos/clip.mp4"),
+                kind: MediaFileKind::Video,
+                already_saved: false,
+                bytes: 123,
+            }),
+            from_modal: true,
+        });
+        assert_eq!(
+            app.state_status_msg.as_deref(),
+            Some("Saved v#4 -> /saved/videos/clip.mp4")
+        );
+        assert!(app.messages.is_empty());
+
+        // Result arriving after modal is closed posts a `/save` local notice in chat.
+        app.modal = ActiveModal::None;
+        app.handle_engine_event(EngineEvent::MediaSaved {
+            label: "v#4".into(),
+            result: Ok(SaveMediaResult {
+                dest_path: std::path::PathBuf::from("/saved/videos/clip.mp4"),
+                kind: MediaFileKind::Video,
+                already_saved: true,
+                bytes: 123,
+            }),
+            from_modal: true,
+        });
+        assert_eq!(app.messages.len(), 1);
+        assert_eq!(app.messages[0].tool_name.as_deref(), Some("/save"));
+        assert!(app.messages[0].content.contains("already saved"));
+    }
+
+    #[test]
+    fn right_click_on_embedded_video_offers_save_actual_video_path() {
+        use crate::external_files::MediaFileKind;
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let mut app = TuiApp::new("test-model".into(), Config::default(), cmd_tx);
+        app.modal = ActiveModal::None;
+        app.chat_area = ratatui::layout::Rect::new(0, 0, 80, 30);
+        let vid_path = std::path::PathBuf::from("/cache/videos/demo.mp4");
+        app.embedded_images
+            .push(super::super::images::EmbeddedImagePlacement {
+                path: vid_path.clone(),
+                kind: super::super::markdown::InlineMediaKind::Video,
+                visual_y: 2,
+                x_offset: 0,
+                width: 20,
+                height: 6,
+                bounds: ratatui::layout::Size::new(20, 6),
+            });
+
+        // Right-click inside the embedded video placement (accounting for chat padding).
+        let inner = app.chat_inner_area();
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: inner.x + 2,
+            row: inner.y + 3,
+            modifiers: KeyModifiers::NONE,
+        });
+
+        let menu = app.context_menu.as_ref().expect("context menu should open");
+        assert!(
+            menu.actions
+                .contains(&super::super::ContextMenuAction::SaveMediaToOutput {
+                    path: vid_path,
+                    kind: MediaFileKind::Video,
+                }),
+            "expected SaveMediaToOutput with actual video path, got: {:?}",
+            menu.actions
+        );
     }
 }

@@ -1914,7 +1914,10 @@ pub(in crate::tools) async fn resolve_input_image(
     Ok(InputImageSource::ServerFilename(trimmed.to_string()))
 }
 
-fn resolve_session_video_token(trimmed: &str, ctx: &ToolContext) -> Option<Result<PathBuf>> {
+pub(in crate::tools) fn resolve_session_video_token(
+    trimmed: &str,
+    ctx: &ToolContext,
+) -> Option<Result<PathBuf>> {
     let token = trimmed.strip_prefix('@').unwrap_or(trimmed);
     let lower = token.to_ascii_lowercase();
 
@@ -2051,7 +2054,10 @@ fn resolve_session_video_token(trimmed: &str, ctx: &ToolContext) -> Option<Resul
     None
 }
 
-fn resolve_session_audio_token(trimmed: &str, ctx: &ToolContext) -> Option<Result<PathBuf>> {
+pub(in crate::tools) fn resolve_session_audio_token(
+    trimmed: &str,
+    ctx: &ToolContext,
+) -> Option<Result<PathBuf>> {
     let token = trimmed.strip_prefix('@').unwrap_or(trimmed);
     let lower = token.to_ascii_lowercase();
 

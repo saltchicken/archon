@@ -121,6 +121,19 @@ pub enum PlanSource {
     Clipboard,
 }
 
+/// Source target for [`EngineCommand::SaveMedia`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SaveMediaTarget {
+    ImageHandle(u64),
+    VideoHandle(u64),
+    AudioHandle(u64),
+    /// Direct local media file path (e.g. from right-clicking an inline preview).
+    Path {
+        path: PathBuf,
+        kind: Option<crate::external_files::MediaFileKind>,
+    },
+}
+
 #[derive(Debug)]
 pub enum EngineCommand {
     PasteClipboard,
@@ -145,6 +158,13 @@ pub enum EngineCommand {
     ToggleAudioQueued(u64),
     /// Remove a single audio `a#id` from the session registry.
     RemoveAudio(u64),
+    /// Copy a tracked or inline media file into the persistent media output
+    /// directory (`app.media_save_dir`, defaulting to `~/.local/share/archon/output`).
+    SaveMedia {
+        target: SaveMediaTarget,
+        custom_name: Option<String>,
+        from_modal: bool,
+    },
     /// Toggle inline content pinning (`ref` ↔ `inline`) for attached file `f#id`.
     ToggleFileInline(u64),
     /// Remove a single attached file (`is_dir = false`) or directory (`is_dir = true`).
@@ -383,4 +403,10 @@ pub enum EngineEvent {
     /// Emitted whenever a task starts, reports progress, finishes, or is
     /// cancelled/aborted; empty when no background tasks are active.
     BackgroundTasksUpdated(Vec<BackgroundTaskSnapshot>),
+    /// Result of an async [`EngineCommand::SaveMedia`] operation.
+    MediaSaved {
+        label: String,
+        result: Result<crate::media_save::SaveMediaResult, String>,
+        from_modal: bool,
+    },
 }

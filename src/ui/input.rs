@@ -191,14 +191,6 @@ impl TuiApp {
         })
     }
 
-    /// Returns the filesystem path of a copyable raster image under the cursor
-    /// (for video previews, resolves to the cached contact-sheet PNG once ready).
-    fn context_target_image(&self, x: u16, y: u16) -> Option<std::path::PathBuf> {
-        let placement = self.embedded_media_at(x, y)?;
-        self.inline_images
-            .copyable_image_path(&placement.path, placement.kind)
-    }
-
     fn context_target_fork_idx(&self, x: u16, y: u16) -> Option<usize> {
         let pos = Position::new(x, y);
         if self.modal != ActiveModal::None || !self.chat_area.contains(pos) {
@@ -260,6 +252,16 @@ impl TuiApp {
                     self.push_error_message(format!("Failed to copy image to clipboard: {e}"));
                 }
             }
+            ContextMenuAction::SaveMediaToOutput { path, kind } => {
+                let _ = self.cmd_tx.send(EngineCommand::SaveMedia {
+                    target: crate::engine::SaveMediaTarget::Path {
+                        path,
+                        kind: Some(kind),
+                    },
+                    custom_name: None,
+                    from_modal: false,
+                });
+            }
         }
     }
 
@@ -268,14 +270,36 @@ impl TuiApp {
         self.last_mouse_pos = Some(Position::new(x, y));
 
         if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Right)) {
-            // Right-clicking directly on an embedded image offers a dedicated
-            // "copy image" action instead of copying the surrounding message text.
-            if let Some(img_path) = self.context_target_image(x, y) {
+            // Right-clicking directly on an embedded image or video preview
+            // offers dedicated media actions (copy image/preview, save actual
+            // media file to output folder) instead of copying message text.
+            if let Some(placement) = self.embedded_media_at(x, y) {
+                let media_path = placement.path.clone();
+                let placement_kind = placement.kind;
+                let copy_path = self
+                    .inline_images
+                    .copyable_image_path(&media_path, placement_kind);
+                let save_kind = match placement_kind {
+                    super::markdown::InlineMediaKind::Image => {
+                        crate::external_files::MediaFileKind::Image
+                    }
+                    super::markdown::InlineMediaKind::Video => {
+                        crate::external_files::MediaFileKind::Video
+                    }
+                };
+                let mut actions = Vec::new();
+                if let Some(img_path) = copy_path {
+                    actions.push(ContextMenuAction::CopyImageToClipboard(img_path));
+                }
+                actions.push(ContextMenuAction::SaveMediaToOutput {
+                    path: media_path,
+                    kind: save_kind,
+                });
                 self.context_menu = Some(ContextMenu {
                     x,
                     y,
                     selected: 0,
-                    actions: vec![ContextMenuAction::CopyImageToClipboard(img_path)],
+                    actions,
                     target_text: String::new(),
                 });
                 return;
@@ -1347,6 +1371,42 @@ impl TuiApp {
                     }
                 }
                 None => {}
+            },
+            KeyCode::Char('s') if !ctrl => match selected_item {
+                Some(ContextItemIdx::Image(i)) => {
+                    if let Some(selected) = self.attachments.get(i) {
+                        let id = selected.id;
+                        self.state_status_msg = Some(format!("Saving i#{id}..."));
+                        let _ = self.cmd_tx.send(EngineCommand::SaveMedia {
+                            target: crate::engine::SaveMediaTarget::ImageHandle(id),
+                            custom_name: None,
+                            from_modal: true,
+                        });
+                    }
+                }
+                Some(ContextItemIdx::Video(i)) => {
+                    if let Some(vid) = self.video_attachments.get(i) {
+                        let id = vid.id;
+                        self.state_status_msg = Some(format!("Saving v#{id}..."));
+                        let _ = self.cmd_tx.send(EngineCommand::SaveMedia {
+                            target: crate::engine::SaveMediaTarget::VideoHandle(id),
+                            custom_name: None,
+                            from_modal: true,
+                        });
+                    }
+                }
+                Some(ContextItemIdx::Audio(i)) => {
+                    if let Some(aud) = self.audio_attachments.get(i) {
+                        let id = aud.id;
+                        self.state_status_msg = Some(format!("Saving a#{id}..."));
+                        let _ = self.cmd_tx.send(EngineCommand::SaveMedia {
+                            target: crate::engine::SaveMediaTarget::AudioHandle(id),
+                            custom_name: None,
+                            from_modal: true,
+                        });
+                    }
+                }
+                _ => {}
             },
             KeyCode::Char('d') if !ctrl => self.remove_selected_context_item(),
             KeyCode::Delete | KeyCode::Backspace => self.remove_selected_context_item(),

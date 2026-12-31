@@ -235,6 +235,10 @@ pub(super) enum ContextMenuAction {
     CopyToClipboard,
     ForkConversation(usize),
     CopyImageToClipboard(std::path::PathBuf),
+    SaveMediaToOutput {
+        path: std::path::PathBuf,
+        kind: crate::external_files::MediaFileKind,
+    },
 }
 
 impl ContextMenuAction {
@@ -243,6 +247,11 @@ impl ContextMenuAction {
             Self::CopyToClipboard => "Copy to clipboard",
             Self::ForkConversation(_) => "Fork conversation from here",
             Self::CopyImageToClipboard(_) => "Copy image to clipboard",
+            Self::SaveMediaToOutput { kind, .. } => match kind {
+                crate::external_files::MediaFileKind::Image => "Save image to output",
+                crate::external_files::MediaFileKind::Video => "Save video to output",
+                crate::external_files::MediaFileKind::Audio => "Save audio to output",
+            },
         }
     }
 }

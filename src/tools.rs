@@ -36,6 +36,7 @@ mod process_runner;
 mod read_file;
 mod repo_map;
 pub mod review_verdict;
+mod save_media;
 mod search;
 mod segment;
 mod session;
@@ -1951,6 +1952,7 @@ register_tools! {
     blocking: read_file,
     blocking: repo_map,
     blocking: review_verdict,
+    async: save_media,
     blocking: search,
     async: segment,
     blocking: session,

@@ -26,6 +26,7 @@ pub(super) enum SlashCommand {
     Rename,
     Reset,
     Run,
+    Save,
     Sessions,
     State,
     Tools,
@@ -85,6 +86,8 @@ pub(super) enum ArgKind {
     VideoHandle,
     /// Session audio handle (`a#N`).
     AudioHandle,
+    /// Any session media handle (`i#N`, `v#N`, or `a#N`).
+    MediaHandle,
     /// Free-form text (no dropdown; rendered in the signature bar).
     FreeText,
 }
@@ -595,6 +598,32 @@ pub(super) const COMMAND_SPECS: &[CommandSpec] = &[
             },
         ],
         submit_on_enter: false,
+    },
+    CommandSpec {
+        command: SlashCommand::Save,
+        name: "save",
+        category: CommandCategory::Context,
+        summary: "Save a session image, video, or audio file to the persistent output folder",
+        shortcut: None,
+        usage: "/save [i#N | v#N | a#N] [name]",
+        subcommands: &[],
+        args: &[
+            ArgSpec {
+                name: "media",
+                kind: ArgKind::MediaHandle,
+                required: false,
+                repeatable: false,
+                description: "Media handle (i#N, v#N, a#N) — omit to save the latest session media",
+            },
+            ArgSpec {
+                name: "name",
+                kind: ArgKind::FreeText,
+                required: false,
+                repeatable: false,
+                description: "Optional custom filename (extension preserved automatically)",
+            },
+        ],
+        submit_on_enter: true,
     },
     CommandSpec {
         command: SlashCommand::Sessions,

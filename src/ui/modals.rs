@@ -2134,21 +2134,21 @@ impl TuiApp {
                     };
                     let pin_label = if sel.pinned { "Unpin" } else { "Pin" };
                     hint_line(format!(
-                        " [Tab/1-3] Tabs{scroll_hint}   [Space] Queue   [p] {pin_label}   [⏎] Insert i#{}   [o] Open{remove_hint}",
+                        " [Tab/1-3] Tabs{scroll_hint}   [Space] Queue   [p] {pin_label}   [⏎] Insert i#{}   [s] Save   [o] Open{remove_hint}",
                         sel.id
                     ))
                 }
                 Some(ContextItemIdx::Video(i)) => {
                     let vid = &self.video_attachments[i];
                     hint_line(format!(
-                        " [Tab/1-3] Tabs{scroll_hint}   [Space] Queue   [⏎] Insert v#{}   [o] Play   [d] Remove   [Esc] Close",
+                        " [Tab/1-3] Tabs{scroll_hint}   [Space] Queue   [⏎] Insert v#{}   [s] Save   [o] Play   [d] Remove",
                         vid.id
                     ))
                 }
                 Some(ContextItemIdx::Audio(i)) => {
                     let aud = &self.audio_attachments[i];
                     hint_line(format!(
-                        " [Tab/1-3] Tabs{scroll_hint}   [Space] Queue   [⏎] Insert a#{}   [y] Copy path   [o] Play   [d] Remove",
+                        " [Tab/1-3] Tabs{scroll_hint}   [Space] Queue   [⏎] Insert a#{}   [s] Save   [y] Copy path   [o] Play   [d] Remove",
                         aud.id
                     ))
                 }

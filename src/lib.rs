@@ -8,6 +8,7 @@ pub mod external_files;
 pub mod file_registry;
 pub mod ipc;
 pub mod logger;
+pub mod media_save;
 pub mod processes;
 pub mod provider;
 pub(crate) mod schema_utils;

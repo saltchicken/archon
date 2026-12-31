@@ -447,6 +447,91 @@ impl CoreEngine {
         }
     }
 
+    pub(super) fn handle_save_media(
+        &self,
+        target: crate::engine::SaveMediaTarget,
+        custom_name: Option<String>,
+        from_modal: bool,
+    ) {
+        use crate::engine::SaveMediaTarget;
+        use crate::external_files::MediaFileKind;
+
+        let resolved: Result<
+            (std::path::PathBuf, Option<MediaFileKind>, String),
+            (String, String),
+        > = match target {
+            SaveMediaTarget::ImageHandle(id) => {
+                let label = format!("i#{id}");
+                match self.attachments.get_by_id(id) {
+                    Some(entry) => Ok((entry.path, Some(MediaFileKind::Image), label)),
+                    None => Err((label, format!("Image `i#{id}` not found in this session."))),
+                }
+            }
+            SaveMediaTarget::VideoHandle(id) => {
+                let label = format!("v#{id}");
+                match crate::video_registry::get_by_id(&self.session.id, id) {
+                    Some(entry) => Ok((entry.path, Some(MediaFileKind::Video), label)),
+                    None => Err((label, format!("Video `v#{id}` not found in this session."))),
+                }
+            }
+            SaveMediaTarget::AudioHandle(id) => {
+                let label = format!("a#{id}");
+                match crate::audio_registry::get_by_id(&self.session.id, id) {
+                    Some(entry) => Ok((entry.path, Some(MediaFileKind::Audio), label)),
+                    None => Err((label, format!("Audio `a#{id}` not found in this session."))),
+                }
+            }
+            SaveMediaTarget::Path { path, kind } => {
+                let label = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .unwrap_or_else(|| path.display().to_string());
+                Ok((path, kind, label))
+            }
+        };
+
+        let tx = self.tx.clone();
+        let (src_path, kind_hint, label) = match resolved {
+            Ok(v) => v,
+            Err((label, err)) => {
+                let _ = tx.send(EngineEvent::MediaSaved {
+                    label,
+                    result: Err(err),
+                    from_modal,
+                });
+                return;
+            }
+        };
+
+        let ws = crate::tools::workspace_root_from_config(&self.config).unwrap_or_else(|_| {
+            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+        });
+        let save_root =
+            crate::media_save::resolve_media_save_dir(&self.config.app.media_save_dir, &ws);
+
+        tokio::spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                crate::media_save::save_media_file(
+                    &src_path,
+                    kind_hint,
+                    custom_name.as_deref(),
+                    &save_root,
+                )
+            })
+            .await
+            .map_err(|e| format!("Save task failed: {e}"))
+            .and_then(|inner| inner.map_err(|e| e.to_string()));
+
+            let _ = tx.send(EngineEvent::MediaSaved {
+                label,
+                result: res,
+                from_modal,
+            });
+        });
+    }
+
     pub(super) async fn handle_toggle_file_inline(&mut self, id: u64) {
         let sid = self.session.id.clone();
         let res =
