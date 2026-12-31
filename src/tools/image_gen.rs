@@ -126,6 +126,22 @@ const INPAINT_MAX_WORK_AREA: f64 = (DEFAULT_WIDTH as f64) * (DEFAULT_HEIGHT as f
 /// crop covers less than 60% of the full image area.
 const INPAINT_AUTO_CROP_MAX_AREA_RATIO: f64 = 0.60;
 
+// ── SeedVR2 upscale defaults ─────────────────────────────────────────────────
+const UPSCALE_DEFAULT_UNET: &str = "seedvr2/seedvr2_3b_int8_convrot.safetensors";
+const UPSCALE_DEFAULT_VAE: &str = "seedvr2/seedvr2_ema_vae_fp16.safetensors";
+const UPSCALE_DEFAULT_SCALE: f64 = 2.0;
+const UPSCALE_DEFAULT_STEPS: u32 = 1;
+const UPSCALE_DEFAULT_CFG: f64 = 1.0;
+const UPSCALE_DEFAULT_SAMPLER: &str = "euler";
+const UPSCALE_DEFAULT_SCHEDULER: &str = "simple";
+const UPSCALE_DEFAULT_DENOISE: f64 = 1.0;
+const UPSCALE_DEFAULT_TILE_SIZE: u32 = 512;
+const UPSCALE_DEFAULT_OVERLAP: u32 = 128;
+const UPSCALE_DEFAULT_TEMPORAL_SIZE: u32 = 4096;
+const UPSCALE_DEFAULT_TEMPORAL_OVERLAP: u32 = 8;
+const UPSCALE_DEFAULT_COLOR_CORRECTION: &str = "lab";
+const UPSCALE_DEFAULT_FILENAME_PREFIX: &str = "seedvr2_upscale";
+
 // ── Presets & latent types ───────────────────────────────────────────────────
 
 /// Built-in model preset for `txt2img` and `img2img`.
@@ -287,6 +303,12 @@ enum ImageGenAction {
     /// original image so unmasked pixels remain bit-identical.
     #[serde(rename = "inpaint")]
     Inpaint,
+    /// AI super-resolution upscale (default 2×) via ComfyUI native SeedVR2
+    /// (`SeedVR2Preprocess` → tiled VAE encode → `SeedVR2Conditioning` →
+    /// 1-step `KSampler` → tiled VAE decode → `SeedVR2PostProcessing` color
+    /// matching).
+    #[serde(rename = "upscale")]
+    Upscale,
     /// List installed image-generation models on ComfyUI (scoped to
     /// `[comfyui.model_prefixes].image` and grouped by model family prefix).
     #[serde(rename = "list_models")]
@@ -298,7 +320,7 @@ enum ImageGenAction {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ImageGenArgs {
-    /// The image_gen action to run (`edit`, `txt2img`, `img2img`, `inpaint`, or `list_models`).
+    /// The image_gen action to run (`edit`, `txt2img`, `img2img`, `inpaint`, `upscale`, or `list_models`).
     action: ImageGenAction,
     /// Model preset for `txt2img` / `img2img`:
     /// - `"krea2"`: Krea2 Turbo (8 steps, cfg 1.0, `euler`/`simple`, `zero_out` negative, standard latent).
@@ -519,6 +541,23 @@ pub struct ImageGenArgs {
     /// (clamped to `1.1..=6.0`, default `2.0`).
     #[serde(default)]
     context_padding: Option<f32>,
+    // ── Upscale-specific fields (SeedVR2) ───────────────────────────────────
+    /// Upscale factor for `upscale` (default `2.0`, must be in `(0.0, 8.0]`).
+    /// Ignored when explicit `width` and `height` are provided.
+    #[serde(default)]
+    scale: Option<f64>,
+    /// Tile size in pixels for `VAEEncodeTiled` / `VAEDecodeTiled` during
+    /// `upscale` (default `512`).
+    #[serde(default)]
+    tile_size: Option<u32>,
+    /// Tile overlap in pixels for `VAEEncodeTiled` / `VAEDecodeTiled` during
+    /// `upscale` (default `128`; must be `< tile_size`).
+    #[serde(default)]
+    overlap: Option<u32>,
+    /// Color-correction method for `SeedVR2PostProcessing` during `upscale`
+    /// (default `"lab"`, matching colors back to the Lanczos-resized input).
+    #[serde(default)]
+    color_correction: String,
 }
 
 // ── Dimension resolution ─────────────────────────────────────────────────────
@@ -2339,6 +2378,395 @@ fn format_edit_result(base: &Url, p: &ResolvedEdit, images: &[SavedMedia]) -> St
     out.trim_end().to_string()
 }
 
+// ── SeedVR2 upscale ──────────────────────────────────────────────────────────
+
+/// Fully-resolved parameters for the SeedVR2 `upscale` action.
+#[derive(Debug)]
+struct ResolvedUpscale {
+    unet_name: String,
+    vae_name: String,
+    /// ComfyUI server-side filename of the uploaded input image.
+    input_image: String,
+    /// Probed `(width, height)` of the input image when known.
+    input_dims: Option<(u32, u32)>,
+    /// Target `(width, height)` snapped to a multiple of 16 (`None` falls back
+    /// to `ImageScaleBy` with `scale`).
+    target_dims: Option<(u32, u32)>,
+    scale: f64,
+    tile_size: u32,
+    overlap: u32,
+    color_correction: String,
+    seed: u64,
+    steps: u32,
+    cfg: f64,
+    sampler_name: String,
+    scheduler: String,
+    denoise: f64,
+    filename_prefix: String,
+}
+
+fn snap_to_16(v: f64) -> u32 {
+    ((v / 16.0).round().max(1.0) as u32) * 16
+}
+
+/// Compute target `(width, height)` for `upscale` snapped to a multiple of 16.
+/// Returns `Ok(None)` when neither `width`/`height` nor `input_dims` is known
+/// (the graph then uses `ImageScaleBy` with `scale`).
+fn plan_upscale_dims(
+    input_dims: Option<(u32, u32)>,
+    explicit_w: Option<u32>,
+    explicit_h: Option<u32>,
+    scale: f64,
+) -> Result<Option<(u32, u32)>> {
+    match (explicit_w, explicit_h) {
+        (Some(w), Some(h)) => {
+            if w == 0 || h == 0 {
+                bail!("`upscale` requires positive `width` and `height`.");
+            }
+            Ok(Some((snap_to_16(f64::from(w)), snap_to_16(f64::from(h)))))
+        }
+        (Some(w), None) => {
+            let (iw, ih) = input_dims.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Cannot derive `height` from `width` without known input dimensions; pass both `width` and `height` or use a local image."
+                )
+            })?;
+            if w == 0 {
+                bail!("`upscale` requires positive `width`.");
+            }
+            let h = f64::from(ih) * (f64::from(w) / f64::from(iw));
+            Ok(Some((snap_to_16(f64::from(w)), snap_to_16(h))))
+        }
+        (None, Some(h)) => {
+            let (iw, ih) = input_dims.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Cannot derive `width` from `height` without known input dimensions; pass both `width` and `height` or use a local image."
+                )
+            })?;
+            if h == 0 {
+                bail!("`upscale` requires positive `height`.");
+            }
+            let w = f64::from(iw) * (f64::from(h) / f64::from(ih));
+            Ok(Some((snap_to_16(w), snap_to_16(f64::from(h)))))
+        }
+        (None, None) => Ok(input_dims.map(|(iw, ih)| {
+            (
+                snap_to_16(f64::from(iw) * scale),
+                snap_to_16(f64::from(ih) * scale),
+            )
+        })),
+    }
+}
+
+/// Resolve upscale parameters from args, applying SeedVR2 defaults.
+fn resolve_upscale_params(args: &ImageGenArgs) -> Result<ResolvedUpscale> {
+    let scale = args.scale.unwrap_or(UPSCALE_DEFAULT_SCALE);
+    if !scale.is_finite() || scale <= 0.0 || scale > 8.0 {
+        bail!("Invalid `scale` ({scale}): must be finite and in (0.0, 8.0].");
+    }
+    let tile_size = args.tile_size.unwrap_or(UPSCALE_DEFAULT_TILE_SIZE);
+    let overlap = args.overlap.unwrap_or(UPSCALE_DEFAULT_OVERLAP);
+    if tile_size < 64 {
+        bail!("Invalid `tile_size` ({tile_size}): must be >= 64.");
+    }
+    if overlap >= tile_size {
+        bail!("Invalid `overlap` ({overlap}): must be less than `tile_size` ({tile_size}).");
+    }
+    let color_correction = {
+        let raw = args.color_correction.trim().to_ascii_lowercase();
+        if raw.is_empty() {
+            UPSCALE_DEFAULT_COLOR_CORRECTION.to_string()
+        } else {
+            raw
+        }
+    };
+    Ok(ResolvedUpscale {
+        unet_name: str_or_default(&args.unet_name, UPSCALE_DEFAULT_UNET),
+        vae_name: str_or_default(&args.vae_name, UPSCALE_DEFAULT_VAE),
+        input_image: String::new(), // filled after upload
+        input_dims: None,
+        target_dims: None,
+        scale,
+        tile_size,
+        overlap,
+        color_correction,
+        seed: args.seed.unwrap_or_else(random_seed),
+        steps: args.steps.unwrap_or(UPSCALE_DEFAULT_STEPS),
+        cfg: args.cfg.unwrap_or(UPSCALE_DEFAULT_CFG),
+        sampler_name: str_or_default(&args.sampler_name, UPSCALE_DEFAULT_SAMPLER),
+        scheduler: str_or_default(&args.scheduler, UPSCALE_DEFAULT_SCHEDULER),
+        denoise: args.denoise.unwrap_or(UPSCALE_DEFAULT_DENOISE),
+        filename_prefix: str_or_default(&args.filename_prefix, UPSCALE_DEFAULT_FILENAME_PREFIX),
+    })
+}
+
+/// Build the ComfyUI native SeedVR2 upscale node graph:
+/// `LoadImage` → `ImageScale` (or `ImageScaleBy`) → `SeedVR2Preprocess` →
+/// `VAEEncodeTiled` → `SeedVR2Conditioning` → `KSampler` (1 step, CFG 1) →
+/// `VAEDecodeTiled` → `SeedVR2PostProcessing` (lab color match) → `SaveImage`.
+fn build_upscale_graph(p: &ResolvedUpscale) -> Result<Value> {
+    if p.input_image.trim().is_empty() {
+        bail!("image_gen upscale requires an input image; pass `image=` or attach an image.");
+    }
+    let mut graph = serde_json::Map::new();
+    let mut next_id = 1usize;
+    let mut new_id = || {
+        let id = next_id.to_string();
+        next_id += 1;
+        id
+    };
+
+    let load_id = new_id();
+    graph.insert(
+        load_id.clone(),
+        json!({
+            "class_type": "LoadImage",
+            "inputs": { "image": p.input_image }
+        }),
+    );
+
+    let scale_id = new_id();
+    if let Some((tw, th)) = p.target_dims {
+        graph.insert(
+            scale_id.clone(),
+            json!({
+                "class_type": "ImageScale",
+                "inputs": {
+                    "upscale_method": "lanczos",
+                    "width": tw,
+                    "height": th,
+                    "crop": "disabled",
+                    "image": [load_id, 0]
+                }
+            }),
+        );
+    } else {
+        graph.insert(
+            scale_id.clone(),
+            json!({
+                "class_type": "ImageScaleBy",
+                "inputs": {
+                    "upscale_method": "lanczos",
+                    "scale_by": p.scale,
+                    "image": [load_id, 0]
+                }
+            }),
+        );
+    }
+
+    let unet_id = new_id();
+    graph.insert(
+        unet_id.clone(),
+        json!({
+            "class_type": "UNETLoader",
+            "inputs": { "unet_name": p.unet_name, "weight_dtype": "default" }
+        }),
+    );
+    let vae_id = new_id();
+    graph.insert(
+        vae_id.clone(),
+        json!({
+            "class_type": "VAELoader",
+            "inputs": { "vae_name": p.vae_name }
+        }),
+    );
+
+    let preprocess_id = new_id();
+    graph.insert(
+        preprocess_id.clone(),
+        json!({
+            "class_type": "SeedVR2Preprocess",
+            "inputs": { "resized_images": [scale_id, 0] }
+        }),
+    );
+
+    let encode_id = new_id();
+    graph.insert(
+        encode_id.clone(),
+        json!({
+            "class_type": "VAEEncodeTiled",
+            "inputs": {
+                "pixels": [preprocess_id, 0],
+                "vae": [vae_id, 0],
+                "tile_size": p.tile_size,
+                "overlap": p.overlap,
+                "temporal_size": UPSCALE_DEFAULT_TEMPORAL_SIZE,
+                "temporal_overlap": UPSCALE_DEFAULT_TEMPORAL_OVERLAP
+            }
+        }),
+    );
+
+    let cond_id = new_id();
+    graph.insert(
+        cond_id.clone(),
+        json!({
+            "class_type": "SeedVR2Conditioning",
+            "inputs": {
+                "model": [unet_id, 0],
+                "vae_conditioning": [encode_id, 0]
+            }
+        }),
+    );
+
+    let sampler_id = new_id();
+    graph.insert(
+        sampler_id.clone(),
+        json!({
+            "class_type": "KSampler",
+            "inputs": {
+                "model": [unet_id, 0],
+                "positive": [cond_id, 0],
+                "negative": [cond_id, 1],
+                "latent_image": [encode_id, 0],
+                "seed": p.seed,
+                "steps": p.steps,
+                "cfg": p.cfg,
+                "sampler_name": p.sampler_name,
+                "scheduler": p.scheduler,
+                "denoise": p.denoise
+            }
+        }),
+    );
+
+    let decode_id = new_id();
+    graph.insert(
+        decode_id.clone(),
+        json!({
+            "class_type": "VAEDecodeTiled",
+            "inputs": {
+                "samples": [sampler_id, 0],
+                "vae": [vae_id, 0],
+                "tile_size": p.tile_size,
+                "overlap": p.overlap,
+                "temporal_size": UPSCALE_DEFAULT_TEMPORAL_SIZE,
+                "temporal_overlap": UPSCALE_DEFAULT_TEMPORAL_OVERLAP
+            }
+        }),
+    );
+
+    let post_id = new_id();
+    graph.insert(
+        post_id.clone(),
+        json!({
+            "class_type": "SeedVR2PostProcessing",
+            "inputs": {
+                "images": [decode_id, 0],
+                "original_resized_images": [scale_id, 0],
+                "color_correction_method": p.color_correction
+            }
+        }),
+    );
+
+    let save_id = new_id();
+    graph.insert(
+        save_id,
+        json!({
+            "class_type": "SaveImage",
+            "inputs": {
+                "filename_prefix": p.filename_prefix,
+                "images": [post_id, 0]
+            }
+        }),
+    );
+
+    Ok(Value::Object(graph))
+}
+
+fn format_upscale_size(p: &ResolvedUpscale) -> String {
+    match (p.input_dims, p.target_dims) {
+        (Some((iw, ih)), Some((tw, th))) => format!("{iw}x{ih} -> {tw}x{th}"),
+        (None, Some((tw, th))) => format!("{tw}x{th}"),
+        _ => format!("{}x", p.scale),
+    }
+}
+
+fn format_upscale_queued(p: &ResolvedUpscale) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "  input_image: {}", p.input_image);
+    let _ = writeln!(out, "  size: {}  seed: {}", format_upscale_size(p), p.seed);
+    let _ = writeln!(
+        out,
+        "  sampling: steps={} cfg={} sampler={} scheduler={} denoise={} color_correction={}",
+        p.steps, p.cfg, p.sampler_name, p.scheduler, p.denoise, p.color_correction
+    );
+    out.trim_end().to_string()
+}
+
+fn format_upscale_result(base: &Url, p: &ResolvedUpscale, images: &[SavedMedia]) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Upscaled image via SeedVR2 ({} output(s)).",
+        images.len()
+    );
+    let _ = writeln!(out, "  input_image: {}", p.input_image);
+    let _ = writeln!(out, "  unet: {}", p.unet_name);
+    let _ = writeln!(out, "  vae: {}", p.vae_name);
+    let _ = writeln!(out, "  size: {}  seed: {}", format_upscale_size(p), p.seed);
+    let _ = writeln!(
+        out,
+        "  tiled_vae: tile_size={} overlap={}  color_correction={}",
+        p.tile_size, p.overlap, p.color_correction
+    );
+    let _ = writeln!(
+        out,
+        "  sampling: steps={} cfg={} sampler={} scheduler={} denoise={}",
+        p.steps, p.cfg, p.sampler_name, p.scheduler, p.denoise
+    );
+    out.push('\n');
+    format_saved_media(&mut out, base, images, "image", false);
+    out.trim_end().to_string()
+}
+
+/// Run the SeedVR2 `upscale` action.
+async fn run_upscale(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
+    let mut params = resolve_upscale_params(args)?;
+    let source = resolve_input_image(&args.image, ctx).await?;
+    let parent_image_id = match &source {
+        InputImageSource::LocalUpload(p) => {
+            ctx.attachments.as_deref().and_then(|r| r.id_for_path(p))
+        }
+        InputImageSource::ServerFilename(_) => None,
+    };
+
+    let timeouts = ComfyTimeouts::for_images(args.timeout_secs, &ctx.config.comfyui);
+    let (client, base) = build_client(&args.server_url, ctx).await?;
+
+    params.input_dims = probe_input_image_dims(&client, &base, &source).await;
+    params.target_dims =
+        plan_upscale_dims(params.input_dims, args.width, args.height, params.scale)?;
+    params.input_image = upload_source(&client, &base, source, timeouts.request_secs).await?;
+
+    let graph = build_upscale_graph(&params)?;
+    let save_image_node_id = find_node_id_by_class(&graph, "SaveImage");
+    let label = format!("upscale [{}]", format_upscale_size(&params));
+    let queued_summary = format_upscale_queued(&params);
+    let output_dir = resolve_image_output_dir(&ctx.config.comfyui, &ctx.root);
+    submit_with_bg_support(
+        client,
+        base,
+        graph,
+        timeouts,
+        args.wait,
+        ctx,
+        SubmitSpec {
+            tool_name: "image_gen:upscale",
+            label,
+            queued_header: "SeedVR2 upscale",
+            queued_summary,
+            completion_notice: "The upscaled image will appear in chat automatically once rendering finishes.",
+            output_dir,
+            output_keys: IMAGE_OUTPUT_KEYS,
+            output_node_id: save_image_node_id,
+            media_noun: "image",
+            record_last_image: true,
+            parent_image_id,
+        },
+        move |base, saved| format_upscale_result(base, &params, saved),
+    )
+    .await
+}
+
 #[cfg(test)]
 fn extract_images(outputs: &Value) -> Vec<(String, String, String)> {
     extract_outputs(outputs, IMAGE_OUTPUT_KEYS)
@@ -2367,12 +2795,18 @@ pub struct Tool;
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "image_gen";
-    const DESCRIPTION: &'static str = "Generate, edit, or inpaint images via a local or remote ComfyUI server (configured under `[comfyui]` in config). For `txt2img`, `img2img`, and `edit`, output resolution and aspect ratio are predetermined (default 1200x1600 portrait 3:4; pass `aspect_ratio=\"4:3\"` or `width=1600, height=1200` for landscape); for `inpaint`, the original image's exact dimensions and unmasked pixels are preserved bit-identically. Actions: `edit` (apply an edit instruction using Qwen Image 2.1; pass `image=` as the canvas `<image1>` and optional `reference_images=[...]` for reference images `<image2>`, `<image3>`, ... — accepts local paths, ComfyUI filenames, or session selectors `attachment`, `attachment:1`, `last_generated`; in multi-image prompts refer to images as `<image1>`, `<image2>`, ...; `<image1>` is passed uncropped while sampling onto the predetermined target canvas; optionally pass `latent_image=` + `denoise < 1.0` to `VAEEncode` a starting latent for reference-guided refinement, and `encode_resolution=` for `TextEncodeQwenImage21`'s `resolution` input; supports stacking LoRAs via `loras` or `lora_name`/`lora_strength`/`lora_trigger`), `txt2img` (generate an image from a text prompt using equal first-class `preset` profiles — `\"krea2\"` for Krea2 Turbo (8 steps, cfg 1.0, `euler`/`simple`, `zero_out` negative, standard latent) or `\"moss_image\"` for MOSS-Image SFT (25 steps, cfg 2.5, `er_sde`/`simple`, encoded negative prompt with recommended default, FLUX.2 latent with 16px alignment, optional `slg=true` for Skip Layer Guidance); omit `preset` to use `[comfyui] image_preset` or `\"krea2\"`; supports stacking LoRAs via `loras` and per-call overrides for `unet_name`, `clip_name`, `clip_type`, `vae_name`, `latent_type`, `negative_mode`, `negative_prompt`, and sampler settings), `img2img` (re-render an input image with a text prompt onto the predetermined target canvas using Lanczos-3 + center-crop scaling without skewing when input dimensions differ; uses the same `preset` profiles, LoRA stacking, `slg`, and overrides as `txt2img`; pass `image=` or attach in the TUI, and set `denoise` < 1.0 to preserve structure), `inpaint` (mask-guided inpainting using the same `preset` profiles, LoRA stacking, `slg`, and overrides; pass `image=` + `mask=` — e.g. an `i#N` mask from `segment mask` — plus optional `mask_dilate` (default 8px), `mask_feather` (default 6px), `invert_mask`, `inpaint_mode=\"auto\"|\"crop\"|\"full\"`, `context_padding` (default 2.0), and `denoise` (default 0.85); automatically crops and upscales localized masks for high latent detail, wires `LoadImageMask(red) → SetLatentNoiseMask` + `DifferentialDiffusion`, and stitches masked pixels back onto the untouched original image so unmasked pixels remain bit-identical), `list_models` (list installed image models and LoRAs from ComfyUI, strictly scoped to `[comfyui.model_prefixes].image` and grouped by model family prefix; optionally filter with `folder=` and `query=`). In interactive sessions, generation/editing/inpainting actions submit immediately and poll/download asynchronously in the background so the image appears in chat automatically when finished (pass `wait=true` to block until completion). Use `/jobs` to inspect or cancel Archon background tasks, or `comfyui` (`queue`, `history`, `interrupt`) to inspect/control ComfyUI directly.";
-    const SUBACTIONS: &'static [&'static str] =
-        &["edit", "txt2img", "img2img", "inpaint", "list_models"];
+    const DESCRIPTION: &'static str = "Generate, edit, inpaint, or upscale images via a local or remote ComfyUI server (configured under `[comfyui]` in config). For `txt2img`, `img2img`, and `edit`, output resolution and aspect ratio are predetermined (default 1200x1600 portrait 3:4; pass `aspect_ratio=\"4:3\"` or `width=1600, height=1200` for landscape); for `inpaint`, the original image's exact dimensions and unmasked pixels are preserved bit-identically; for `upscale`, dimensions default to 2× the input snapped to a multiple of 16. Actions: `edit` (apply an edit instruction using Qwen Image 2.1; pass `image=` as the canvas `<image1>` and optional `reference_images=[...]` for reference images `<image2>`, `<image3>`, ... — accepts local paths, ComfyUI filenames, or session selectors `attachment`, `attachment:1`, `last_generated`; in multi-image prompts refer to images as `<image1>`, `<image2>`, ...; `<image1>` is passed uncropped while sampling onto the predetermined target canvas; optionally pass `latent_image=` + `denoise < 1.0` to `VAEEncode` a starting latent for reference-guided refinement, and `encode_resolution=` for `TextEncodeQwenImage21`'s `resolution` input; supports stacking LoRAs via `loras` or `lora_name`/`lora_strength`/`lora_trigger`), `txt2img` (generate an image from a text prompt using equal first-class `preset` profiles — `\"krea2\"` for Krea2 Turbo (8 steps, cfg 1.0, `euler`/`simple`, `zero_out` negative, standard latent) or `\"moss_image\"` for MOSS-Image SFT (25 steps, cfg 2.5, `er_sde`/`simple`, encoded negative prompt with recommended default, FLUX.2 latent with 16px alignment, optional `slg=true` for Skip Layer Guidance); omit `preset` to use `[comfyui] image_preset` or `\"krea2\"`; supports stacking LoRAs via `loras` and per-call overrides for `unet_name`, `clip_name`, `clip_type`, `vae_name`, `latent_type`, `negative_mode`, `negative_prompt`, and sampler settings), `img2img` (re-render an input image with a text prompt onto the predetermined target canvas using Lanczos-3 + center-crop scaling without skewing when input dimensions differ; uses the same `preset` profiles, LoRA stacking, `slg`, and overrides as `txt2img`; pass `image=` or attach in the TUI, and set `denoise` < 1.0 to preserve structure), `inpaint` (mask-guided inpainting using the same `preset` profiles, LoRA stacking, `slg`, and overrides; pass `image=` + `mask=` — e.g. an `i#N` mask from `segment mask` — plus optional `mask_dilate` (default 8px), `mask_feather` (default 6px), `invert_mask`, `inpaint_mode=\"auto\"|\"crop\"|\"full\"`, `context_padding` (default 2.0), and `denoise` (default 0.85); automatically crops and upscales localized masks for high latent detail, wires `LoadImageMask(red) → SetLatentNoiseMask` + `DifferentialDiffusion`, and stitches masked pixels back onto the untouched original image so unmasked pixels remain bit-identical), `upscale` (AI super-resolution via ComfyUI native SeedVR2 3B — pass `image=` plus optional `scale` (default `2.0`), explicit `width`/`height` (snapped to multiple of 16), `color_correction` (default `\"lab\"`), `tile_size` (default `512`), `overlap` (default `128`), `seed`, `unet_name`, and `vae_name`), `list_models` (list installed image models and LoRAs from ComfyUI, strictly scoped to `[comfyui.model_prefixes].image` and grouped by model family prefix; optionally filter with `folder=` and `query=`). In interactive sessions, generation/editing/inpainting/upscaling actions submit immediately and poll/download asynchronously in the background so the image appears in chat automatically when finished (pass `wait=true` to block until completion). Use `/jobs` to inspect or cancel Archon background tasks, or `comfyui` (`queue`, `history`, `interrupt`) to inspect/control ComfyUI directly.";
+    const SUBACTIONS: &'static [&'static str] = &[
+        "edit",
+        "txt2img",
+        "img2img",
+        "inpaint",
+        "upscale",
+        "list_models",
+    ];
     const DEFAULT_ACTION: Option<&'static str> = None;
-    const PARAM_HINT: &'static str = "<edit|txt2img|img2img|inpaint|list_models> [preset=krea2|moss_image] [prompt=...] [image=...] [mask=i#N] [inpaint_mode=auto|crop|full] [mask_dilate=8] [mask_feather=6] [invert_mask=false] [reference_images=[...]] [folder=loras] [query=...] [width=..] [height=..] [aspect_ratio=16:9] [seed=..] [steps=..] [cfg=..] [denoise=..] [slg=true|false] [negative_prompt=..] [lora=.. | loras=[{name,strength,trigger},...]]";
-    const SHORT_SUMMARY: &'static str = "Generate, edit, or inpaint images via ComfyUI (edit, txt2img, img2img, inpaint, list_models; presets: krea2, moss_image).";
+    const PARAM_HINT: &'static str = "<edit|txt2img|img2img|inpaint|upscale|list_models> [preset=krea2|moss_image] [prompt=...] [image=...] [mask=i#N] [scale=2] [inpaint_mode=auto|crop|full] [mask_dilate=8] [mask_feather=6] [invert_mask=false] [reference_images=[...]] [folder=loras] [query=...] [width=..] [height=..] [aspect_ratio=16:9] [seed=..] [steps=..] [cfg=..] [denoise=..] [slg=true|false] [negative_prompt=..] [lora=.. | loras=[{name,strength,trigger},...]]";
+    const SHORT_SUMMARY: &'static str = "Generate, edit, inpaint, or upscale images via ComfyUI (edit, txt2img, img2img, inpaint, upscale, list_models; presets: krea2, moss_image).";
     type Args = ImageGenArgs;
 
     fn positional_keys(
@@ -2387,6 +2821,7 @@ impl ToolMeta for Tool {
             "txt2img" => &["prompt"],
             "img2img" => &["prompt", "image"],
             "inpaint" => &["prompt", "image", "mask"],
+            "upscale" => &["image"],
             "list_models" => &[],
             _ => &["prompt"],
         }
@@ -2408,6 +2843,26 @@ impl ToolMeta for Tool {
                     Some(format_prompt_label(action, args))
                 }
             }
+            "upscale" => {
+                let scale = args
+                    .get("scale")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(UPSCALE_DEFAULT_SCALE);
+                let scale_str = if scale.fract().abs() < 1e-9 {
+                    format!("{}x", scale as u64)
+                } else {
+                    format!("{scale}x")
+                };
+                match args
+                    .get("image")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(img) => Some(format!("upscale {scale_str} [{img}]")),
+                    None => Some(format!("upscale {scale_str}")),
+                }
+            }
             "list_models" => Some(format_list_models_label(args)),
             _ => Some(action.to_string()),
         }
@@ -2425,6 +2880,7 @@ impl AsyncTool for Tool {
             ImageGenAction::Txt2Img => run_txt2img(&args, ctx).await,
             ImageGenAction::Img2Img => run_img2img(&args, ctx).await,
             ImageGenAction::Inpaint => run_inpaint(&args, ctx).await,
+            ImageGenAction::Upscale => run_upscale(&args, ctx).await,
             ImageGenAction::ListModels => run_list_models(&args, ctx).await,
         }
     }
@@ -7340,5 +7796,177 @@ mod tests {
         let p2 = resolve_edit_params(&args_explicit).unwrap();
         assert_eq!(p2.encode_resolution, 0);
         assert!((p2.denoise - 0.4).abs() < 1e-9);
+    }
+
+    // ── SeedVR2 upscale tests ────────────────────────────────────────────────
+
+    #[test]
+    fn upscale_action_deserializes_and_resolves_defaults() {
+        let args: ImageGenArgs = crate::tools::parse_args(
+            &json!({
+                "action": "upscale",
+                "image": "i#1"
+            }),
+            Tool::NAME,
+        )
+        .unwrap();
+        assert_eq!(args.action, ImageGenAction::Upscale);
+        let p = resolve_upscale_params(&args).unwrap();
+        assert_eq!(p.unet_name, UPSCALE_DEFAULT_UNET);
+        assert_eq!(p.vae_name, UPSCALE_DEFAULT_VAE);
+        assert!((p.scale - 2.0).abs() < 1e-9);
+        assert_eq!(p.steps, 1);
+        assert!((p.cfg - 1.0).abs() < 1e-9);
+        assert_eq!(p.sampler_name, "euler");
+        assert_eq!(p.scheduler, "simple");
+        assert!((p.denoise - 1.0).abs() < 1e-9);
+        assert_eq!(p.tile_size, 512);
+        assert_eq!(p.overlap, 128);
+        assert_eq!(p.color_correction, "lab");
+
+        // Invalid scale / overlap are rejected cleanly.
+        let bad_scale: ImageGenArgs = crate::tools::parse_args(
+            &json!({ "action": "upscale", "image": "i#1", "scale": 0.0 }),
+            Tool::NAME,
+        )
+        .unwrap();
+        assert!(resolve_upscale_params(&bad_scale).is_err());
+
+        let bad_overlap: ImageGenArgs = crate::tools::parse_args(
+            &json!({ "action": "upscale", "image": "i#1", "tile_size": 256, "overlap": 256 }),
+            Tool::NAME,
+        )
+        .unwrap();
+        assert!(resolve_upscale_params(&bad_overlap).is_err());
+    }
+
+    #[test]
+    fn plan_upscale_dims_scales_and_snaps_to_multiple_of_16() {
+        // Exact multiples (AusBoss sheet & close-ups).
+        assert_eq!(
+            plan_upscale_dims(Some((1344, 768)), None, None, 2.0).unwrap(),
+            Some((2688, 1536))
+        );
+        assert_eq!(
+            plan_upscale_dims(Some((2048, 512)), None, None, 2.0).unwrap(),
+            Some((4096, 1024))
+        );
+        // Non-multiple of 16 snaps to nearest multiple of 16.
+        assert_eq!(
+            plan_upscale_dims(Some((1000, 750)), None, None, 2.0).unwrap(),
+            Some((2000, 1504))
+        );
+        // Unknown input dims without explicit size -> None (falls back to ImageScaleBy).
+        assert_eq!(plan_upscale_dims(None, None, None, 2.0).unwrap(), None);
+        // Explicit width + height override scale and snap to 16.
+        assert_eq!(
+            plan_upscale_dims(Some((500, 500)), Some(1020), Some(1020), 2.0).unwrap(),
+            Some((1024, 1024))
+        );
+    }
+
+    #[test]
+    fn build_upscale_graph_wires_seedvr2_nodes_and_tiled_vae() {
+        let mut p = resolve_upscale_params(
+            &crate::tools::parse_args(
+                &json!({ "action": "upscale", "image": "sheet.png", "seed": 42 }),
+                Tool::NAME,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        p.input_image = "sheet.png".into();
+        p.input_dims = Some((1344, 768));
+        p.target_dims = Some((2688, 1536));
+
+        let g = build_upscale_graph(&p).unwrap();
+        let obj = g.as_object().unwrap();
+        assert_eq!(obj.len(), 11);
+
+        assert_eq!(obj["1"]["class_type"], "LoadImage");
+        assert_eq!(obj["1"]["inputs"]["image"], "sheet.png");
+
+        assert_eq!(obj["2"]["class_type"], "ImageScale");
+        assert_eq!(obj["2"]["inputs"]["upscale_method"], "lanczos");
+        assert_eq!(obj["2"]["inputs"]["width"], 2688);
+        assert_eq!(obj["2"]["inputs"]["height"], 1536);
+        assert_eq!(obj["2"]["inputs"]["crop"], "disabled");
+
+        assert_eq!(obj["3"]["class_type"], "UNETLoader");
+        assert_eq!(obj["3"]["inputs"]["unet_name"], UPSCALE_DEFAULT_UNET);
+        assert_eq!(obj["4"]["class_type"], "VAELoader");
+        assert_eq!(obj["4"]["inputs"]["vae_name"], UPSCALE_DEFAULT_VAE);
+
+        assert_eq!(obj["5"]["class_type"], "SeedVR2Preprocess");
+        assert_eq!(obj["5"]["inputs"]["resized_images"], json!(["2", 0]));
+
+        assert_eq!(obj["6"]["class_type"], "VAEEncodeTiled");
+        assert_eq!(obj["6"]["inputs"]["pixels"], json!(["5", 0]));
+        assert_eq!(obj["6"]["inputs"]["vae"], json!(["4", 0]));
+        assert_eq!(obj["6"]["inputs"]["tile_size"], 512);
+        assert_eq!(obj["6"]["inputs"]["overlap"], 128);
+
+        assert_eq!(obj["7"]["class_type"], "SeedVR2Conditioning");
+        assert_eq!(obj["7"]["inputs"]["model"], json!(["3", 0]));
+        assert_eq!(obj["7"]["inputs"]["vae_conditioning"], json!(["6", 0]));
+
+        assert_eq!(obj["8"]["class_type"], "KSampler");
+        assert_eq!(obj["8"]["inputs"]["model"], json!(["3", 0]));
+        assert_eq!(obj["8"]["inputs"]["positive"], json!(["7", 0]));
+        assert_eq!(obj["8"]["inputs"]["negative"], json!(["7", 1]));
+        assert_eq!(obj["8"]["inputs"]["latent_image"], json!(["6", 0]));
+        assert_eq!(obj["8"]["inputs"]["steps"], 1);
+        assert_eq!(obj["8"]["inputs"]["cfg"], 1.0);
+        assert_eq!(obj["8"]["inputs"]["seed"], 42);
+
+        assert_eq!(obj["9"]["class_type"], "VAEDecodeTiled");
+        assert_eq!(obj["9"]["inputs"]["samples"], json!(["8", 0]));
+        assert_eq!(obj["9"]["inputs"]["vae"], json!(["4", 0]));
+
+        assert_eq!(obj["10"]["class_type"], "SeedVR2PostProcessing");
+        assert_eq!(obj["10"]["inputs"]["images"], json!(["9", 0]));
+        assert_eq!(
+            obj["10"]["inputs"]["original_resized_images"],
+            json!(["2", 0])
+        );
+        assert_eq!(obj["10"]["inputs"]["color_correction_method"], "lab");
+
+        assert_eq!(obj["11"]["class_type"], "SaveImage");
+        assert_eq!(obj["11"]["inputs"]["images"], json!(["10", 0]));
+    }
+
+    #[test]
+    fn build_upscale_graph_falls_back_to_image_scale_by_when_dims_unknown() {
+        let mut p = resolve_upscale_params(
+            &crate::tools::parse_args(
+                &json!({ "action": "upscale", "image": "remote.png", "scale": 2.0 }),
+                Tool::NAME,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        p.input_image = "remote.png".into();
+        p.target_dims = None;
+
+        let g = build_upscale_graph(&p).unwrap();
+        assert_eq!(g["2"]["class_type"], "ImageScaleBy");
+        assert_eq!(g["2"]["inputs"]["upscale_method"], "lanczos");
+        assert_eq!(g["2"]["inputs"]["scale_by"], 2.0);
+    }
+
+    #[test]
+    fn tool_meta_header_label_and_positional_keys_support_upscale() {
+        assert!(Tool::SUBACTIONS.contains(&"upscale"));
+        assert_eq!(
+            Tool::header_label(&json!({ "action": "upscale", "image": "i#3" })).as_deref(),
+            Some("upscale 2x [i#3]")
+        );
+        assert_eq!(
+            Tool::header_label(&json!({ "action": "upscale", "scale": 1.5 })).as_deref(),
+            Some("upscale 1.5x")
+        );
+        let mut map = serde_json::Map::new();
+        map.insert("action".into(), json!("upscale"));
+        assert_eq!(Tool::positional_keys("i#3", &map), &["image"]);
     }
 }

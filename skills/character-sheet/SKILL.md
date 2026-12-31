@@ -1,6 +1,6 @@
 +++
 command = "character-sheet"
-description = "Generate a 4-view character turnaround sheet (front, three-quarter, side, back) from a single photo via Qwen Image 2.1 (AusBoss workflow), with optional head close-ups/expressions row, 2x per-view redraw refinement, individual view crops, and source photo on the left."
+description = "Generate a 4-view character turnaround sheet (front, three-quarter, side, back) from a single photo via Qwen Image 2.1 (AusBoss workflow), with optional SeedVR2 2x upscale, head close-ups/expressions row, 2x per-view redraw refinement, individual view crops, and source photo on the left."
 name = "character-sheet"
 tools = [
     "image_gen",
@@ -69,6 +69,13 @@ type = "string"
 
 [[args]]
 default = false
+description = "Upscale the sheet (and close-ups row if enabled) 2x with SeedVR2 (1344x768 -> 2688x1536, close-ups 2048x512 -> 4096x1024)"
+name = "upscale"
+required = false
+type = "bool"
+
+[[args]]
+default = false
 description = "Redraw each of the 4 sheet views at 2x (672x1536 -> 2688x1536 sheet) using Qwen 2.1 denoise=0.4 refinement"
 name = "redraw"
 required = false
@@ -96,7 +103,7 @@ type = "int"
 +++
 # Qwen Image 2.1 Character Sheet (AusBoss Workflow)
 
-Reproduces AusBoss's Qwen Image 2.1 Character Sheet workflow using `image_ops` and `image_gen` `edit` (full 25-step base Qwen 2.1, without Fast/Viggle Turbo or SeedVR2 upscale).
+Reproduces AusBoss's Qwen Image 2.1 Character Sheet workflow using `image_ops` and `image_gen` (`edit` + `upscale`, full 25-step base Qwen 2.1 without Fast/Viggle Turbo).
 
 ## Resolved Parameters
 
@@ -139,14 +146,30 @@ Reproduces AusBoss's Qwen Image 2.1 Character Sheet workflow using `image_ops` a
    ```
    Record the output handle/path as `sheet` (1344×768).
 
-## Step 2 — Redraw Each View at 2× (only if `{{redraw}}` is `true`)
+## Step 2 — Upscale Sheet 2× with SeedVR2 (only if `{{upscale}}` is `true`)
+
+Sharpens and doubles the sheet to `2688×1536` (and serves as the cleanest starting image if `{{redraw}}` is also enabled).
+
+```
+image_gen(
+  action="upscale",
+  image=<sheet>,
+  scale=2.0,
+  wait=true // omit if no further steps are enabled
+)
+```
+Update `sheet` to this `2688×1536` upscaled image.
+
+## Step 3 — Redraw Each View at 2× (only if `{{redraw}}` is `true`)
 
 Produces a sharper 2688×1536 sheet by refining each 672×1536 quarter with Qwen 2.1 latent img2img (`denoise=0.4`) guided by the original photo.
 
-1. **Scale `sheet` 2× to 2688×1536:**
-   ```
-   image_ops(action="resize", image=<sheet>, width=2688, height=1536, keep_aspect=false, filter="lanczos3")
-   ```
+1. **Ensure `sheet` is 2688×1536:**
+   - If `{{upscale}}` was `true`, `sheet` is already `2688×1536` from SeedVR2 — use it directly.
+   - Otherwise, scale `sheet` 2× to `2688×1536`:
+     ```
+     image_ops(action="resize", image=<sheet>, width=2688, height=1536, keep_aspect=false, filter="lanczos3")
+     ```
 2. **Crop into 4 equal tiles (672×1536 each):**
    - `tile_1` (`from the front`): `x=0, y=0, width=672, height=1536`
    - `tile_2` (`in a three-quarter view`): `x=672, y=0, width=672, height=1536`
@@ -188,17 +211,22 @@ Produces a sharper 2688×1536 sheet by refining each 672×1536 quarter with Qwen
    ```
    Update `sheet` to this merged 2688×1536 image.
 
-## Step 3 — Save Individual Views (only if `{{save_views}}` is `true`)
+## Step 4 — Save Individual Views (only if `{{save_views}}` is `true`)
 
 Always taken from `sheet` **before** adding close-ups or `photo_left`.
 - If `{{redraw}}` was `true`, you already have the 4 individual 672×1536 views (`clean_1`..`clean_4`) — keep and report them directly.
-- Otherwise, crop `sheet` (1344×768) into 4 quarters of `336×768`:
+- Else if `{{upscale}}` was `true`, crop `sheet` (`2688×1536`) into 4 quarters of `672×1536`:
+  - Front: `x=0, y=0, width=672, height=1536`
+  - Three-quarter: `x=672, y=0, width=672, height=1536`
+  - Side: `x=1344, y=0, width=672, height=1536`
+  - Back: `x=2016, y=0, width=672, height=1536`
+- Otherwise, crop `sheet` (`1344×768`) into 4 quarters of `336×768`:
   - Front: `x=0, y=0, width=336, height=768`
   - Three-quarter: `x=336, y=0, width=336, height=768`
   - Side: `x=672, y=0, width=336, height=768`
   - Back: `x=1008, y=0, width=336, height=768`
 
-## Step 4 — Close-ups Row Under Sheet (only if `{{closeups}}` or `{{expressions}}` is `true`)
+## Step 5 — Close-ups Row Under Sheet (only if `{{closeups}}` or `{{expressions}}` is `true`)
 
 1. **Pad the original photo onto a `#808080` grey canvas (2048×512):**
    ```
@@ -230,13 +258,24 @@ Always taken from `sheet` **before** adding close-ups or `photo_left`.
    )
    ```
 
-4. **Stitch the close-ups row underneath `sheet`:**
+4. **If `{{upscale}}` is `true`, upscale the close-ups row 2× with SeedVR2 (`2048×512` → `4096×1024`):**
+   ```
+   image_gen(
+     action="upscale",
+     image=<closeups_row>,
+     scale=2.0,
+     wait=true
+   )
+   ```
+   Update `closeups_row` to this `4096×1024` upscaled image.
+
+5. **Stitch the close-ups row underneath `sheet`:**
    ```
    image_ops(action="stitch", image=<sheet>, stitch_images=[<closeups_row>], direction="down", match_size=true, spacing=0, background="#ffffff")
    ```
-   Update `sheet` to this combined image (1344×1104, or 2688×2208 with `redraw=true`).
+   Update `sheet` to this combined image (`1344×1104`, or `2688×2208` when `upscale=true` or `redraw=true`).
 
-## Step 5 — Original Photo on the Left (only if `{{photo_left}}` is `true`)
+## Step 6 — Original Photo on the Left (only if `{{photo_left}}` is `true`)
 
 ```
 image_ops(action="stitch", image=<sheet>, stitch_images=["{{image}}"], direction="left", match_size=true, spacing=8, background="#ffffff")

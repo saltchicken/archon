@@ -203,15 +203,16 @@ pub const DEFAULT_COMFYUI_AUDIO_POLL_TIMEOUT_SECS: u64 = 600;
 pub const DEFAULT_COMFYUI_POLL_INTERVAL_MS: u64 = 1000;
 const MIN_COMFYUI_POLL_INTERVAL_MS: u64 = 50;
 
-pub const DEFAULT_COMFYUI_IMAGE_MODEL_PREFIXES: &[&str] = &["krea2/", "qwen_image/", "moss_image/"];
+pub const DEFAULT_COMFYUI_IMAGE_MODEL_PREFIXES: &[&str] =
+    &["krea2/", "qwen_image/", "moss_image/", "seedvr2/"];
 pub const DEFAULT_COMFYUI_VIDEO_MODEL_PREFIXES: &[&str] = &["minimax_h3/"];
 pub const DEFAULT_COMFYUI_AUDIO_MODEL_PREFIXES: &[&str] = &["yue2/"];
 
 /// Per-modality model path prefix filters under `[comfyui.model_prefixes]`.
 ///
 /// Omitting a modality (`None`) falls back to Archon's built-in preset prefixes
-/// (`krea2/`, `qwen_image/`, `moss_image/` for image; `minimax_h3/` for video;
-/// `yue2/` for audio). Passing an explicit empty list (`[]`) disables prefix
+/// (`krea2/`, `qwen_image/`, `moss_image/`, `seedvr2/` for image; `minimax_h3/`
+/// for video; `yue2/` for audio). Passing an explicit empty list (`[]`) disables prefix
 /// filtering for that modality.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -3153,7 +3154,7 @@ CF-Access-Client-Id = "abc"
         );
         assert_eq!(
             def.model_prefixes.resolved_image(),
-            vec!["krea2/", "qwen_image/", "moss_image/"]
+            vec!["krea2/", "qwen_image/", "moss_image/", "seedvr2/"]
         );
         assert_eq!(def.model_prefixes.resolved_video(), vec!["minimax_h3/"]);
         assert_eq!(def.model_prefixes.resolved_audio(), vec!["yue2/"]);
