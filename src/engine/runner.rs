@@ -489,7 +489,9 @@ impl CoreEngine {
             return;
         };
 
-        if !self.session.briefed_knowledge_tools.contains(tool_name) || cfg.lookup_on_use {
+        if (cfg.brief_on_use && !self.session.briefed_knowledge_tools.contains(tool_name))
+            || (cfg.lookup_on_use && !failed)
+        {
             self.ensure_prompt_playbooks_recorded();
         }
 
