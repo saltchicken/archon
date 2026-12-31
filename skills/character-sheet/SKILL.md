@@ -1,10 +1,12 @@
 +++
 command = "character-sheet"
-description = "Generate a 4-view character turnaround sheet (front, three-quarter, side, back) from a single photo via Qwen Image 2.1 (AusBoss workflow), with optional SeedVR2 2x upscale, head close-ups/expressions row, 2x per-view redraw refinement, individual view crops, and source photo on the left."
+description = "Generate individual full-resolution (1200x1600) character turnaround views (front, three-quarter, side, back, headshot, plus optional expressions) from a photo via Qwen Image 2.1 edit, using 2-stage front-anchored consistency, optional outfit transfer, Qwen 2.1 Angle LoRA toggle, vision verification, optional SeedVR2 2x upscale, optional stitched contact sheet, and optional folder export for @character-motion-transfer."
 name = "character-sheet"
 tools = [
     "image_gen",
     "image_ops",
+    "image_analyze",
+    "fs",
 ]
 
 [[args]]
@@ -14,86 +16,89 @@ required = true
 type = "path"
 
 [[args]]
-description = 'Optional background description (omit for "one plain white background")'
-name = "background"
+description = "Optional outfit reference image (local path, i#N handle, or attachment selector) to dress the character in across all views"
+name = "outfit"
 required = false
-type = "string"
+type = "path"
 
 [[args]]
-description = 'Optional details not visible in the source photo (e.g. "blue jeans and white sneakers")'
+description = 'Optional unseen clothing, footwear, or accessory details not visible in the source photo (e.g. "blue jeans and white sneakers")'
 name = "details"
 required = false
 type = "string"
 
 [[args]]
-default = false
-description = "Add a row of 4 head close-ups stitched underneath the sheet"
-name = "closeups"
+default = "plain pure white background"
+description = "Background description for all generated views"
+name = "background"
 required = false
-type = "bool"
+type = "string"
 
 [[args]]
-default = false
-description = "Use 4 front-facing expressions instead of head turns in the close-ups row (implies closeups=true)"
+default = "front,three_quarter,side,back,headshot"
+description = "Comma-separated individual views to generate (front, three_quarter, three_quarter_left, three_quarter_right, side, side_left, side_right, three_quarter_rear, back, headshot)"
+name = "views"
+required = false
+type = "string"
+
+[[args]]
+description = 'Optional comma-separated front-facing expression headshots (e.g. "warm smile,surprised,annoyed"), or "default" for 4 standard expressions'
 name = "expressions"
 required = false
-type = "bool"
-
-[[args]]
-default = "calm, relaxed face"
-description = "Expression 1 (far left) when expressions=true"
-name = "expression_1"
-required = false
-type = "string"
-
-[[args]]
-default = "big, warm smile"
-description = "Expression 2 when expressions=true"
-name = "expression_2"
-required = false
-type = "string"
-
-[[args]]
-default = "surprised, raised eyebrows"
-description = "Expression 3 when expressions=true"
-name = "expression_3"
-required = false
-type = "string"
-
-[[args]]
-default = "annoyed, slight frown"
-description = "Expression 4 (far right) when expressions=true"
-name = "expression_4"
-required = false
 type = "string"
 
 [[args]]
 default = false
-description = "Upscale the sheet (and close-ups row if enabled) 2x with SeedVR2 (1344x768 -> 2688x1536, close-ups 2048x512 -> 4096x1024)"
+description = "Enable the Qwen 2.1 native Angle LoRA (qwen_image/character_creation.safetensors, strength 0.8) with trained angle trigger phrases instead of prompt-only angles"
+name = "angle_lora"
+required = false
+type = "bool"
+
+[[args]]
+choices = [
+    "auto",
+    "always",
+    "never",
+]
+default = "auto"
+description = "Source background removal to opaque white (#ffffff) via BiRefNet: auto (only cluttered backgrounds), always, or never"
+name = "cutout"
+required = false
+type = "enum"
+
+[[args]]
+default = true
+description = "Batch-inspect generated views with image_analyze to detect pose collapse or drift and retry broken views once"
+name = "verify"
+required = false
+type = "bool"
+
+[[args]]
+default = false
+description = "Upscale each finished individual view 2x with SeedVR2 (1200x1600 -> 2400x3200)"
 name = "upscale"
 required = false
 type = "bool"
 
 [[args]]
 default = false
-description = "Redraw each of the 4 sheet views at 2x (672x1536 -> 2688x1536 sheet) using Qwen 2.1 denoise=0.4 refinement"
-name = "redraw"
+description = "Also stitch the finished individual views horizontally into a combined contact sheet via image_ops (no extra diffusion pass)"
+name = "contact_sheet"
 required = false
 type = "bool"
 
 [[args]]
 default = false
-description = "Also save each of the 4 individual sheet views as separate cropped images"
-name = "save_views"
-required = false
-type = "bool"
-
-[[args]]
-default = false
-description = "Stitch the original photo onto the left of the final sheet with an 8px white divider"
+description = "When contact_sheet=true, prepend the original source photo on the left with an 8px white divider"
 name = "photo_left"
 required = false
 type = "bool"
+
+[[args]]
+description = "Optional destination directory (workspace-relative or under write_roots) to copy numbered individual views (01_headshot.png, 02_front.png, ...) for @character-motion-transfer"
+name = "save_dir"
+required = false
+type = "path"
 
 [[args]]
 description = "Optional shared random seed across generation passes"
@@ -101,187 +106,146 @@ name = "seed"
 required = false
 type = "int"
 +++
-# Qwen Image 2.1 Character Sheet (AusBoss Workflow)
+# Individual-View Character Sheet (Qwen Image 2.1)
 
-Reproduces AusBoss's Qwen Image 2.1 Character Sheet workflow using `image_ops` and `image_gen` (`edit` + `upscale`, full 25-step base Qwen 2.1 without Fast/Viggle Turbo).
+Generates individual `1200×1600` (~1.92 MP) character turnaround views using Qwen Image 2.1 `edit`, combining 2-stage front-anchored cross-view consistency with optional outfit transfer, expressions, Qwen 2.1 Angle LoRA, vision verification, SeedVR2 2× upscaling, optional zero-cost contact-sheet stitching, and clean folder export for `@character-motion-transfer`.
 
 ## Resolved Parameters
 
-- **Source photo:** `{{image}}`
-- **Background:** trim leading whitespace and trailing whitespace/periods from `{{background}}`; if empty, use `one plain white background`. Call this `{background}`.
-- **Extra details:** trim leading whitespace and trailing whitespace/periods from `{{details}}`. Call this `{details}`.
-- **Close-ups row:** enabled if `{{closeups}}` is `true` **or** `{{expressions}}` is `true`.
+- **Source photo:** `{{image}}` (`raw_source`).
+- **Outfit reference:** `{{outfit}}` (optional).
+- **Extra details:** trim leading/trailing whitespace and trailing periods from `{{details}}`. Call this `{details}`.
+- **Background:** trim leading/trailing whitespace and trailing periods from `{{background}}`; if empty, use `plain pure white background`. Call this `{background}`.
+- **Requested views:** parse comma-separated `{{views}}` (lowercase, trimmed; aliases: `3/4` → `three_quarter`, `side` → `side_right`).
+- **Expressions:** if `{{expressions}}` is `"default"`, expand to `["calm, relaxed face", "big, warm smile", "surprised, raised eyebrows", "annoyed, slight frown"]`; if non-empty otherwise, split on commas and trim each entry.
+- **Need Stage 1 Front anchor?** `true` whenever any full-body view is requested (`front`, `three_quarter*`, `side*`, `back`) **or** `{{outfit}}` is provided. (`false` only when generating headshot/expressions with no outfit change and no full-body views.)
 - **Seed:** if `{{seed}}` is set, pass the same `seed` to every `image_gen` call; otherwise omit `seed`.
-- **Output paths:** never pass `output=` to `image_ops` unless the user explicitly asked for a specific file path (keep `.cache/archon/images/` default).
+- **Output paths:** never pass `output=` to `image_ops` unless the user explicitly asked for a specific file path (keep `.cache/archon/images/` default). Only export copies when `{{save_dir}}` is set.
 
-## Step 1 — Core 4-View Sheet (1344×768)
+## Step 0 — Inspect Source & Prep Canvas
 
-1. **Pad source photo onto a wide `#808080` grey canvas (1344×768):**
-   ```
-   image_ops(action="pad", image="{{image}}", width=1344, height=768, background="#808080")
-   ```
-   Record the resulting handle/path as `sheet_canvas`.
-
-2. **Assemble the sheet prompt:**
-   - If `{details}` is empty:
-     `Make a character turnaround sheet of the person in the picture: four views of this person in one row, each the same size, from the front, in a three-quarter view, from the side and from behind, framed the same way as in the picture, the same face, hair and clothes, on {background}.`
-   - If `{details}` is non-empty:
-     `Make a character turnaround sheet of the person in the picture: four views of this person in one row, each the same size, from the front, in a three-quarter view, from the side and from behind, framed the same way as in the picture, the same face, hair and clothes, on {background}. In every view where they can be seen, the person also has these details: {details}.`
-
-3. **Generate the 4-view sheet:**
-   ```
-   image_gen(
-     action="edit",
-     image=<sheet_canvas>,
-     width=1344,
-     height=768,
-     steps=25,
-     cfg=1.0,
-     sampler_name="euler",
-     scheduler="simple",
-     denoise=1.0,
-     wait=true, // omit if no further steps are enabled
-     prompt=<sheet_prompt>
-   )
-   ```
-   Record the output handle/path as `sheet` (1344×768).
-
-## Step 2 — Upscale Sheet 2× with SeedVR2 (only if `{{upscale}}` is `true`)
-
-Sharpens and doubles the sheet to `2688×1536` (and serves as the cleanest starting image if `{{redraw}}` is also enabled).
-
-```
-image_gen(
-  action="upscale",
-  image=<sheet>,
-  scale=2.0,
-  wait=true // omit if no further steps are enabled
-)
-```
-Update `sheet` to this `2688×1536` upscaled image.
-
-## Step 3 — Redraw Each View at 2× (only if `{{redraw}}` is `true`)
-
-Produces a sharper 2688×1536 sheet by refining each 672×1536 quarter with Qwen 2.1 latent img2img (`denoise=0.4`) guided by the original photo.
-
-1. **Ensure `sheet` is 2688×1536:**
-   - If `{{upscale}}` was `true`, `sheet` is already `2688×1536` from SeedVR2 — use it directly.
-   - Otherwise, scale `sheet` 2× to `2688×1536`:
+1. **Inspect inputs (`image_analyze`):** batch `{{image}}` (and `{{outfit}}` if set) in a single `image_analyze(images=[...])` call to check:
+   - Whether `{{image}}` is full-body, waist-up, or headshot (helps judge missing garments and flag if `{{details}}` would help).
+   - Whether `{{image}}` already has a clean/plain background or a cluttered scene (used for `cutout="auto"`).
+   - If `{{outfit}}` is provided, whether it is cropped (e.g. head-and-shoulders only — note this to the user if the model must infer lower garments).
+2. **Prepare `source_canvas`:**
+   - If `{{cutout}}` is `"always"`, **or** (`{{cutout}}` is `"auto"` AND the background is cluttered AND `{{outfit}}` is empty):
      ```
-     image_ops(action="resize", image=<sheet>, width=2688, height=1536, keep_aspect=false, filter="lanczos3")
+     image_ops(action="background", image="{{image}}", background="#ffffff")
      ```
-2. **Crop into 4 equal tiles (672×1536 each):**
-   - `tile_1` (`from the front`): `x=0, y=0, width=672, height=1536`
-   - `tile_2` (`in a three-quarter view`): `x=672, y=0, width=672, height=1536`
-   - `tile_3` (`from the side`): `x=1344, y=0, width=672, height=1536`
-   - `tile_4` (`from behind`): `x=2016, y=0, width=672, height=1536`
-3. **For each of the 4 tiles (`tile_i`, `{view}`):**
-   a. Sample the top-left 64×64 corner and stretch it to a `672×256` band:
-      ```
-      image_ops(action="crop", image=<tile_i>, x=0, y=0, width=64, height=64)
-      image_ops(action="resize", image=<corner_i>, width=672, height=256, keep_aspect=false, filter="lanczos3")
-      ```
-   b. Stitch the band above and below the tile (`672×2048`):
-      ```
-      image_ops(action="stitch", image=<band_i>, stitch_images=[<tile_i>, <band_i>], direction="down", match_size=false, spacing=0)
-      ```
-   c. Refine with Qwen 2.1 (`denoise=0.4`, `encode_resolution=1024`, conditioned on the **original** `{{image}}`):
-      ```
-      image_gen(
-        action="edit",
-        image="{{image}}",
-        latent_image=<banded_tile_i>,
-        encode_resolution=1024,
-        denoise=0.4,
-        steps=25,
-        cfg=1.0,
-        sampler_name="euler",
-        scheduler="simple",
-        wait=true,
-        prompt="A sharp, detailed photograph of the person in the picture, seen {view}, framed exactly as in this view, on {background}: the same face, hair, skin, body and clothes. Fine detail in the hair, the skin and the fabric, in sharp focus, with natural light."
-      )
-      ```
-   d. Crop the top and bottom 256px bands back off (`672×1536`):
-      ```
-      image_ops(action="crop", image=<refined_i>, x=0, y=256, width=672, height=1536)
-      ```
-4. **Reassemble the 4 refined views into `sheet` (2688×1536):**
-   ```
-   image_ops(action="stitch", image=<clean_1>, stitch_images=[<clean_2>, <clean_3>, <clean_4>], direction="right", match_size=false, spacing=0)
-   ```
-   Update `sheet` to this merged 2688×1536 image.
+     Set `source_canvas` to this **opaque** white-background cutout. (Never use `background="transparent"` — Qwen `edit` reads RGB and transparent regions arrive black/noisy.)
+   - Otherwise, set `source_canvas = {{image}}`.
+   - Always keep `raw_source = {{image}}` untouched for face identity anchoring (in case BiRefNet clipped fine hair/edges).
 
-## Step 4 — Save Individual Views (only if `{{save_views}}` is `true`)
+## Step 1 — Stage 1: Canonical Full-Body Front Anchor (`wait=true`)
 
-Always taken from `sheet` **before** adding close-ups or `photo_left`.
-- If `{{redraw}}` was `true`, you already have the 4 individual 672×1536 views (`clean_1`..`clean_4`) — keep and report them directly.
-- Else if `{{upscale}}` was `true`, crop `sheet` (`2688×1536`) into 4 quarters of `672×1536`:
-  - Front: `x=0, y=0, width=672, height=1536`
-  - Three-quarter: `x=672, y=0, width=672, height=1536`
-  - Side: `x=1344, y=0, width=672, height=1536`
-  - Back: `x=2016, y=0, width=672, height=1536`
-- Otherwise, crop `sheet` (`1344×768`) into 4 quarters of `336×768`:
-  - Front: `x=0, y=0, width=336, height=768`
-  - Three-quarter: `x=336, y=0, width=336, height=768`
-  - Side: `x=672, y=0, width=336, height=768`
-  - Back: `x=1008, y=0, width=336, height=768`
+*(Skip only if no full-body views were requested and `{{outfit}}` is empty.)*
 
-## Step 5 — Close-ups Row Under Sheet (only if `{{closeups}}` or `{{expressions}}` is `true`)
+Generating the canonical full-body **front** view first locks in body proportions, hairstyle, outfit drape, and unseen lower garments/footwear so every subsequent view stays consistent instead of hallucinating conflicting details in parallel.
 
-1. **Pad the original photo onto a `#808080` grey canvas (2048×512):**
-   ```
-   image_ops(action="pad", image="{{image}}", width=2048, height=512, background="#808080")
-   ```
-   Record as `closeups_canvas`.
+Run a single `image_gen` `edit` call (`1200×1600`, `steps=25`, `cfg=1.0`, `sampler_name="euler"`, `scheduler="simple"`, `denoise=1.0`, `wait=true`, `seed` if set):
 
-2. **Choose the close-ups prompt:**
-   - **If `{{expressions}}` is `false` (head turns):**
-     `Make four close-up photographs of the person in the first picture, in one row, each a square of the same size, separated, never overlapping, on {background}. The second picture shows this person from the front, the side and the back. The same face, hair, skin, clothes and accessories in all four, with anything worn on the head kept on. Each one shows the head and shoulders with space above the head. From left to right: the face straight from the front, looking at the camera; the face in a three-quarter view; the face in a strict side profile; the back of the head and the hair, the face not visible. Sharp focus, natural skin texture.`
-   - **If `{{expressions}}` is `true` (4 front-facing expressions):**
-     `Make four close-up photographs of the person in the first picture, in one row, each a square of the same size, separated, never overlapping, on {background}. The second picture shows this person from the front, the side and the back. The same face, hair, skin, clothes and accessories in all four, with anything worn on the head kept on; only the facial expression changes. Each one shows the head and shoulders from the front, looking at the camera, with space above the head. From left to right: {{expression_1}}; {{expression_2}}; {{expression_3}}; {{expression_4}}. Sharp focus, natural skin texture.`
+- **Images:**
+  - Without `{{outfit}}`: `image=<source_canvas>` (`<image1>`).
+  - With `{{outfit}}`: `image=<source_canvas>` (`<image1>`), `reference_images=["{{outfit}}"]` (`<image2>`).
+- **LoRA (only if `{{angle_lora}}` is `true`):**
+  `loras=[{"name": "qwen_image/character_creation.safetensors", "strength": 0.8}]`
+- **Prompt** (always subject-neutral — never hardcode gendered pronouns):
+  - **`angle_lora=false`, no outfit:**
+    `Re-render the person from <image1> as a straight-on FRONT view at eye level: full body standing upright facing the camera directly, arms relaxed at their sides, identical face, hair, and outfit as <image1>, {background}, photorealistic, sharp focus, entire body from head to shoes in frame.` (+ ` They are also wearing {details}.` if `{details}` is non-empty.)
+  - **`angle_lora=false`, with outfit:**
+    `Re-render the person from <image1> wearing the complete outfit from <image2> as a straight-on FRONT view at eye level: full body standing upright facing the camera directly, arms relaxed at their sides, identical face and hairstyle as <image1>, wearing the exact clothing and styling from <image2>, {background}, photorealistic, sharp focus, entire body from head to shoes in frame.` (+ ` Include {details}.` if `{details}` is non-empty.)
+  - **`angle_lora=true`:**
+    Start with `Make the shot a full body front view of the person from <image1>` (+ ` wearing the exact outfit from <image2>` if `{{outfit}}` is set), followed by `, standing upright facing the camera directly, arms relaxed at their sides, identical face and hair as <image1>, {background}, character reference sheet, photorealistic, sharp focus, entire body from head to shoes in frame.` (+ ` Include {details}.` if `{details}` is non-empty.)
 
-3. **Generate the 2048×512 close-ups row** (feeding `closeups_canvas` as `<image1>` and `sheet` as `<image2>`):
-   ```
-   image_gen(
-     action="edit",
-     image=<closeups_canvas>,
-     reference_images=[<sheet>],
-     width=2048,
-     height=512,
-     steps=25,
-     cfg=1.0,
-     sampler_name="euler",
-     scheduler="simple",
-     denoise=1.0,
-     wait=true,
-     prompt=<closeups_prompt>
-   )
-   ```
+Record the output as `front_view` (this is the final `front` image if `front` is in `views`).
 
-4. **If `{{upscale}}` is `true`, upscale the close-ups row 2× with SeedVR2 (`2048×512` → `4096×1024`):**
-   ```
-   image_gen(
-     action="upscale",
-     image=<closeups_row>,
-     scale=2.0,
-     wait=true
-   )
-   ```
-   Update `closeups_row` to this `4096×1024` upscaled image.
+## Step 2 — Stage 2: Remaining Individual Views in Parallel
 
-5. **Stitch the close-ups row underneath `sheet`:**
-   ```
-   image_ops(action="stitch", image=<sheet>, stitch_images=[<closeups_row>], direction="down", match_size=true, spacing=0, background="#ffffff")
-   ```
-   Update `sheet` to this combined image (`1344×1104`, or `2688×2208` when `upscale=true` or `redraw=true`).
+Generate every remaining requested view (and every expression headshot in `{{expressions}}`) in parallel at `1200×1600`, `steps=25`, `cfg=1.0`, `sampler_name="euler"`, `scheduler="simple"`, `denoise=1.0` (`seed` if set).
+- Set `wait=true` if `{{verify}}`, `{{upscale}}`, `{{contact_sheet}}`, or `{{save_dir}}` is enabled; otherwise `wait=false` is fine so images stream directly into chat.
+- If `{{angle_lora}}` is `true`, pass `loras=[{"name": "qwen_image/character_creation.safetensors", "strength": 0.8}]` on every call.
 
-## Step 6 — Original Photo on the Left (only if `{{photo_left}}` is `true`)
+### Reference wiring
+- **Full-body secondary views** (`three_quarter*`, `side*`, `three_quarter_rear`, `back`):
+  - `image=<front_view>` (`<image1>` — canonical full-body silhouette, proportions, outfit, footwear)
+  - `reference_images=[<raw_source>]` (`<image2>` — original photo to prevent second-generation face/hair drift; if `{{outfit}}` has distinct back/side garment details, optionally append `"{{outfit}}"` as `<image3>`).
+- **Headshot & Expressions** (`headshot`, plus each entry in `{{expressions}}`):
+  - `image=<raw_source>` (`<image1>` — highest original face fidelity)
+  - If `front_view` exists: `reference_images=[<front_view>]` (`<image2>` — matches updated neckline/clothing and hair from the turnaround).
 
+### Prompts (`angle_lora=false`, prompt-only — subject-neutral)
+- **`three_quarter` / `three_quarter_right`:**
+  `Re-render the person from <image1> as a THREE-QUARTER view at eye level: full body standing, body and head angled 45 degrees toward the right side of the frame, identical face and hair as <image2>, identical outfit, proportions, and footwear as <image1>, {background}, photorealistic, sharp focus, entire body from head to shoes in frame.`
+- **`three_quarter_left`:**
+  Same as above, with `angled 45 degrees toward the left side of the frame`.
+- **`side` / `side_right`:**
+  `Re-render the person from <image1> as a strict RIGHT-SIDE profile view at eye level: full body standing in full 90-degree side profile with their right side facing the camera, identical face profile and hair as <image2>, identical outfit, proportions, and footwear as <image1>, {background}, photorealistic, sharp focus, entire body from head to shoes in frame.`
+- **`side_left`:**
+  Same as above, with `strict LEFT-SIDE profile view` and `their left side facing the camera`.
+- **`three_quarter_rear`:**
+  `Re-render the person from <image1> as a THREE-QUARTER REAR view at eye level: full body standing seen from behind at a 45-degree angle turned slightly to the side, back of the head and hair matching <image2>, identical outfit, proportions, and footwear as <image1>, {background}, photorealistic, sharp focus, entire body from head to shoes in frame.`
+- **`back`:**
+  `Re-render the person from <image1> as a strict BACK view at eye level: full body standing seen directly from behind, camera positioned straight behind the person, face completely hidden, back of the head and hair matching <image2>, back of the exact same outfit, proportions, and footwear as <image1>, {background}, photorealistic, sharp focus, entire body from head to shoes in frame.`
+- **`headshot`:**
+  `Close-up headshot photograph of the person from <image1> at eye level: head and shoulders filling the frame with slight space above the head, facing the camera directly, calm relaxed expression, identical face and hair as <image1>, wearing the same neckline and clothing visible in <image2>, {background}, photorealistic, sharp focus on the eyes, natural skin texture.` *(Omit the `<image2>` clause if no `front_view` was generated.)*
+- **Expression headshot `{expr}`:**
+  Same as `headshot`, replacing `calm relaxed expression` with `{expr}` and adding `only the facial expression changes; identical face structure, hair, and clothing`.
+
+### Prompts (`angle_lora=true`, Qwen 2.1 Angle LoRA trigger phrasing)
+Lead each prompt with its trained trigger phrase and keep the `<image1>` / `<image2>` identity and outfit anchoring + `{background}, character reference sheet, photorealistic, sharp focus`:
+- `three_quarter_left`: `Make the shot a full body three-quarter view of the person from <image1> facing left, ...`
+- `three_quarter` / `three_quarter_right`: `Make the shot a full body three-quarter view of the person from <image1> facing right, ...`
+- `side_left`: `Make the shot a full body side view of the person from <image1> facing left, ...`
+- `side` / `side_right`: `Make the shot a full body side view of the person from <image1> facing right, ...`
+- `three_quarter_rear`: `Make the shot a full body three-quarter rear view of the person from <image1> turned right, ...`
+- `back`: `Make the shot a full body rear view of the person from <image1>, camera directly behind, face not visible, ...`
+- `headshot` / `{expr}`: `Make the shot a head shot front view of the person from <image1>, ...`
+
+## Step 3 — Vision Quality Check & One-Shot Retry (only if `{{verify}}` is `true`)
+
+Batch-inspect all generated views (up to 8 per `image_analyze(images=[...])` call) checking for:
+1. **Pose collapse** (e.g. `back` view turning around to show the face, or `side` view staying front/3/4).
+2. **Framing cutoff** (head or feet cropped out on a full-body view).
+3. **Major identity or outfit drift** compared against `front_view` and `raw_source`.
+
+Retry any collapsed or clearly broken view **once** with stronger camera-placement phrasing (e.g. for `back`: `"camera positioned directly behind the subject, only the back of the head and back of the outfit visible, face completely hidden"`, omitting any pinned `seed` on the retry so it samples a new trajectory). Do not retry more than once per view; flag any remaining flaws clearly in the report.
+
+## Step 4 — SeedVR2 2× Upscale (only if `{{upscale}}` is `true`)
+
+Upscale each final individual view in parallel (`1200×1600` → `2400×3200`):
 ```
-image_ops(action="stitch", image=<sheet>, stitch_images=["{{image}}"], direction="left", match_size=true, spacing=8, background="#ffffff")
+image_gen(action="upscale", image=<view>, scale=2.0, wait=true)
 ```
-Update `sheet` to this final image.
+Replace each view handle with its upscaled output.
+
+## Step 5 — Stitched Contact Sheet (only if `{{contact_sheet}}` is `true`)
+
+Stitch the finished individual views horizontally with zero extra diffusion cost:
+```
+image_ops(action="stitch", image=<first_view>, stitch_images=[<remaining_views>], direction="right", match_size=true, spacing=8, background="#ffffff")
+```
+If `{{photo_left}}` is also `true`, prepend the original photo on the left:
+```
+image_ops(action="stitch", image=<contact_sheet>, stitch_images=["{{image}}"], direction="left", match_size=true, spacing=8, background="#ffffff")
+```
+
+## Step 6 — Clean Directory Export for `@character-motion-transfer` (only if `{{save_dir}}` is set)
+
+Copy each final individual view into `{{save_dir}}` via `fs(action="copy")` using sorted filenames with **headshot first, then full-body views** (matching `@character-motion-transfer`'s `ref_images` order):
+- `01_headshot.png` (if generated)
+- `02_front.png`, `03_three_quarter.png`, `04_side.png`, `05_back.png` (in requested order)
+- `06_expr_1.png`, ... (if expressions were generated)
+- `contact_sheet.png` (if `contact_sheet=true` — note: omit from `save_dir` if the folder is meant solely for `ref2vid`, or warn the user so `ref2vid` only loads individual views).
+
+If `{{save_dir}}` is outside writable roots, do not fail the run — report the exact `~/.cache/archon/images/` paths so the user can copy them directly.
+
+## Notes
+
+- **Never** stack `qwen_image/qwen-image-edit-2511-multiple-angles-lora.safetensors` (`<sks>` phrases): it is incompatible with Qwen Image 2.1 (hidden dim 4096 vs 3072 → shape mismatch). Only `qwen_image/character_creation.safetensors` is Qwen 2.1-compatible.
+- **Never** pass a transparent-alpha PNG canvas into Qwen `edit`; always flatten cutouts onto opaque `#ffffff`.
+- Individual views are already native `1200×1600`, so the old 672px band-padded `denoise=0.4` redraw pass is unnecessary; use `upscale=true` (SeedVR2) when higher resolution is desired.
 
 ## Reporting
 
-Report the final character sheet handle (`i#N`) and dimensions, plus the 4 individual view handles if `save_views=true`. Note clearly if any view looks off so the user can re-run with a new seed.
+Report each individual view labeled clearly with its handle (`i#N`), dimensions, and path (plus any retried views, contact sheet handle if enabled, and `save_dir` path if exported). Note any minor imperfections so the user can re-run a single angle cleanly.
