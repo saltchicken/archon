@@ -1,6 +1,6 @@
 +++
 command = "character-sheet"
-description = "Generate individual full-resolution (1200x1600) character turnaround views (front, three-quarter, side, back, headshot, plus optional expressions) from a photo via Qwen Image 2.1 edit, using 2-stage front-anchored consistency, optional outfit transfer, Qwen 2.1 Angle LoRA toggle, vision verification, optional SeedVR2 2x upscale, optional stitched contact sheet, and optional folder export for @character-motion-transfer."
+description = "Generate individual full-resolution (1200x1600) character turnaround views (front, three-quarter, side, back, headshot, plus optional expressions) from one or more subject photos via Qwen Image 2.1 edit, using 2-stage front-anchored consistency, optional outfit transfer, Qwen 2.1 Angle LoRA toggle, vision verification, optional SeedVR2 2x upscale, optional stitched contact sheet, and optional folder export for @character-motion-transfer."
 name = "character-sheet"
 tools = [
     "image_gen",
@@ -10,10 +10,16 @@ tools = [
 ]
 
 [[args]]
-description = "Source character photo (local path, i#N handle, or attachment selector)"
+description = "Primary source character photo (local path, i#N handle, or attachment selector) — clearest front-facing image preferred"
 name = "image"
 required = true
 type = "path"
+
+[[args]]
+description = "Optional comma-separated extra subject reference photos (local paths, i#N handles, or attachment selectors) for stronger face, hair, and angle fidelity (best: 1–4 complementary angles)"
+name = "refs"
+required = false
+type = "string"
 
 [[args]]
 description = "Optional outfit reference image (local path, i#N handle, or attachment selector) to dress the character in across all views"
@@ -113,6 +119,7 @@ Generates individual `1200×1600` (~1.92 MP) character turnaround views using Qw
 ## Resolved Parameters
 
 - **Source photo:** `{{image}}` (`raw_source`).
+- **Extra subject refs:** parse comma-separated `{{refs}}` (trimmed, drop empty entries) into `extra_refs` (`K = len(extra_refs)`). If `K > 4`, warn that too many competing refs slow conditioning and can dilute pose following, and prioritize the best 4 complementary angles (e.g. front, 3/4, side, full-body/back).
 - **Outfit reference:** `{{outfit}}` (optional).
 - **Extra details:** trim leading/trailing whitespace and trailing periods from `{{details}}`. Call this `{details}`.
 - **Background:** trim leading/trailing whitespace and trailing periods from `{{background}}`; if empty, use `plain pure white background`. Call this `{background}`.
@@ -124,9 +131,12 @@ Generates individual `1200×1600` (~1.92 MP) character turnaround views using Qw
 
 ## Step 0 — Inspect Source & Prep Canvas
 
-1. **Inspect inputs (`image_analyze`):** batch `{{image}}` (and `{{outfit}}` if set) in a single `image_analyze(images=[...])` call to check:
+1. **Inspect inputs (`image_analyze`):** batch `{{image}}`, every item in `extra_refs`, and `{{outfit}}` (if set) via `image_analyze(images=[...])` (max 8 images per call — split into two calls if total > 8) to check:
    - Whether `{{image}}` is full-body, waist-up, or headshot (helps judge missing garments and flag if `{{details}}` would help).
    - Whether `{{image}}` already has a clean/plain background or a cluttered scene (used for `cutout="auto"`).
+   - If `extra_refs` is non-empty:
+     - Note which angle/framing each extra ref covers (3/4, side profile, back, full-body, close-up) so you can drop redundant duplicates if `K > 4`.
+     - Decide whether `extra_refs` share the **same outfit** as `{{image}}` (`same_outfit=true`) or show **different/mixed outfits** (`same_outfit=false`). When `same_outfit=false` (or `{{outfit}}` is set), prompts **must** restrict `extra_refs` to face, head-shape, and hair identity only so clothing does not blend.
    - If `{{outfit}}` is provided, whether it is cropped (e.g. head-and-shoulders only — note this to the user if the model must infer lower garments).
 2. **Prepare `source_canvas`:**
    - If `{{cutout}}` is `"always"`, **or** (`{{cutout}}` is `"auto"` AND the background is cluttered AND `{{outfit}}` is empty):
@@ -135,7 +145,7 @@ Generates individual `1200×1600` (~1.92 MP) character turnaround views using Qw
      ```
      Set `source_canvas` to this **opaque** white-background cutout. (Never use `background="transparent"` — Qwen `edit` reads RGB and transparent regions arrive black/noisy.)
    - Otherwise, set `source_canvas = {{image}}`.
-   - Always keep `raw_source = {{image}}` untouched for face identity anchoring (in case BiRefNet clipped fine hair/edges).
+   - Always keep `raw_source = {{image}}` untouched for face identity anchoring (in case BiRefNet clipped fine hair/edges). Leave `extra_refs` untouched as well.
 
 ## Step 1 — Stage 1: Canonical Full-Body Front Anchor (`wait=true`)
 
@@ -145,18 +155,23 @@ Generating the canonical full-body **front** view first locks in body proportion
 
 Run a single `image_gen` `edit` call (`1200×1600`, `steps=25`, `cfg=1.0`, `sampler_name="euler"`, `scheduler="simple"`, `denoise=1.0`, `wait=true`, `seed` if set):
 
-- **Images:**
-  - Without `{{outfit}}`: `image=<source_canvas>` (`<image1>`).
-  - With `{{outfit}}`: `image=<source_canvas>` (`<image1>`), `reference_images=["{{outfit}}"]` (`<image2>`).
+- **Images & exact `<imageN>` tag mapping** (append entries to `reference_images` in this exact order; never hardcode `<image2>` when `extra_refs` are present):
+  - `image=<source_canvas>` → `<image1>`
+  - `extra_refs` (if `K > 0`) → `<image2>` .. `<image{1+K}>` (call this tag list `{ref_tags}`, e.g. `<image2>` if `K=1` or `<image2>–<image5>` if `K=4`)
+  - `{{outfit}}` (if set) → `<image{2+K}>` (call this `{outfit_tag}`)
 - **LoRA (only if `{{angle_lora}}` is `true`):**
   `loras=[{"name": "qwen_image/character_creation.safetensors", "strength": 0.8}]`
+- **Extra-refs identity clause** (append when `K > 0`):
+  - If `{{outfit}}` is set: ` Use {ref_tags} strictly as additional face, head-shape, and hair identity references for the same person as <image1>; take the outfit exclusively from {outfit_tag}.`
+  - Else if `same_outfit=true`: ` Use {ref_tags} as additional angle, face, hair, and outfit references for the exact same person as <image1>.`
+  - Else (`same_outfit=false`): ` Use {ref_tags} strictly as additional face, head-shape, and hair identity references for the same person as <image1>; do not copy clothing from {ref_tags}, and take the outfit exclusively from <image1>.`
 - **Prompt** (always subject-neutral — never hardcode gendered pronouns):
   - **`angle_lora=false`, no outfit:**
-    `Re-render the person from <image1> as a straight-on FRONT view at eye level: full body standing upright facing the camera directly, arms relaxed at their sides, identical face, hair, and outfit as <image1>, {background}, photorealistic, sharp focus, entire body from head to shoes in frame.` (+ ` They are also wearing {details}.` if `{details}` is non-empty.)
+    `Re-render the person from <image1> as a straight-on FRONT view at eye level: full body standing upright facing the camera directly, arms relaxed at their sides, identical face, hair, and outfit as <image1>, {background}, photorealistic, sharp focus, entire body from head to shoes in frame.` (+ extra-refs clause if `K > 0`, + ` They are also wearing {details}.` if `{details}` is non-empty.)
   - **`angle_lora=false`, with outfit:**
-    `Re-render the person from <image1> wearing the complete outfit from <image2> as a straight-on FRONT view at eye level: full body standing upright facing the camera directly, arms relaxed at their sides, identical face and hairstyle as <image1>, wearing the exact clothing and styling from <image2>, {background}, photorealistic, sharp focus, entire body from head to shoes in frame.` (+ ` Include {details}.` if `{details}` is non-empty.)
+    `Re-render the person from <image1> wearing the complete outfit from {outfit_tag} as a straight-on FRONT view at eye level: full body standing upright facing the camera directly, arms relaxed at their sides, identical face and hairstyle as <image1>, wearing the exact clothing and styling from {outfit_tag}, {background}, photorealistic, sharp focus, entire body from head to shoes in frame.` (+ extra-refs clause if `K > 0`, + ` Include {details}.` if `{details}` is non-empty.)
   - **`angle_lora=true`:**
-    Start with `Make the shot a full body front view of the person from <image1>` (+ ` wearing the exact outfit from <image2>` if `{{outfit}}` is set), followed by `, standing upright facing the camera directly, arms relaxed at their sides, identical face and hair as <image1>, {background}, character reference sheet, photorealistic, sharp focus, entire body from head to shoes in frame.` (+ ` Include {details}.` if `{details}` is non-empty.)
+    Start with `Make the shot a full body front view of the person from <image1>` (+ ` wearing the exact outfit from {outfit_tag}` if `{{outfit}}` is set), followed by `, standing upright facing the camera directly, arms relaxed at their sides, identical face and hair as <image1>, {background}, character reference sheet, photorealistic, sharp focus, entire body from head to shoes in frame.` (+ extra-refs clause if `K > 0`, + ` Include {details}.` if `{details}` is non-empty.)
 
 Record the output as `front_view` (this is the final `front` image if `front` is in `views`).
 
@@ -168,11 +183,20 @@ Generate every remaining requested view (and every expression headshot in `{{exp
 
 ### Reference wiring
 - **Full-body secondary views** (`three_quarter*`, `side*`, `three_quarter_rear`, `back`):
-  - `image=<front_view>` (`<image1>` — canonical full-body silhouette, proportions, outfit, footwear)
-  - `reference_images=[<raw_source>]` (`<image2>` — original photo to prevent second-generation face/hair drift; if `{{outfit}}` has distinct back/side garment details, optionally append `"{{outfit}}"` as `<image3>`).
+  - `image=<front_view>` → `<image1>` (canonical full-body silhouette, proportions, outfit, footwear)
+  - `reference_images` in order:
+    1. `<raw_source>` → `<image2>` (original photo to prevent second-generation face/hair drift)
+    2. `extra_refs` (if `K > 0`) → `<image3>` .. `<image{2+K}>` (`{stage2_ref_tags}`)
+    3. `"{{outfit}}"` (optional, if `{{outfit}}` has distinct back/side garment details) → last tag (`<image{3+K}>`)
+  - When `K > 0`, append to the prompt:
+    - If `same_outfit=true` and `{{outfit}}` is unset: ` Also match face, hair, and visible angle/back details with {stage2_ref_tags}.`
+    - Else (`same_outfit=false` or `{{outfit}}` is set): ` Use {stage2_ref_tags} strictly for face, head-shape, and hair consistency; do not copy clothing from them, and keep the exact outfit from <image1>.`
 - **Headshot & Expressions** (`headshot`, plus each entry in `{{expressions}}`):
-  - `image=<raw_source>` (`<image1>` — highest original face fidelity)
-  - If `front_view` exists: `reference_images=[<front_view>]` (`<image2>` — matches updated neckline/clothing and hair from the turnaround).
+  - `image=<raw_source>` → `<image1>` (highest original face fidelity)
+  - `reference_images` in order:
+    1. `<front_view>` (if generated) → `<image2>` (matches updated neckline/clothing and hair from the turnaround)
+    2. `extra_refs` (if `K > 0`) → `<image3>` .. `<image{2+K}>` if `front_view` exists, else `<image2>` .. `<image{1+K}>` (strictly for face, head-shape, and hair consistency)
+  - When `K > 0`, append: ` Also match the face structure and hair from {headshot_ref_tags}.` (plus `; do not copy clothing from them` if `same_outfit=false` or `{{outfit}}` is set).
 
 ### Prompts (`angle_lora=false`, prompt-only — subject-neutral)
 - **`three_quarter` / `three_quarter_right`:**
