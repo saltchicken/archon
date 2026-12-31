@@ -423,9 +423,9 @@ impl CoreEngine {
                 }
             } else if indexed_collections.contains(tool_name) {
                 let default_hooks = if tools::tool_nudge_on_recovery_by_default(tool_name) {
-                    "brief-load, brief-use, inline-pinned, error, nudge-recovery"
+                    "brief-load, inline-pinned, error, nudge-recovery"
                 } else {
-                    "brief-load, brief-use, inline-pinned, error"
+                    "brief-load, inline-pinned, error"
                 };
                 active_bindings.push(format!(
                     "- {tool_name} -> {tool_name} (default; hooks: {default_hooks})"
@@ -1262,6 +1262,7 @@ mod tests {
 
         // 7. Status lists the expanded tool-brain hook labels cleanly.
         let browser_cfg = engine.config.knowledge.tools.get_mut("browser").unwrap();
+        browser_cfg.brief_on_use = true;
         browser_cfg.lookup_on_use = true;
         browser_cfg.nudge_on_use = true;
         browser_cfg.nudge_on_use_after = 3;

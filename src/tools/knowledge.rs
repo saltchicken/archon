@@ -5806,6 +5806,7 @@ SSRF checks run before requests.
             ToolKnowledgeConfig {
                 collections: vec!["image_gen".into()],
                 write_collection: Some("image_gen".into()),
+                brief_on_use: true,
                 lookup_on_use: true,
                 nudge_on_use: true,
                 ..ToolKnowledgeConfig::default()

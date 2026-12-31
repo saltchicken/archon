@@ -2250,6 +2250,7 @@ Coder."#,
             "edit_file".into(),
             config::ToolKnowledgeConfig {
                 collections: vec!["edit_file".into()],
+                brief_on_use: true,
                 nudge_on_use: true,
                 ..config::ToolKnowledgeConfig::default()
             },
@@ -2260,6 +2261,7 @@ Coder."#,
             "image_gen".into(),
             config::ToolKnowledgeConfig {
                 collections: vec!["image_gen".into()],
+                brief_on_use: true,
                 lookup_on_use: true,
                 nudge_on_use: true,
                 nudge_on_use_after: 2,

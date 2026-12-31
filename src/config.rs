@@ -565,7 +565,7 @@ pub struct ToolKnowledgeConfig {
     /// Surface a working-knowledge brief on the first model invocation
     /// of this tool in a session if it has not already been surfaced via
     /// `<tool_playbooks>` or `brief_on_load` (e.g. tools enabled mid-session).
-    /// Default: `true`.
+    /// Default: `false`.
     pub brief_on_use: bool,
     /// Inline full `pinned` playbook bodies directly inside `<tool_playbooks>`
     /// and load/use briefs (degrading cleanly to a Markdown heading outline
@@ -600,7 +600,7 @@ static DEFAULT_TOOL_KNOWLEDGE_CONFIG: ToolKnowledgeConfig = ToolKnowledgeConfig 
     collections: Vec::new(),
     write_collection: None,
     brief_on_load: true,
-    brief_on_use: true,
+    brief_on_use: false,
     inline_pinned: true,
     lookup_on_error: true,
     lookup_on_use: false,
@@ -617,7 +617,7 @@ static DEFAULT_QUIET_TOOL_KNOWLEDGE_CONFIG: ToolKnowledgeConfig = ToolKnowledgeC
     collections: Vec::new(),
     write_collection: None,
     brief_on_load: true,
-    brief_on_use: true,
+    brief_on_use: false,
     inline_pinned: true,
     lookup_on_error: true,
     lookup_on_use: false,
@@ -633,7 +633,7 @@ impl Default for ToolKnowledgeConfig {
             collections: Vec::new(),
             write_collection: None,
             brief_on_load: true,
-            brief_on_use: true,
+            brief_on_use: false,
             inline_pinned: true,
             lookup_on_error: true,
             lookup_on_use: false,
@@ -2926,7 +2926,7 @@ collections = ["meta"]
         assert!(
             ig.enabled
                 && ig.brief_on_load
-                && ig.brief_on_use
+                && !ig.brief_on_use
                 && ig.inline_pinned
                 && ig.lookup_on_error
                 && !ig.lookup_on_use
