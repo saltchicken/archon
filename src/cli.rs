@@ -708,6 +708,8 @@ impl CliApp {
 
             match ev {
                 EngineEvent::StreamStarted => {
+                    close_thoughts(&mut stderr, &mut printed_thoughts);
+                    streaming_text.clear();
                     status.start_waiting(&mut stderr);
                 }
                 EngineEvent::StreamThoughtChunk(chunk) => {

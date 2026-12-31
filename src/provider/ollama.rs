@@ -13,7 +13,11 @@ use serde_json::{Value, json};
 use std::fmt::Write as _;
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
-use tracing::{error, info};
+use tracing::{error, info, warn};
+
+/// Maximum automatic retries when Ollama's streaming parser (notably `PARSER qwen4`)
+/// aborts a stream with a transient XML syntax error or mid-stream `EOF`.
+const MAX_PARSER_ERROR_RETRIES: usize = 2;
 
 #[derive(Deserialize)]
 struct StreamResponseChunk {
@@ -238,6 +242,43 @@ pub fn build_payload(
     payload
 }
 
+/// Returns `true` when an Ollama stream `error` chunk is a recoverable
+/// server-side parser failure (e.g. `PARSER qwen4`'s Go `encoding/xml` decoder
+/// aborting on malformed/unescaped tool-call XML or `<tool_call>`/`</think>`
+/// tags echoed inside a thinking block).
+fn is_retryable_parser_error(err: &str, done: bool) -> bool {
+    let lower = err.trim().to_ascii_lowercase();
+    lower.contains("xml syntax error")
+        || (!done && matches!(lower.as_str(), "eof" | "unexpected eof"))
+}
+
+/// Builds a retry payload that preserves the exact prompt/tools prefix (keeping
+/// Ollama's KV cache warm) while nudging low `options.temperature` values upward
+/// so greedy/low-temp presets do not deterministically replay the same broken
+/// XML token sequence.
+fn retry_payload_for_attempt(base_payload: &Value, retry_index: usize) -> Value {
+    let mut next = base_payload.clone();
+    if let Some(opts) = next.get_mut("options").and_then(Value::as_object_mut) {
+        let base_temp = opts
+            .get("temperature")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.2);
+        if base_temp < 0.7 {
+            let step = 0.2 * retry_index as f64;
+            let floor = 0.2 + step;
+            let bumped = (base_temp + step).max(floor).min(1.0);
+            let rounded = (bumped * 100.0).round() / 100.0;
+            opts.insert("temperature".into(), json!(rounded));
+        }
+    }
+    next
+}
+
+enum StreamAttemptOutcome {
+    Finished,
+    RetryableParserError(String),
+}
+
 pub async fn stream_chat(
     client: Client,
     base_url: String,
@@ -249,15 +290,73 @@ pub async fn stream_chat(
     let model_name = payload
         .get("model")
         .and_then(Value::as_str)
-        .unwrap_or("<unknown>");
-    let mut diag = StreamDiagnostics::new(Provider::Ollama, model_name, &url, debug_history_dir);
-    info!("Initiating stream request to {url}");
+        .unwrap_or("<unknown>")
+        .to_string();
 
-    let mut lines = match open_line_stream(client.post(&url).json(&payload)).await {
+    for attempt in 0..=MAX_PARSER_ERROR_RETRIES {
+        let attempt_payload = if attempt == 0 {
+            payload.clone()
+        } else {
+            let _ = tx.send(EngineEvent::StreamStarted);
+            retry_payload_for_attempt(&payload, attempt)
+        };
+        let can_retry = attempt < MAX_PARSER_ERROR_RETRIES;
+
+        match stream_chat_once(
+            &client,
+            &url,
+            &model_name,
+            &attempt_payload,
+            debug_history_dir.clone(),
+            &tx,
+            can_retry,
+            attempt,
+        )
+        .await
+        {
+            StreamAttemptOutcome::Finished => return,
+            StreamAttemptOutcome::RetryableParserError(err) => {
+                let next_temp = retry_payload_for_attempt(&payload, attempt + 1)
+                    .pointer("/options/temperature")
+                    .and_then(Value::as_f64);
+                warn!(
+                    "Ollama parser error on attempt {}/{} for model '{model_name}': {err:?}; \
+                     retrying with preserved prompt prefix (next temperature={next_temp:?})",
+                    attempt + 1,
+                    MAX_PARSER_ERROR_RETRIES + 1
+                );
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_chat_once(
+    client: &Client,
+    url: &str,
+    model_name: &str,
+    payload: &Value,
+    debug_history_dir: Option<String>,
+    tx: &UnboundedSender<EngineEvent>,
+    can_retry: bool,
+    attempt: usize,
+) -> StreamAttemptOutcome {
+    let mut diag = StreamDiagnostics::new(Provider::Ollama, model_name, url, debug_history_dir);
+    if attempt == 0 {
+        info!("Initiating stream request to {url}");
+    } else {
+        info!(
+            "Retrying stream request to {url} (attempt {}/{})",
+            attempt + 1,
+            MAX_PARSER_ERROR_RETRIES + 1
+        );
+    }
+
+    let mut lines = match open_line_stream(client.post(url).json(payload)).await {
         Ok(s) => s,
         Err(err) => {
             diag.emit_error(
-                &tx,
+                tx,
                 &StreamErrorDetails {
                     err: &err,
                     raw_line: None,
@@ -266,9 +365,9 @@ pub async fn stream_chat(
                     done_reason: None,
                     thinking_text: "",
                 },
-                &payload,
+                payload,
             );
-            return;
+            return StreamAttemptOutcome::Finished;
         }
     };
 
@@ -297,7 +396,7 @@ pub async fn stream_chat(
             Err(e) => {
                 let err = format!("Stream interrupted: {e}");
                 diag.emit_error(
-                    &tx,
+                    tx,
                     &StreamErrorDetails {
                         err: &err,
                         raw_line: None,
@@ -306,9 +405,9 @@ pub async fn stream_chat(
                         done_reason: done_reason.as_deref(),
                         thinking_text: &collected_thinking,
                     },
-                    &payload,
+                    payload,
                 );
-                return;
+                return StreamAttemptOutcome::Finished;
             }
         };
 
@@ -323,8 +422,11 @@ pub async fn stream_chat(
         };
 
         if let Some(err) = chunk.error {
+            if can_retry && is_retryable_parser_error(&err, chunk.done) {
+                return StreamAttemptOutcome::RetryableParserError(err);
+            }
             diag.emit_error(
-                &tx,
+                tx,
                 &StreamErrorDetails {
                     err: &err,
                     raw_line: Some(&line),
@@ -333,9 +435,9 @@ pub async fn stream_chat(
                     done_reason: chunk.done_reason.as_deref().or(done_reason.as_deref()),
                     thinking_text: &collected_thinking,
                 },
-                &payload,
+                payload,
             );
-            return;
+            return StreamAttemptOutcome::Finished;
         }
 
         if let Some(msg) = chunk.message {
@@ -392,6 +494,7 @@ pub async fn stream_chat(
         tool_calls: collected_tools,
         thoughts,
     });
+    StreamAttemptOutcome::Finished
 }
 
 #[cfg(test)]
@@ -615,5 +718,243 @@ mod tests {
             content_multi.contains("[Attached images (in order):\n  1. i#1 · paste · paste_0001.png (640x480)\n  2. i#2 · import · file_0002.png (800x600)\n]"),
             "{content_multi}"
         );
+    }
+
+    #[test]
+    fn retryable_parser_error_classifier_is_strict() {
+        assert!(is_retryable_parser_error(
+            "XML syntax error on line 11: unexpected EOF",
+            false
+        ));
+        assert!(is_retryable_parser_error(
+            "XML syntax error on line 14: unexpected EOF",
+            true
+        ));
+        assert!(is_retryable_parser_error("EOF", false));
+        assert!(is_retryable_parser_error("unexpected EOF", false));
+
+        // Non-parser or post-done EOF errors must not retry.
+        assert!(!is_retryable_parser_error("EOF", true));
+        assert!(!is_retryable_parser_error("model 'qwen4' not found", false));
+        assert!(!is_retryable_parser_error(
+            "llama runner process has terminated: out of memory",
+            false
+        ));
+    }
+
+    #[test]
+    fn retry_payload_bumps_low_temperature_without_mutating_prompt() {
+        let base = json!({
+            "model": "fabricaai/swift-qwen4-gsq:iq3_xxs-bf16",
+            "messages": [{"role": "user", "content": "hello"}],
+            "options": {"temperature": 0.2, "num_ctx": 32768}
+        });
+
+        let r1 = retry_payload_for_attempt(&base, 1);
+        assert_eq!(r1["options"]["temperature"], 0.4);
+        assert_eq!(r1["messages"], base["messages"]);
+
+        let r2 = retry_payload_for_attempt(&base, 2);
+        assert_eq!(r2["options"]["temperature"], 0.6);
+
+        // Zero temperature also climbs cleanly.
+        let zero = json!({
+            "model": "m",
+            "messages": [],
+            "options": {"temperature": 0.0}
+        });
+        assert_eq!(
+            retry_payload_for_attempt(&zero, 1)["options"]["temperature"],
+            0.4
+        );
+        assert_eq!(
+            retry_payload_for_attempt(&zero, 2)["options"]["temperature"],
+            0.6
+        );
+
+        // High temperatures (>= 0.7) stay untouched.
+        let high = json!({
+            "model": "m",
+            "messages": [],
+            "options": {"temperature": 1.0}
+        });
+        assert_eq!(
+            retry_payload_for_attempt(&high, 1)["options"]["temperature"],
+            1.0
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_chat_retries_qwen4_xml_and_eof_errors_and_succeeds() {
+        use axum::{Router, extract::State, routing::post};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        type MockState = (Arc<AtomicUsize>, Arc<std::sync::Mutex<Vec<f64>>>);
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen_temps = Arc::new(std::sync::Mutex::new(Vec::<f64>::new()));
+
+        let app = Router::new()
+            .route(
+                "/api/chat",
+                post(
+                    |State((calls, temps)): State<MockState>,
+                     axum::Json(body): axum::Json<Value>| async move {
+                        let n = calls.fetch_add(1, Ordering::SeqCst);
+                        if let Some(t) = body.pointer("/options/temperature").and_then(Value::as_f64)
+                        {
+                            temps.lock().unwrap().push(t);
+                        }
+                        match n {
+                            0 => concat!(
+                                r#"{"message":{"role":"assistant","content":"","thinking":"step 1"},"done":false}"#,
+                                "\n",
+                                r#"{"error":"XML syntax error on line 11: unexpected EOF","done":false}"#,
+                                "\n"
+                            )
+                            .to_string(),
+                            1 => concat!(
+                                r#"{"message":{"role":"assistant","content":"","thinking":"step 2"},"done":false}"#,
+                                "\n",
+                                r#"{"error":"EOF","done":false}"#,
+                                "\n"
+                            )
+                            .to_string(),
+                            _ => concat!(
+                                r#"{"message":{"role":"assistant","content":"Recovered cleanly"},"done":false}"#,
+                                "\n",
+                                r#"{"done":true,"done_reason":"stop","prompt_eval_count":100,"eval_count":10}"#,
+                                "\n"
+                            )
+                            .to_string(),
+                        }
+                    },
+                ),
+            )
+            .with_state((calls.clone(), seen_temps.clone()));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let payload = json!({
+            "model": "fabricaai/swift-qwen4-gsq:iq3_xxs-bf16",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": true,
+            "options": {"temperature": 0.2, "num_ctx": 32768}
+        });
+        stream_chat(Client::new(), format!("http://{addr}"), payload, None, tx).await;
+        server.abort();
+
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(*seen_temps.lock().unwrap(), vec![0.2, 0.4, 0.6]);
+
+        let mut started_count = 0usize;
+        let mut final_text = String::new();
+        let mut saw_done = false;
+        let mut saw_error = false;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                EngineEvent::StreamStarted => {
+                    started_count += 1;
+                    final_text.clear();
+                }
+                EngineEvent::StreamChunk(c) => final_text.push_str(&c),
+                EngineEvent::StreamDone { .. } => saw_done = true,
+                EngineEvent::StreamError(_) => saw_error = true,
+                _ => {}
+            }
+        }
+        assert_eq!(started_count, 2, "each retry should emit StreamStarted");
+        assert!(saw_done, "expected StreamDone after retry succeeded");
+        assert!(!saw_error, "expected no StreamError after successful retry");
+        assert_eq!(final_text, "Recovered cleanly");
+    }
+
+    #[tokio::test]
+    async fn stream_chat_does_not_retry_non_parser_errors_and_stops_after_budget() {
+        use axum::{Router, extract::State, routing::post};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        // Case 1: non-retryable error -> 1 attempt only.
+        let calls1 = Arc::new(AtomicUsize::new(0));
+        let app1 = Router::new()
+            .route(
+                "/api/chat",
+                post(|State(calls): State<Arc<AtomicUsize>>| async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    r#"{"error":"model 'missing' not found","done":false}"#.to_string() + "\n"
+                }),
+            )
+            .with_state(calls1.clone());
+        let l1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a1 = l1.local_addr().unwrap();
+        let s1 = tokio::spawn(async move {
+            let _ = axum::serve(l1, app1).await;
+        });
+        let (tx1, mut rx1) = tokio::sync::mpsc::unbounded_channel();
+        stream_chat(
+            Client::new(),
+            format!("http://{a1}"),
+            json!({"model": "missing", "messages": [], "options": {"temperature": 0.2}}),
+            None,
+            tx1,
+        )
+        .await;
+        s1.abort();
+        assert_eq!(calls1.load(Ordering::SeqCst), 1);
+        let mut saw_err1 = false;
+        while let Ok(ev) = rx1.try_recv() {
+            if matches!(ev, EngineEvent::StreamError(ref m) if m.contains("not found")) {
+                saw_err1 = true;
+            }
+        }
+        assert!(saw_err1);
+
+        // Case 2: persistent XML error -> exhausts retries (1 + MAX_PARSER_ERROR_RETRIES) and emits StreamError.
+        let calls2 = Arc::new(AtomicUsize::new(0));
+        let app2 = Router::new()
+            .route(
+                "/api/chat",
+                post(|State(calls): State<Arc<AtomicUsize>>| async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    r#"{"error":"XML syntax error on line 11: unexpected EOF","done":false}"#
+                        .to_string()
+                        + "\n"
+                }),
+            )
+            .with_state(calls2.clone());
+        let l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a2 = l2.local_addr().unwrap();
+        let s2 = tokio::spawn(async move {
+            let _ = axum::serve(l2, app2).await;
+        });
+        let (tx2, mut rx2) = tokio::sync::mpsc::unbounded_channel();
+        stream_chat(
+            Client::new(),
+            format!("http://{a2}"),
+            json!({"model": "qwen4", "messages": [], "options": {"temperature": 0.2}}),
+            None,
+            tx2,
+        )
+        .await;
+        s2.abort();
+        assert_eq!(calls2.load(Ordering::SeqCst), MAX_PARSER_ERROR_RETRIES + 1);
+        let mut saw_err2 = false;
+        while let Ok(ev) = rx2.try_recv() {
+            if matches!(ev, EngineEvent::StreamError(ref m) if m.contains("XML syntax error")) {
+                saw_err2 = true;
+            }
+        }
+        assert!(saw_err2);
     }
 }

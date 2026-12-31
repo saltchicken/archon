@@ -606,6 +606,7 @@ impl Provider {
         let mut eval_tokens = 0u64;
         while let Some(ev) = rx.recv().await {
             match ev {
+                EngineEvent::StreamStarted => text.clear(),
                 EngineEvent::StreamChunk(c) => text.push_str(&c),
                 EngineEvent::StreamError(e) => return Err(e),
                 EngineEvent::StreamDone {

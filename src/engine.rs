@@ -876,6 +876,11 @@ impl CoreEngine {
 
     async fn handle_internal_event(&mut self, ev: EngineEvent) {
         match ev {
+            EngineEvent::StreamStarted => {
+                self.inflight.buffers.stream_buffer.clear();
+                self.inflight.buffers.thought_stream_buffer.clear();
+                let _ = self.tx.send(ev);
+            }
             EngineEvent::StreamThoughtChunk(ref chunk) => {
                 self.inflight.buffers.thought_stream_buffer.push_str(chunk);
                 let _ = self.tx.send(ev);

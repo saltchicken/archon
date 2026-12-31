@@ -479,6 +479,7 @@ async fn collect_stream(
     let mut finished = false;
     while let Some(ev) = rx.recv().await {
         match ev {
+            EngineEvent::StreamStarted => text.clear(),
             EngineEvent::StreamChunk(chunk) => text.push_str(&chunk),
             EngineEvent::StreamError(err) => bail!("Subagent model error: {err}"),
             EngineEvent::StreamDone {

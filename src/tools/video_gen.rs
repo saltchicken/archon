@@ -170,7 +170,8 @@ pub struct VideoGenArgs {
     #[serde(default)]
     denoise: Option<f64>,
     /// Enable the MiniMax H3 turbo/lightning LoRA (`8` steps by default instead
-    /// of `20`). Default is `false`.
+    /// of `20`). Auto-loads the default turbo LoRA at strength 1.0 — no filename
+    /// needed. Default is `false`.
     #[serde(default)]
     turbo: Option<bool>,
     /// Custom turbo LoRA filename when `turbo=true` (default
