@@ -2511,10 +2511,398 @@ pub(in crate::tools) fn dest_path(root: &Path, filename: &str) -> Result<PathBuf
     Ok(root.join(name))
 }
 
+const DEFAULT_PREFIX_SLUG_MAX_LEN: usize = 36;
+const DERIVED_STEM_MAX_LEN: usize = 80;
+const MAX_COLLISION_ATTEMPTS: usize = 10_000;
+const COMPARE_BUF_SIZE: usize = 64 * 1024;
+
+/// Convert freeform text (such as a prompt or style description) into a
+/// lowercase ASCII filename slug (`[a-z0-9_]`), collapsing non-alphanumeric
+/// runs to a single `_` and truncating cleanly at a word boundary when
+/// possible.
+pub(in crate::tools) fn slugify_for_filename(text: &str, max_len: usize) -> String {
+    if max_len == 0 {
+        return String::new();
+    }
+    let mut slug = String::with_capacity(text.len().min(max_len + 16));
+    let mut prev_sep = true;
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_sep = false;
+        } else if !prev_sep {
+            slug.push('_');
+            prev_sep = true;
+        }
+    }
+    while slug.ends_with('_') {
+        slug.pop();
+    }
+    if slug.len() <= max_len {
+        return slug;
+    }
+    // `slug` is guaranteed pure ASCII so byte slicing is UTF-8 safe.
+    if slug.as_bytes().get(max_len) == Some(&b'_') {
+        return slug[..max_len].trim_end_matches('_').to_string();
+    }
+    let cut = match slug[..max_len].rfind('_') {
+        Some(pos) if pos >= max_len / 2 => pos,
+        _ => max_len,
+    };
+    slug[..cut].trim_end_matches('_').to_string()
+}
+
+/// Strip a trailing ComfyUI save-node counter such as `_00001_` or `_00001`
+/// (4+ digits preceded by `_`, optional trailing `_`) from a filename stem.
+pub(in crate::tools) fn strip_comfy_counter(stem: &str) -> &str {
+    let trimmed = stem.strip_suffix('_').unwrap_or(stem);
+    if let Some((head, digits)) = trimmed.rsplit_once('_')
+        && !head.is_empty()
+        && digits.len() >= 4
+        && digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        return head.trim_end_matches('_');
+    }
+    stem
+}
+
+/// Strip a leading `YYYYMMDD_HHMMSS_` or `YYYYMMDD_` timestamp prefix from a
+/// stem when followed by non-empty content.
+fn strip_leading_timestamp(stem: &str) -> &str {
+    let b = stem.as_bytes();
+    if b.len() > 16
+        && b[0..8].iter().all(u8::is_ascii_digit)
+        && b[8] == b'_'
+        && b[9..15].iter().all(u8::is_ascii_digit)
+        && b[15] == b'_'
+    {
+        return &stem[16..];
+    }
+    if b.len() > 9 && b[0..8].iter().all(u8::is_ascii_digit) && b[8] == b'_' {
+        return &stem[9..];
+    }
+    stem
+}
+
+/// Extract a clean slug from a local path or server filename, stripping
+/// directories, extensions, trailing ComfyUI counters (`_00001_`), and leading
+/// timestamps (`YYYYMMDD_HHMMSS_`).
+pub(in crate::tools) fn clean_stem_for_slug(path_or_name: &str, max_len: usize) -> String {
+    let base = path_or_name.trim().rsplit(['/', '\\']).next().unwrap_or("");
+    let stem = match base.rsplit_once('.') {
+        Some((s, ext)) if !s.is_empty() && !ext.is_empty() => s,
+        _ => base,
+    };
+    let no_counter = strip_comfy_counter(stem);
+    let no_ts = strip_leading_timestamp(no_counter);
+    slugify_for_filename(no_ts, max_len)
+}
+
+fn local_filename_timestamp() -> String {
+    chrono::Local::now().format("%Y%m%d_%H%M%S").to_string()
+}
+
+/// Build a chronologically sortable, descriptive ComfyUI `filename_prefix`:
+/// `{YYYYMMDD_HHMMSS}_{slug}` (or `{subdir}/{YYYYMMDD_HHMMSS}_{slug}`).
+pub(in crate::tools) fn build_default_filename_prefix(
+    subdir: Option<&str>,
+    primary_text: &str,
+    fallback_tag: &str,
+) -> String {
+    let mut slug = slugify_for_filename(primary_text, DEFAULT_PREFIX_SLUG_MAX_LEN);
+    if slug.is_empty() {
+        slug = slugify_for_filename(fallback_tag, DEFAULT_PREFIX_SLUG_MAX_LEN);
+    }
+    if slug.is_empty() {
+        slug = "media".to_string();
+    }
+    let ts = local_filename_timestamp();
+    match subdir.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(dir) => format!("{dir}/{ts}_{slug}"),
+        None => format!("{ts}_{slug}"),
+    }
+}
+
+/// Return `explicit` trimmed if non-empty; otherwise build a default
+/// timestamped slug prefix via [`build_default_filename_prefix`].
+pub(in crate::tools) fn resolve_filename_prefix(
+    explicit: &str,
+    subdir: Option<&str>,
+    primary_text: &str,
+    fallback_tag: &str,
+) -> String {
+    let trimmed = explicit.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    build_default_filename_prefix(subdir, primary_text, fallback_tag)
+}
+
+/// Build a timestamped ComfyUI `filename_prefix` derived from a source file's
+/// stem plus an operation tag (e.g. `20261231_143205_cyberpunk_alley_upscale`
+/// or `audio/20261231_143205_frogs_theme_cover`).
+pub(in crate::tools) fn build_stem_op_prefix(
+    subdir: Option<&str>,
+    source_name: &str,
+    op_tag: &str,
+    fallback_tag: &str,
+) -> String {
+    let tag = slugify_for_filename(op_tag, 16);
+    let stem_budget = DEFAULT_PREFIX_SLUG_MAX_LEN
+        .saturating_sub(tag.len().saturating_add(1))
+        .max(8);
+    let stem = clean_stem_for_slug(source_name, stem_budget);
+    let combined = if !stem.is_empty() && !tag.is_empty() {
+        if stem == tag || stem.ends_with(&format!("_{tag}")) {
+            stem
+        } else {
+            format!("{stem}_{tag}")
+        }
+    } else if !stem.is_empty() {
+        stem
+    } else {
+        String::new()
+    };
+    build_default_filename_prefix(subdir, &combined, fallback_tag)
+}
+
+/// Choose a non-colliding path in `dir` for `{stem}.{ext}`, appending `_2`,
+/// `_3`, ... when files already exist (with a microsecond fallback after
+/// [`MAX_COLLISION_ATTEMPTS`]).
+pub(in crate::tools) fn unique_path_in_dir(dir: &Path, stem: &str, ext: &str) -> PathBuf {
+    let stem = if stem.is_empty() { "media" } else { stem };
+    let join_name = |base: &str| {
+        if ext.is_empty() {
+            dir.join(base)
+        } else {
+            dir.join(format!("{base}.{ext}"))
+        }
+    };
+    let first = join_name(stem);
+    if !first.exists() {
+        return first;
+    }
+    let sep = if stem.ends_with('_') { "" } else { "_" };
+    for n in 2..=MAX_COLLISION_ATTEMPTS {
+        let cand = join_name(&format!("{stem}{sep}{n}"));
+        if !cand.exists() {
+            return cand;
+        }
+    }
+    let micros = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_micros())
+        .unwrap_or(0);
+    join_name(&format!("{stem}{sep}{micros}"))
+}
+
+/// Build a readable, stem-preserving, non-colliding output path in `dir` for
+/// local media operations (e.g. `20261231_143205_cyberpunk_alley_crop.png`,
+/// then `..._crop_2.png`). Keeps any existing leading timestamp on `input` so
+/// derived edits sort beside their source while stripping trailing ComfyUI
+/// `_00001_` counters.
+pub(in crate::tools) fn unique_derived_output_path(
+    dir: &Path,
+    input: &Path,
+    op_tag: &str,
+    suffix_idx: Option<usize>,
+    ext: &str,
+) -> PathBuf {
+    let raw_stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let no_counter = strip_comfy_counter(raw_stem);
+    let clean_tag = slugify_for_filename(op_tag, 24);
+    let idx_extra = suffix_idx.map_or(0, |i| i.to_string().len() + 1);
+    let tag_extra = if clean_tag.is_empty() {
+        0
+    } else {
+        clean_tag.len() + 1
+    };
+    let stem_budget = DERIVED_STEM_MAX_LEN
+        .saturating_sub(tag_extra + idx_extra)
+        .max(16);
+
+    // Preserve safe filename chars (including case and `-`) while sanitizing
+    // whitespace/punctuation so existing stems stay recognizable.
+    let mut sanitized = String::with_capacity(no_counter.len().min(stem_budget + 8));
+    let mut prev_sep = true;
+    for ch in no_counter.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' {
+            sanitized.push(ch);
+            prev_sep = false;
+        } else if !prev_sep {
+            sanitized.push('_');
+            prev_sep = true;
+        }
+    }
+    while sanitized.ends_with('_') {
+        sanitized.pop();
+    }
+    if sanitized.len() > stem_budget {
+        let cut = if sanitized.as_bytes().get(stem_budget) == Some(&b'_') {
+            stem_budget
+        } else {
+            match sanitized[..stem_budget].rfind('_') {
+                Some(pos) if pos >= stem_budget / 2 => pos,
+                _ => stem_budget,
+            }
+        };
+        sanitized.truncate(cut);
+        while sanitized.ends_with('_') {
+            sanitized.pop();
+        }
+    }
+
+    let mut base = if !sanitized.is_empty() && !clean_tag.is_empty() {
+        let lower = sanitized.to_ascii_lowercase();
+        if lower == clean_tag || lower.ends_with(&format!("_{clean_tag}")) {
+            sanitized
+        } else {
+            format!("{sanitized}_{clean_tag}")
+        }
+    } else if !sanitized.is_empty() {
+        sanitized
+    } else if !clean_tag.is_empty() {
+        clean_tag
+    } else {
+        "output".to_string()
+    };
+
+    if let Some(i) = suffix_idx {
+        let _ = write!(base, "_{i}");
+    }
+
+    unique_path_in_dir(dir, &base, ext)
+}
+
+/// Build a timestamped, non-colliding output path in `dir` for multi-input
+/// operations that have no single source stem (e.g. `20261231_143205_concat.flac`).
+pub(in crate::tools) fn unique_tagged_output_path(dir: &Path, tag: &str, ext: &str) -> PathBuf {
+    let clean_tag = slugify_for_filename(tag, 32);
+    let label = if clean_tag.is_empty() {
+        "output"
+    } else {
+        clean_tag.as_str()
+    };
+    let stem = format!("{}_{label}", local_filename_timestamp());
+    unique_path_in_dir(dir, &stem, ext)
+}
+
+fn file_matches_bytes(path: &Path, expected: &[u8]) -> Result<bool> {
+    use std::io::Read as _;
+    let Ok(meta) = std::fs::metadata(path) else {
+        return Ok(false);
+    };
+    if !meta.is_file() || meta.len() != expected.len() as u64 {
+        return Ok(false);
+    }
+    let mut file = std::fs::File::open(path)
+        .with_context(|| format!("failed to open existing file {}", path.display()))?;
+    let mut buf = [0u8; COMPARE_BUF_SIZE];
+    let mut offset = 0usize;
+    loop {
+        let n = match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("failed to read existing file {}", path.display()));
+            }
+        };
+        if offset + n > expected.len() || buf[..n] != expected[offset..offset + n] {
+            return Ok(false);
+        }
+        offset += n;
+    }
+    Ok(offset == expected.len())
+}
+
+/// Atomically write `bytes` under `root` at `filename` without clobbering
+/// existing files that have different content.
+///
+/// - If a file already exists at the destination with identical bytes, returns
+///   that path (making re-downloads such as `comfyui fetch_output` idempotent).
+/// - If a file exists with different bytes (e.g. ComfyUI's output directory was
+///   cleared and its counter reset to `00001_`), appends `_2`, `_3`, ... (or
+///   `2`, `3`, ... when the stem already ends in `_`) instead of overwriting.
+/// - Writes through a temporary file in the destination directory and finalizes
+///   with `persist_noclobber` so partial writes and concurrent races cannot
+///   corrupt or clobber files.
+pub(in crate::tools) fn write_bytes_noclobber(
+    root: &Path,
+    filename: &str,
+    bytes: &[u8],
+) -> Result<PathBuf> {
+    use std::io::Write as _;
+
+    let base_dest = dest_path(root, filename)?;
+    let parent = base_dest.parent().ok_or_else(|| {
+        anyhow::anyhow!(
+            "Cannot determine parent directory for '{}'",
+            base_dest.display()
+        )
+    })?;
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("failed to create directory {}", parent.display()))?;
+
+    let base_name = base_dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(filename);
+    let (stem, ext) = match base_name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && !e.is_empty() => (s, e),
+        _ => (base_name, ""),
+    };
+    let sep = if stem.ends_with('_') { "" } else { "_" };
+
+    for attempt in 0..MAX_COLLISION_ATTEMPTS {
+        let candidate_name = if attempt == 0 {
+            base_name.to_string()
+        } else if ext.is_empty() {
+            format!("{stem}{sep}{}", attempt + 1)
+        } else {
+            format!("{stem}{sep}{}.{ext}", attempt + 1)
+        };
+        let candidate = parent.join(&candidate_name);
+
+        if candidate.exists() {
+            if file_matches_bytes(&candidate, bytes)? {
+                return Ok(candidate);
+            }
+            continue;
+        }
+
+        let mut tmp = tempfile::Builder::new()
+            .prefix(".archon-dl-")
+            .tempfile_in(parent)
+            .with_context(|| format!("failed to create temporary file in {}", parent.display()))?;
+        tmp.write_all(bytes)
+            .and_then(|()| tmp.flush())
+            .with_context(|| format!("failed to write temporary download for '{filename}'"))?;
+
+        match tmp.persist_noclobber(&candidate) {
+            Ok(_) => return Ok(candidate),
+            Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(err.error).with_context(|| {
+                    format!("failed to finalize output at {}", candidate.display())
+                });
+            }
+        }
+    }
+
+    bail!(
+        "Could not find an available filename for '{filename}' in {} after {MAX_COLLISION_ATTEMPTS} attempts",
+        parent.display()
+    )
+}
+
 /// Download a generated file from ComfyUI's `/view` endpoint and write it into
-/// the configured output directory (`root`). Returns a specific, human-readable
-/// error on any failure so callers can report *why* the download failed rather
-/// than silently falling back to the remote `/view` URL.
+/// the configured output directory (`root`) without clobbering existing files.
+/// Returns a specific, human-readable error on any failure so callers can
+/// report *why* the download failed rather than silently falling back to the
+/// remote `/view` URL.
 pub(in crate::tools) async fn download_and_save(
     client: &Client,
     base: &Url,
@@ -2542,16 +2930,13 @@ pub(in crate::tools) async fn download_and_save(
     if bytes.is_empty() {
         bail!("ComfyUI /view returned an empty body for '{filename}'");
     }
-    let dest = dest_path(root, filename)?;
-    if let Some(parent) = dest.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .with_context(|| format!("failed to create directory {}", parent.display()))?;
-    }
-    tokio::fs::write(&dest, &bytes)
+    // Validate traversal before spawning blocking I/O.
+    let _ = dest_path(root, filename)?;
+    let root_owned = root.to_path_buf();
+    let filename_owned = filename.to_string();
+    tokio::task::spawn_blocking(move || write_bytes_noclobber(&root_owned, &filename_owned, &bytes))
         .await
-        .with_context(|| format!("failed to write output to {}", dest.display()))?;
-    Ok(dest)
+        .map_err(|e| anyhow::anyhow!("Media download save task failed: {e}"))?
 }
 
 // ── Label formatting helpers ─────────────────────────────────────────────────
@@ -3070,5 +3455,151 @@ mod tests {
         register_generated_images_in_registry(&reg, Some(sid), &mut saved, None);
         assert!(saved[0].registry_id.is_some());
         assert!(saved[1].registry_id.is_none());
+    }
+
+    #[test]
+    fn slugify_for_filename_normalizes_and_truncates_on_word_boundary() {
+        assert_eq!(
+            slugify_for_filename("Cyberpunk Alley in Rain!! (neon lights)", 36),
+            "cyberpunk_alley_in_rain_neon_lights"
+        );
+        // Word-boundary truncation when exceeding max_len.
+        assert_eq!(
+            slugify_for_filename("a dramatic cinematic shot of mountain peaks at dawn", 24),
+            "a_dramatic_cinematic"
+        );
+        // Non-ASCII / punctuation-only text returns empty so callers fall back.
+        assert_eq!(slugify_for_filename("!!! --- 日本語", 36), "");
+        // Single long token truncates hard at max_len.
+        assert_eq!(
+            slugify_for_filename("abcdefghijklmnopqrstuvwxyz", 10),
+            "abcdefghij"
+        );
+    }
+
+    #[test]
+    fn strip_comfy_counter_and_clean_stem_strip_generated_clutter() {
+        assert_eq!(
+            strip_comfy_counter("20261231_143205_cyberpunk_alley_00001_"),
+            "20261231_143205_cyberpunk_alley"
+        );
+        assert_eq!(strip_comfy_counter("Krea2_turbo_00012"), "Krea2_turbo");
+        // Short numeric suffixes like scene_2 are preserved.
+        assert_eq!(strip_comfy_counter("scene_2"), "scene_2");
+
+        assert_eq!(
+            clean_stem_for_slug("/tmp/20261231_143205_cyberpunk_alley_00001_.png", 36),
+            "cyberpunk_alley"
+        );
+        assert_eq!(
+            clean_stem_for_slug("audio/frogs_theme.mp3", 36),
+            "frogs_theme"
+        );
+    }
+
+    #[test]
+    fn resolve_and_build_filename_prefixes_format_timestamp_slug_and_overrides() {
+        // Explicit override is returned verbatim (trimmed).
+        assert_eq!(
+            resolve_filename_prefix("  my_custom_shot  ", Some("video"), "prompt", "fallback"),
+            "my_custom_shot"
+        );
+
+        let p = resolve_filename_prefix("", None, "Neon Tokyo street at night", "krea2");
+        let (ts, rest) = p.split_at(16);
+        assert_eq!(ts.as_bytes()[8], b'_');
+        assert_eq!(ts.as_bytes()[15], b'_');
+        assert!(ts[0..8].bytes().all(|b| b.is_ascii_digit()));
+        assert!(ts[9..15].bytes().all(|b| b.is_ascii_digit()));
+        assert_eq!(rest, "neon_tokyo_street_at_night");
+
+        // Subdir is preserved for video/audio workflows.
+        let v = resolve_filename_prefix("", Some("video"), "Ocean waves crashing", "minimax_h3");
+        assert!(v.starts_with("video/"));
+        assert!(v.ends_with("_ocean_waves_crashing"));
+
+        // Non-ASCII prompt falls back cleanly to workflow tag.
+        let fb = resolve_filename_prefix("", Some("audio"), "♪♪♪", "YuE2_cover");
+        assert!(fb.starts_with("audio/"));
+        assert!(fb.ends_with("_yue2_cover"));
+
+        // Stem + op avoids duplicating the op tag.
+        let up = build_stem_op_prefix(
+            None,
+            "20261231_143205_cyberpunk_alley_00001_.png",
+            "upscale",
+            "seedvr2_upscale",
+        );
+        assert!(up.ends_with("_cyberpunk_alley_upscale"));
+        let up_again = build_stem_op_prefix(
+            None,
+            "20261231_143500_cyberpunk_alley_upscale_00001_.png",
+            "upscale",
+            "seedvr2_upscale",
+        );
+        assert!(up_again.ends_with("_cyberpunk_alley_upscale"));
+    }
+
+    #[test]
+    fn unique_derived_output_path_preserves_stem_and_avoids_collisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = Path::new("/cache/20261231_143205_cyberpunk_alley_00001_.png");
+
+        let p1 = unique_derived_output_path(dir.path(), src, "crop", None, "png");
+        assert_eq!(
+            p1.file_name().and_then(|n| n.to_str()),
+            Some("20261231_143205_cyberpunk_alley_crop.png")
+        );
+        std::fs::write(&p1, b"crop1").unwrap();
+
+        let p2 = unique_derived_output_path(dir.path(), src, "crop", None, "png");
+        assert_eq!(
+            p2.file_name().and_then(|n| n.to_str()),
+            Some("20261231_143205_cyberpunk_alley_crop_2.png")
+        );
+
+        // Chaining the same op on the already-cropped file does not produce `_crop_crop`.
+        let p3 = unique_derived_output_path(dir.path(), &p1, "crop", None, "png");
+        assert_eq!(
+            p3.file_name().and_then(|n| n.to_str()),
+            Some("20261231_143205_cyberpunk_alley_crop_2.png")
+        );
+
+        // Multi-output index suffix (e.g. face_crop).
+        let pf = unique_derived_output_path(dir.path(), src, "face_crop", Some(0), "png");
+        assert_eq!(
+            pf.file_name().and_then(|n| n.to_str()),
+            Some("20261231_143205_cyberpunk_alley_face_crop_0.png")
+        );
+    }
+
+    #[test]
+    fn write_bytes_noclobber_is_idempotent_and_suffixes_collisions() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let p1 = write_bytes_noclobber(dir.path(), "Krea2_turbo_00001_.png", b"image-v1").unwrap();
+        assert_eq!(p1, dir.path().join("Krea2_turbo_00001_.png"));
+        assert_eq!(std::fs::read(&p1).unwrap(), b"image-v1");
+
+        // Re-downloading identical bytes returns the existing file without duplicating.
+        let p1_again =
+            write_bytes_noclobber(dir.path(), "Krea2_turbo_00001_.png", b"image-v1").unwrap();
+        assert_eq!(p1_again, p1);
+
+        // Different bytes with the same filename (e.g. ComfyUI counter reset) must NOT clobber.
+        // Trailing `_` in ComfyUI stem avoids producing a double underscore (`__2`).
+        let p2 = write_bytes_noclobber(dir.path(), "Krea2_turbo_00001_.png", b"image-v2").unwrap();
+        assert_eq!(p2, dir.path().join("Krea2_turbo_00001_2.png"));
+        assert_eq!(std::fs::read(&p1).unwrap(), b"image-v1");
+        assert_eq!(std::fs::read(&p2).unwrap(), b"image-v2");
+
+        // Normal stem without trailing `_` gets `_2`.
+        let n1 = write_bytes_noclobber(dir.path(), "clip.mp4", b"vid-1").unwrap();
+        let n2 = write_bytes_noclobber(dir.path(), "clip.mp4", b"vid-2").unwrap();
+        assert_eq!(n1, dir.path().join("clip.mp4"));
+        assert_eq!(n2, dir.path().join("clip_2.mp4"));
+
+        // Path traversal is still rejected.
+        assert!(write_bytes_noclobber(dir.path(), "../escape.png", b"x").is_err());
     }
 }

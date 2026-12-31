@@ -25,10 +25,11 @@ use super::{
     AsyncTool, ToolContext, ToolMeta,
     comfyui::{
         ComfyTimeouts, InputImageSource, ModelScope, ModelsListRequest, PollResult, SavedMedia,
-        SubmitSpec, build_client, format_list_models_label, format_prompt_label_str,
-        format_saved_media, has_abc_extension, list_models_for_scope, random_seed,
-        record_generated_abc_path, resolve_audio_output_dir, resolve_input_abc_file,
-        resolve_input_audio_or_server, str_or_default, submit_with_bg_support_full, upload_source,
+        SubmitSpec, build_client, build_stem_op_prefix, format_list_models_label,
+        format_prompt_label_str, format_saved_media, has_abc_extension, list_models_for_scope,
+        random_seed, record_generated_abc_path, resolve_audio_output_dir, resolve_filename_prefix,
+        resolve_input_abc_file, resolve_input_audio_or_server, str_or_default,
+        submit_with_bg_support_full, upload_source,
     },
 };
 use anyhow::{Context, Result, bail};
@@ -438,8 +439,9 @@ pub struct AudioGenArgs {
     /// selects `backend="yue2_comfy"`.
     #[serde(default)]
     loras: Vec<YuE2LoraSpec>,
-    /// Filename prefix for `SaveAudioAdvanced` (default `"audio/YuE2_cover"`
-    /// for `cover`, `"audio/YuE2"` for `txt2music`).
+    /// Filename prefix for `SaveAudioAdvanced` (defaults to
+    /// `"audio/{YYYYMMDD_HHMMSS}_{slug}"` derived from the reference track or
+    /// `style`).
     #[serde(default)]
     filename_prefix: String,
     /// Optional workspace-relative output path for saving the `.abc` score
@@ -843,6 +845,32 @@ fn resolve_common_music_params(
     let trimmed_ckpt = args.checkpoint_name.trim();
     let explicit_checkpoint = (!trimmed_ckpt.is_empty()).then(|| trimmed_ckpt.to_string());
 
+    let filename_prefix = if !args.filename_prefix.trim().is_empty() {
+        args.filename_prefix.trim().to_string()
+    } else {
+        let (subdir, fallback_tag) = match default_prefix.rsplit_once('/') {
+            Some((dir, tag)) => (Some(dir), tag),
+            None => (None, default_prefix),
+        };
+        let cover_source_name = match &abc_source {
+            AbcSource::SheetSageAudio { display_source, .. }
+                if !display_source.trim().is_empty() =>
+            {
+                Some(display_source.as_str())
+            }
+            AbcSource::ProvidedAbc {
+                source_path: Some(p),
+                ..
+            } => p.to_str(),
+            _ => None,
+        };
+        if let Some(src_name) = cover_source_name {
+            build_stem_op_prefix(subdir, src_name, "cover", fallback_tag)
+        } else {
+            resolve_filename_prefix("", subdir, style, fallback_tag)
+        }
+    };
+
     Ok(ResolvedMusic {
         action_name,
         backend,
@@ -868,7 +896,7 @@ fn resolve_common_music_params(
         scheduler: str_or_default(&args.scheduler, DEFAULT_SCHEDULER),
         denoise,
         format,
-        filename_prefix: str_or_default(&args.filename_prefix, default_prefix),
+        filename_prefix,
         explicit_abc_output,
     })
 }
@@ -1800,9 +1828,14 @@ async fn run_cover(args: &AudioGenArgs, ctx: &ToolContext) -> Result<String> {
             source_path,
         }
     } else {
+        let display_source = match pending_audio.as_ref() {
+            Some(InputImageSource::LocalUpload(p)) => p.display().to_string(),
+            Some(InputImageSource::ServerFilename(s)) => s.clone(),
+            None => eff_audio.to_string(),
+        };
         AbcSource::SheetSageAudio {
             server_filename: String::new(),
-            display_source: eff_audio.to_string(),
+            display_source,
             audio_encoder_name: str_or_default(&args.audio_encoder_name, DEFAULT_AUDIO_ENCODER),
         }
     };
@@ -2337,7 +2370,11 @@ mod tests {
         assert_eq!(save["inputs"]["audio"], json!([dec_id, 0]));
         assert_eq!(save["inputs"]["format"], "mp3");
         assert_eq!(save["inputs"]["format.quality"], "320k");
-        assert_eq!(save["inputs"]["filename_prefix"], DEFAULT_COVER_PREFIX);
+        let save_prefix = save["inputs"]["filename_prefix"].as_str().unwrap();
+        assert!(
+            save_prefix.starts_with("audio/") && save_prefix.ends_with("_frogs_theme_cover"),
+            "unexpected save prefix: {save_prefix}"
+        );
     }
 
     #[test]

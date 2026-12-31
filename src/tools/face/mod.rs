@@ -33,7 +33,7 @@ use self::{
 };
 use super::{
     AsyncTool, ToolContext, ToolMeta,
-    comfyui::{canonical_if_under_image_dirs, has_image_extension},
+    comfyui::{canonical_if_under_image_dirs, has_image_extension, unique_derived_output_path},
     image_gen,
     image_ref::{EmptyFallback, resolve_local_image},
 };
@@ -47,7 +47,6 @@ use std::{
     fmt::Write as _,
     fs,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 const DEFAULT_SCAN_LIMIT: usize = 500;
@@ -303,15 +302,13 @@ fn resolve_output_path(
     let out_dir = image_gen::resolve_image_output_dir(&ctx.config.comfyui, &ctx.root);
     fs::create_dir_all(&out_dir)
         .with_context(|| format!("Cannot create image output directory {}", out_dir.display()))?;
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_micros())
-        .unwrap_or(0);
-    let name = match suffix_idx {
-        Some(i) => format!("{prefix}_{ts}_{i}.{}", fmt_ext(fmt)),
-        None => format!("{prefix}_{ts}.{}", fmt_ext(fmt)),
-    };
-    Ok(out_dir.join(name))
+    Ok(unique_derived_output_path(
+        &out_dir,
+        input,
+        prefix,
+        suffix_idx,
+        fmt_ext(fmt),
+    ))
 }
 
 fn save_rgba(

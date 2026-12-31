@@ -20,9 +20,10 @@ use super::{
         find_node_id_by_class, format_list_models_label, format_prompt_label,
         format_prompt_label_str, format_saved_media, insert_lanczos_center_scale,
         last_generated_video_entry_for_path, list_models_for_scope, parse_aspect_ratio,
-        probe_input_image_dims, random_seed, resolve_input_audio_or_server, resolve_input_image,
-        resolve_input_video_or_server, resolve_lora_specs, resolve_video_output_dir, snap_dim,
-        str_or_default, submit_with_bg_support, upload_source,
+        probe_input_image_dims, random_seed, resolve_filename_prefix,
+        resolve_input_audio_or_server, resolve_input_image, resolve_input_video_or_server,
+        resolve_lora_specs, resolve_video_output_dir, snap_dim, str_or_default,
+        submit_with_bg_support, upload_source,
     },
     video_media::{VideoProbeInfo, probe_video},
 };
@@ -65,7 +66,8 @@ const MIN_DIM: u32 = 64;
 /// Upper bound on either edge for `aspect_ratio`-derived 768p dimensions so
 /// extreme aspect ratios cannot blow up VRAM.
 const MAX_AUTO_DIM: u32 = 2048;
-const DEFAULT_FILENAME_PREFIX: &str = "video/MiniMax_H3";
+const DEFAULT_FILENAME_SUBDIR: &str = "video";
+const DEFAULT_FILENAME_FALLBACK: &str = "minimax_h3";
 const VIDEO_OUTPUT_KEYS: &[&str] = &["images", "videos", "gifs"];
 const MAX_REF_IMAGES: usize = 9;
 const MAX_REF_VIDEOS: usize = 3;
@@ -213,7 +215,7 @@ pub struct VideoGenArgs {
     /// Audio VAE filename (default `minimax_h3/minimax_h3_audio_vae_fp32.safetensors`).
     #[serde(default)]
     audio_vae_name: String,
-    /// Filename prefix for `SaveVideo` (default `"video/MiniMax_H3"`).
+    /// Filename prefix for `SaveVideo` (defaults to `"video/{YYYYMMDD_HHMMSS}_{slug}"` derived from the prompt).
     #[serde(default)]
     filename_prefix: String,
     /// ComfyUI server base URL (overrides `[comfyui] server_url` in config).
@@ -505,7 +507,12 @@ fn resolve_video_params(args: &VideoGenArgs) -> Result<ResolvedVideo> {
         turbo_lora_name,
         turbo_strength,
         loras: resolve_user_loras(args),
-        filename_prefix: str_or_default(&args.filename_prefix, DEFAULT_FILENAME_PREFIX),
+        filename_prefix: resolve_filename_prefix(
+            &args.filename_prefix,
+            Some(DEFAULT_FILENAME_SUBDIR),
+            &args.prompt,
+            DEFAULT_FILENAME_FALLBACK,
+        ),
     })
 }
 
@@ -2148,7 +2155,13 @@ mod tests {
         assert_eq!(p.height, 768);
         assert_eq!(p.sampler_name, "res_multistep");
         assert_eq!(p.scheduler, "simple");
-        assert_eq!(p.filename_prefix, "video/MiniMax_H3");
+        assert!(
+            p.filename_prefix.starts_with("video/")
+                && p.filename_prefix
+                    .ends_with("_a_slow_dolly_shot_across_a_sunlit"),
+            "unexpected default video prefix: {}",
+            p.filename_prefix
+        );
 
         // `turbo: true` switches default steps to 8 and enables the turbo LoRA.
         let turbo_args: VideoGenArgs = serde_json::from_value(json!({
@@ -2229,7 +2242,12 @@ mod tests {
         assert_eq!(obj["13"]["inputs"]["fps"], 24.0);
         assert_eq!(obj["14"]["class_type"], "SaveVideo");
         assert_eq!(obj["14"]["inputs"]["video"], json!(["13", 0]));
-        assert_eq!(obj["14"]["inputs"]["filename_prefix"], "video/MiniMax_H3");
+        let save_prefix = obj["14"]["inputs"]["filename_prefix"].as_str().unwrap();
+        assert!(
+            save_prefix.starts_with("video/")
+                && save_prefix.ends_with("_ocean_waves_crashing_at_dusk_with"),
+            "unexpected save prefix: {save_prefix}"
+        );
         assert!(!obj.values().any(|v| v["class_type"] == "ImageFromBatch"));
         assert!(!obj.values().any(|v| v["class_type"] == "SaveImage"));
     }

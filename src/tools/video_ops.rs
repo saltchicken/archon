@@ -19,6 +19,7 @@ use super::{
     comfyui::{
         canonical_if_under_root, record_generated_image_path, resolve_input_audio_local,
         resolve_input_video, resolve_video_output_dir, session_generated_video_files,
+        unique_derived_output_path, unique_tagged_output_path,
     },
     video_media::{
         DEFAULT_FFMPEG_TIMEOUT_SECS, VideoProbeInfo, count_video_frames, probe_video,
@@ -815,17 +816,11 @@ fn resolve_video_output_target(
         });
     }
 
-    let stem = input
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("video");
-    let default_name = format!(
-        "{stem}_{tag}_{}.{}",
-        unique_timestamp_micros(),
-        container.ext()
-    );
-    let final_path = resolve_local_output_path(&args.output, &default_name, ctx)?;
+    let final_path = resolve_local_output_path(
+        &args.output,
+        |dir| unique_derived_output_path(dir, input, tag, None, container.ext()),
+        ctx,
+    )?;
     if paths_same_file(input, &final_path) {
         let write_path = make_sibling_temp_path(&final_path);
         return Ok(OutputTarget {
@@ -2177,17 +2172,11 @@ async fn run_audio(args: &VideoOpsArgs, ctx: &ToolContext) -> Result<String> {
                 );
             }
             let audio_fmt = AudioFormat::parse(&args.audio_format)?;
-            let stem = input
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or("video");
-            let default_name = format!(
-                "{stem}_audio_{}.{}",
-                unique_timestamp_micros(),
-                audio_fmt.ext()
-            );
-            let out_path = resolve_local_audio_output_path(&args.output, &default_name, ctx)?;
+            let out_path = resolve_local_audio_output_path(
+                &args.output,
+                |dir| unique_derived_output_path(dir, &input, "audio", None, audio_fmt.ext()),
+                ctx,
+            )?;
             let cmd = build_audio_extract_args(&input, &out_path, audio_fmt);
             run_media_process("ffmpeg", &cmd, timeout_secs, "video_ops", "audio").await?;
             let meta = fs::metadata(&out_path).with_context(|| {
@@ -2332,17 +2321,12 @@ async fn run_extract_frame(args: &VideoOpsArgs, ctx: &ToolContext) -> Result<Str
         _ => probe.frame_count,
     };
 
-    let stem = video_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("video");
-    let default_name = format!(
-        "{stem}_frame_{}_{}.png",
-        selector.filename_tag(),
-        unique_timestamp_micros()
-    );
-    let out_path = resolve_local_output_path(&args.output, &default_name, ctx)?;
+    let frame_tag = format!("frame_{}", selector.filename_tag());
+    let out_path = resolve_local_output_path(
+        &args.output,
+        |dir| unique_derived_output_path(dir, &video_path, &frame_tag, None, "png"),
+        ctx,
+    )?;
 
     let ffmpeg_args =
         build_extract_frame_args(&video_path, &out_path, selector, &probe, exact_frame_count)?;
@@ -2447,8 +2431,11 @@ async fn run_stitch(args: &VideoOpsArgs, ctx: &ToolContext) -> Result<String> {
     let trim_seam_frames = args.trim_seam_frames.unwrap_or(DEFAULT_TRIM_SEAM_FRAMES);
     let plan = build_stitch_filter_complex(&probes, trim_seam_frames, args.audio_crossfade_ms)?;
 
-    let default_name = format!("stitched_{}.mp4", unique_timestamp_micros());
-    let out_path = resolve_local_output_path(&args.output, &default_name, ctx)?;
+    let out_path = resolve_local_output_path(
+        &args.output,
+        |dir| unique_tagged_output_path(dir, "stitched", "mp4"),
+        ctx,
+    )?;
 
     let mut ffmpeg_args = vec!["-y".to_string(), "-v".to_string(), "error".to_string()];
     for path in &input_paths {

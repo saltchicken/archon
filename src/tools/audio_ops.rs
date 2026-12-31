@@ -19,7 +19,10 @@
 
 use super::{
     AsyncTool, ToolContext, ToolMeta,
-    comfyui::{canonical_if_under_root, resolve_audio_output_dir, resolve_input_audio_local},
+    comfyui::{
+        canonical_if_under_root, resolve_audio_output_dir, resolve_input_audio_local,
+        unique_derived_output_path, unique_tagged_output_path,
+    },
     video_media::{
         DEFAULT_FFMPEG_TIMEOUT_SECS, VideoProbeInfo, probe_video, resolve_local_audio_output_path,
         run_media_process, unique_timestamp_micros,
@@ -788,13 +791,11 @@ fn resolve_audio_output_target(
         });
     }
 
-    let stem = input
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("audio");
-    let default_name = format!("{stem}_{tag}_{}.{}", unique_timestamp_micros(), fmt.ext());
-    let final_path = resolve_local_audio_output_path(&args.output, &default_name, ctx)?;
+    let final_path = resolve_local_audio_output_path(
+        &args.output,
+        |dir| unique_derived_output_path(dir, input, tag, None, fmt.ext()),
+        ctx,
+    )?;
     if paths_same_file(input, &final_path) {
         let write_path = make_sibling_temp_path(&final_path);
         return Ok(OutputTarget {
@@ -1904,8 +1905,11 @@ async fn run_concat(args: &AudioOpsArgs, ctx: &ToolContext) -> Result<String> {
     let (filter_complex, sr, ch, eff_cf_ms) = build_concat_filter_complex(&probes, crossfade_ms)?;
 
     let fmt = resolve_multi_output_format(args, &inputs[0])?;
-    let default_name = format!("concat_{}.{}", unique_timestamp_micros(), fmt.ext());
-    let out_path = resolve_local_audio_output_path(&args.output, &default_name, ctx)?;
+    let out_path = resolve_local_audio_output_path(
+        &args.output,
+        |dir| unique_tagged_output_path(dir, "concat", fmt.ext()),
+        ctx,
+    )?;
 
     let mut cmd = base_ffmpeg_args();
     for path in &inputs {
@@ -1977,8 +1981,11 @@ async fn run_mix(args: &AudioOpsArgs, ctx: &ToolContext) -> Result<String> {
         build_mix_filter_complex(&probes, &args.weights, duration_mode, normalize_mix)?;
 
     let fmt = resolve_multi_output_format(args, &inputs[0])?;
-    let default_name = format!("mix_{}.{}", unique_timestamp_micros(), fmt.ext());
-    let out_path = resolve_local_audio_output_path(&args.output, &default_name, ctx)?;
+    let out_path = resolve_local_audio_output_path(
+        &args.output,
+        |dir| unique_tagged_output_path(dir, "mix", fmt.ext()),
+        ctx,
+    )?;
 
     let mut cmd = base_ffmpeg_args();
     for path in &inputs {

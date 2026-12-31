@@ -19,12 +19,13 @@ use super::{
     AsyncTool, ToolContext, ToolMeta,
     comfyui::{
         AspectMismatchMode, ComfyTimeouts, InputImageSource, ModelScope, ModelsListRequest,
-        ResolvedLora, SavedMedia, SubmitSpec, append_lora_triggers, build_client, chain_loras,
-        check_comfy_node_exists, compute_resize_plan, download_server_input_image_bytes,
-        find_node_id_by_class, format_list_models_label, format_prompt_label,
-        format_prompt_label_str, format_saved_media, insert_lanczos_center_scale,
-        list_models_for_scope, parse_aspect_ratio, probe_input_image_dims, random_seed,
-        resolve_input_image, resolve_lora_specs, snap_dim, str_or_default, submit_with_bg_support,
+        ResolvedLora, SavedMedia, SubmitSpec, append_lora_triggers, build_client,
+        build_stem_op_prefix, chain_loras, check_comfy_node_exists, compute_resize_plan,
+        download_server_input_image_bytes, find_node_id_by_class, format_list_models_label,
+        format_prompt_label, format_prompt_label_str, format_saved_media,
+        insert_lanczos_center_scale, list_models_for_scope, parse_aspect_ratio,
+        probe_input_image_dims, random_seed, resolve_filename_prefix, resolve_input_image,
+        resolve_lora_specs, snap_dim, str_or_default, submit_with_bg_support,
         submit_with_bg_support_post_process, upload_image_png_bytes, upload_source,
     },
     segment::ops::{MaskStats, compute_mask_stats, refine_mask},
@@ -412,7 +413,7 @@ pub struct ImageGenArgs {
     /// Denoise strength in [0, 1] (default 1.0 for `txt2img`/`edit`, 0.75 for `img2img`).
     #[serde(default)]
     denoise: Option<f64>,
-    /// Filename prefix for the saved image (defaults from the active `preset` or `edit` workflow).
+    /// Filename prefix for the saved image (defaults to `{YYYYMMDD_HHMMSS}_{slug}` derived from the prompt or source image).
     #[serde(default)]
     filename_prefix: String,
     /// ComfyUI server base URL (overrides `[comfyui] server_url` in config,
@@ -756,7 +757,12 @@ fn resolve_edit_params(args: &ImageGenArgs) -> Result<ResolvedEdit> {
         sampler_name: str_or_default(&args.sampler_name, EDIT_DEFAULT_SAMPLER),
         scheduler: str_or_default(&args.scheduler, EDIT_DEFAULT_SCHEDULER),
         denoise: args.denoise.unwrap_or(default_denoise),
-        filename_prefix: str_or_default(&args.filename_prefix, "image_edit"),
+        filename_prefix: resolve_filename_prefix(
+            &args.filename_prefix,
+            None,
+            &args.prompt,
+            "image_edit",
+        ),
     })
 }
 
@@ -929,7 +935,12 @@ fn resolve_txt2img_params_with_default(
         sampler_name: str_or_default(&args.sampler_name, spec.sampler_name),
         scheduler: str_or_default(&args.scheduler, spec.scheduler),
         denoise: args.denoise.unwrap_or(spec.denoise),
-        filename_prefix: str_or_default(&args.filename_prefix, spec.filename_prefix),
+        filename_prefix: resolve_filename_prefix(
+            &args.filename_prefix,
+            None,
+            &args.prompt,
+            spec.filename_prefix,
+        ),
     })
 }
 
@@ -2554,7 +2565,12 @@ fn resolve_upscale_params(args: &ImageGenArgs) -> Result<ResolvedUpscale> {
         sampler_name: str_or_default(&args.sampler_name, UPSCALE_DEFAULT_SAMPLER),
         scheduler: str_or_default(&args.scheduler, UPSCALE_DEFAULT_SCHEDULER),
         denoise: args.denoise.unwrap_or(UPSCALE_DEFAULT_DENOISE),
-        filename_prefix: str_or_default(&args.filename_prefix, UPSCALE_DEFAULT_FILENAME_PREFIX),
+        filename_prefix: resolve_filename_prefix(
+            &args.filename_prefix,
+            None,
+            "",
+            UPSCALE_DEFAULT_FILENAME_PREFIX,
+        ),
     })
 }
 
@@ -2780,6 +2796,14 @@ fn format_upscale_result(base: &Url, p: &ResolvedUpscale, images: &[SavedMedia])
 async fn run_upscale(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
     let mut params = resolve_upscale_params(args)?;
     let source = resolve_input_image(&args.image, ctx).await?;
+    if args.filename_prefix.trim().is_empty() {
+        let src_name = match &source {
+            InputImageSource::LocalUpload(p) => p.to_string_lossy().into_owned(),
+            InputImageSource::ServerFilename(s) => s.clone(),
+        };
+        params.filename_prefix =
+            build_stem_op_prefix(None, &src_name, "upscale", UPSCALE_DEFAULT_FILENAME_PREFIX);
+    }
     let parent_image_id = match &source {
         InputImageSource::LocalUpload(p) => {
             ctx.attachments.as_deref().and_then(|r| r.id_for_path(p))
@@ -3061,7 +3085,12 @@ fn resolve_outpaint_params(args: &ImageGenArgs) -> Result<ResolvedOutpaint> {
         sampler_name: str_or_default(&args.sampler_name, EDIT_DEFAULT_SAMPLER),
         scheduler: str_or_default(&args.scheduler, EDIT_DEFAULT_SCHEDULER),
         denoise: args.denoise.unwrap_or(EDIT_DEFAULT_DENOISE),
-        filename_prefix: str_or_default(&args.filename_prefix, OUTPAINT_DEFAULT_FILENAME_PREFIX),
+        filename_prefix: resolve_filename_prefix(
+            &args.filename_prefix,
+            None,
+            &args.prompt,
+            OUTPAINT_DEFAULT_FILENAME_PREFIX,
+        ),
     })
 }
 
@@ -3904,6 +3933,14 @@ async fn run_outpaint(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> 
             .to_string(),
         InputImageSource::ServerFilename(s) => s.clone(),
     };
+    if args.filename_prefix.trim().is_empty() && args.prompt.trim().is_empty() {
+        params.filename_prefix = build_stem_op_prefix(
+            None,
+            &display_input,
+            "outpaint",
+            OUTPAINT_DEFAULT_FILENAME_PREFIX,
+        );
+    }
 
     let timeouts = ComfyTimeouts::for_images(args.timeout_secs, &ctx.config.comfyui);
     let (client, base) = build_client(&args.server_url, ctx).await?;
@@ -5173,7 +5210,11 @@ mod tests {
         assert_eq!(p.denoise, 1.0);
         assert_eq!(p.width, DEFAULT_WIDTH);
         assert_eq!(p.height, DEFAULT_HEIGHT);
-        assert_eq!(p.filename_prefix, "image_edit");
+        assert!(
+            p.filename_prefix.ends_with("_change_shirt_to_blue"),
+            "unexpected default prefix: {}",
+            p.filename_prefix
+        );
     }
 
     #[test]
@@ -5781,7 +5822,11 @@ mod tests {
         assert_eq!(p.cfg, 1.0);
         assert_eq!(p.sampler_name, "euler");
         assert_eq!(p.scheduler, "simple");
-        assert_eq!(p.filename_prefix, "Krea2_turbo");
+        assert!(
+            p.filename_prefix.ends_with("_a_quiet_alley"),
+            "unexpected default prefix: {}",
+            p.filename_prefix
+        );
 
         // `lora: true` uses default LoRA + default trigger.
         let lora_default: ImageGenArgs = serde_json::from_value(json!({
@@ -6040,7 +6085,12 @@ mod tests {
         assert_eq!(p.sampler_name, MOSS_DEFAULT_SAMPLER);
         assert_eq!(p.scheduler, MOSS_DEFAULT_SCHEDULER);
         assert_eq!(p.denoise, MOSS_DEFAULT_DENOISE);
-        assert_eq!(p.filename_prefix, MOSS_DEFAULT_FILENAME_PREFIX);
+        assert!(
+            p.filename_prefix
+                .ends_with("_a_cinema_marquee_spelling_moss_at"),
+            "unexpected default prefix: {}",
+            p.filename_prefix
+        );
     }
 
     #[test]
@@ -6234,7 +6284,11 @@ mod tests {
         assert_eq!(obj["7"]["inputs"]["scheduler"], "simple");
         assert_eq!(obj["8"]["class_type"], "VAEDecode");
         assert_eq!(obj["9"]["class_type"], "SaveImage");
-        assert_eq!(obj["9"]["inputs"]["filename_prefix"], "moss_image_t2i");
+        let save_prefix = obj["9"]["inputs"]["filename_prefix"].as_str().unwrap();
+        assert!(
+            save_prefix.ends_with("_cinematic_neon_alley"),
+            "unexpected save prefix: {save_prefix}"
+        );
     }
 
     #[test]

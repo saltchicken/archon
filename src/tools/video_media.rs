@@ -333,7 +333,7 @@ pub(in crate::tools) fn unique_timestamp_micros() -> u128 {
 
 pub(in crate::tools) fn resolve_local_output_path(
     raw_output: &str,
-    default_filename: &str,
+    make_default: impl FnOnce(&Path) -> PathBuf,
     ctx: &ToolContext,
 ) -> Result<PathBuf> {
     let trimmed = raw_output.trim();
@@ -351,12 +351,12 @@ pub(in crate::tools) fn resolve_local_output_path(
     let out_dir = resolve_video_output_dir(&ctx.config.comfyui, &ctx.root);
     std::fs::create_dir_all(&out_dir)
         .with_context(|| format!("Cannot create video output directory {}", out_dir.display()))?;
-    Ok(out_dir.join(default_filename))
+    Ok(make_default(&out_dir))
 }
 
 pub(in crate::tools) fn resolve_local_audio_output_path(
     raw_output: &str,
-    default_filename: &str,
+    make_default: impl FnOnce(&Path) -> PathBuf,
     ctx: &ToolContext,
 ) -> Result<PathBuf> {
     let trimmed = raw_output.trim();
@@ -374,7 +374,7 @@ pub(in crate::tools) fn resolve_local_audio_output_path(
     let out_dir = resolve_audio_output_dir(&ctx.config.comfyui, &ctx.root);
     std::fs::create_dir_all(&out_dir)
         .with_context(|| format!("Cannot create audio output directory {}", out_dir.display()))?;
-    Ok(out_dir.join(default_filename))
+    Ok(make_default(&out_dir))
 }
 
 #[cfg(test)]

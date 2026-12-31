@@ -16,7 +16,7 @@
 
 use super::{
     BlockingTool, ToolContext, ToolMeta,
-    comfyui::canonical_if_under_image_dirs,
+    comfyui::{canonical_if_under_image_dirs, unique_derived_output_path},
     image_gen,
     image_ref::{EmptyFallback, resolve_local_image},
 };
@@ -32,7 +32,6 @@ use std::{
     fmt::Write as _,
     fs,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 pub struct Tool;
@@ -65,6 +64,23 @@ enum ImageAction {
     /// (`right`/`left`) or vertically (`down`/`up`), optionally matching their
     /// cross-axis size and inserting pixel `spacing`.
     Stitch,
+}
+
+impl ImageAction {
+    const fn op_tag(self) -> &'static str {
+        match self {
+            Self::Info => "info",
+            Self::Resize => "resize",
+            Self::Crop => "crop",
+            Self::Rotate => "rotate",
+            Self::Flip => "flip",
+            Self::Convert => "convert",
+            Self::Overlay => "overlay",
+            Self::Background => "nobg",
+            Self::Pad => "pad",
+            Self::Stitch => "stitch",
+        }
+    }
 }
 
 // ── Args ─────────────────────────────────────────────────────────────────────
@@ -302,11 +318,13 @@ fn resolve_output(
     let out_dir = image_gen::resolve_image_output_dir(&ctx.config.comfyui, &ctx.root);
     fs::create_dir_all(&out_dir)
         .with_context(|| format!("Cannot create image output directory {}", out_dir.display()))?;
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_micros())
-        .unwrap_or(0);
-    Ok(out_dir.join(format!("image_op_{ts}.{}", fmt_ext(fmt))))
+    Ok(unique_derived_output_path(
+        &out_dir,
+        input,
+        args.action.op_tag(),
+        None,
+        fmt_ext(fmt),
+    ))
 }
 
 /// Encode an RGBA buffer to `path` in `fmt`, applying `quality` for JPEG.
@@ -1368,7 +1386,19 @@ mod tests {
 
         assert!(missing_out_dir.is_dir());
         assert_eq!(saved.parent(), Some(missing_out_dir.as_path()));
+        assert_eq!(
+            saved.file_name().and_then(|n| n.to_str()),
+            Some("in_resize.png")
+        );
         assert_eq!(image::image_dimensions(&saved).unwrap(), (8, 8));
+
+        // Repeating the same op does not overwrite; it appends `_2`.
+        let out2 = perform(&a, &src, None, &[], &ctx).unwrap();
+        let saved2 = output_path_from(&out2);
+        assert_eq!(
+            saved2.file_name().and_then(|n| n.to_str()),
+            Some("in_resize_2.png")
+        );
     }
 
     #[test]

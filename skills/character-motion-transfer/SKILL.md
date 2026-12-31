@@ -39,7 +39,7 @@ Transfer the motion of a source video onto a character defined by a directory of
    - `duration` / `length`: match the source duration in seconds at 24fps.
    - `timeout_secs`: pass `1200` (or higher) for portrait `ref2vid` runs — the default `900s` can time out while ComfyUI is still finishing the render.
    - `turbo: true`: always enabled — use the 8-step fast path for every ref2vid run unless the user explicitly asks for full quality.
-   - `prompt`: full-reference mode. Name the character with their defining features, instruct replacement of the video's subject, describe the motion frame-for-frame (pose, expression change, lighting effects, background), and state that camera framing/background/pacing stay unchanged. Reference `<Picture N>` for each image and `<Video 1>` for the source.
+   - `prompt`: full-reference mode. BEFORE writing it, read the "MiniMax H3 Full-Reference Mode Prompt Guide" in the `video_gen` knowledge collection and use its six-section format (`subject_definitions`, `summary`, `retention_analysis`, `detailed_description`, `overall_soundscape`, `non_diegetic_music`). Define the source video's person as a `<Subject N>` whose pose, body orientation, head tilt, and gaze are TRANSFERRED to the character — the character must face the same way as the reference subject, never a neutral front re-render. Reference `<Picture N>` for each image and `<Video 1>` for the source.
    - `wait: true` so the result is available for trimming in the same run.
 6. **Trim to source duration** (`video_ops` trim, mode=accurate): MiniMax H3 snaps duration to the 17k+5 frame grid (e.g. 60f → 73f @ 24fps), so trim the output back to the exact source frame count/duration.
 7. **Report**: output path, dimensions, fps, frame count, and what was trimmed.
