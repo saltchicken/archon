@@ -33,7 +33,7 @@ use super::{
 use crate::config::ComfyUiSettings;
 use anyhow::{Context, Result, bail};
 use image::{
-    DynamicImage, GrayImage, ImageFormat, Luma, Rgb, RgbImage, RgbaImage,
+    DynamicImage, GrayImage, ImageFormat, Luma, Rgb, RgbImage, Rgba, RgbaImage,
     imageops::{self, FilterType},
 };
 use reqwest::Url;
@@ -61,6 +61,28 @@ const EDIT_DEFAULT_CFG: f64 = 1.0;
 const EDIT_DEFAULT_SAMPLER: &str = "euler";
 const EDIT_DEFAULT_SCHEDULER: &str = "simple";
 const EDIT_DEFAULT_DENOISE: f64 = 1.0;
+
+// ── Qwen Image 2.1 outpaint defaults (AusBoss workflow) ──────────────────────
+const OUTPAINT_DEFAULT_LORA: &str = "qwen_image/qwen-image-2.1-outpaint-v2.safetensors";
+const OUTPAINT_DEFAULT_LORA_STRENGTH: f64 = 1.0;
+const OUTPAINT_DEFAULT_FILENAME_PREFIX: &str = "qwen_outpaint";
+/// Default inward seam-blend feather width (px) along padded edges.
+const OUTPAINT_DEFAULT_FEATHER: f32 = 12.0;
+/// Default border tone-matching strength `[0.0, 1.0]` during seam stitching.
+const OUTPAINT_DEFAULT_COLOR_MATCH: f32 = 1.0;
+/// Mid-gray canvas fill (`#808080`) expected by the Qwen 2.1 outpaint LoRA.
+const OUTPAINT_FILL_GRAY: [u8; 3] = [128, 128, 128];
+/// Working canvas pixel alignment (16px keeps 1200×1600 / 1600×1200 distortion-free).
+const OUTPAINT_WORK_ALIGN: u32 = 16;
+/// Maximum canvas edge length (px) allowed for outpaint output to prevent accidental OOM.
+const OUTPAINT_MAX_CANVAS_SIDE: u32 = 8192;
+/// Maximum longest side (px) for the captioning image sent to `TextGenerate`.
+const OUTPAINT_CAPTION_MAX_SIDE: u32 = 1024;
+/// Exact trigger prefix trained into the AusBoss Qwen Image 2.1 Outpaint LoRA.
+const OUTPAINT_TRIGGER_INSTRUCTION: &str = "Outpaint the image: replace the solid gray areas with a seamless continuation of the scene, keeping the existing picture unchanged.";
+/// Captioning instruction for ComfyUI's built-in `TextGenerate` (Qwen3-VL) node,
+/// matching the AusBoss outpaint LoRA's training caption format.
+const OUTPAINT_CAPTION_INSTRUCTION: &str = "Write the text-to-image prompt that would generate this exact picture. One paragraph of 50 to 90 words. Begin with the medium and style in a few words, such as \"Photograph\", \"Smartphone photo\", \"Anime illustration\", \"Oil painting\" or \"3D render\". Then describe the subject, the setting, and what fills every part of the frame from edge to edge, including the background and the areas near the borders. Any flat mid-gray parts, such as corners or a background, are blank space that will be painted to continue the scene: describe the scene as if it filled the whole frame, and don't describe a border, frame or vignette around it. Include materials, colours, lighting, time of day, camera angle and framing. Quote any readable text exactly. Use plain factual language; do not start with 'The image' or 'This picture' and do not give opinions. Output only the prompt.";
 
 // ── Krea2 Turbo preset defaults ──────────────────────────────────────────────
 const KREA2_DEFAULT_UNET: &str = "krea2/krea2_turbo_fp8_scaled.safetensors";
@@ -303,6 +325,15 @@ enum ImageGenAction {
     /// original image so unmasked pixels remain bit-identical.
     #[serde(rename = "inpaint")]
     Inpaint,
+    /// Outpaint (extend) an existing image outward onto a larger canvas using
+    /// Qwen Image 2.1 + the AusBoss outpaint LoRA (`qwen-image-2.1-outpaint-v2`),
+    /// padding with `#808080` mid-gray, optionally auto-captioning via ComfyUI's
+    /// built-in `TextGenerate` (Qwen3-VL), sampling with `TextEncodeQwenImage21`'s
+    /// canvas-matched latent (no noise mask), and stitching only the newly
+    /// painted region onto the untouched original with inward seam feathering
+    /// and border tone matching.
+    #[serde(rename = "outpaint")]
+    Outpaint,
     /// AI super-resolution upscale (default 2×) via ComfyUI native SeedVR2
     /// (`SeedVR2Preprocess` → tiled VAE encode → `SeedVR2Conditioning` →
     /// 1-step `KSampler` → tiled VAE decode → `SeedVR2PostProcessing` color
@@ -320,7 +351,7 @@ enum ImageGenAction {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ImageGenArgs {
-    /// The image_gen action to run (`edit`, `txt2img`, `img2img`, `inpaint`, `upscale`, or `list_models`).
+    /// The image_gen action to run (`edit`, `txt2img`, `img2img`, `inpaint`, `outpaint`, `upscale`, or `list_models`).
     action: ImageGenAction,
     /// Model preset for `txt2img` / `img2img`:
     /// - `"krea2"`: Krea2 Turbo (8 steps, cfg 1.0, `euler`/`simple`, `zero_out` negative, standard latent).
@@ -558,6 +589,33 @@ pub struct ImageGenArgs {
     /// (default `"lab"`, matching colors back to the Lanczos-resized input).
     #[serde(default)]
     color_correction: String,
+    // ── Outpaint-specific fields (Qwen Image 2.1) ───────────────────────────
+    /// Pixels to extend outward on the left edge for `outpaint`.
+    #[serde(default)]
+    pad_left: Option<u32>,
+    /// Pixels to extend outward on the right edge for `outpaint`.
+    #[serde(default)]
+    pad_right: Option<u32>,
+    /// Pixels to extend outward on the top edge for `outpaint`.
+    #[serde(default)]
+    pad_top: Option<u32>,
+    /// Pixels to extend outward on the bottom edge for `outpaint`.
+    #[serde(default)]
+    pad_bottom: Option<u32>,
+    /// Enable ComfyUI's built-in `TextGenerate` (Qwen3-VL) auto-captioning for
+    /// `outpaint` (matching the AusBoss outpaint LoRA's training captions; any
+    /// `prompt` you pass is appended as `"Also include in the prompt: ..."`).
+    /// Defaults to `true` unless `prompt` already starts with
+    /// `"Outpaint the image:"`. Set `false` to send your `prompt` directly
+    /// after the outpaint trigger prefix.
+    #[serde(default)]
+    auto_caption: Option<bool>,
+    /// Border tone-matching strength in `[0.0, 1.0]` during `outpaint` seam
+    /// stitching (matches luminance/color of the generated image to the
+    /// original image's inner border along padded edges; default `1.0`, `0.0`
+    /// disables).
+    #[serde(default)]
+    color_match: Option<f32>,
 }
 
 // ── Dimension resolution ─────────────────────────────────────────────────────
@@ -2767,6 +2825,1234 @@ async fn run_upscale(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
     .await
 }
 
+// ── Qwen Image 2.1 outpaint action (AusBoss workflow) ────────────────────────
+
+/// Outward padding (in pixels on each edge) added around the input image.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct OutpaintPad {
+    left: u32,
+    top: u32,
+    right: u32,
+    bottom: u32,
+}
+
+impl OutpaintPad {
+    fn is_empty(self) -> bool {
+        self.left == 0 && self.top == 0 && self.right == 0 && self.bottom == 0
+    }
+
+    fn format_compact(self) -> String {
+        let mut parts = Vec::new();
+        if self.left > 0 {
+            parts.push(format!("L+{}", self.left));
+        }
+        if self.right > 0 {
+            parts.push(format!("R+{}", self.right));
+        }
+        if self.top > 0 {
+            parts.push(format!("T+{}", self.top));
+        }
+        if self.bottom > 0 {
+            parts.push(format!("B+{}", self.bottom));
+        }
+        if parts.is_empty() {
+            "none".to_string()
+        } else {
+            parts.join(" ")
+        }
+    }
+}
+
+/// Fully-resolved parameters for the Qwen Image 2.1 `outpaint` action.
+#[derive(Debug)]
+struct ResolvedOutpaint {
+    unet_name: String,
+    clip_name: String,
+    vae_name: String,
+    /// Ordered list of LoRAs to chain (defaults to AusBoss outpaint v2 at 1.0).
+    loras: Vec<ResolvedLora>,
+    /// Friendly display name of the input image.
+    input_image: String,
+    /// ComfyUI server-side filename of the mid-gray (`#808080`) padded canvas.
+    canvas_image: String,
+    /// Optional ComfyUI server-side filename of the white-backed original image
+    /// used by ComfyUI's built-in `TextGenerate` (Qwen3-VL) for auto-captioning.
+    caption_image: Option<String>,
+    /// User prompt / "what goes there" hint (optional).
+    prompt: String,
+    negative_prompt: String,
+    /// `resolution` parameter passed to `TextEncodeQwenImage21` (default `0`).
+    encode_resolution: u32,
+    /// Whether the caller requested auto-captioning (resolved before node probe).
+    want_auto_caption: bool,
+    /// Whether `TextGenerate` + `StringConcatenate` are wired in the graph.
+    use_auto_caption: bool,
+    /// Whether `SplitImageWithAlpha` is wired after `VAEDecode`.
+    use_split_alpha: bool,
+    /// Original input image dimensions `(width, height)`.
+    orig_dims: (u32, u32),
+    /// Expanded output canvas dimensions `(width, height)`.
+    canvas_dims: (u32, u32),
+    /// Aligned ComfyUI working dimensions `(width, height)`.
+    work_dims: (u32, u32),
+    pad: OutpaintPad,
+    feather: f32,
+    color_match: f32,
+    seed: u64,
+    steps: u32,
+    cfg: f64,
+    sampler_name: String,
+    scheduler: String,
+    denoise: f64,
+    filename_prefix: String,
+}
+
+/// Prepared local image buffers and geometry for an `outpaint` run.
+struct PreparedOutpaint {
+    padded_base: RgbaImage,
+    stitch_mask: GrayImage,
+    orig_dims: (u32, u32),
+    canvas_dims: (u32, u32),
+    work_dims: (u32, u32),
+    pad: OutpaintPad,
+    work_canvas_png: Vec<u8>,
+    caption_image_png: Vec<u8>,
+}
+
+fn prompt_starts_with_outpaint_trigger(prompt: &str) -> bool {
+    let trimmed = prompt.trim();
+    trimmed.len() >= "outpaint the image:".len()
+        && trimmed[.."outpaint the image:".len()].eq_ignore_ascii_case("outpaint the image:")
+}
+
+/// Resolve the ordered LoRA list for `outpaint`.
+///
+/// Unlike `edit`, `outpaint` enables `qwen_image/qwen-image-2.1-outpaint-v2.safetensors`
+/// at strength `1.0` by default unless `lora=false` or `loras=[...]` is passed.
+fn resolve_outpaint_loras(args: &ImageGenArgs) -> Vec<ResolvedLora> {
+    if !args.loras.is_empty() {
+        return resolve_lora_specs(&args.loras, OUTPAINT_DEFAULT_LORA_STRENGTH);
+    }
+    if args.lora == Some(false) {
+        return Vec::new();
+    }
+    let name = str_or_default(&args.lora_name, OUTPAINT_DEFAULT_LORA);
+    let strength = args.lora_strength.unwrap_or(OUTPAINT_DEFAULT_LORA_STRENGTH);
+    let trigger = args.lora_trigger.trim().to_string();
+    vec![ResolvedLora {
+        name,
+        strength,
+        trigger,
+    }]
+}
+
+/// Build the instruction passed to ComfyUI's `TextGenerate` node (matching
+/// AusBoss's Qwen3-VL captioning prompt + optional `"Also include in the prompt: ..."`).
+fn build_outpaint_caption_instruction(user_hint: &str) -> String {
+    let hint = user_hint.trim();
+    if hint.is_empty() {
+        return OUTPAINT_CAPTION_INSTRUCTION.to_string();
+    }
+    const LEAD_IN: &str = "also include in the prompt";
+    let has_lead_in =
+        hint.len() >= LEAD_IN.len() && hint[..LEAD_IN.len()].eq_ignore_ascii_case(LEAD_IN);
+    if has_lead_in {
+        format!("{OUTPAINT_CAPTION_INSTRUCTION} {hint}")
+    } else {
+        format!("{OUTPAINT_CAPTION_INSTRUCTION} Also include in the prompt: {hint}")
+    }
+}
+
+/// Build the static outpaint prompt when `TextGenerate` auto-captioning is
+/// disabled or unavailable.
+fn build_static_outpaint_prompt(user_prompt: &str, loras: &[ResolvedLora]) -> String {
+    let trimmed = user_prompt.trim();
+    let base = if trimmed.is_empty() {
+        OUTPAINT_TRIGGER_INSTRUCTION.to_string()
+    } else if prompt_starts_with_outpaint_trigger(trimmed) {
+        trimmed.to_string()
+    } else {
+        format!("{OUTPAINT_TRIGGER_INSTRUCTION} Scene: {trimmed}")
+    };
+    append_lora_triggers(&base, loras)
+}
+
+/// Resolve outpaint parameters from args, validating expansion options early
+/// before connecting to ComfyUI.
+fn resolve_outpaint_params(args: &ImageGenArgs) -> Result<ResolvedOutpaint> {
+    let has_any_pad = args.pad_left.is_some()
+        || args.pad_right.is_some()
+        || args.pad_top.is_some()
+        || args.pad_bottom.is_some();
+    let has_aspect = !args.aspect_ratio.trim().is_empty();
+    let has_dims = args.width.is_some() || args.height.is_some();
+
+    if has_any_pad && has_aspect {
+        bail!(
+            "Specify either explicit padding (`pad_left`/`pad_right`/`pad_top`/`pad_bottom`) OR `aspect_ratio` for `image_gen outpaint`, not both."
+        );
+    }
+    if has_any_pad {
+        let total = u64::from(args.pad_left.unwrap_or(0))
+            + u64::from(args.pad_right.unwrap_or(0))
+            + u64::from(args.pad_top.unwrap_or(0))
+            + u64::from(args.pad_bottom.unwrap_or(0));
+        if total == 0 {
+            bail!(
+                "At least one of `pad_left`, `pad_right`, `pad_top`, or `pad_bottom` must be greater than 0 for `image_gen outpaint`."
+            );
+        }
+    } else if has_aspect {
+        let raw = args.aspect_ratio.trim();
+        if parse_aspect_ratio(raw).is_none() {
+            bail!(
+                "Invalid `aspect_ratio`: '{raw}'. Expected formats like '16:9', '4:3', '3:4', '1:1', or '1.78' (within 1:64..=64:1)."
+            );
+        }
+    } else if !has_dims {
+        bail!(
+            "`image_gen outpaint` requires expansion dimensions: pass one or more of `pad_left`/`pad_right`/`pad_top`/`pad_bottom` (pixels), a target `aspect_ratio` (e.g. `\"16:9\"`), or target `width`/`height` larger than the input image."
+        );
+    }
+
+    let feather = args.mask_feather.unwrap_or(OUTPAINT_DEFAULT_FEATHER);
+    if !feather.is_finite() || feather < 0.0 {
+        bail!("Invalid `mask_feather`: {feather} (expected a non-negative finite number).");
+    }
+    let color_match = args.color_match.unwrap_or(OUTPAINT_DEFAULT_COLOR_MATCH);
+    if !color_match.is_finite() || !(0.0..=1.0).contains(&color_match) {
+        bail!("Invalid `color_match`: {color_match} (expected a value in 0.0..=1.0).");
+    }
+
+    let prompt = args.prompt.trim().to_string();
+    let want_auto_caption = match args.auto_caption {
+        Some(flag) => flag,
+        None => !prompt_starts_with_outpaint_trigger(&prompt),
+    };
+
+    Ok(ResolvedOutpaint {
+        unet_name: str_or_default(&args.unet_name, EDIT_DEFAULT_UNET),
+        clip_name: str_or_default(&args.clip_name, EDIT_DEFAULT_CLIP),
+        vae_name: str_or_default(&args.vae_name, EDIT_DEFAULT_VAE),
+        loras: resolve_outpaint_loras(args),
+        input_image: String::new(),
+        canvas_image: String::new(),
+        caption_image: None,
+        prompt,
+        negative_prompt: args
+            .negative_prompt
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        encode_resolution: args.encode_resolution.unwrap_or(0),
+        want_auto_caption,
+        use_auto_caption: false,
+        use_split_alpha: false,
+        orig_dims: (0, 0),
+        canvas_dims: (0, 0),
+        work_dims: (0, 0),
+        pad: OutpaintPad::default(),
+        feather,
+        color_match,
+        seed: args.seed.unwrap_or_else(random_seed),
+        steps: args.steps.unwrap_or(EDIT_DEFAULT_STEPS),
+        cfg: args.cfg.unwrap_or(EDIT_DEFAULT_CFG),
+        sampler_name: str_or_default(&args.sampler_name, EDIT_DEFAULT_SAMPLER),
+        scheduler: str_or_default(&args.scheduler, EDIT_DEFAULT_SCHEDULER),
+        denoise: args.denoise.unwrap_or(EDIT_DEFAULT_DENOISE),
+        filename_prefix: str_or_default(&args.filename_prefix, OUTPAINT_DEFAULT_FILENAME_PREFIX),
+    })
+}
+
+/// Planned padding and output/working dimensions for an `outpaint` run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OutpaintGeometry {
+    pad: OutpaintPad,
+    canvas_dims: (u32, u32),
+    work_dims: (u32, u32),
+}
+
+/// Plan [`OutpaintGeometry`] from the original image size and caller expansion options.
+#[allow(clippy::too_many_arguments)]
+fn plan_outpaint_geometry(
+    orig_w: u32,
+    orig_h: u32,
+    pad_left: Option<u32>,
+    pad_right: Option<u32>,
+    pad_top: Option<u32>,
+    pad_bottom: Option<u32>,
+    aspect_ratio: &str,
+    explicit_width: Option<u32>,
+    explicit_height: Option<u32>,
+) -> Result<OutpaintGeometry> {
+    if orig_w == 0 || orig_h == 0 {
+        bail!("Input image has zero dimensions ({orig_w}x{orig_h}).");
+    }
+    let has_any_pad =
+        pad_left.is_some() || pad_right.is_some() || pad_top.is_some() || pad_bottom.is_some();
+    let raw_ratio = aspect_ratio.trim();
+    if has_any_pad && !raw_ratio.is_empty() {
+        bail!(
+            "Specify either explicit padding (`pad_left`/`pad_right`/`pad_top`/`pad_bottom`) OR `aspect_ratio` for `image_gen outpaint`, not both."
+        );
+    }
+
+    let (pad, work_override_w, work_override_h) = if has_any_pad {
+        let p = OutpaintPad {
+            left: pad_left.unwrap_or(0),
+            right: pad_right.unwrap_or(0),
+            top: pad_top.unwrap_or(0),
+            bottom: pad_bottom.unwrap_or(0),
+        };
+        if p.is_empty() {
+            bail!(
+                "At least one of `pad_left`, `pad_right`, `pad_top`, or `pad_bottom` must be greater than 0 for `image_gen outpaint`."
+            );
+        }
+        (p, explicit_width, explicit_height)
+    } else if !raw_ratio.is_empty() {
+        let target_ratio = parse_aspect_ratio(raw_ratio).ok_or_else(|| {
+            anyhow::anyhow!(
+                "Invalid `aspect_ratio`: '{raw_ratio}'. Expected formats like '16:9', '4:3', '3:4', '1:1', or '1.78'."
+            )
+        })?;
+        let orig_ratio = f64::from(orig_w) / f64::from(orig_h);
+        let p = if target_ratio >= orig_ratio {
+            let target_w = (f64::from(orig_h) * target_ratio).round() as u32;
+            let extra_w = target_w.saturating_sub(orig_w);
+            if extra_w == 0 {
+                bail!(
+                    "Input image ({orig_w}x{orig_h}) already matches `aspect_ratio=\"{raw_ratio}\"`. Pass `pad_left`/`pad_right`/`pad_top`/`pad_bottom` for uniform expansion or choose a different `aspect_ratio`."
+                );
+            }
+            let left = extra_w / 2;
+            OutpaintPad {
+                left,
+                right: extra_w - left,
+                top: 0,
+                bottom: 0,
+            }
+        } else {
+            let target_h = (f64::from(orig_w) / target_ratio).round() as u32;
+            let extra_h = target_h.saturating_sub(orig_h);
+            if extra_h == 0 {
+                bail!(
+                    "Input image ({orig_w}x{orig_h}) already matches `aspect_ratio=\"{raw_ratio}\"`. Pass `pad_left`/`pad_right`/`pad_top`/`pad_bottom` for uniform expansion or choose a different `aspect_ratio`."
+                );
+            }
+            let top = extra_h / 2;
+            OutpaintPad {
+                left: 0,
+                right: 0,
+                top,
+                bottom: extra_h - top,
+            }
+        };
+        (p, explicit_width, explicit_height)
+    } else if explicit_width.is_some() || explicit_height.is_some() {
+        let target_w = explicit_width.unwrap_or(orig_w);
+        let target_h = explicit_height.unwrap_or(orig_h);
+        if target_w < orig_w || target_h < orig_h {
+            bail!(
+                "`outpaint` target dimensions ({target_w}x{target_h}) must be at least as large as the input image ({orig_w}x{orig_h}); outpainting only expands outward."
+            );
+        }
+        if target_w == orig_w && target_h == orig_h {
+            bail!(
+                "`outpaint` target dimensions ({target_w}x{target_h}) match the input image ({orig_w}x{orig_h}); specify larger dimensions, `aspect_ratio`, or `pad_left`/`pad_right`/`pad_top`/`pad_bottom`."
+            );
+        }
+        let extra_w = target_w - orig_w;
+        let extra_h = target_h - orig_h;
+        let left = extra_w / 2;
+        let top = extra_h / 2;
+        (
+            OutpaintPad {
+                left,
+                right: extra_w - left,
+                top,
+                bottom: extra_h - top,
+            },
+            None,
+            None,
+        )
+    } else {
+        bail!(
+            "`image_gen outpaint` requires expansion dimensions: pass one or more of `pad_left`/`pad_right`/`pad_top`/`pad_bottom`, a target `aspect_ratio`, or target `width`/`height` larger than the input image."
+        );
+    };
+
+    let canvas_w = orig_w
+        .checked_add(pad.left)
+        .and_then(|v| v.checked_add(pad.right))
+        .ok_or_else(|| anyhow::anyhow!("Outpaint canvas width overflow."))?;
+    let canvas_h = orig_h
+        .checked_add(pad.top)
+        .and_then(|v| v.checked_add(pad.bottom))
+        .ok_or_else(|| anyhow::anyhow!("Outpaint canvas height overflow."))?;
+    if canvas_w > OUTPAINT_MAX_CANVAS_SIDE || canvas_h > OUTPAINT_MAX_CANVAS_SIDE {
+        bail!(
+            "Outpaint canvas dimensions ({canvas_w}x{canvas_h}) exceed maximum supported side length ({OUTPAINT_MAX_CANVAS_SIDE}px)."
+        );
+    }
+
+    let align = OUTPAINT_WORK_ALIGN;
+    let work_dims = match (work_override_w, work_override_h) {
+        (Some(w), Some(h)) => {
+            if !(64..=4096).contains(&w) || !(64..=4096).contains(&h) {
+                bail!("Invalid outpaint working dimensions {w}x{h} (expected 64..=4096).");
+            }
+            (snap_dim(f64::from(w), align), snap_dim(f64::from(h), align))
+        }
+        (Some(w), None) => {
+            if !(64..=4096).contains(&w) {
+                bail!("Invalid outpaint working width {w} (expected 64..=4096).");
+            }
+            let h = (f64::from(w) * f64::from(canvas_h) / f64::from(canvas_w)).clamp(64.0, 4096.0);
+            (snap_dim(f64::from(w), align), snap_dim(h, align))
+        }
+        (None, Some(h)) => {
+            if !(64..=4096).contains(&h) {
+                bail!("Invalid outpaint working height {h} (expected 64..=4096).");
+            }
+            let w = (f64::from(h) * f64::from(canvas_w) / f64::from(canvas_h)).clamp(64.0, 4096.0);
+            (snap_dim(w, align), snap_dim(f64::from(h), align))
+        }
+        (None, None) => {
+            let canvas_area = f64::from(canvas_w) * f64::from(canvas_h);
+            if canvas_area <= INPAINT_MAX_WORK_AREA {
+                (
+                    snap_dim(f64::from(canvas_w.clamp(64, 4096)), align),
+                    snap_dim(f64::from(canvas_h.clamp(64, 4096)), align),
+                )
+            } else {
+                let scale = (INPAINT_MAX_WORK_AREA / canvas_area).sqrt();
+                let w = (f64::from(canvas_w) * scale).clamp(64.0, 4096.0);
+                let h = (f64::from(canvas_h) * scale).clamp(64.0, 4096.0);
+                (snap_dim(w, align), snap_dim(h, align))
+            }
+        }
+    };
+
+    Ok(OutpaintGeometry {
+        pad,
+        canvas_dims: (canvas_w, canvas_h),
+        work_dims,
+    })
+}
+
+#[inline]
+fn smoothstep01(t: f32) -> f32 {
+    let x = t.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// Composite `src` RGBA pixel over a solid opaque RGB background color.
+#[inline]
+fn blend_over_rgb(src: Rgba<u8>, bg: [u8; 3]) -> [u8; 3] {
+    if src[3] == 255 {
+        return [src[0], src[1], src[2]];
+    }
+    if src[3] == 0 {
+        return bg;
+    }
+    let a = f32::from(src[3]) / 255.0;
+    let inv = 1.0 - a;
+    [
+        (f32::from(src[0]) * a + f32::from(bg[0]) * inv)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+        (f32::from(src[1]) * a + f32::from(bg[1]) * inv)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+        (f32::from(src[2]) * a + f32::from(bg[2]) * inv)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+    ]
+}
+
+/// Prepare the full-resolution padded canvas, inward-feathered stitch mask,
+/// working mid-gray PNG for `TextEncodeQwenImage21`, and white-backed PNG for
+/// `TextGenerate` auto-captioning.
+#[allow(clippy::too_many_arguments)]
+fn prepare_outpaint_inputs(
+    image_bytes: &[u8],
+    pad_left: Option<u32>,
+    pad_right: Option<u32>,
+    pad_top: Option<u32>,
+    pad_bottom: Option<u32>,
+    aspect_ratio: &str,
+    explicit_width: Option<u32>,
+    explicit_height: Option<u32>,
+    feather: f32,
+) -> Result<PreparedOutpaint> {
+    let orig_dyn = image::load_from_memory(image_bytes)
+        .context("Failed to decode input image for `image_gen outpaint`")?;
+    let orig_rgba = orig_dyn.to_rgba8();
+    let (orig_w, orig_h) = orig_rgba.dimensions();
+
+    let OutpaintGeometry {
+        pad,
+        canvas_dims: (canvas_w, canvas_h),
+        work_dims,
+    } = plan_outpaint_geometry(
+        orig_w,
+        orig_h,
+        pad_left,
+        pad_right,
+        pad_top,
+        pad_bottom,
+        aspect_ratio,
+        explicit_width,
+        explicit_height,
+    )?;
+
+    // Build full-res padded base (alpha=0 outside orig; original pixel with its
+    // true alpha inside so border tone matching only samples opaque original
+    // pixels). `padded_rgb` is the mid-gray #808080 canvas sent to ComfyUI.
+    let mut padded_base = RgbaImage::from_pixel(
+        canvas_w,
+        canvas_h,
+        Rgba([
+            OUTPAINT_FILL_GRAY[0],
+            OUTPAINT_FILL_GRAY[1],
+            OUTPAINT_FILL_GRAY[2],
+            0,
+        ]),
+    );
+    let mut padded_rgb = RgbImage::from_pixel(canvas_w, canvas_h, Rgb(OUTPAINT_FILL_GRAY));
+
+    // Stitch mask: 255 everywhere outside the original rectangle (ZERO gray
+    // bleed), ramping smoothly inward along padded edges ONLY, and preserving
+    // interior opaque pixels at 0 (bit-identical).
+    let mut stitch_mask = GrayImage::from_pixel(canvas_w, canvas_h, Luma([255u8]));
+
+    for oy in 0..orig_h {
+        let cy = pad.top + oy;
+        let keep_y = if feather > 0.0 {
+            let kt = if pad.top > 0 {
+                smoothstep01((oy as f32 + 0.5) / feather)
+            } else {
+                1.0
+            };
+            let kb = if pad.bottom > 0 {
+                smoothstep01(((orig_h - 1 - oy) as f32 + 0.5) / feather)
+            } else {
+                1.0
+            };
+            kt * kb
+        } else {
+            1.0
+        };
+        for ox in 0..orig_w {
+            let cx = pad.left + ox;
+            let src = *orig_rgba.get_pixel(ox, oy);
+            let rgb = blend_over_rgb(src, OUTPAINT_FILL_GRAY);
+            padded_rgb.put_pixel(cx, cy, Rgb(rgb));
+            padded_base.put_pixel(cx, cy, src);
+
+            let keep_x = if feather > 0.0 {
+                let kl = if pad.left > 0 {
+                    smoothstep01((ox as f32 + 0.5) / feather)
+                } else {
+                    1.0
+                };
+                let kr = if pad.right > 0 {
+                    smoothstep01(((orig_w - 1 - ox) as f32 + 0.5) / feather)
+                } else {
+                    1.0
+                };
+                kl * kr
+            } else {
+                1.0
+            };
+
+            let seam_paint = 1.0 - keep_x * keep_y;
+            let alpha_paint = 1.0 - f32::from(src[3]) / 255.0;
+            let paint = seam_paint.max(alpha_paint);
+            let mask_val = (paint * 255.0).round().clamp(0.0, 255.0) as u8;
+            stitch_mask.put_pixel(cx, cy, Luma([mask_val]));
+        }
+    }
+
+    let work_rgb = if padded_rgb.dimensions() == work_dims {
+        padded_rgb
+    } else {
+        imageops::resize(&padded_rgb, work_dims.0, work_dims.1, FilterType::Lanczos3)
+    };
+    let work_canvas_png = encode_rgb_png(&work_rgb)?;
+
+    // White-backed copy of the original image for Qwen3-VL `TextGenerate`
+    // captioning (so transparent cutouts receive a clean white backdrop).
+    let mut orig_white = RgbImage::new(orig_w, orig_h);
+    for (x, y, px) in orig_rgba.enumerate_pixels() {
+        orig_white.put_pixel(x, y, Rgb(blend_over_rgb(*px, [255, 255, 255])));
+    }
+    let longest = orig_w.max(orig_h);
+    let caption_rgb = if longest > OUTPAINT_CAPTION_MAX_SIDE {
+        let scale = f64::from(OUTPAINT_CAPTION_MAX_SIDE) / f64::from(longest);
+        let cw = ((f64::from(orig_w) * scale).round() as u32).max(1);
+        let ch = ((f64::from(orig_h) * scale).round() as u32).max(1);
+        imageops::resize(&orig_white, cw, ch, FilterType::Lanczos3)
+    } else {
+        orig_white
+    };
+    let caption_image_png = encode_rgb_png(&caption_rgb)?;
+
+    Ok(PreparedOutpaint {
+        padded_base,
+        stitch_mask,
+        orig_dims: (orig_w, orig_h),
+        canvas_dims: (canvas_w, canvas_h),
+        work_dims,
+        pad,
+        work_canvas_png,
+        caption_image_png,
+    })
+}
+
+/// Adjust `patch` RGB luminance/color slightly to match `padded_base` along the
+/// inner border strips adjacent to padded sides, eliminating subtle VAE/diffusion
+/// tone shifts across the outpaint seam.
+fn tone_match_outpaint_patch(
+    padded_base: &RgbaImage,
+    patch: &mut RgbaImage,
+    pad: OutpaintPad,
+    orig_dims: (u32, u32),
+    strength: f32,
+) {
+    let strength = strength.clamp(0.0, 1.0);
+    if strength <= 0.0 {
+        return;
+    }
+    let (orig_w, orig_h) = orig_dims;
+    let band = 32u32.min(orig_w).min(orig_h);
+    if band == 0 {
+        return;
+    }
+
+    let mut sum_o = [0.0f64; 3];
+    let mut sum_r = [0.0f64; 3];
+    let mut sum_o2 = [0.0f64; 3];
+    let mut sum_r2 = [0.0f64; 3];
+    let mut count = 0u64;
+
+    for oy in 0..orig_h {
+        let near_y =
+            (pad.top > 0 && oy < band) || (pad.bottom > 0 && oy >= orig_h.saturating_sub(band));
+        let cy = pad.top + oy;
+        for ox in 0..orig_w {
+            let near_x =
+                (pad.left > 0 && ox < band) || (pad.right > 0 && ox >= orig_w.saturating_sub(band));
+            if !near_x && !near_y {
+                continue;
+            }
+            let cx = pad.left + ox;
+            let o = padded_base.get_pixel(cx, cy);
+            if o[3] < 255 {
+                continue;
+            }
+            let r = patch.get_pixel(cx, cy);
+            for c in 0..3 {
+                let ov = f64::from(o[c]);
+                let rv = f64::from(r[c]);
+                sum_o[c] += ov;
+                sum_r[c] += rv;
+                sum_o2[c] += ov * ov;
+                sum_r2[c] += rv * rv;
+            }
+            count += 1;
+        }
+    }
+
+    if count < 16 {
+        return;
+    }
+    let n = count as f64;
+    let s = f64::from(strength);
+    let mut mean_r = [0.0f64; 3];
+    let mut gain = [1.0f64; 3];
+    let mut shift = [0.0f64; 3];
+    for c in 0..3 {
+        let mo = sum_o[c] / n;
+        let mr = sum_r[c] / n;
+        let vo = (sum_o2[c] / n - mo * mo).max(0.0);
+        let vr = (sum_r2[c] / n - mr * mr).max(0.0);
+        let so = vo.sqrt();
+        let sr = vr.sqrt();
+        let raw_gain = if sr > 4.0 && so > 4.0 {
+            (so / sr).clamp(0.85, 1.15)
+        } else {
+            1.0
+        };
+        mean_r[c] = mr;
+        gain[c] = 1.0 + (raw_gain - 1.0) * s;
+        shift[c] = (mo - mr) * s;
+    }
+
+    for px in patch.pixels_mut() {
+        for c in 0..3 {
+            let v = (f64::from(px[c]) - mean_r[c]) * gain[c] + mean_r[c] + shift[c];
+            px[c] = v.round().clamp(0.0, 255.0) as u8;
+        }
+    }
+}
+
+/// Composite an outpainted ComfyUI image back onto the full-resolution
+/// `padded_base` using `stitch_mask` (and optional border tone matching).
+/// Original interior pixels (where `stitch_mask == 0`) remain bit-identical.
+fn stitch_outpaint_image(
+    padded_base: &RgbaImage,
+    rendered: &DynamicImage,
+    pad: OutpaintPad,
+    orig_dims: (u32, u32),
+    stitch_mask: &GrayImage,
+    color_match: f32,
+) -> Result<RgbaImage> {
+    if stitch_mask.dimensions() != padded_base.dimensions() {
+        bail!(
+            "Outpaint stitch mask dimensions ({}x{}) do not match canvas ({}x{}).",
+            stitch_mask.width(),
+            stitch_mask.height(),
+            padded_base.width(),
+            padded_base.height()
+        );
+    }
+    let (cw, ch) = padded_base.dimensions();
+    let patch_rgba = rendered.to_rgba8();
+    let mut patch = if patch_rgba.dimensions() == (cw, ch) {
+        patch_rgba
+    } else {
+        imageops::resize(&patch_rgba, cw, ch, FilterType::Lanczos3)
+    };
+
+    tone_match_outpaint_patch(padded_base, &mut patch, pad, orig_dims, color_match);
+
+    let mut out = padded_base.clone();
+    for y in 0..ch {
+        for x in 0..cw {
+            let m = stitch_mask.get_pixel(x, y)[0];
+            if m == 0 {
+                continue;
+            }
+            let inp = patch.get_pixel(x, y);
+            let dst = out.get_pixel_mut(x, y);
+            if m == 255 {
+                dst[0] = inp[0];
+                dst[1] = inp[1];
+                dst[2] = inp[2];
+                dst[3] = 255;
+            } else {
+                let a = f32::from(m) / 255.0;
+                let inv = 1.0 - a;
+                for c in 0..3 {
+                    dst[c] = (f32::from(inp[c]) * a + f32::from(dst[c]) * inv)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                }
+                dst[3] = 255;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Build a Qwen Image 2.1 outpainting ComfyUI node graph (AusBoss workflow,
+/// using only built-in `comfy-core` nodes — zero custom nodes required).
+///
+/// Node wiring:
+/// - `UNETLoader` / `CLIPLoader(qwen_image)` / `VAELoader`
+/// - Zero or more `LoraLoaderModelOnly` nodes (defaults to `qwen-image-2.1-outpaint-v2`)
+/// - `LoadImage` for the mid-gray (`#808080`) padded canvas → `TextEncodeQwenImage21.images.image_1`
+/// - Optional `LoadImage(orig_white_bg) → TextGenerate(qwen3vl) → StringConcatenate(trigger, " Scene: ", caption)`
+///   wired into `TextEncodeQwenImage21.prompt` when auto-captioning is enabled
+/// - `QwenImage21Cache` wraps the LoRA-patched UNET model
+/// - `KSampler` samples directly from `TextEncodeQwenImage21`'s `[2]` latent
+///   output (25 steps, CFG 1.0, `euler`/`simple`, `denoise=1.0`, **no noise mask**)
+/// - `VAEDecode` → optional `SplitImageWithAlpha` → `SaveImage`
+fn build_outpaint_graph(p: &ResolvedOutpaint) -> Result<Value> {
+    if p.canvas_image.trim().is_empty() {
+        bail!("image_gen outpaint requires a prepared canvas image.");
+    }
+    let mut graph = serde_json::Map::new();
+    let mut next_id = 1usize;
+    let mut new_id = || {
+        let id = next_id.to_string();
+        next_id += 1;
+        id
+    };
+
+    // Base loaders.
+    let unet_id = new_id();
+    graph.insert(
+        unet_id.clone(),
+        json!({
+            "class_type": "UNETLoader",
+            "inputs": { "unet_name": p.unet_name, "weight_dtype": "default" }
+        }),
+    );
+    let clip_id = new_id();
+    graph.insert(
+        clip_id.clone(),
+        json!({
+            "class_type": "CLIPLoader",
+            "inputs": { "clip_name": p.clip_name, "type": "qwen_image", "device": "default" }
+        }),
+    );
+    let vae_id = new_id();
+    graph.insert(
+        vae_id.clone(),
+        json!({
+            "class_type": "VAELoader",
+            "inputs": { "vae_name": p.vae_name }
+        }),
+    );
+
+    // LoRA chain before QwenImage21Cache.
+    let lora_pairs: Vec<(String, f64)> = p
+        .loras
+        .iter()
+        .map(|l| (l.name.clone(), l.strength))
+        .collect();
+    let model_out = chain_loras(&mut graph, &mut new_id, json!([unet_id, 0]), &lora_pairs);
+
+    // Padded mid-gray canvas → images.image_1.
+    let canvas_id = new_id();
+    graph.insert(
+        canvas_id.clone(),
+        json!({
+            "class_type": "LoadImage",
+            "inputs": { "image": p.canvas_image }
+        }),
+    );
+
+    // Prompt input: either Qwen3-VL `TextGenerate` → `StringConcatenate` or static trigger + prompt.
+    let prompt_input: Value = if p.use_auto_caption {
+        let caption_file = p.caption_image.as_deref().unwrap_or(&p.canvas_image);
+        let caption_load_id = new_id();
+        graph.insert(
+            caption_load_id.clone(),
+            json!({
+                "class_type": "LoadImage",
+                "inputs": { "image": caption_file }
+            }),
+        );
+        let caption_prompt = build_outpaint_caption_instruction(&p.prompt);
+        let textgen_seed = p.seed & 0x7FFF_FFFF;
+        let textgen_id = new_id();
+        graph.insert(
+            textgen_id.clone(),
+            json!({
+                "class_type": "TextGenerate",
+                "inputs": {
+                    "clip": [clip_id, 0],
+                    "image": [caption_load_id, 0],
+                    "prompt": caption_prompt,
+                    "max_length": 300,
+                    "sampling_mode": "on",
+                    "sampling_mode.temperature": 0.3,
+                    "sampling_mode.top_k": 64,
+                    "sampling_mode.top_p": 0.95,
+                    "sampling_mode.min_p": 0.05,
+                    "sampling_mode.repetition_penalty": 1.05,
+                    "sampling_mode.seed": textgen_seed,
+                    "sampling_mode.presence_penalty": 0,
+                    "thinking": false,
+                    "use_default_template": true,
+                    "mtp": "auto"
+                }
+            }),
+        );
+        let concat_id = new_id();
+        graph.insert(
+            concat_id.clone(),
+            json!({
+                "class_type": "StringConcatenate",
+                "inputs": {
+                    "string_a": OUTPAINT_TRIGGER_INSTRUCTION,
+                    "string_b": [textgen_id, 0],
+                    "delimiter": " Scene: "
+                }
+            }),
+        );
+        let extra_triggers: Vec<&str> = p
+            .loras
+            .iter()
+            .map(|l| l.trigger.trim())
+            .filter(|t| !t.is_empty())
+            .collect();
+        if extra_triggers.is_empty() {
+            json!([concat_id, 0])
+        } else {
+            let trig_id = new_id();
+            graph.insert(
+                trig_id.clone(),
+                json!({
+                    "class_type": "StringConcatenate",
+                    "inputs": {
+                        "string_a": [concat_id, 0],
+                        "string_b": extra_triggers.join(", "),
+                        "delimiter": ", "
+                    }
+                }),
+            );
+            json!([trig_id, 0])
+        }
+    } else {
+        json!(build_static_outpaint_prompt(&p.prompt, &p.loras))
+    };
+
+    // TextEncodeQwenImage21: outputs [0]=positive, [1]=negative, [2]=latent (canvas-matched).
+    let te_id = new_id();
+    graph.insert(
+        te_id.clone(),
+        json!({
+            "class_type": "TextEncodeQwenImage21",
+            "inputs": {
+                "clip": [clip_id, 0],
+                "images.image_1": [canvas_id, 0],
+                "vae": [vae_id, 0],
+                "prompt": prompt_input,
+                "negative_prompt": p.negative_prompt,
+                "resolution": p.encode_resolution
+            }
+        }),
+    );
+
+    let cache_id = new_id();
+    graph.insert(
+        cache_id.clone(),
+        json!({
+            "class_type": "QwenImage21Cache",
+            "inputs": { "device": "auto", "dtype": "default", "model": model_out }
+        }),
+    );
+
+    let sampler_id = new_id();
+    graph.insert(
+        sampler_id.clone(),
+        json!({
+            "class_type": "KSampler",
+            "inputs": {
+                "seed": p.seed,
+                "steps": p.steps,
+                "cfg": p.cfg,
+                "sampler_name": p.sampler_name,
+                "scheduler": p.scheduler,
+                "denoise": p.denoise,
+                "model": [cache_id, 0],
+                "positive": [te_id, 0],
+                "negative": [te_id, 1],
+                "latent_image": [te_id, 2]
+            }
+        }),
+    );
+
+    let decode_id = new_id();
+    graph.insert(
+        decode_id.clone(),
+        json!({
+            "class_type": "VAEDecode",
+            "inputs": { "samples": [sampler_id, 0], "vae": [vae_id, 0] }
+        }),
+    );
+
+    let save_img_ref = if p.use_split_alpha {
+        let split_id = new_id();
+        graph.insert(
+            split_id.clone(),
+            json!({
+                "class_type": "SplitImageWithAlpha",
+                "inputs": { "image": [decode_id, 0] }
+            }),
+        );
+        json!([split_id, 0])
+    } else {
+        json!([decode_id, 0])
+    };
+
+    let save_id = new_id();
+    graph.insert(
+        save_id,
+        json!({
+            "class_type": "SaveImage",
+            "inputs": { "filename_prefix": p.filename_prefix, "images": save_img_ref }
+        }),
+    );
+
+    Ok(Value::Object(graph))
+}
+
+fn format_outpaint_size(p: &ResolvedOutpaint) -> String {
+    let base = format!(
+        "{}x{} -> {}x{} ({})",
+        p.orig_dims.0,
+        p.orig_dims.1,
+        p.canvas_dims.0,
+        p.canvas_dims.1,
+        p.pad.format_compact()
+    );
+    if p.work_dims != p.canvas_dims {
+        format!("{base}, work {}x{}", p.work_dims.0, p.work_dims.1)
+    } else {
+        base
+    }
+}
+
+fn outpaint_large_expansion_note(p: &ResolvedOutpaint) -> Option<String> {
+    let (ow, oh) = p.orig_dims;
+    if ow > 0
+        && oh > 0
+        && (p.pad.left > ow || p.pad.right > ow || p.pad.top > oh || p.pad.bottom > oh)
+    {
+        Some(format!(
+            "Note: padding ({}) exceeds the original dimension ({ow}x{oh}) on at least one side; for large zoom-outs consider running in smaller passes or using the v1 outpaint LoRA.",
+            p.pad.format_compact()
+        ))
+    } else {
+        None
+    }
+}
+
+fn format_outpaint_queued(p: &ResolvedOutpaint) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "  input: {}", p.input_image);
+    let _ = writeln!(out, "  size: {}  seed: {}", format_outpaint_size(p), p.seed);
+    let _ = writeln!(out, "  unet: {}", p.unet_name);
+    format_loras(&mut out, &p.loras);
+    let caption_mode = if p.use_auto_caption {
+        "auto (TextGenerate)"
+    } else {
+        "direct"
+    };
+    let _ = writeln!(
+        out,
+        "  caption: {caption_mode}  seam: feather={:.1}px color_match={:.2}",
+        p.feather, p.color_match
+    );
+    if !p.prompt.is_empty() {
+        let _ = writeln!(out, "  prompt: {}", p.prompt);
+    }
+    let _ = writeln!(
+        out,
+        "  sampling: steps={} cfg={} sampler={} scheduler={} denoise={}",
+        p.steps, p.cfg, p.sampler_name, p.scheduler, p.denoise
+    );
+    if let Some(note) = outpaint_large_expansion_note(p) {
+        let _ = writeln!(out, "  {note}");
+    }
+    out
+}
+
+fn format_outpaint_result(base: &Url, p: &ResolvedOutpaint, images: &[SavedMedia]) -> String {
+    let mut out = format!(
+        "Qwen Image 2.1 outpaint complete ({} image{}).\n",
+        images.len(),
+        if images.len() == 1 { "" } else { "s" }
+    );
+    let _ = writeln!(out, "  input: {}", p.input_image);
+    let _ = writeln!(out, "  size: {}  seed: {}", format_outpaint_size(p), p.seed);
+    let _ = writeln!(out, "  unet: {}", p.unet_name);
+    let _ = writeln!(out, "  clip: {}", p.clip_name);
+    let _ = writeln!(out, "  vae: {}", p.vae_name);
+    format_loras(&mut out, &p.loras);
+    let caption_mode = if p.use_auto_caption {
+        "auto (TextGenerate)"
+    } else {
+        "direct"
+    };
+    let _ = writeln!(
+        out,
+        "  caption: {caption_mode}  seam: feather={:.1}px color_match={:.2}",
+        p.feather, p.color_match
+    );
+    if !p.prompt.is_empty() {
+        let _ = writeln!(out, "  prompt: {}", p.prompt);
+    }
+    if !p.negative_prompt.is_empty() {
+        let _ = writeln!(out, "  negative_prompt: {}", p.negative_prompt);
+    }
+    let _ = writeln!(
+        out,
+        "  sampling: steps={} cfg={} sampler={} scheduler={} denoise={}",
+        p.steps, p.cfg, p.sampler_name, p.scheduler, p.denoise
+    );
+    if let Some(note) = outpaint_large_expansion_note(p) {
+        let _ = writeln!(out, "  {note}");
+    }
+    out.push('\n');
+    format_saved_media(&mut out, base, images, "image", false);
+    out.trim_end().to_string()
+}
+
+/// Run the Qwen Image 2.1 `outpaint` action.
+async fn run_outpaint(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
+    let mut params = resolve_outpaint_params(args)?;
+    let img_source = resolve_input_image(&args.image, ctx).await?;
+    let parent_image_id = match &img_source {
+        InputImageSource::LocalUpload(p) => {
+            ctx.attachments.as_deref().and_then(|r| r.id_for_path(p))
+        }
+        InputImageSource::ServerFilename(_) => None,
+    };
+    let display_input = match &img_source {
+        InputImageSource::LocalUpload(p) => p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("image")
+            .to_string(),
+        InputImageSource::ServerFilename(s) => s.clone(),
+    };
+
+    let timeouts = ComfyTimeouts::for_images(args.timeout_secs, &ctx.config.comfyui);
+    let (client, base) = build_client(&args.server_url, ctx).await?;
+
+    let image_bytes = load_source_bytes(&client, &base, &img_source, timeouts.request_secs).await?;
+
+    let pad_left = args.pad_left;
+    let pad_right = args.pad_right;
+    let pad_top = args.pad_top;
+    let pad_bottom = args.pad_bottom;
+    let aspect_ratio = args.aspect_ratio.clone();
+    let explicit_width = args.width;
+    let explicit_height = args.height;
+    let feather = params.feather;
+
+    let prepared = tokio::task::spawn_blocking(move || {
+        prepare_outpaint_inputs(
+            &image_bytes,
+            pad_left,
+            pad_right,
+            pad_top,
+            pad_bottom,
+            &aspect_ratio,
+            explicit_width,
+            explicit_height,
+            feather,
+        )
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("Outpaint preparation task panicked: {e}"))??;
+
+    // Probe optional built-in ComfyUI nodes concurrently so older servers fall
+    // back cleanly without extra round-trips.
+    let want_auto = params.want_auto_caption;
+    let (has_text_gen, has_str_concat, has_split_alpha) = tokio::join!(
+        async {
+            if want_auto {
+                check_comfy_node_exists(&client, &base, "TextGenerate", timeouts.request_secs).await
+            } else {
+                false
+            }
+        },
+        async {
+            if want_auto {
+                check_comfy_node_exists(&client, &base, "StringConcatenate", timeouts.request_secs)
+                    .await
+            } else {
+                false
+            }
+        },
+        check_comfy_node_exists(&client, &base, "SplitImageWithAlpha", timeouts.request_secs),
+    );
+    let use_auto_caption = want_auto && has_text_gen && has_str_concat;
+
+    let upload_canvas_name = format!("archon_outpaint_canvas_{}.png", params.seed);
+    let server_canvas = upload_image_png_bytes(
+        &client,
+        &base,
+        &upload_canvas_name,
+        prepared.work_canvas_png,
+        timeouts.request_secs,
+    )
+    .await?;
+
+    let server_caption = if use_auto_caption {
+        let upload_caption_name = format!("archon_outpaint_orig_{}.png", params.seed);
+        Some(
+            upload_image_png_bytes(
+                &client,
+                &base,
+                &upload_caption_name,
+                prepared.caption_image_png,
+                timeouts.request_secs,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+
+    params.input_image = display_input;
+    params.canvas_image = server_canvas;
+    params.caption_image = server_caption;
+    params.use_auto_caption = use_auto_caption;
+    params.use_split_alpha = has_split_alpha;
+    params.orig_dims = prepared.orig_dims;
+    params.canvas_dims = prepared.canvas_dims;
+    params.work_dims = prepared.work_dims;
+    params.pad = prepared.pad;
+
+    let graph = build_outpaint_graph(&params)?;
+    let save_image_node_id = find_node_id_by_class(&graph, "SaveImage");
+    let label = format!("outpaint [{}]", format_outpaint_size(&params));
+    let queued_summary = format_outpaint_queued(&params);
+    let output_dir = resolve_image_output_dir(&ctx.config.comfyui, &ctx.root);
+
+    let padded_base_for_stitch = prepared.padded_base;
+    let mask_for_stitch = prepared.stitch_mask;
+    let pad_for_stitch = prepared.pad;
+    let orig_dims_for_stitch = prepared.orig_dims;
+    let color_match = params.color_match;
+
+    submit_with_bg_support_post_process(
+        client,
+        base,
+        graph,
+        timeouts,
+        args.wait,
+        ctx,
+        SubmitSpec {
+            tool_name: "image_gen:outpaint",
+            label,
+            queued_header: "Qwen Image 2.1 outpaint",
+            queued_summary,
+            completion_notice: "The outpainted image will appear in chat automatically once rendering and compositing finish.",
+            output_dir,
+            output_keys: IMAGE_OUTPUT_KEYS,
+            output_node_id: save_image_node_id,
+            media_noun: "image",
+            record_last_image: true,
+            parent_image_id,
+        },
+        Some(move |media: &mut [SavedMedia]| -> Result<()> {
+            for item in media.iter() {
+                if let Some(local_path) = &item.local_path {
+                    let rendered = image::open(local_path).with_context(|| {
+                        format!(
+                            "Failed to open downloaded outpaint output '{}' for stitching",
+                            local_path.display()
+                        )
+                    })?;
+                    let stitched = stitch_outpaint_image(
+                        &padded_base_for_stitch,
+                        &rendered,
+                        pad_for_stitch,
+                        orig_dims_for_stitch,
+                        &mask_for_stitch,
+                        color_match,
+                    )?;
+                    save_stitched_png(&stitched, local_path)?;
+                }
+            }
+            Ok(())
+        }),
+        move |base, poll| Ok(format_outpaint_result(base, &params, &poll.media)),
+    )
+    .await
+}
+
 #[cfg(test)]
 fn extract_images(outputs: &Value) -> Vec<(String, String, String)> {
     extract_outputs(outputs, IMAGE_OUTPUT_KEYS)
@@ -2795,18 +4081,19 @@ pub struct Tool;
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "image_gen";
-    const DESCRIPTION: &'static str = "Generate, edit, inpaint, or upscale images via a local or remote ComfyUI server (configured under `[comfyui]` in config). For `txt2img`, `img2img`, and `edit`, output resolution and aspect ratio are predetermined (default 1200x1600 portrait 3:4; pass `aspect_ratio=\"4:3\"` or `width=1600, height=1200` for landscape); for `inpaint`, the original image's exact dimensions and unmasked pixels are preserved bit-identically; for `upscale`, dimensions default to 2× the input snapped to a multiple of 16. Actions: `edit` (apply an edit instruction using Qwen Image 2.1; pass `image=` as the canvas `<image1>` and optional `reference_images=[...]` for reference images `<image2>`, `<image3>`, ... — accepts local paths, ComfyUI filenames, or session selectors `attachment`, `attachment:1`, `last_generated`; in multi-image prompts refer to images as `<image1>`, `<image2>`, ...; `<image1>` is passed uncropped while sampling onto the predetermined target canvas; optionally pass `latent_image=` + `denoise < 1.0` to `VAEEncode` a starting latent for reference-guided refinement, and `encode_resolution=` for `TextEncodeQwenImage21`'s `resolution` input; supports stacking LoRAs via `loras` or `lora_name`/`lora_strength`/`lora_trigger`), `txt2img` (generate an image from a text prompt using equal first-class `preset` profiles — `\"krea2\"` for Krea2 Turbo (8 steps, cfg 1.0, `euler`/`simple`, `zero_out` negative, standard latent) or `\"moss_image\"` for MOSS-Image SFT (25 steps, cfg 2.5, `er_sde`/`simple`, encoded negative prompt with recommended default, FLUX.2 latent with 16px alignment, optional `slg=true` for Skip Layer Guidance); omit `preset` to use `[comfyui] image_preset` or `\"krea2\"`; supports stacking LoRAs via `loras` and per-call overrides for `unet_name`, `clip_name`, `clip_type`, `vae_name`, `latent_type`, `negative_mode`, `negative_prompt`, and sampler settings), `img2img` (re-render an input image with a text prompt onto the predetermined target canvas using Lanczos-3 + center-crop scaling without skewing when input dimensions differ; uses the same `preset` profiles, LoRA stacking, `slg`, and overrides as `txt2img`; pass `image=` or attach in the TUI, and set `denoise` < 1.0 to preserve structure), `inpaint` (mask-guided inpainting using the same `preset` profiles, LoRA stacking, `slg`, and overrides; pass `image=` + `mask=` — e.g. an `i#N` mask from `segment mask` — plus optional `mask_dilate` (default 8px), `mask_feather` (default 6px), `invert_mask`, `inpaint_mode=\"auto\"|\"crop\"|\"full\"`, `context_padding` (default 2.0), and `denoise` (default 0.85); automatically crops and upscales localized masks for high latent detail, wires `LoadImageMask(red) → SetLatentNoiseMask` + `DifferentialDiffusion`, and stitches masked pixels back onto the untouched original image so unmasked pixels remain bit-identical), `upscale` (AI super-resolution via ComfyUI native SeedVR2 3B — pass `image=` plus optional `scale` (default `2.0`), explicit `width`/`height` (snapped to multiple of 16), `color_correction` (default `\"lab\"`), `tile_size` (default `512`), `overlap` (default `128`), `seed`, `unet_name`, and `vae_name`), `list_models` (list installed image models and LoRAs from ComfyUI, strictly scoped to `[comfyui.model_prefixes].image` and grouped by model family prefix; optionally filter with `folder=` and `query=`). In interactive sessions, generation/editing/inpainting/upscaling actions submit immediately and poll/download asynchronously in the background so the image appears in chat automatically when finished (pass `wait=true` to block until completion). Use `/jobs` to inspect or cancel Archon background tasks, or `comfyui` (`queue`, `history`, `interrupt`) to inspect/control ComfyUI directly.";
+    const DESCRIPTION: &'static str = "Generate, edit, inpaint, outpaint, or upscale images via a local or remote ComfyUI server (configured under `[comfyui]` in config). For `txt2img`, `img2img`, and `edit`, output resolution and aspect ratio are predetermined (default 1200x1600 portrait 3:4; pass `aspect_ratio=\"4:3\"` or `width=1600, height=1200` for landscape); for `inpaint`, the original image's exact dimensions and unmasked pixels are preserved bit-identically; for `outpaint`, the original image is expanded outward onto a larger canvas while keeping original interior pixels bit-identical; for `upscale`, dimensions default to 2× the input snapped to a multiple of 16. Actions: `edit` (apply an edit instruction using Qwen Image 2.1; pass `image=` as the canvas `<image1>` and optional `reference_images=[...]` for reference images `<image2>`, `<image3>`, ... — accepts local paths, ComfyUI filenames, or session selectors `attachment`, `attachment:1`, `last_generated`; in multi-image prompts refer to images as `<image1>`, `<image2>`, ...; `<image1>` is passed uncropped while sampling onto the predetermined target canvas; optionally pass `latent_image=` + `denoise < 1.0` to `VAEEncode` a starting latent for reference-guided refinement, and `encode_resolution=` for `TextEncodeQwenImage21`'s `resolution` input; supports stacking LoRAs via `loras` or `lora_name`/`lora_strength`/`lora_trigger`), `txt2img` (generate an image from a text prompt using equal first-class `preset` profiles — `\"krea2\"` for Krea2 Turbo (8 steps, cfg 1.0, `euler`/`simple`, `zero_out` negative, standard latent) or `\"moss_image\"` for MOSS-Image SFT (25 steps, cfg 2.5, `er_sde`/`simple`, encoded negative prompt with recommended default, FLUX.2 latent with 16px alignment, optional `slg=true` for Skip Layer Guidance); omit `preset` to use `[comfyui] image_preset` or `\"krea2\"`; supports stacking LoRAs via `loras` and per-call overrides for `unet_name`, `clip_name`, `clip_type`, `vae_name`, `latent_type`, `negative_mode`, `negative_prompt`, and sampler settings), `img2img` (re-render an input image with a text prompt onto the predetermined target canvas using Lanczos-3 + center-crop scaling without skewing when input dimensions differ; uses the same `preset` profiles, LoRA stacking, `slg`, and overrides as `txt2img`; pass `image=` or attach in the TUI, and set `denoise` < 1.0 to preserve structure), `inpaint` (mask-guided inpainting using the same `preset` profiles, LoRA stacking, `slg`, and overrides; pass `image=` + `mask=` — e.g. an `i#N` mask from `segment mask` — plus optional `mask_dilate` (default 8px), `mask_feather` (default 6px), `invert_mask`, `inpaint_mode=\"auto\"|\"crop\"|\"full\"`, `context_padding` (default 2.0), and `denoise` (default 0.85); automatically crops and upscales localized masks for high latent detail, wires `LoadImageMask(red) → SetLatentNoiseMask` + `DifferentialDiffusion`, and stitches masked pixels back onto the untouched original image so unmasked pixels remain bit-identical), `outpaint` (extend an image outward using Qwen Image 2.1 + the AusBoss outpaint v2 LoRA `qwen_image/qwen-image-2.1-outpaint-v2.safetensors` by default, pass `lora=false` to disable or `lora_name=`/`loras=` to override; pass `image=` plus expansion via `pad_left`/`pad_right`/`pad_top`/`pad_bottom` (pixels), target `aspect_ratio` (expands outward without cropping), or target `width`/`height` larger than the input; optional `prompt` acts as a scene hint appended to Qwen3-VL `TextGenerate` auto-captioning (`auto_caption=true` by default, `false` to send `prompt` directly after the outpaint trigger); pads with `#808080` gray, samples with `TextEncodeQwenImage21`'s canvas-matched latent with no noise mask, and stitches newly painted margins onto the untouched original with inward `mask_feather` (default 12px) and border `color_match` (default 1.0)), `upscale` (AI super-resolution via ComfyUI native SeedVR2 3B — pass `image=` plus optional `scale` (default `2.0`), explicit `width`/`height` (snapped to multiple of 16), `color_correction` (default `\"lab\"`), `tile_size` (default `512`), `overlap` (default `128`), `seed`, `unet_name`, and `vae_name`), `list_models` (list installed image models and LoRAs from ComfyUI, strictly scoped to `[comfyui.model_prefixes].image` and grouped by model family prefix; optionally filter with `folder=` and `query=`). In interactive sessions, generation/editing/inpainting/outpainting/upscaling actions submit immediately and poll/download asynchronously in the background so the image appears in chat automatically when finished (pass `wait=true` to block until completion). Use `/jobs` to inspect or cancel Archon background tasks, or `comfyui` (`queue`, `history`, `interrupt`) to inspect/control ComfyUI directly.";
     const SUBACTIONS: &'static [&'static str] = &[
         "edit",
         "txt2img",
         "img2img",
         "inpaint",
+        "outpaint",
         "upscale",
         "list_models",
     ];
     const DEFAULT_ACTION: Option<&'static str> = None;
-    const PARAM_HINT: &'static str = "<edit|txt2img|img2img|inpaint|upscale|list_models> [preset=krea2|moss_image] [prompt=...] [image=...] [mask=i#N] [scale=2] [inpaint_mode=auto|crop|full] [mask_dilate=8] [mask_feather=6] [invert_mask=false] [reference_images=[...]] [folder=loras] [query=...] [width=..] [height=..] [aspect_ratio=16:9] [seed=..] [steps=..] [cfg=..] [denoise=..] [slg=true|false] [negative_prompt=..] [lora=.. | loras=[{name,strength,trigger},...]]";
-    const SHORT_SUMMARY: &'static str = "Generate, edit, inpaint, or upscale images via ComfyUI (edit, txt2img, img2img, inpaint, upscale, list_models; presets: krea2, moss_image).";
+    const PARAM_HINT: &'static str = "<edit|txt2img|img2img|inpaint|outpaint|upscale|list_models> [preset=krea2|moss_image] [prompt=...] [image=...] [mask=i#N] [pad_left=.. pad_right=.. pad_top=.. pad_bottom=..] [auto_caption=true|false] [color_match=1.0] [scale=2] [inpaint_mode=auto|crop|full] [mask_dilate=8] [mask_feather=6] [invert_mask=false] [reference_images=[...]] [folder=loras] [query=...] [width=..] [height=..] [aspect_ratio=16:9] [seed=..] [steps=..] [cfg=..] [denoise=..] [slg=true|false] [negative_prompt=..] [lora=.. | loras=[{name,strength,trigger},...]]";
+    const SHORT_SUMMARY: &'static str = "Generate, edit, inpaint, outpaint, or upscale images via ComfyUI (edit, txt2img, img2img, inpaint, outpaint, upscale, list_models; presets: krea2, moss_image).";
     type Args = ImageGenArgs;
 
     fn positional_keys(
@@ -2821,6 +4108,7 @@ impl ToolMeta for Tool {
             "txt2img" => &["prompt"],
             "img2img" => &["prompt", "image"],
             "inpaint" => &["prompt", "image", "mask"],
+            "outpaint" => &["image", "prompt"],
             "upscale" => &["image"],
             "list_models" => &[],
             _ => &["prompt"],
@@ -2842,6 +4130,51 @@ impl ToolMeta for Tool {
                 } else {
                     Some(format_prompt_label(action, args))
                 }
+            }
+            "outpaint" => {
+                let mut geom_parts = Vec::new();
+                for (k, prefix) in [
+                    ("pad_left", "L+"),
+                    ("pad_right", "R+"),
+                    ("pad_top", "T+"),
+                    ("pad_bottom", "B+"),
+                ] {
+                    if let Some(v) = args.get(k).and_then(Value::as_u64)
+                        && v > 0
+                    {
+                        geom_parts.push(format!("{prefix}{v}"));
+                    }
+                }
+                let geom = if !geom_parts.is_empty() {
+                    geom_parts.join(" ")
+                } else if let Some(ar) = args
+                    .get("aspect_ratio")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    ar.to_string()
+                } else if let (Some(w), Some(h)) = (
+                    args.get("width").and_then(Value::as_u64),
+                    args.get("height").and_then(Value::as_u64),
+                ) {
+                    format!("{w}x{h}")
+                } else {
+                    String::new()
+                };
+                let img = args
+                    .get("image")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let mut label = String::from("outpaint");
+                if !geom.is_empty() {
+                    let _ = write!(label, " {geom}");
+                }
+                if let Some(i) = img {
+                    let _ = write!(label, " [{i}]");
+                }
+                Some(label)
             }
             "upscale" => {
                 let scale = args
@@ -2880,6 +4213,7 @@ impl AsyncTool for Tool {
             ImageGenAction::Txt2Img => run_txt2img(&args, ctx).await,
             ImageGenAction::Img2Img => run_img2img(&args, ctx).await,
             ImageGenAction::Inpaint => run_inpaint(&args, ctx).await,
+            ImageGenAction::Outpaint => run_outpaint(&args, ctx).await,
             ImageGenAction::Upscale => run_upscale(&args, ctx).await,
             ImageGenAction::ListModels => run_list_models(&args, ctx).await,
         }
@@ -7968,5 +9302,572 @@ mod tests {
         let mut map = serde_json::Map::new();
         map.insert("action".into(), json!("upscale"));
         assert_eq!(Tool::positional_keys("i#3", &map), &["image"]);
+    }
+
+    // ── Outpaint tests ──────────────────────────────────────────────────────
+
+    #[test]
+    fn outpaint_action_deserializes_and_resolves_defaults_and_loras() {
+        // Default: outpaint v2 LoRA enabled at 1.0, auto_caption on, feather 12, color_match 1.0.
+        let args: ImageGenArgs = crate::tools::parse_args(
+            &json!({
+                "action": "outpaint",
+                "image": "photo.png",
+                "pad_right": 400
+            }),
+            Tool::NAME,
+        )
+        .unwrap();
+        let p = resolve_outpaint_params(&args).unwrap();
+        assert_eq!(p.unet_name, EDIT_DEFAULT_UNET);
+        assert_eq!(p.clip_name, EDIT_DEFAULT_CLIP);
+        assert_eq!(p.vae_name, EDIT_DEFAULT_VAE);
+        assert_eq!(p.steps, EDIT_DEFAULT_STEPS);
+        assert_eq!(p.cfg, EDIT_DEFAULT_CFG);
+        assert_eq!(p.sampler_name, EDIT_DEFAULT_SAMPLER);
+        assert_eq!(p.scheduler, EDIT_DEFAULT_SCHEDULER);
+        assert_eq!(p.denoise, EDIT_DEFAULT_DENOISE);
+        assert_eq!(p.feather, OUTPAINT_DEFAULT_FEATHER);
+        assert_eq!(p.color_match, OUTPAINT_DEFAULT_COLOR_MATCH);
+        assert!(p.want_auto_caption);
+        assert_eq!(p.loras.len(), 1);
+        assert_eq!(p.loras[0].name, OUTPAINT_DEFAULT_LORA);
+        assert_eq!(p.loras[0].strength, 1.0);
+
+        // lora=false disables default outpaint LoRA.
+        let args_no_lora: ImageGenArgs = crate::tools::parse_args(
+            &json!({
+                "action": "outpaint",
+                "image": "photo.png",
+                "aspect_ratio": "16:9",
+                "lora": false,
+                "prompt": "Outpaint the image: replace the solid gray areas. Scene: a forest."
+            }),
+            Tool::NAME,
+        )
+        .unwrap();
+        let p2 = resolve_outpaint_params(&args_no_lora).unwrap();
+        assert!(p2.loras.is_empty());
+        assert!(!p2.want_auto_caption); // prompt already starts with "Outpaint the image:"
+
+        // Missing all expansion args fails fast.
+        let args_missing: ImageGenArgs = crate::tools::parse_args(
+            &json!({ "action": "outpaint", "image": "photo.png" }),
+            Tool::NAME,
+        )
+        .unwrap();
+        assert!(resolve_outpaint_params(&args_missing).is_err());
+
+        // Combining pad_* and aspect_ratio fails fast.
+        let args_conflict: ImageGenArgs = crate::tools::parse_args(
+            &json!({
+                "action": "outpaint",
+                "image": "photo.png",
+                "pad_left": 100,
+                "aspect_ratio": "16:9"
+            }),
+            Tool::NAME,
+        )
+        .unwrap();
+        assert!(resolve_outpaint_params(&args_conflict).is_err());
+    }
+
+    #[test]
+    fn plan_outpaint_geometry_handles_pads_aspect_ratio_and_dims() {
+        // Explicit asymmetric padding within 1.92 MP work budget.
+        let OutpaintGeometry {
+            pad,
+            canvas_dims: canvas,
+            work_dims: work,
+        } = plan_outpaint_geometry(
+            800,
+            1000,
+            Some(0),
+            Some(400),
+            None,
+            Some(200),
+            "",
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            pad,
+            OutpaintPad {
+                left: 0,
+                right: 400,
+                top: 0,
+                bottom: 200
+            }
+        );
+        assert_eq!(canvas, (1200, 1200));
+        assert_eq!(work, (1200, 1200)); // 1.44 MP <= 1.92 MP, already multiple of 16
+
+        // Aspect ratio expansion: 900x1200 (3:4) -> 16:9 expands horizontally without cropping.
+        let OutpaintGeometry {
+            pad: pad_ar,
+            canvas_dims: canvas_ar,
+            work_dims: work_ar,
+        } = plan_outpaint_geometry(900, 1200, None, None, None, None, "16:9", None, None).unwrap();
+        assert_eq!(canvas_ar.1, 1200);
+        assert_eq!(canvas_ar.0, 2133); // round(1200 * 16/9)
+        assert_eq!(pad_ar.top, 0);
+        assert_eq!(pad_ar.bottom, 0);
+        assert_eq!(pad_ar.left + pad_ar.right, 2133 - 900);
+        assert_eq!(work_ar.0 % 16, 0);
+        assert_eq!(work_ar.1 % 16, 0);
+        assert!(f64::from(work_ar.0) * f64::from(work_ar.1) <= INPAINT_MAX_WORK_AREA * 1.05);
+
+        // Aspect ratio already matching errors clearly.
+        assert!(
+            plan_outpaint_geometry(1200, 1600, None, None, None, None, "3:4", None, None).is_err()
+        );
+
+        // Target width/height larger than input centers the original.
+        let OutpaintGeometry {
+            pad: pad_wh,
+            canvas_dims: canvas_wh,
+            ..
+        } = plan_outpaint_geometry(800, 600, None, None, None, None, "", Some(1000), Some(800))
+            .unwrap();
+        assert_eq!(canvas_wh, (1000, 800));
+        assert_eq!(
+            pad_wh,
+            OutpaintPad {
+                left: 100,
+                right: 100,
+                top: 100,
+                bottom: 100
+            }
+        );
+
+        // Target smaller than input is rejected.
+        assert!(
+            plan_outpaint_geometry(800, 600, None, None, None, None, "", Some(400), Some(600))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn prepare_and_stitch_outpaint_preserves_interior_and_avoids_gray_halo() {
+        // 64x64 solid blue original, padded 32px on the right only.
+        let orig = RgbaImage::from_pixel(64, 64, Rgba([20, 80, 200, 255]));
+        let mut orig_png = Vec::new();
+        DynamicImage::ImageRgba8(orig.clone())
+            .write_to(&mut Cursor::new(&mut orig_png), ImageFormat::Png)
+            .unwrap();
+
+        let prepared = prepare_outpaint_inputs(
+            &orig_png,
+            Some(0),
+            Some(32),
+            Some(0),
+            Some(0),
+            "",
+            None,
+            None,
+            8.0,
+        )
+        .unwrap();
+
+        assert_eq!(prepared.canvas_dims, (96, 64));
+        assert_eq!(prepared.work_dims, (96, 64));
+
+        // Verify uploaded work canvas has original blue on left and #808080 gray on right.
+        let work_img = image::load_from_memory(&prepared.work_canvas_png)
+            .unwrap()
+            .to_rgb8();
+        assert_eq!(*work_img.get_pixel(10, 32), Rgb([20, 80, 200]));
+        assert_eq!(*work_img.get_pixel(80, 32), Rgb([128, 128, 128]));
+
+        // Stitch mask: 255 everywhere in padded right margin (zero gray bleed!),
+        // 0 deep inside original AND along unpadded left/top/bottom edges,
+        // and strictly between 0..255 in the inward feather zone along the right edge.
+        assert_eq!(prepared.stitch_mask.get_pixel(64, 32)[0], 255);
+        assert_eq!(prepared.stitch_mask.get_pixel(95, 32)[0], 255);
+        assert_eq!(prepared.stitch_mask.get_pixel(0, 0)[0], 0);
+        assert_eq!(prepared.stitch_mask.get_pixel(0, 63)[0], 0);
+        assert_eq!(prepared.stitch_mask.get_pixel(32, 32)[0], 0);
+        let seam_mid = prepared.stitch_mask.get_pixel(60, 32)[0];
+        assert!(seam_mid > 0 && seam_mid < 255, "seam_mid={seam_mid}");
+
+        // Mock rendered image with alpha=0 (to confirm alpha is dropped) and +20 brightness shift.
+        let mut rendered = RgbaImage::from_pixel(96, 64, Rgba([40, 100, 220, 0]));
+        // Right margin painted green-ish [100, 220, 80].
+        for y in 0..64 {
+            for x in 64..96 {
+                rendered.put_pixel(x, y, Rgba([100, 220, 80, 0]));
+            }
+        }
+        let stitched = stitch_outpaint_image(
+            &prepared.padded_base,
+            &DynamicImage::ImageRgba8(rendered),
+            prepared.pad,
+            prepared.orig_dims,
+            &prepared.stitch_mask,
+            1.0,
+        )
+        .unwrap();
+
+        // Interior original pixels remain bit-identical.
+        assert_eq!(*stitched.get_pixel(0, 0), Rgba([20, 80, 200, 255]));
+        assert_eq!(*stitched.get_pixel(32, 32), Rgba([20, 80, 200, 255]));
+        // Padded margin is opaque and tone-matched (-20 across all channels -> [80, 200, 60]).
+        let margin_px = *stitched.get_pixel(80, 32);
+        assert_eq!(margin_px[3], 255);
+        assert_eq!(margin_px, Rgba([80, 200, 60, 255]));
+    }
+
+    #[test]
+    fn build_outpaint_graph_wires_auto_caption_and_direct_modes_without_noise_mask() {
+        let args: ImageGenArgs = crate::tools::parse_args(
+            &json!({
+                "action": "outpaint",
+                "image": "photo.png",
+                "pad_right": 400,
+                "prompt": "sandy beach and palm trees",
+                "seed": 12345
+            }),
+            Tool::NAME,
+        )
+        .unwrap();
+        let mut p = resolve_outpaint_params(&args).unwrap();
+        p.canvas_image = "canvas.png".into();
+        p.caption_image = Some("orig_white.png".into());
+        p.use_auto_caption = true;
+        p.use_split_alpha = true;
+
+        let g = build_outpaint_graph(&p).unwrap();
+        let obj = g.as_object().unwrap();
+
+        // Verify no SetLatentNoiseMask or EmptyLatentImage anywhere in the graph.
+        for node in obj.values() {
+            let ct = node["class_type"].as_str().unwrap();
+            assert_ne!(ct, "SetLatentNoiseMask");
+            assert_ne!(ct, "EmptyLatentImage");
+        }
+
+        let find_by_class = |cls: &str| {
+            obj.iter()
+                .find(|(_, v)| v["class_type"] == cls)
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .unwrap_or_else(|| panic!("missing node {cls}"))
+        };
+
+        let (lora_id, lora) = find_by_class("LoraLoaderModelOnly");
+        assert_eq!(lora["inputs"]["lora_name"], OUTPAINT_DEFAULT_LORA);
+        assert_eq!(lora["inputs"]["strength_model"], 1.0);
+
+        let (tg_id, tg) = find_by_class("TextGenerate");
+        assert!(
+            tg["inputs"]["prompt"]
+                .as_str()
+                .unwrap()
+                .ends_with("Also include in the prompt: sandy beach and palm trees")
+        );
+        assert_eq!(tg["inputs"]["sampling_mode"], "on");
+        assert_eq!(tg["inputs"]["sampling_mode.temperature"], 0.3);
+
+        let (concat_id, concat) = find_by_class("StringConcatenate");
+        assert_eq!(concat["inputs"]["string_a"], OUTPAINT_TRIGGER_INSTRUCTION);
+        assert_eq!(concat["inputs"]["string_b"], json!([tg_id, 0]));
+        assert_eq!(concat["inputs"]["delimiter"], " Scene: ");
+
+        let (te_id, te) = find_by_class("TextEncodeQwenImage21");
+        assert_eq!(te["inputs"]["prompt"], json!([concat_id, 0]));
+
+        let (cache_id, cache) = find_by_class("QwenImage21Cache");
+        assert_eq!(cache["inputs"]["model"], json!([lora_id, 0]));
+
+        let (_, sampler) = find_by_class("KSampler");
+        assert_eq!(sampler["inputs"]["model"], json!([cache_id, 0]));
+        assert_eq!(sampler["inputs"]["positive"], json!([te_id, 0]));
+        assert_eq!(sampler["inputs"]["negative"], json!([te_id, 1]));
+        // Latent comes directly from TextEncodeQwenImage21 [2]!
+        assert_eq!(sampler["inputs"]["latent_image"], json!([te_id, 2]));
+        assert_eq!(sampler["inputs"]["steps"], 25);
+        assert_eq!(sampler["inputs"]["cfg"], 1.0);
+        assert_eq!(sampler["inputs"]["denoise"], 1.0);
+
+        let (split_id, _) = find_by_class("SplitImageWithAlpha");
+        let (_, save) = find_by_class("SaveImage");
+        assert_eq!(save["inputs"]["images"], json!([split_id, 0]));
+
+        // Direct (non-auto-caption) mode omits TextGenerate & StringConcatenate.
+        p.use_auto_caption = false;
+        p.use_split_alpha = false;
+        let g2 = build_outpaint_graph(&p).unwrap();
+        let obj2 = g2.as_object().unwrap();
+        assert!(!obj2.values().any(|v| v["class_type"] == "TextGenerate"));
+        assert!(
+            !obj2
+                .values()
+                .any(|v| v["class_type"] == "StringConcatenate")
+        );
+        assert!(
+            !obj2
+                .values()
+                .any(|v| v["class_type"] == "SplitImageWithAlpha")
+        );
+        let te2 = obj2
+            .values()
+            .find(|v| v["class_type"] == "TextEncodeQwenImage21")
+            .unwrap();
+        assert_eq!(
+            te2["inputs"]["prompt"],
+            format!("{OUTPAINT_TRIGGER_INSTRUCTION} Scene: sandy beach and palm trees")
+        );
+    }
+
+    #[tokio::test]
+    async fn run_outpaint_end_to_end_uploads_gray_canvas_probes_nodes_and_stitches_bit_exact() {
+        use axum::{
+            Json, Router,
+            http::StatusCode,
+            routing::{get, post},
+        };
+        use image::GenericImageView;
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+
+        fn extract_png_from_multipart(body: &[u8]) -> Vec<u8> {
+            const PNG_SIG: &[u8] = b"\x89PNG\r\n\x1a\n";
+            const IEND_TAG: &[u8] = b"IEND";
+            let start = body
+                .windows(PNG_SIG.len())
+                .position(|w| w == PNG_SIG)
+                .expect("PNG signature in multipart upload");
+            let iend = body[start..]
+                .windows(IEND_TAG.len())
+                .position(|w| w == IEND_TAG)
+                .expect("IEND chunk in PNG");
+            body[start..start + iend + IEND_TAG.len() + 4].to_vec()
+        }
+
+        let uploaded_pngs: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_graphs: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let textgen_available = Arc::new(AtomicBool::new(true));
+        let upload_counter = Arc::new(AtomicUsize::new(0));
+
+        let up_store = uploaded_pngs.clone();
+        let up_cnt = upload_counter.clone();
+        let cap_post = captured_graphs.clone();
+        let tg_flag = textgen_available.clone();
+        let tg_flag2 = textgen_available.clone();
+
+        let app = Router::new()
+            .route(
+                "/api/upload/image",
+                post(move |body: axum::body::Bytes| {
+                    let store = up_store.clone();
+                    let cnt = up_cnt.clone();
+                    async move {
+                        let png = extract_png_from_multipart(&body);
+                        let n = cnt.fetch_add(1, Ordering::SeqCst);
+                        store.lock().unwrap().push(png);
+                        Json(json!({ "name": format!("outpaint_srv_{n}.png"), "subfolder": "", "type": "input" }))
+                    }
+                }),
+            )
+            .route(
+                "/api/object_info/TextGenerate",
+                get(move || {
+                    let flag = tg_flag.clone();
+                    async move {
+                        if flag.load(Ordering::SeqCst) {
+                            (StatusCode::OK, Json(json!({ "TextGenerate": {} })))
+                        } else {
+                            (StatusCode::NOT_FOUND, Json(json!({})))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/object_info/StringConcatenate",
+                get(move || {
+                    let flag = tg_flag2.clone();
+                    async move {
+                        if flag.load(Ordering::SeqCst) {
+                            (StatusCode::OK, Json(json!({ "StringConcatenate": {} })))
+                        } else {
+                            (StatusCode::NOT_FOUND, Json(json!({})))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/object_info/SplitImageWithAlpha",
+                get(|| async { (StatusCode::OK, Json(json!({ "SplitImageWithAlpha": {} }))) }),
+            )
+            .route(
+                "/api/prompt",
+                post(move |body: axum::body::Bytes| {
+                    let cap = cap_post.clone();
+                    async move {
+                        let parsed: Value = serde_json::from_slice(&body).unwrap();
+                        cap.lock().unwrap().push(parsed["prompt"].clone());
+                        Json(json!({ "prompt_id": "p-outpaint-1" }))
+                    }
+                }),
+            )
+            .route(
+                "/api/history/p-outpaint-1",
+                get(|| async {
+                    Json(json!({
+                        "p-outpaint-1": {
+                            "status": { "completed": true, "status_str": "success" },
+                            "outputs": {
+                                "99": { "images": [{ "filename": "outpainted.png", "subfolder": "", "type": "output" }] }
+                            }
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/api/view",
+                get(|| async {
+                    // Mock ComfyUI returns a 96x64 image painted solid teal [0, 180, 160].
+                    let img = RgbImage::from_pixel(96, 64, Rgb([0, 180, 160]));
+                    let bytes = encode_rgb_png(&img).unwrap();
+                    ([(header::CONTENT_TYPE, "image/png")], bytes)
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let input_path = tmp.path().join("src.png");
+        let out_dir = tmp.path().join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        // 64x64 solid red source image.
+        let src_img = RgbImage::from_pixel(64, 64, Rgb([210, 30, 40]));
+        src_img.save(&input_path).unwrap();
+
+        let mut cfg = crate::config::Config::default();
+        cfg.comfyui.server_url = format!("http://{addr}");
+        cfg.comfyui.allow_private = true;
+        cfg.comfyui.output_dir = out_dir.display().to_string();
+        let ctx = ToolContext {
+            root: tmp.path().to_path_buf(),
+            active_skill: None,
+            session_id: None,
+            session_tools: crate::tools::SessionToolState::default(),
+            config: cfg,
+            attachments: None,
+            bg_tasks: None,
+            max_output_size: 16_384,
+        };
+
+        // 1. Run with TextGenerate available: expects 2 uploads (gray canvas + caption image).
+        let args: ImageGenArgs = crate::tools::parse_args(
+            &json!({
+                "action": "outpaint",
+                "image": input_path.display().to_string(),
+                "pad_right": 32,
+                "mask_feather": 0.0,
+                "color_match": 0.0,
+                "prompt": "ocean horizon",
+                "seed": 77,
+                "wait": true
+            }),
+            Tool::NAME,
+        )
+        .unwrap();
+        let out = Tool::execute(args, &ctx).await.unwrap();
+        assert!(out.contains("Qwen Image 2.1 outpaint complete"), "{out}");
+        assert!(out.contains("64x64 -> 96x64 (R+32)"), "{out}");
+        assert!(out.contains("auto (TextGenerate)"), "{out}");
+
+        let uploads = uploaded_pngs.lock().unwrap().clone();
+        assert_eq!(
+            uploads.len(),
+            2,
+            "should upload gray canvas + caption image"
+        );
+        let canvas_img = image::load_from_memory(&uploads[0]).unwrap().to_rgb8();
+        assert_eq!(canvas_img.dimensions(), (96, 64));
+        assert_eq!(*canvas_img.get_pixel(10, 10), Rgb([210, 30, 40]));
+        assert_eq!(*canvas_img.get_pixel(80, 10), Rgb([128, 128, 128]));
+
+        let graphs = captured_graphs.lock().unwrap().clone();
+        assert_eq!(graphs.len(), 1);
+        assert!(
+            graphs[0]
+                .as_object()
+                .unwrap()
+                .values()
+                .any(|v| v["class_type"] == "TextGenerate")
+        );
+
+        // Verify stitched output PNG on disk: 96x64, bit-exact red on left, teal on right.
+        let saved_path = out_dir.join("outpainted.png");
+        let final_img = image::open(&saved_path).unwrap();
+        assert_eq!(final_img.dimensions(), (96, 64));
+        assert_eq!(final_img.get_pixel(10, 10), Rgba([210, 30, 40, 255]));
+        assert_eq!(final_img.get_pixel(80, 10), Rgba([0, 180, 160, 255]));
+
+        // 2. Fallback when TextGenerate is unavailable: only 1 upload (gray canvas) and direct prompt.
+        textgen_available.store(false, Ordering::SeqCst);
+        uploaded_pngs.lock().unwrap().clear();
+        captured_graphs.lock().unwrap().clear();
+
+        let args2: ImageGenArgs = crate::tools::parse_args(
+            &json!({
+                "action": "outpaint",
+                "image": input_path.display().to_string(),
+                "pad_right": 32,
+                "prompt": "ocean horizon",
+                "seed": 78,
+                "wait": true
+            }),
+            Tool::NAME,
+        )
+        .unwrap();
+        let out2 = Tool::execute(args2, &ctx).await.unwrap();
+        assert!(out2.contains("caption: direct"), "{out2}");
+        assert_eq!(uploaded_pngs.lock().unwrap().len(), 1);
+        assert!(
+            !captured_graphs.lock().unwrap()[0]
+                .as_object()
+                .unwrap()
+                .values()
+                .any(|v| v["class_type"] == "TextGenerate")
+        );
+
+        server.abort();
+    }
+
+    #[test]
+    fn tool_meta_header_label_and_positional_keys_support_outpaint() {
+        assert!(Tool::SUBACTIONS.contains(&"outpaint"));
+        assert!(Tool::PARAM_HINT.contains("outpaint"));
+        assert!(Tool::SHORT_SUMMARY.contains("outpaint"));
+        assert_eq!(
+            Tool::header_label(&json!({
+                "action": "outpaint",
+                "image": "i#2",
+                "pad_left": 200,
+                "pad_right": 200
+            }))
+            .as_deref(),
+            Some("outpaint L+200 R+200 [i#2]")
+        );
+        assert_eq!(
+            Tool::header_label(&json!({
+                "action": "outpaint",
+                "aspect_ratio": "16:9"
+            }))
+            .as_deref(),
+            Some("outpaint 16:9")
+        );
+        let mut map = serde_json::Map::new();
+        map.insert("action".into(), json!("outpaint"));
+        assert_eq!(Tool::positional_keys("i#2", &map), &["image", "prompt"]);
     }
 }
