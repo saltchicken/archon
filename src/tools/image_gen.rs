@@ -431,25 +431,26 @@ pub struct ImageGenArgs {
     /// Defaults to `false`. Useful for MOSS-Image when extra detail guidance is wanted.
     #[serde(default)]
     slg: Option<bool>,
-    // ── LoRA fields (txt2img / img2img) ─────────────────────────────────────
-    /// Enable the LoRA (`LoraLoaderModelOnly`) in `txt2img` / `img2img`. Defaults to `false`
-    /// unless `lora_name` is explicitly set.
+    // ── LoRA fields (txt2img / img2img / inpaint / edit) ────────────────────
+    /// Enable the LoRA (`LoraLoaderModelOnly`) in `txt2img` / `img2img` / `inpaint` / `edit`.
+    /// Defaults to `false` unless `lora_name` is explicitly set.
     #[serde(default)]
     lora: Option<bool>,
-    /// LoRA filename for `txt2img` / `img2img` (for `preset="krea2"`, defaults to
-    /// `krea2/krea2_darkbrush.safetensors` when `lora=true`; required when `lora=true`
-    /// on presets without a default LoRA such as `moss_image`).
+    /// LoRA filename for `txt2img` / `img2img` / `inpaint` / `edit` (for `preset="krea2"`,
+    /// defaults to `krea2/krea2_darkbrush.safetensors` when `lora=true`; required when
+    /// `lora=true` on `edit` or presets without a default LoRA such as `moss_image`).
     #[serde(default)]
     lora_name: String,
-    /// LoRA model strength for `txt2img` / `img2img` (default `0.8`).
+    /// LoRA model strength for `txt2img` / `img2img` / `inpaint` / `edit` (default `0.8`).
     #[serde(default)]
     lora_strength: Option<f64>,
-    /// Trigger phrase appended to the prompt when LoRA is enabled in `txt2img` / `img2img`
-    /// (defaults to the preset's default LoRA trigger when using that default LoRA).
+    /// Trigger phrase appended to the prompt when LoRA is enabled in
+    /// `txt2img` / `img2img` / `inpaint` / `edit` (defaults to the preset's default
+    /// LoRA trigger when using that default LoRA).
     #[serde(default)]
     lora_trigger: String,
-    /// Multiple LoRAs to stack in `txt2img` / `img2img`. When non-empty this takes
-    /// precedence over the single `lora`/`lora_name`/`lora_strength`/
+    /// Multiple LoRAs to stack in `txt2img` / `img2img` / `inpaint` / `edit`. When
+    /// non-empty this takes precedence over the single `lora`/`lora_name`/`lora_strength`/
     /// `lora_trigger` fields. Entries are chained in order and each entry's
     /// optional `trigger` is appended to the prompt.
     #[serde(default)]
@@ -578,6 +579,8 @@ struct ResolvedEdit {
     unet_name: String,
     clip_name: String,
     vae_name: String,
+    /// Ordered list of LoRAs to chain (empty = no LoRA). Multi-LoRA support.
+    loras: Vec<ResolvedLora>,
     /// ComfyUI server-side filenames of all input images, in order (after
     /// upload): index 0 is the canvas/subject (→ `images.image_1`), the rest are
     /// references (→ `images.image_2`, `image_3`, ...). Always non-empty for edit.
@@ -608,6 +611,7 @@ fn resolve_edit_params(args: &ImageGenArgs) -> Result<ResolvedEdit> {
         unet_name: str_or_default(&args.unet_name, EDIT_DEFAULT_UNET),
         clip_name: str_or_default(&args.clip_name, EDIT_DEFAULT_CLIP),
         vae_name: str_or_default(&args.vae_name, EDIT_DEFAULT_VAE),
+        loras: resolve_loras_for(args, None, "Action 'edit'")?,
         images: Vec::new(), // filled in at runtime after upload
         prompt: args.prompt.trim().to_string(),
         negative_prompt: args
@@ -687,12 +691,16 @@ struct ResolvedTxt2Img {
     filename_prefix: String,
 }
 
-/// Resolve the ordered LoRA list for `txt2img` / `img2img` from args.
+/// Resolve the ordered LoRA list from args, with an optional action/preset default.
 ///
 /// The multi-LoRA `loras` array takes precedence when non-empty; otherwise the
 /// legacy single-LoRA fields (`lora`/`lora_name`/`lora_strength`/
 /// `lora_trigger`) are honored for backward compatibility.
-fn resolve_loras(args: &ImageGenArgs, spec: &PresetSpec) -> Result<Vec<ResolvedLora>> {
+fn resolve_loras_for(
+    args: &ImageGenArgs,
+    default_lora: Option<(&str, f64, &str)>,
+    context_label: &str,
+) -> Result<Vec<ResolvedLora>> {
     // Multi-LoRA takes precedence when provided (skip blank names).
     if !args.loras.is_empty() {
         return Ok(resolve_lora_specs(&args.loras, KREA2_DEFAULT_LORA_STRENGTH));
@@ -708,15 +716,12 @@ fn resolve_loras(args: &ImageGenArgs, spec: &PresetSpec) -> Result<Vec<ResolvedL
         return Ok(Vec::new());
     }
     let (name, default_strength, default_trigger) = if requested_lora.is_empty() {
-        let Some((def_name, def_strength, def_trigger)) = spec.default_lora else {
-            bail!(
-                "Preset '{}' has no default LoRA; pass `lora_name=...` or `loras=[...]`.",
-                spec.name
-            );
+        let Some((def_name, def_strength, def_trigger)) = default_lora else {
+            bail!("{context_label} has no default LoRA; pass `lora_name=...` or `loras=[...]`.");
         };
         (def_name.to_string(), def_strength, def_trigger)
     } else {
-        let default_trigger = match spec.default_lora {
+        let default_trigger = match default_lora {
             Some((def_name, _, def_trigger)) if requested_lora == def_name => def_trigger,
             _ => "",
         };
@@ -736,6 +741,11 @@ fn resolve_loras(args: &ImageGenArgs, spec: &PresetSpec) -> Result<Vec<ResolvedL
         strength: args.lora_strength.unwrap_or(default_strength),
         trigger,
     }])
+}
+
+/// Resolve the ordered LoRA list for `txt2img` / `img2img` / `inpaint` from args.
+fn resolve_loras(args: &ImageGenArgs, spec: &PresetSpec) -> Result<Vec<ResolvedLora>> {
+    resolve_loras_for(args, spec.default_lora, &format!("Preset '{}'", spec.name))
 }
 
 /// Resolve txt2img parameters from args, using an optional default preset name
@@ -859,16 +869,22 @@ fn resolve_inpaint_params(args: &ImageGenArgs) -> Result<ResolvedTxt2Img> {
 ///
 /// Node wiring:
 /// - `UNETLoader` / `CLIPLoader` / `VAELoader` load the Qwen Image 2.1 models
-/// - `LoadImage` node `4` loads the canvas image (→ `images.image_1`) and
-///   optional `LoadImage` nodes `12`, `13`, ... load additional reference images
-///   (→ `images.image_2`, `images.image_3`, ...), all pre-uploaded to ComfyUI
+/// - Zero or more `LoraLoaderModelOnly` nodes are chained in order between
+///   `UNETLoader` and `QwenImage21Cache`, and each LoRA's optional trigger
+///   phrase is appended to the prompt (comma-separated)
+/// - `LoadImage` nodes load the canvas image (→ `images.image_1`) and any
+///   additional reference images (→ `images.image_2`, `images.image_3`, ...),
+///   all pre-uploaded to ComfyUI
 /// - `TextEncodeQwenImage21` encodes prompt + all input images → [0]=positive, [1]=negative, [2]=latent
-/// - `QwenImage21Cache` wraps the UNET model for efficient sampling
+/// - `QwenImage21Cache` wraps the (optionally LoRA-patched) UNET model for efficient sampling
 /// - `KSampler` samples using the encoded conditioning and an `EmptyLatentImage`
 ///   sized to the predetermined `width`×`height` (input `<image1>` is passed
 ///   uncropped to `TextEncodeQwenImage21` so Qwen reframes without skewing)
 /// - `VAEDecode` decodes samples
 /// - `SaveImage` writes the PNG result
+///
+/// Node IDs are assigned dynamically so arbitrary numbers of LoRAs and
+/// reference images can be stacked without colliding.
 fn build_edit_graph(p: &ResolvedEdit) -> Result<Value> {
     let Some((canvas, refs)) = p.images.split_first() else {
         bail!(
@@ -876,82 +892,106 @@ fn build_edit_graph(p: &ResolvedEdit) -> Result<Value> {
         );
     };
     let mut graph = serde_json::Map::new();
+    let mut next_id = 1usize;
+    let mut new_id = || {
+        let id = next_id.to_string();
+        next_id += 1;
+        id
+    };
 
-    // Base loaders (fixed IDs 1-3).
+    // Base loaders.
+    let unet_id = new_id();
     graph.insert(
-        "1".to_string(),
+        unet_id.clone(),
         json!({
             "class_type": "UNETLoader",
             "inputs": { "unet_name": p.unet_name, "weight_dtype": "default" }
         }),
     );
+    let clip_id = new_id();
     graph.insert(
-        "2".to_string(),
+        clip_id.clone(),
         json!({
             "class_type": "CLIPLoader",
             "inputs": { "clip_name": p.clip_name, "type": "qwen_image", "device": "default" }
         }),
     );
+    let vae_id = new_id();
     graph.insert(
-        "3".to_string(),
+        vae_id.clone(),
         json!({
             "class_type": "VAELoader",
             "inputs": { "vae_name": p.vae_name }
         }),
     );
 
+    // LoRA chain: each node feeds the next, before QwenImage21Cache.
+    let lora_pairs: Vec<(String, f64)> = p
+        .loras
+        .iter()
+        .map(|l| (l.name.clone(), l.strength))
+        .collect();
+    let model_out = chain_loras(&mut graph, &mut new_id, json!([unet_id, 0]), &lora_pairs);
+
     // Canvas image → `images.image_1`.
+    let canvas_id = new_id();
     graph.insert(
-        "4".to_string(),
+        canvas_id.clone(),
         json!({
             "class_type": "LoadImage",
             "inputs": { "image": canvas }
         }),
     );
 
+    // Concatenate any non-empty trigger phrases onto the base prompt.
+    let prompt_text = append_lora_triggers(&p.prompt, &p.loras);
+
     // TextEncodeQwenImage21: wire the canvas as `images.image_1` and each
     // reference image as `images.image_2`, `images.image_3`, ... — each backed
-    // by its own LoadImage node (IDs 12, 13, ...) so any number of references
-    // can be stacked without colliding with the fixed tail nodes.
+    // by its own LoadImage node.
     let mut te_inputs = serde_json::Map::new();
-    te_inputs.insert("prompt".to_string(), json!(p.prompt));
+    te_inputs.insert("prompt".to_string(), json!(prompt_text));
     te_inputs.insert("negative_prompt".to_string(), json!(p.negative_prompt));
     te_inputs.insert("resolution".to_string(), json!(0));
-    te_inputs.insert("clip".to_string(), json!(["2", 0]));
-    te_inputs.insert("images.image_1".to_string(), json!(["4", 0]));
-    te_inputs.insert("vae".to_string(), json!(["3", 0]));
+    te_inputs.insert("clip".to_string(), json!([clip_id, 0]));
+    te_inputs.insert("images.image_1".to_string(), json!([canvas_id, 0]));
+    te_inputs.insert("vae".to_string(), json!([vae_id, 0]));
 
     for (i, ref_name) in refs.iter().enumerate() {
         let slot = i + 2; // image_2, image_3, ...
-        let node_id = (12 + i).to_string(); // 12, 13, ...
+        let ref_id = new_id();
         graph.insert(
-            node_id.clone(),
+            ref_id.clone(),
             json!({
                 "class_type": "LoadImage",
                 "inputs": { "image": ref_name }
             }),
         );
-        te_inputs.insert(format!("images.image_{slot}"), json!([node_id, 0]));
+        te_inputs.insert(format!("images.image_{slot}"), json!([ref_id, 0]));
     }
 
+    let te_id = new_id();
     graph.insert(
-        "5".to_string(),
+        te_id.clone(),
         json!({
             "class_type": "TextEncodeQwenImage21",
             "inputs": te_inputs
         }),
     );
 
-    // Fixed tail (IDs 6-10): cache → sampler → empty latent → decode → save.
+    // Cache → sampler → empty latent → decode → save.
+    let cache_id = new_id();
     graph.insert(
-        "6".to_string(),
+        cache_id.clone(),
         json!({
             "class_type": "QwenImage21Cache",
-            "inputs": { "device": "auto", "dtype": "default", "model": ["1", 0] }
+            "inputs": { "device": "auto", "dtype": "default", "model": model_out }
         }),
     );
+    let sampler_id = new_id();
+    let latent_id = new_id();
     graph.insert(
-        "7".to_string(),
+        sampler_id.clone(),
         json!({
             "class_type": "KSampler",
             "inputs": {
@@ -961,32 +1001,34 @@ fn build_edit_graph(p: &ResolvedEdit) -> Result<Value> {
                 "sampler_name": p.sampler_name,
                 "scheduler": p.scheduler,
                 "denoise": p.denoise,
-                "model": ["6", 0],
-                "positive": ["5", 0],
-                "negative": ["5", 1],
-                "latent_image": ["8", 0]
+                "model": [cache_id, 0],
+                "positive": [te_id, 0],
+                "negative": [te_id, 1],
+                "latent_image": [latent_id, 0]
             }
         }),
     );
     graph.insert(
-        "8".to_string(),
+        latent_id,
         json!({
             "class_type": "EmptyLatentImage",
             "inputs": { "width": p.width, "height": p.height, "batch_size": 1 }
         }),
     );
+    let decode_id = new_id();
     graph.insert(
-        "9".to_string(),
+        decode_id.clone(),
         json!({
             "class_type": "VAEDecode",
-            "inputs": { "samples": ["7", 0], "vae": ["3", 0] }
+            "inputs": { "samples": [sampler_id, 0], "vae": [vae_id, 0] }
         }),
     );
+    let save_id = new_id();
     graph.insert(
-        "10".to_string(),
+        save_id,
         json!({
             "class_type": "SaveImage",
-            "inputs": { "filename_prefix": p.filename_prefix, "images": ["9", 0] }
+            "inputs": { "filename_prefix": p.filename_prefix, "images": [decode_id, 0] }
         }),
     );
 
@@ -2065,9 +2107,27 @@ fn format_edit_inputs(out: &mut String, images: &[String]) {
     }
 }
 
+fn format_loras(out: &mut String, loras: &[ResolvedLora]) {
+    if !loras.is_empty() {
+        let _ = writeln!(out, "  loras ({}):", loras.len());
+        for lora in loras {
+            if lora.trigger.is_empty() {
+                let _ = writeln!(out, "    - {} (strength={})", lora.name, lora.strength);
+            } else {
+                let _ = writeln!(
+                    out,
+                    "    - {} (strength={}, trigger={})",
+                    lora.name, lora.strength, lora.trigger
+                );
+            }
+        }
+    }
+}
+
 fn format_edit_queued(p: &ResolvedEdit) -> String {
     let mut out = String::new();
     format_edit_inputs(&mut out, &p.images);
+    format_loras(&mut out, &p.loras);
     let _ = writeln!(out, "  size: {}x{}  seed: {}", p.width, p.height, p.seed);
     if let Some(note) = &p.crop_note {
         let _ = writeln!(out, "  note: {note}");
@@ -2131,20 +2191,7 @@ fn format_txt2img_result(base: &Url, p: &ResolvedTxt2Img, images: &[SavedMedia])
     let _ = writeln!(out, "  unet: {}", p.unet_name);
     let _ = writeln!(out, "  clip: {}", p.clip_name);
     let _ = writeln!(out, "  vae: {}", p.vae_name);
-    if !p.loras.is_empty() {
-        let _ = writeln!(out, "  loras ({}):", p.loras.len());
-        for lora in &p.loras {
-            if lora.trigger.is_empty() {
-                let _ = writeln!(out, "    - {} (strength={})", lora.name, lora.strength);
-            } else {
-                let _ = writeln!(
-                    out,
-                    "    - {} (strength={}, trigger={})",
-                    lora.name, lora.strength, lora.trigger
-                );
-            }
-        }
-    }
+    format_loras(&mut out, &p.loras);
     let (disp_w, disp_h) = p.output_dims.unwrap_or((p.width, p.height));
     let _ = writeln!(out, "  size: {disp_w}x{disp_h}  seed: {}", p.seed);
     if let Some(note) = &p.crop_note {
@@ -2184,6 +2231,7 @@ fn format_edit_result(base: &Url, p: &ResolvedEdit, images: &[SavedMedia]) -> St
     let _ = writeln!(out, "  unet: {}", p.unet_name);
     let _ = writeln!(out, "  clip: {}", p.clip_name);
     let _ = writeln!(out, "  vae: {}", p.vae_name);
+    format_loras(&mut out, &p.loras);
     let _ = writeln!(out, "  size: {}x{}  seed: {}", p.width, p.height, p.seed);
     if let Some(note) = &p.crop_note {
         let _ = writeln!(out, "  note: {note}");
@@ -2230,7 +2278,7 @@ pub struct Tool;
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "image_gen";
-    const DESCRIPTION: &'static str = "Generate, edit, or inpaint images via a local or remote ComfyUI server (configured under `[comfyui]` in config). For `txt2img`, `img2img`, and `edit`, output resolution and aspect ratio are predetermined (default 1200x1600 portrait 3:4; pass `aspect_ratio=\"4:3\"` or `width=1600, height=1200` for landscape); for `inpaint`, the original image's exact dimensions and unmasked pixels are preserved bit-identically. Actions: `edit` (apply an edit instruction using Qwen Image 2.1; pass `image=` as the canvas `<image1>` and optional `reference_images=[...]` for reference images `<image2>`, `<image3>`, ... — accepts local paths, ComfyUI filenames, or session selectors `attachment`, `attachment:1`, `last_generated`; in multi-image prompts refer to images as `<image1>`, `<image2>`, ...; `<image1>` is passed uncropped while sampling onto the predetermined target canvas), `txt2img` (generate an image from a text prompt using equal first-class `preset` profiles — `\"krea2\"` for Krea2 Turbo (8 steps, cfg 1.0, `euler`/`simple`, `zero_out` negative, standard latent) or `\"moss_image\"` for MOSS-Image SFT (25 steps, cfg 2.5, `er_sde`/`simple`, encoded negative prompt with recommended default, FLUX.2 latent with 16px alignment, optional `slg=true` for Skip Layer Guidance); omit `preset` to use `[comfyui] image_preset` or `\"krea2\"`; supports stacking LoRAs via `loras` and per-call overrides for `unet_name`, `clip_name`, `clip_type`, `vae_name`, `latent_type`, `negative_mode`, `negative_prompt`, and sampler settings), `img2img` (re-render an input image with a text prompt onto the predetermined target canvas using Lanczos-3 + center-crop scaling without skewing when input dimensions differ; uses the same `preset` profiles, LoRA stacking, `slg`, and overrides as `txt2img`; pass `image=` or attach in the TUI, and set `denoise` < 1.0 to preserve structure), `inpaint` (mask-guided inpainting using the same `preset` profiles, LoRA stacking, `slg`, and overrides; pass `image=` + `mask=` — e.g. an `i#N` mask from `segment mask` — plus optional `mask_dilate` (default 8px), `mask_feather` (default 6px), `invert_mask`, `inpaint_mode=\"auto\"|\"crop\"|\"full\"`, `context_padding` (default 2.0), and `denoise` (default 0.85); automatically crops and upscales localized masks for high latent detail, wires `LoadImageMask(red) → SetLatentNoiseMask` + `DifferentialDiffusion`, and stitches masked pixels back onto the untouched original image so unmasked pixels remain bit-identical), `list_models` (list installed image models and LoRAs from ComfyUI, strictly scoped to `[comfyui.model_prefixes].image` and grouped by model family prefix; optionally filter with `folder=` and `query=`). In interactive sessions, generation/editing/inpainting actions submit immediately and poll/download asynchronously in the background so the image appears in chat automatically when finished (pass `wait=true` to block until completion). Use `/jobs` to inspect or cancel Archon background tasks, or `comfyui` (`queue`, `history`, `interrupt`) to inspect/control ComfyUI directly.";
+    const DESCRIPTION: &'static str = "Generate, edit, or inpaint images via a local or remote ComfyUI server (configured under `[comfyui]` in config). For `txt2img`, `img2img`, and `edit`, output resolution and aspect ratio are predetermined (default 1200x1600 portrait 3:4; pass `aspect_ratio=\"4:3\"` or `width=1600, height=1200` for landscape); for `inpaint`, the original image's exact dimensions and unmasked pixels are preserved bit-identically. Actions: `edit` (apply an edit instruction using Qwen Image 2.1; pass `image=` as the canvas `<image1>` and optional `reference_images=[...]` for reference images `<image2>`, `<image3>`, ... — accepts local paths, ComfyUI filenames, or session selectors `attachment`, `attachment:1`, `last_generated`; in multi-image prompts refer to images as `<image1>`, `<image2>`, ...; `<image1>` is passed uncropped while sampling onto the predetermined target canvas; supports stacking LoRAs via `loras` or `lora_name`/`lora_strength`/`lora_trigger`), `txt2img` (generate an image from a text prompt using equal first-class `preset` profiles — `\"krea2\"` for Krea2 Turbo (8 steps, cfg 1.0, `euler`/`simple`, `zero_out` negative, standard latent) or `\"moss_image\"` for MOSS-Image SFT (25 steps, cfg 2.5, `er_sde`/`simple`, encoded negative prompt with recommended default, FLUX.2 latent with 16px alignment, optional `slg=true` for Skip Layer Guidance); omit `preset` to use `[comfyui] image_preset` or `\"krea2\"`; supports stacking LoRAs via `loras` and per-call overrides for `unet_name`, `clip_name`, `clip_type`, `vae_name`, `latent_type`, `negative_mode`, `negative_prompt`, and sampler settings), `img2img` (re-render an input image with a text prompt onto the predetermined target canvas using Lanczos-3 + center-crop scaling without skewing when input dimensions differ; uses the same `preset` profiles, LoRA stacking, `slg`, and overrides as `txt2img`; pass `image=` or attach in the TUI, and set `denoise` < 1.0 to preserve structure), `inpaint` (mask-guided inpainting using the same `preset` profiles, LoRA stacking, `slg`, and overrides; pass `image=` + `mask=` — e.g. an `i#N` mask from `segment mask` — plus optional `mask_dilate` (default 8px), `mask_feather` (default 6px), `invert_mask`, `inpaint_mode=\"auto\"|\"crop\"|\"full\"`, `context_padding` (default 2.0), and `denoise` (default 0.85); automatically crops and upscales localized masks for high latent detail, wires `LoadImageMask(red) → SetLatentNoiseMask` + `DifferentialDiffusion`, and stitches masked pixels back onto the untouched original image so unmasked pixels remain bit-identical), `list_models` (list installed image models and LoRAs from ComfyUI, strictly scoped to `[comfyui.model_prefixes].image` and grouped by model family prefix; optionally filter with `folder=` and `query=`). In interactive sessions, generation/editing/inpainting actions submit immediately and poll/download asynchronously in the background so the image appears in chat automatically when finished (pass `wait=true` to block until completion). Use `/jobs` to inspect or cancel Archon background tasks, or `comfyui` (`queue`, `history`, `interrupt`) to inspect/control ComfyUI directly.";
     const SUBACTIONS: &'static [&'static str] =
         &["edit", "txt2img", "img2img", "inpaint", "list_models"];
     const DEFAULT_ACTION: Option<&'static str> = None;
@@ -2775,6 +2823,7 @@ mod tests {
             unet_name: EDIT_DEFAULT_UNET.to_string(),
             clip_name: EDIT_DEFAULT_CLIP.to_string(),
             vae_name: EDIT_DEFAULT_VAE.to_string(),
+            loras: Vec::new(),
             images: vec![input_image.to_string()],
             prompt: prompt.into(),
             negative_prompt: String::new(),
@@ -2874,21 +2923,247 @@ mod tests {
         let g = build_edit_graph(&p).unwrap();
         let obj = g.as_object().unwrap();
 
-        // Canvas is image_1 (node 4).
-        assert_eq!(obj["4"]["inputs"]["image"], "canvas.png");
-        let te = &obj["5"]["inputs"];
-        assert_eq!(te["images.image_1"], json!(["4", 0]));
-        assert_eq!(te["images.image_2"], json!(["12", 0]));
-        assert_eq!(te["images.image_3"], json!(["13", 0]));
+        let te_id = find_node_id_by_class(&g, "TextEncodeQwenImage21").unwrap();
+        let te = &obj[&te_id]["inputs"];
 
-        // Each reference has its own LoadImage node.
-        assert_eq!(obj["12"]["class_type"], "LoadImage");
-        assert_eq!(obj["12"]["inputs"]["image"], "outfit_ref.png");
-        assert_eq!(obj["13"]["class_type"], "LoadImage");
-        assert_eq!(obj["13"]["inputs"]["image"], "style_ref.png");
+        // Canvas is image_1 (node 4).
+        assert_eq!(obj["4"]["class_type"], "LoadImage");
+        assert_eq!(obj["4"]["inputs"]["image"], "canvas.png");
+        assert_eq!(te["images.image_1"], json!(["4", 0]));
+
+        // Each reference has its own LoadImage node wired to image_2, image_3.
+        let ref2_id = te["images.image_2"][0].as_str().unwrap();
+        let ref3_id = te["images.image_3"][0].as_str().unwrap();
+        assert_ne!(ref2_id, "4");
+        assert_ne!(ref3_id, ref2_id);
+        assert_eq!(obj[ref2_id]["class_type"], "LoadImage");
+        assert_eq!(obj[ref2_id]["inputs"]["image"], "outfit_ref.png");
+        assert_eq!(obj[ref3_id]["class_type"], "LoadImage");
+        assert_eq!(obj[ref3_id]["inputs"]["image"], "style_ref.png");
 
         // No image_4 slot (only two references).
         assert!(te.get("images.image_4").is_none());
+    }
+
+    #[test]
+    fn build_edit_graph_with_single_lora_chains_before_cache_and_appends_trigger() {
+        let mut p = resolved_edit("input.png", "turn camera to side view");
+        p.loras = vec![ResolvedLora {
+            name: "qwen_image/manga2real.safetensors".to_string(),
+            strength: 1.0,
+            trigger: "realistic photo".to_string(),
+        }];
+
+        let g = build_edit_graph(&p).unwrap();
+        let obj = g.as_object().unwrap();
+        assert_eq!(obj.len(), 11);
+
+        // LoRA sits at node "4" directly off UNET ("1").
+        assert_eq!(obj["4"]["class_type"], "LoraLoaderModelOnly");
+        assert_eq!(
+            obj["4"]["inputs"]["lora_name"],
+            "qwen_image/manga2real.safetensors"
+        );
+        assert_eq!(obj["4"]["inputs"]["strength_model"], 1.0);
+        assert_eq!(obj["4"]["inputs"]["model"], json!(["1", 0]));
+
+        // QwenImage21Cache wraps the LoRA output, and KSampler reads the cache.
+        let cache_id = find_node_id_by_class(&g, "QwenImage21Cache").unwrap();
+        assert_eq!(obj[&cache_id]["inputs"]["model"], json!(["4", 0]));
+        let ks_id = find_node_id_by_class(&g, "KSampler").unwrap();
+        assert_eq!(obj[&ks_id]["inputs"]["model"], json!([cache_id, 0]));
+
+        // Trigger phrase is appended to TextEncodeQwenImage21 prompt.
+        let te_id = find_node_id_by_class(&g, "TextEncodeQwenImage21").unwrap();
+        assert_eq!(
+            obj[&te_id]["inputs"]["prompt"],
+            "turn camera to side view, realistic photo"
+        );
+    }
+
+    #[test]
+    fn build_edit_graph_chains_multiple_loras_and_reference_images_without_collisions() {
+        let mut p = resolved_edit("canvas.png", "restyle <image1> using <image2>");
+        p.images.push("ref1.png".to_string());
+        p.images.push("ref2.png".to_string());
+        p.loras = vec![
+            ResolvedLora {
+                name: "qwen_image/first.safetensors".to_string(),
+                strength: 0.75,
+                trigger: String::new(),
+            },
+            ResolvedLora {
+                name: "qwen_image/second.safetensors".to_string(),
+                strength: 1.0,
+                trigger: "second_trigger".to_string(),
+            },
+        ];
+
+        let g = build_edit_graph(&p).unwrap();
+        let obj = g.as_object().unwrap();
+        // 10 base nodes + 2 LoRAs + 2 reference LoadImage nodes = 14 nodes.
+        assert_eq!(obj.len(), 14);
+
+        // Chained LoRAs: UNET ("1") → LoRA 1 ("4") → LoRA 2 ("5") → QwenImage21Cache → KSampler.
+        assert_eq!(obj["4"]["class_type"], "LoraLoaderModelOnly");
+        assert_eq!(
+            obj["4"]["inputs"]["lora_name"],
+            "qwen_image/first.safetensors"
+        );
+        assert_eq!(obj["4"]["inputs"]["strength_model"], 0.75);
+        assert_eq!(obj["4"]["inputs"]["model"], json!(["1", 0]));
+
+        assert_eq!(obj["5"]["class_type"], "LoraLoaderModelOnly");
+        assert_eq!(
+            obj["5"]["inputs"]["lora_name"],
+            "qwen_image/second.safetensors"
+        );
+        assert_eq!(obj["5"]["inputs"]["strength_model"], 1.0);
+        assert_eq!(obj["5"]["inputs"]["model"], json!(["4", 0]));
+
+        let cache_id = find_node_id_by_class(&g, "QwenImage21Cache").unwrap();
+        assert_eq!(obj[&cache_id]["inputs"]["model"], json!(["5", 0]));
+
+        let ks_id = find_node_id_by_class(&g, "KSampler").unwrap();
+        assert_eq!(obj[&ks_id]["inputs"]["model"], json!([cache_id, 0]));
+
+        // Canvas + both references + trigger are all wired into TextEncodeQwenImage21.
+        let te_id = find_node_id_by_class(&g, "TextEncodeQwenImage21").unwrap();
+        let te = &obj[&te_id]["inputs"];
+        assert_eq!(
+            te["prompt"],
+            "restyle <image1> using <image2>, second_trigger"
+        );
+        let img1_id = te["images.image_1"][0].as_str().unwrap();
+        let img2_id = te["images.image_2"][0].as_str().unwrap();
+        let img3_id = te["images.image_3"][0].as_str().unwrap();
+        assert_eq!(obj[img1_id]["inputs"]["image"], "canvas.png");
+        assert_eq!(obj[img2_id]["inputs"]["image"], "ref1.png");
+        assert_eq!(obj[img3_id]["inputs"]["image"], "ref2.png");
+
+        // SaveImage is still discoverable via class lookup.
+        let save_id = find_node_id_by_class(&g, "SaveImage").unwrap();
+        assert_eq!(obj[&save_id]["inputs"]["filename_prefix"], "image_edit");
+    }
+
+    #[test]
+    fn resolve_edit_params_handles_single_and_multi_loras() {
+        // Default: no LoRAs.
+        let default_args: ImageGenArgs = serde_json::from_value(json!({
+            "action": "edit",
+            "prompt": "brighten lighting"
+        }))
+        .unwrap();
+        assert!(resolve_edit_params(&default_args).unwrap().loras.is_empty());
+
+        // `lora: true` with no name errors (edit has no default LoRA).
+        let bad: ImageGenArgs = serde_json::from_value(json!({
+            "action": "edit",
+            "prompt": "brighten lighting",
+            "lora": true
+        }))
+        .unwrap();
+        let err = resolve_edit_params(&bad).unwrap_err().to_string();
+        assert!(err.contains("edit"), "unexpected: {err}");
+        assert!(err.contains("lora_name"), "unexpected: {err}");
+
+        // Single LoRA via `lora_name` auto-enables with default strength 0.8.
+        let single: ImageGenArgs = serde_json::from_value(json!({
+            "action": "edit",
+            "prompt": "brighten lighting",
+            "lora_name": "qwen_image/manga2real.safetensors",
+            "lora_strength": 1.0,
+            "lora_trigger": "realistic"
+        }))
+        .unwrap();
+        let p_single = resolve_edit_params(&single).unwrap();
+        assert_eq!(p_single.loras.len(), 1);
+        assert_eq!(p_single.loras[0].name, "qwen_image/manga2real.safetensors");
+        assert_eq!(p_single.loras[0].strength, 1.0);
+        assert_eq!(p_single.loras[0].trigger, "realistic");
+
+        // `lora: false` disables even when `lora_name` is set.
+        let disabled: ImageGenArgs = serde_json::from_value(json!({
+            "action": "edit",
+            "prompt": "brighten lighting",
+            "lora": false,
+            "lora_name": "qwen_image/manga2real.safetensors"
+        }))
+        .unwrap();
+        assert!(resolve_edit_params(&disabled).unwrap().loras.is_empty());
+
+        // Multi-LoRA `loras` array takes precedence over single fields and filters blanks.
+        let multi: ImageGenArgs = serde_json::from_value(json!({
+            "action": "edit",
+            "prompt": "<sks> right side view eye-level shot medium shot",
+            "lora_name": "ignored.safetensors",
+            "loras": [
+                { "name": "   " },
+                { "name": "qwen_image/qwen-image-edit-2511-multiple-angles-lora.safetensors", "strength": 1.0 },
+                { "name": "qwen_image/manga2real.safetensors" }
+            ]
+        }))
+        .unwrap();
+        let p_multi = resolve_edit_params(&multi).unwrap();
+        assert_eq!(p_multi.loras.len(), 2);
+        assert_eq!(
+            p_multi.loras[0].name,
+            "qwen_image/qwen-image-edit-2511-multiple-angles-lora.safetensors"
+        );
+        assert_eq!(p_multi.loras[0].strength, 1.0);
+        assert_eq!(p_multi.loras[0].trigger, "");
+        assert_eq!(p_multi.loras[1].name, "qwen_image/manga2real.safetensors");
+        assert_eq!(p_multi.loras[1].strength, KREA2_DEFAULT_LORA_STRENGTH);
+    }
+
+    #[test]
+    fn format_edit_queued_and_result_include_loras() {
+        let base = Url::parse("http://localhost:8188").unwrap();
+        let img = SavedMedia {
+            node_id: String::new(),
+            filename: "out.png".to_string(),
+            subfolder: String::new(),
+            typ: "output".to_string(),
+            local_path: Some(PathBuf::from("/tmp/out.png")),
+            download_error: None,
+            metadata: None,
+            registry_id: None,
+        };
+        let mut p = resolved_edit("canvas.png", "make it realistic");
+        p.loras = vec![
+            ResolvedLora {
+                name: "qwen_image/manga2real.safetensors".to_string(),
+                strength: 1.0,
+                trigger: String::new(),
+            },
+            ResolvedLora {
+                name: "qwen_image/style.safetensors".to_string(),
+                strength: 0.7,
+                trigger: "cinematic".to_string(),
+            },
+        ];
+
+        let queued = format_edit_queued(&p);
+        assert!(queued.contains("  loras (2):"), "{queued}");
+        assert!(
+            queued.contains("    - qwen_image/manga2real.safetensors (strength=1)"),
+            "{queued}"
+        );
+        assert!(
+            queued.contains("    - qwen_image/style.safetensors (strength=0.7, trigger=cinematic)"),
+            "{queued}"
+        );
+
+        let result = format_edit_result(&base, &p, &[img]);
+        assert!(result.contains("  loras (2):"), "{result}");
+        assert!(
+            result.contains("    - qwen_image/manga2real.safetensors (strength=1)"),
+            "{result}"
+        );
+        assert!(
+            result.contains("    - qwen_image/style.safetensors (strength=0.7, trigger=cinematic)"),
+            "{result}"
+        );
     }
 
     #[test]
