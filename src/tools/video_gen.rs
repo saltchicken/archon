@@ -42,7 +42,7 @@ const DEFAULT_CLIP_TYPE: &str = "minimax";
 const DEFAULT_VIDEO_VAE: &str = "minimax_h3/minimax_h3_video_vae_int8_convrot.safetensors";
 const DEFAULT_AUDIO_VAE: &str = "minimax_h3/minimax_h3_audio_vae_fp32.safetensors";
 const DEFAULT_TURBO_LORA: &str =
-    "minimax_h3/minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors";
+    "minimax_h3/turbo/minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors";
 const DEFAULT_TURBO_STRENGTH: f64 = 1.0;
 const DEFAULT_LORA_STRENGTH: f64 = 1.0;
 const DEFAULT_STEPS: u32 = 20;
@@ -174,7 +174,7 @@ pub struct VideoGenArgs {
     #[serde(default)]
     turbo: Option<bool>,
     /// Custom turbo LoRA filename when `turbo=true` (default
-    /// `minimax_h3/minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors`).
+    /// `minimax_h3/turbo/minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors`).
     #[serde(default)]
     turbo_lora_name: String,
     /// Turbo LoRA model strength when `turbo=true` (default `1.0`).
