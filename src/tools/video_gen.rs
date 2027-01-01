@@ -23,7 +23,7 @@ use super::{
         probe_input_image_dims, random_seed, resolve_filename_prefix,
         resolve_input_audio_or_server, resolve_input_image, resolve_input_video_or_server,
         resolve_lora_specs, resolve_video_output_dir, snap_dim, str_or_default,
-        submit_with_bg_support, upload_source,
+        submit_and_collect_full, submit_with_bg_support, upload_source,
     },
     video_media::{VideoProbeInfo, probe_video},
 };
@@ -88,6 +88,11 @@ enum VideoGenAction {
     /// Generate, continue, or edit a video using MiniMax H3 Full-Reference mode (`ref2va` / `MiniMaxH3ReferenceToVideo`) with reference images (`<Picture i>`), reference videos + soundtracks (`<Video k>`, `<Audio j>`), and standalone reference audios (`<Audio j>`).
     #[serde(rename = "ref2vid")]
     Ref2Vid,
+    /// Generate a multi-clip video by chaining MiniMax H3 ref2va clips with
+    /// motion context (`MiniMaxH3MotionContext`): each clip continues from the
+    /// previous clip's saved latent, so motion and sound carry across the join.
+    #[serde(rename = "motion_chain")]
+    MotionChain,
     /// List installed video-generation models on ComfyUI (scoped to
     /// `[comfyui.model_prefixes].video` and grouped by model family prefix).
     #[serde(rename = "list_models")]
@@ -263,6 +268,42 @@ pub struct VideoGenArgs {
     /// (several times slower).
     #[serde(default)]
     ref_image_size: String,
+    /// For `motion_chain`: number of clips to generate (default `5`, max `9999`).
+    /// Each clip continues from the previous clip's saved motion-context latent.
+    #[serde(default)]
+    segments: Option<u32>,
+    /// For `motion_chain`: frames of the previous clip carried into this one
+    /// (default `22`; the node accepts 5/22/39/56). Trimmed off the finished clip.
+    #[serde(default)]
+    context_length: Option<u32>,
+    /// For `motion_chain`: frames of the previous clip's sound carried over
+    /// (default `18`, max `240`). `0` adds nothing.
+    #[serde(default)]
+    audio_context_length: Option<u32>,
+    /// For `motion_chain`: how gently the carried sound hands over to the new
+    /// sound (default `12`, max `64`). Only works with `geiru_drop=true`.
+    #[serde(default)]
+    sound_release: Option<u32>,
+    /// For `motion_chain`: drop the previous clip's last 17 frames so they are
+    /// made again (default `false`). Improves motion across the join; keep it
+    /// consistent for every clip of a chain.
+    #[serde(default)]
+    geiru_drop: Option<bool>,
+    /// For `motion_chain`: low-res refine steps per clip (default `4`, max `20`).
+    #[serde(default)]
+    refine_steps: Option<u32>,
+    /// For `motion_chain`: refine start noise percent (default `63.0`, range
+    /// 5..=100). Lower only sharpens; higher redraws more.
+    #[serde(default)]
+    start_noise: Option<f64>,
+    /// For `motion_chain`: chain folder under ComfyUI's output folder where
+    /// per-clip latents are saved/loaded (default `"h3_context"`).
+    #[serde(default)]
+    chain_folder: String,
+    /// For `motion_chain`: frames after the join that also get full attention
+    /// under sparse attention (default `12`, max `120`).
+    #[serde(default)]
+    dense_after: Option<u32>,
     /// For `list_models`: restrict listing to a single ComfyUI model folder
     /// (e.g. `"loras"`, `"diffusion_models"`, `"vae"`, `"text_encoders"`).
     #[serde(default)]
@@ -1751,6 +1792,507 @@ async fn run_ref2vid(args: &VideoGenArgs, ctx: &ToolContext) -> Result<String> {
     .await
 }
 
+// ── Motion chain (multi-clip ref2va with motion context) ─────────────────────
+
+/// Resolved parameters for a `motion_chain` run: a ref2va base plus the
+/// motion-context chaining settings.
+struct ResolvedMotionChain {
+    base: ResolvedVideo,
+    /// Server-side filenames for `LoadImage` (`<Picture 1..=N>`).
+    ref_images: Vec<String>,
+    ref_image_size: String,
+    segments: u32,
+    context_length: u32,
+    audio_context_length: u32,
+    sound_release: u32,
+    geiru_drop: bool,
+    refine_steps: u32,
+    start_noise: f64,
+    chain_folder: String,
+    dense_after: u32,
+}
+
+fn resolve_motion_chain_params(args: &VideoGenArgs) -> Result<ResolvedMotionChain> {
+    let base = resolve_video_params(args)?;
+
+    let segments = args.segments.unwrap_or(5);
+    if segments == 0 || segments > 9999 {
+        bail!("Invalid `segments`: {segments}. Expected 1..=9999.");
+    }
+    let context_length = args.context_length.unwrap_or(22);
+    if !matches!(context_length, 5 | 22 | 39 | 56) {
+        bail!(
+            "Invalid `context_length`: {context_length}. The node accepts only 5, 22, 39, or 56."
+        );
+    }
+    let audio_context_length = args.audio_context_length.unwrap_or(18);
+    if audio_context_length > 240 {
+        bail!("Invalid `audio_context_length`: {audio_context_length}. Expected at most 240.");
+    }
+    let sound_release = args.sound_release.unwrap_or(12);
+    if sound_release > 64 {
+        bail!("Invalid `sound_release`: {sound_release}. Expected at most 64.");
+    }
+    let refine_steps = args.refine_steps.unwrap_or(4);
+    if refine_steps == 0 || refine_steps > 20 {
+        bail!("Invalid `refine_steps`: {refine_steps}. Expected 1..=20.");
+    }
+    let start_noise = args.start_noise.unwrap_or(63.0);
+    if !(5.0..=100.0).contains(&start_noise) {
+        bail!("Invalid `start_noise`: {start_noise}. Expected 5..=100.");
+    }
+    let dense_after = args.dense_after.unwrap_or(12);
+    if dense_after > 120 {
+        bail!("Invalid `dense_after`: {dense_after}. Expected at most 120.");
+    }
+
+    Ok(ResolvedMotionChain {
+        base,
+        ref_images: Vec::new(),
+        ref_image_size: resolve_ref_image_size(&args.ref_image_size)?,
+        segments,
+        context_length,
+        audio_context_length,
+        sound_release,
+        geiru_drop: args.geiru_drop.unwrap_or(false),
+        refine_steps,
+        start_noise,
+        chain_folder: str_or_default(&args.chain_folder, "h3_context"),
+        dense_after,
+    })
+}
+
+/// Build a single motion-chain clip graph (API format). `clip_index` is the
+/// 0-based position of the clip being made: `LoadLatent` continues from
+/// `clip_index` (0 on the first clip loads nothing), `SaveLatent` writes
+/// `clip_index + 1`.
+fn build_motion_chain_graph(p: &ResolvedMotionChain, clip_index: u32) -> Value {
+    let mut graph = serde_json::Map::new();
+    let mut next_id = 1usize;
+    let mut new_id = || {
+        let id = next_id.to_string();
+        next_id += 1;
+        id
+    };
+
+    // Base model loaders.
+    let unet_id = new_id();
+    graph.insert(
+        unet_id.clone(),
+        json!({
+            "class_type": "UNETLoader",
+            "inputs": { "unet_name": p.base.unet_name, "weight_dtype": "default" }
+        }),
+    );
+    let clip_id = new_id();
+    graph.insert(
+        clip_id.clone(),
+        json!({
+            "class_type": "CLIPLoader",
+            "inputs": { "clip_name": p.base.clip_name, "type": p.base.clip_type, "device": "default" }
+        }),
+    );
+    let video_vae_id = new_id();
+    graph.insert(
+        video_vae_id.clone(),
+        json!({ "class_type": "VAELoader", "inputs": { "vae_name": p.base.video_vae_name } }),
+    );
+    let audio_vae_id = new_id();
+    graph.insert(
+        audio_vae_id.clone(),
+        json!({ "class_type": "VAELoader", "inputs": { "vae_name": p.base.audio_vae_name } }),
+    );
+
+    // Optional turbo LoRA + user LoRA chain.
+    let mut lora_pairs: Vec<(String, f64)> = Vec::new();
+    if p.base.turbo {
+        lora_pairs.push((p.base.turbo_lora_name.clone(), p.base.turbo_strength));
+    }
+    for lora in &p.base.loras {
+        lora_pairs.push((lora.name.clone(), lora.strength));
+    }
+    let model_out = chain_loras(&mut graph, &mut new_id, json!([unet_id, 0]), &lora_pairs);
+
+    // Memory management + sparse attention chain (low-VRAM + clean join).
+    let chunk_id = new_id();
+    graph.insert(
+        chunk_id.clone(),
+        json!({
+            "class_type": "MiniMaxChunkFeedForward",
+            "inputs": { "model": model_out, "chunks": 2, "seq_threshold": 4096 }
+        }),
+    );
+    let attn_id = new_id();
+    graph.insert(
+        attn_id.clone(),
+        json!({
+            "class_type": "ModelAttentionBackend",
+            "inputs": { "model": [chunk_id, 0], "attention": "comfy kitchen attention" }
+        }),
+    );
+    let sparse_id = new_id();
+    graph.insert(
+        sparse_id.clone(),
+        json!({
+            "class_type": "BlockSparseAttention",
+            "inputs": {
+                "model": [attn_id, 0],
+                "selection": "sol-attn",
+                "selection.tau": 1.3,
+                "start_percent": 0,
+                "end_percent": 1,
+                "dense_blocks": "0, 1, 47-49",
+                "min_tokens": 12288,
+                "extra_tokens": 256,
+                "sink_conditioning": "exact_kv_and_rows",
+                "verbose": false
+            }
+        }),
+    );
+
+    // ref2va conditioning + latent.
+    let prompt_text = append_lora_triggers(&p.base.prompt, &p.base.loras);
+    let mut h3_inputs = serde_json::Map::new();
+    h3_inputs.insert("clip".to_string(), json!([clip_id, 0]));
+    h3_inputs.insert("vae".to_string(), json!([video_vae_id, 0]));
+    h3_inputs.insert("audio_vae".to_string(), json!([audio_vae_id, 0]));
+    h3_inputs.insert("prompt".to_string(), json!(prompt_text));
+    h3_inputs.insert("width".to_string(), json!(p.base.width));
+    h3_inputs.insert("height".to_string(), json!(p.base.height));
+    h3_inputs.insert("length".to_string(), json!(p.base.length));
+    h3_inputs.insert("ref_image_size".to_string(), json!(p.ref_image_size));
+    for (i, fname) in p.ref_images.iter().enumerate() {
+        let load_id = new_id();
+        graph.insert(
+            load_id.clone(),
+            json!({ "class_type": "LoadImage", "inputs": { "image": fname } }),
+        );
+        h3_inputs.insert(format!("ref_images.ref_image_{i}"), json!([load_id, 0]));
+    }
+    let h3_id = new_id();
+    graph.insert(
+        h3_id.clone(),
+        json!({ "class_type": "MiniMaxH3ReferenceToVideo", "inputs": h3_inputs }),
+    );
+
+    // Motion context: load the previous clip's latent, carry it into this clip.
+    let load_id = new_id();
+    graph.insert(
+        load_id.clone(),
+        json!({
+            "class_type": "MiniMaxH3MotionContextLoadLatent",
+            "inputs": {
+                "latent_path": p.chain_folder,
+                "clip_index": clip_index,
+                "stock_format": false,
+                "folder": "output"
+            }
+        }),
+    );
+    let mc_id = new_id();
+    graph.insert(
+        mc_id.clone(),
+        json!({
+            "class_type": "MiniMaxH3MotionContext",
+            "inputs": {
+                "conditioning": [h3_id, 0],
+                "latent": [h3_id, 1],
+                "context_latent": [load_id, 0],
+                "context_length": p.context_length.to_string(),
+                "audio_context_length": p.audio_context_length,
+                "geiru_drop": p.geiru_drop,
+                "sound_release": p.sound_release
+            }
+        }),
+    );
+
+    // Sparse hold keeps the join at full attention.
+    let hold_id = new_id();
+    graph.insert(
+        hold_id.clone(),
+        json!({
+            "class_type": "MiniMaxH3SparseHold",
+            "inputs": {
+                "model": [sparse_id, 0],
+                "hold_frames": [mc_id, 1],
+                "dense_after": p.dense_after
+            }
+        }),
+    );
+
+    // Main pass sampler (latent_image = Motion Context's held latent).
+    let noise_id = new_id();
+    graph.insert(
+        noise_id.clone(),
+        json!({ "class_type": "RandomNoise", "inputs": { "noise_seed": p.base.seed } }),
+    );
+    let guider_id = new_id();
+    graph.insert(
+        guider_id.clone(),
+        json!({
+            "class_type": "BasicGuider",
+            "inputs": { "model": [hold_id, 0], "conditioning": [mc_id, 0] }
+        }),
+    );
+    let kselect_id = new_id();
+    graph.insert(
+        kselect_id.clone(),
+        json!({ "class_type": "KSamplerSelect", "inputs": { "sampler_name": p.base.sampler_name } }),
+    );
+    let sched_id = new_id();
+    graph.insert(
+        sched_id.clone(),
+        json!({
+            "class_type": "BasicScheduler",
+            "inputs": {
+                "model": [hold_id, 0],
+                "scheduler": p.base.scheduler,
+                "steps": p.base.steps,
+                "denoise": p.base.denoise
+            }
+        }),
+    );
+    let main_id = new_id();
+    graph.insert(
+        main_id.clone(),
+        json!({
+            "class_type": "SamplerCustomAdvanced",
+            "inputs": {
+                "noise": [noise_id, 0],
+                "guider": [guider_id, 0],
+                "sampler": [kselect_id, 0],
+                "sigmas": [sched_id, 0],
+                "latent_image": [mc_id, 2]
+            }
+        }),
+    );
+
+    // Refine pass: reuse the main sampler with StartNoise sigmas.
+    let refine_guider_id = new_id();
+    graph.insert(
+        refine_guider_id.clone(),
+        json!({
+            "class_type": "BasicGuider",
+            "inputs": { "model": [hold_id, 0], "conditioning": [mc_id, 0] }
+        }),
+    );
+    let startnoise_id = new_id();
+    graph.insert(
+        startnoise_id.clone(),
+        json!({
+            "class_type": "MiniMaxH3StartNoise",
+            "inputs": {
+                "model": [hold_id, 0],
+                "start_noise": p.start_noise,
+                "steps": p.refine_steps
+            }
+        }),
+    );
+    let refine_id = new_id();
+    graph.insert(
+        refine_id.clone(),
+        json!({
+            "class_type": "SamplerCustomAdvanced",
+            "inputs": {
+                "noise": [noise_id, 0],
+                "guider": [refine_guider_id, 0],
+                "sampler": [kselect_id, 0],
+                "sigmas": [startnoise_id, 0],
+                "latent_image": [main_id, 0]
+            }
+        }),
+    );
+
+    // Split refined video + original audio, recombine.
+    let sep_refined_id = new_id();
+    graph.insert(
+        sep_refined_id.clone(),
+        json!({ "class_type": "LTXVSeparateAVLatent", "inputs": { "av_latent": [refine_id, 0] } }),
+    );
+    let sep_main_id = new_id();
+    graph.insert(
+        sep_main_id.clone(),
+        json!({ "class_type": "LTXVSeparateAVLatent", "inputs": { "av_latent": [main_id, 0] } }),
+    );
+    let concat_id = new_id();
+    graph.insert(
+        concat_id.clone(),
+        json!({
+            "class_type": "LTXVConcatAVLatent",
+            "inputs": {
+                "video_latent": [sep_refined_id, 0],
+                "audio_latent": [sep_main_id, 1]
+            }
+        }),
+    );
+
+    // Save this clip's latent for the next clip.
+    let save_latent_id = new_id();
+    graph.insert(
+        save_latent_id.clone(),
+        json!({
+            "class_type": "MiniMaxH3MotionContextSaveLatent",
+            "inputs": {
+                "latent": [concat_id, 0],
+                "pin_frames": [mc_id, 1],
+                "prompt": prompt_text,
+                "geiru_drop": [mc_id, 3],
+                "conditioning": [h3_id, 0],
+                "filename_prefix": format!("{}/clip", p.chain_folder),
+                "clip_index": clip_index + 1
+            }
+        }),
+    );
+
+    // Decode, trim, mux, save.
+    let dec_video_id = new_id();
+    graph.insert(
+        dec_video_id.clone(),
+        json!({
+            "class_type": "VAEDecode",
+            "inputs": { "samples": [concat_id, 0], "vae": [video_vae_id, 0] }
+        }),
+    );
+    let dec_audio_id = new_id();
+    graph.insert(
+        dec_audio_id.clone(),
+        json!({
+            "class_type": "VAEDecodeAudio",
+            "inputs": { "samples": [concat_id, 0], "vae": [audio_vae_id, 0] }
+        }),
+    );
+    let trim_id = new_id();
+    graph.insert(
+        trim_id.clone(),
+        json!({
+            "class_type": "MiniMaxH3MotionContextTrim",
+            "inputs": {
+                "images": [dec_video_id, 0],
+                "trim_frames": [mc_id, 1],
+                "audio": [dec_audio_id, 0],
+                "geiru_drop": [mc_id, 3],
+                "last_clip": clip_index + 1 == p.segments,
+                "fps": p.base.fps,
+                "match_tail": true
+            }
+        }),
+    );
+    let create_video_id = new_id();
+    graph.insert(
+        create_video_id.clone(),
+        json!({
+            "class_type": "CreateVideo",
+            "inputs": {
+                "images": [trim_id, 0],
+                "audio": [trim_id, 1],
+                "fps": p.base.fps,
+                "bit_depth": 8,
+                "chroma_subsampling": "auto",
+                "codec": "none",
+                "color_space": "sRGB"
+            }
+        }),
+    );
+    let save_video_id = new_id();
+    graph.insert(
+        save_video_id,
+        json!({
+            "class_type": "SaveVideo",
+            "inputs": {
+                "video": [create_video_id, 0],
+                "filename_prefix": format!("{}_c{:02}", p.base.filename_prefix, clip_index + 1),
+                "format": "auto",
+                "codec": "auto",
+                "format.codec": "auto"
+            }
+        }),
+    );
+
+    Value::Object(graph)
+}
+
+/// Generate a multi-clip video by chaining MiniMax H3 ref2va clips with motion
+/// context. Each clip is a separate ComfyUI run: clip N+1 loads clip N's saved
+/// latent, so motion and sound carry across the join.
+async fn run_motion_chain(args: &VideoGenArgs, ctx: &ToolContext) -> Result<String> {
+    if args.ref_images.is_empty() {
+        bail!("`motion_chain` requires at least one reference image in `ref_images` (ref2va base).");
+    }
+    if args.ref_images.len() > MAX_REF_IMAGES {
+        bail!(
+            "Too many `ref_images` ({}; maximum is {MAX_REF_IMAGES}).",
+            args.ref_images.len()
+        );
+    }
+
+    let mut resolved = resolve_motion_chain_params(args)?;
+
+    let mut image_sources = Vec::with_capacity(args.ref_images.len());
+    for raw in &args.ref_images {
+        image_sources.push(resolve_input_image(raw, ctx).await?);
+    }
+
+    let timeouts = ComfyTimeouts::for_videos(args.timeout_secs, &ctx.config.comfyui);
+    let (client, base) = build_client(&args.server_url, ctx).await?;
+    resolved.base.unet_name = resolve_ref_unet(args, &client, &base, timeouts, ctx).await?;
+
+    let mut uploaded_images = Vec::with_capacity(image_sources.len());
+    for src in image_sources {
+        uploaded_images.push(upload_source(&client, &base, src, timeouts.request_secs).await?);
+    }
+    resolved.ref_images = uploaded_images;
+
+    let output_dir = resolve_video_output_dir(&ctx.config.comfyui, &ctx.root);
+    let session_id = ctx.session_id.clone();
+    let segments = resolved.segments;
+
+    let mut clip_paths: Vec<String> = Vec::new();
+    let mut last_saved: Vec<SavedMedia> = Vec::new();
+
+    for clip_index in 0..segments {
+        resolved.base.seed = match args.seed {
+            Some(s) => s.wrapping_add(u64::from(clip_index)),
+            None => random_seed(),
+        };
+        let graph = build_motion_chain_graph(&resolved, clip_index);
+        let save_video_node_id = find_node_id_by_class(&graph, "SaveVideo");
+        let poll = submit_and_collect_full(
+            &client,
+            &base,
+            graph,
+            timeouts,
+            &output_dir,
+            VIDEO_OUTPUT_KEYS,
+            save_video_node_id.as_deref(),
+            "video",
+        )
+        .await?;
+        for m in &poll.media {
+            if let Some(path) = &m.local_path {
+                clip_paths.push(path.display().to_string());
+            }
+        }
+        last_saved = poll.media;
+    }
+
+    record_video_outputs(session_id.as_deref(), &resolved.base, None, None, &[], &last_saved);
+
+    let mut out = format!(
+        "Generated {} motion-chain clip{} ({}x{}, {} frames @ {}fps, chain folder `{}`).\n",
+        segments,
+        if segments == 1 { "" } else { "s" },
+        resolved.base.width,
+        resolved.base.height,
+        resolved.base.length,
+        resolved.base.fps,
+        resolved.chain_folder
+    );
+    for (i, path) in clip_paths.iter().enumerate() {
+        let _ = writeln!(out, "  clip {}: {}", i + 1, path);
+    }
+    Ok(out)
+}
+
 /// List installed video-generation models on ComfyUI, strictly scoped to
 /// `[comfyui.model_prefixes].video` via the shared `comfyui` model engine.
 async fn run_list_models(args: &VideoGenArgs, ctx: &ToolContext) -> Result<String> {
@@ -1875,10 +2417,10 @@ pub struct Tool;
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "video_gen";
-    const DESCRIPTION: &'static str = "Generate videos with native stereo audio via a local or remote ComfyUI server using MiniMax H3 (configured under `[comfyui]` in config). For all local `ffmpeg`/`ffprobe` operations (`info`, `retime` to 24fps, `trim`, `resize`, `crop`, `extract_frame`, `stitch`, etc.), use `video_ops`. Output resolution and aspect ratio are always predetermined (shorter side fixed at 768px, multiple of 32: default 1376x768 for ~16:9 landscape, or pass `aspect_ratio=\"3:4\"` / `width=768, height=1024` for 3:4 portrait) — external input images never dictate output dimensions. Actions: `txt2vid` (text-to-video with audio, t2va; default 1376x768, 5s @ 24fps), `img2vid` (first-frame and/or last-frame image-to-video with audio, fl2va; pass `first_frame=` and/or `last_frame=` — accepts local paths, ComfyUI filenames, or session selectors `i#N`, `attachment`, `attachment:1`, `last_generated`; omitting both uses the latest TUI attachment or last generated image; keyframes are scaled to the predetermined canvas via Lanczos-3 + center-crop without skewing, or bypassed on exact dimension match), `ref2vid` (Full-Reference mode, ref2va via `MiniMaxH3ReferenceToVideo`; accepts up to 9 `ref_images` [`<Picture 1..9>`, passed uncropped with `ref_image_size=\"match\"` or `\"max\"`], up to 3 `ref_videos` [`<Video 1..3>`, 2–15s @ 24fps — use `video_ops retime`/`trim` first if needed; `include_video_audio=true` by default pairs each soundtrack as `<Audio j>`; defaults `duration` to the first local reference video's duration when `duration`/`length` are omitted], and up to 3 standalone `ref_audios` [`<Audio j>` after video soundtracks]; auto-discovers a `*ref2va*` UNET from ComfyUI or uses `[comfyui] ref_unet_name` / `unet_name=`; use the 6-section Full-Reference prompt format from the `video_gen` knowledge collection's Full-Reference Mode Prompt Guide), `list_models` (list installed video models and LoRAs from ComfyUI, strictly scoped to `[comfyui.model_prefixes].video` and grouped by model family prefix; optionally filter with `folder=` and `query=`). The 8-step turbo LoRA is enabled by default (pass `turbo=false` for full quality at 20 steps), and stack additional LoRAs via `lora_name` or `loras=[...]`. In interactive sessions, generation submits immediately and polls/downloads asynchronously in the background (pass `wait=true` to block until completion). Use `/jobs` to inspect or cancel Archon background tasks, or `comfyui` (`queue`, `history`, `interrupt`) to inspect/control ComfyUI directly.";
-    const SUBACTIONS: &'static [&'static str] = &["txt2vid", "img2vid", "ref2vid", "list_models"];
+    const DESCRIPTION: &'static str = "Generate videos with native stereo audio via a local or remote ComfyUI server using MiniMax H3 (configured under `[comfyui]` in config). For all local `ffmpeg`/`ffprobe` operations (`info`, `retime` to 24fps, `trim`, `resize`, `crop`, `extract_frame`, `stitch`, etc.), use `video_ops`. Output resolution and aspect ratio are always predetermined (shorter side fixed at 768px, multiple of 32: default 1376x768 for ~16:9 landscape, or pass `aspect_ratio=\"3:4\"` / `width=768, height=1024` for 3:4 portrait) — external input images never dictate output dimensions. Actions: `txt2vid` (text-to-video with audio, t2va; default 1376x768, 5s @ 24fps), `img2vid` (first-frame and/or last-frame image-to-video with audio, fl2va; pass `first_frame=` and/or `last_frame=` — accepts local paths, ComfyUI filenames, or session selectors `i#N`, `attachment`, `attachment:1`, `last_generated`; omitting both uses the latest TUI attachment or last generated image; keyframes are scaled to the predetermined canvas via Lanczos-3 + center-crop without skewing, or bypassed on exact dimension match), `ref2vid` (Full-Reference mode, ref2va via `MiniMaxH3ReferenceToVideo`; accepts up to 9 `ref_images` [`<Picture 1..9>`, passed uncropped with `ref_image_size=\"match\"` or `\"max\"`], up to 3 `ref_videos` [`<Video 1..3>`, 2–15s @ 24fps — use `video_ops retime`/`trim` first if needed; `include_video_audio=true` by default pairs each soundtrack as `<Audio j>`; defaults `duration` to the first local reference video's duration when `duration`/`length` are omitted], and up to 3 standalone `ref_audios` [`<Audio j>` after video soundtracks]; auto-discovers a `*ref2va*` UNET from ComfyUI or uses `[comfyui] ref_unet_name` / `unet_name=`; use the 6-section Full-Reference prompt format from the `video_gen` knowledge collection's Full-Reference Mode Prompt Guide), `motion_chain` (multi-clip chaining via `MiniMaxH3MotionContext`: generates `segments` ref2va clips where each clip continues from the previous clip's saved motion-context latent so motion and sound carry across the join; pass `ref_images` (ref2va base), `segments` (default 5), `context_length` (default 22), `geiru_drop`, `refine_steps`, `chain_folder`; each clip is a separate ComfyUI run and all clip paths are returned), `list_models` (list installed video models and LoRAs from ComfyUI, strictly scoped to `[comfyui.model_prefixes].video` and grouped by model family prefix; optionally filter with `folder=` and `query=`). The 8-step turbo LoRA is enabled by default (pass `turbo=false` for full quality at 20 steps), and stack additional LoRAs via `lora_name` or `loras=[...]`. In interactive sessions, generation submits immediately and polls/downloads asynchronously in the background (pass `wait=true` to block until completion). Use `/jobs` to inspect or cancel Archon background tasks, or `comfyui` (`queue`, `history`, `interrupt`) to inspect/control ComfyUI directly.";
+    const SUBACTIONS: &'static [&'static str] = &["txt2vid", "img2vid", "ref2vid", "motion_chain", "list_models"];
     const DEFAULT_ACTION: Option<&'static str> = None;
-    const PARAM_HINT: &'static str = "<txt2vid|img2vid|ref2vid|list_models> [prompt=...] [first_frame=...] [last_frame=...] [ref_images=[...]] [ref_videos=[...]] [ref_audios=[...]] [include_video_audio=true] [ref_image_size=match|max] [duration=5.0] [width=..] [height=..] [aspect_ratio=16:9]";
+    const PARAM_HINT: &'static str = "<txt2vid|img2vid|ref2vid|motion_chain|list_models> [prompt=...] [first_frame=...] [last_frame=...] [ref_images=[...]] [ref_videos=[...]] [ref_audios=[...]] [include_video_audio=true] [ref_image_size=match|max] [duration=5.0] [width=..] [height=..] [aspect_ratio=16:9] [segments=5] [context_length=22] [geiru_drop=false]";
     const SHORT_SUMMARY: &'static str =
         "Generate videos with native audio via ComfyUI MiniMax H3 (txt2vid, img2vid, ref2vid).";
     type Args = VideoGenArgs;
@@ -1891,7 +2433,7 @@ impl ToolMeta for Tool {
             return &["action"];
         }
         match map.get("action").and_then(Value::as_str).unwrap_or("") {
-            "txt2vid" | "ref2vid" => &["prompt"],
+            "txt2vid" | "ref2vid" | "motion_chain" => &["prompt"],
             "img2vid" => &["prompt", "first_frame", "last_frame"],
             "list_models" => &[],
             _ => &["prompt"],
@@ -1904,6 +2446,7 @@ impl ToolMeta for Tool {
             "txt2vid" => Some(format_prompt_label("txt2vid", args)),
             "img2vid" => Some(format_prompt_label("img2vid", args)),
             "ref2vid" => Some(format_prompt_label("ref2vid", args)),
+            "motion_chain" => Some(format_prompt_label("motion_chain", args)),
             "list_models" => Some(format_list_models_label(args)),
             _ => Some(action.to_string()),
         }
@@ -1920,6 +2463,7 @@ impl AsyncTool for Tool {
             VideoGenAction::Txt2Vid => run_txt2vid(&args, ctx).await,
             VideoGenAction::Img2Vid => run_img2vid(&args, ctx).await,
             VideoGenAction::Ref2Vid => run_ref2vid(&args, ctx).await,
+            VideoGenAction::MotionChain => run_motion_chain(&args, ctx).await,
             VideoGenAction::ListModels => run_list_models(&args, ctx).await,
         }
     }
@@ -3153,6 +3697,141 @@ mod tests {
             binding_text.contains("<Audio 2>: voice.wav"),
             "{binding_text}"
         );
+    }
+
+    #[test]
+    fn build_motion_chain_graph_wires_motion_context_chain() {
+        let args: VideoGenArgs = serde_json::from_value(json!({
+            "action": "motion_chain",
+            "prompt": "a neon cyberpunk street",
+            "seed": 42,
+            "segments": 3,
+            "duration": 3.0,
+            "ref_image_size": "match"
+        }))
+        .unwrap();
+        let mut resolved = resolve_motion_chain_params(&args).unwrap();
+        resolved.ref_images = vec!["char.png".into(), "scene.png".into()];
+
+        let id_of = |obj: &serde_json::Map<String, Value>, ct: &str| -> String {
+            obj.keys()
+                .find(|k| obj[*k]["class_type"] == ct)
+                .unwrap()
+                .clone()
+        };
+
+        // First clip (clip_index 0): loads nothing, saves clip 1, not the last.
+        let g = build_motion_chain_graph(&resolved, 0);
+        let obj = g.as_object().unwrap();
+
+        let load_id = id_of(obj, "MiniMaxH3MotionContextLoadLatent");
+        assert_eq!(obj[&load_id]["inputs"]["clip_index"], 0);
+        assert_eq!(obj[&load_id]["inputs"]["latent_path"], "h3_context");
+
+        let save_id = id_of(obj, "MiniMaxH3MotionContextSaveLatent");
+        assert_eq!(obj[&save_id]["inputs"]["clip_index"], 1);
+        assert_eq!(obj[&save_id]["inputs"]["filename_prefix"], "h3_context/clip");
+
+        let mc_id = id_of(obj, "MiniMaxH3MotionContext");
+        let mc_in = obj[&mc_id]["inputs"].as_object().unwrap();
+        assert_eq!(mc_in["context_latent"], json!([load_id, 0]));
+        assert_eq!(mc_in["context_length"], json!("22"));
+        assert_eq!(mc_in["geiru_drop"], false);
+
+        // Sparse hold carries Motion Context's trim_frames as hold_frames.
+        let hold_id = id_of(obj, "MiniMaxH3SparseHold");
+        assert_eq!(obj[&hold_id]["inputs"]["hold_frames"], json!([mc_id, 1]));
+
+        // Two samplers: main (latent_image = MC held latent) and refine
+        // (latent_image = main output, sigmas = StartNoise).
+        let samplers: Vec<&Value> = obj
+            .values()
+            .filter(|v| v["class_type"] == "SamplerCustomAdvanced")
+            .collect();
+        assert_eq!(samplers.len(), 2);
+        let main_id = obj
+            .keys()
+            .find(|k| {
+                obj[*k]["class_type"] == "SamplerCustomAdvanced"
+                    && obj[*k]["inputs"]["latent_image"] == json!([mc_id, 2])
+            })
+            .unwrap()
+            .clone();
+        let startnoise_id = id_of(obj, "MiniMaxH3StartNoise");
+        let refine = samplers
+            .iter()
+            .find(|v| v["inputs"]["sigmas"] == json!([startnoise_id, 0]))
+            .unwrap();
+        assert_eq!(refine["inputs"]["latent_image"], json!([main_id, 0]));
+
+        // ConcatAV: refined video + original (main) audio.
+        let concat_id = id_of(obj, "LTXVConcatAVLatent");
+        let concat_in = obj[&concat_id]["inputs"].as_object().unwrap();
+        let sep_ids: Vec<String> = obj
+            .keys()
+            .filter(|k| obj[*k]["class_type"] == "LTXVSeparateAVLatent")
+            .cloned()
+            .collect();
+        assert_eq!(sep_ids.len(), 2);
+        let sep_main = sep_ids
+            .iter()
+            .find(|k| obj[*k]["inputs"]["av_latent"] == json!([main_id, 0]))
+            .unwrap();
+        let sep_refined = sep_ids.iter().find(|k| k.as_str() != sep_main.as_str()).unwrap();
+        assert_eq!(concat_in["video_latent"], json!([sep_refined.clone(), 0]));
+        assert_eq!(concat_in["audio_latent"], json!([sep_main.clone(), 1]));
+
+        // Trim: not the last clip, so last_clip is false.
+        let trim_id = id_of(obj, "MiniMaxH3MotionContextTrim");
+        assert_eq!(obj[&trim_id]["inputs"]["last_clip"], false);
+
+        // SaveVideo filename carries the clip ordinal.
+        let save_video_id = id_of(obj, "SaveVideo");
+        let prefix = obj[&save_video_id]["inputs"]["filename_prefix"].as_str().unwrap();
+        assert!(prefix.ends_with("_c01"), "{prefix}");
+
+        // Last clip (clip_index 2 of 3): last_clip is true, saves clip 3.
+        let g_last = build_motion_chain_graph(&resolved, 2);
+        let obj_last = g_last.as_object().unwrap();
+        let trim_last = id_of(obj_last, "MiniMaxH3MotionContextTrim");
+        assert_eq!(obj_last[&trim_last]["inputs"]["last_clip"], true);
+        let save_last = id_of(obj_last, "MiniMaxH3MotionContextSaveLatent");
+        assert_eq!(obj_last[&save_last]["inputs"]["clip_index"], 3);
+    }
+
+    #[test]
+    fn resolve_motion_chain_params_validates_ranges() {
+        let args: VideoGenArgs = serde_json::from_value(json!({
+            "action": "motion_chain",
+            "prompt": "x",
+            "segments": 0
+        }))
+        .unwrap();
+        assert!(resolve_motion_chain_params(&args).is_err());
+
+        let args: VideoGenArgs = serde_json::from_value(json!({
+            "action": "motion_chain",
+            "prompt": "x",
+            "context_length": 100
+        }))
+        .unwrap();
+        assert!(resolve_motion_chain_params(&args).is_err());
+
+        let args: VideoGenArgs = serde_json::from_value(json!({
+            "action": "motion_chain",
+            "prompt": "x"
+        }))
+        .unwrap();
+        let ok = resolve_motion_chain_params(&args).unwrap();
+        assert_eq!(ok.segments, 5);
+        assert_eq!(ok.context_length, 22);
+        assert_eq!(ok.audio_context_length, 18);
+        assert_eq!(ok.sound_release, 12);
+        assert_eq!(ok.refine_steps, 4);
+        assert_eq!(ok.start_noise, 63.0);
+        assert_eq!(ok.dense_after, 12);
+        assert_eq!(ok.chain_folder, "h3_context");
+        assert!(!ok.geiru_drop);
     }
 
     #[tokio::test]
