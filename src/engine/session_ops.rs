@@ -4,7 +4,7 @@ use super::{
 use crate::attachments::{ImageStaging, is_image_visible_to_model};
 use crate::session::{self, ChatMessage, SessionManager};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::Arc,
 };
@@ -855,12 +855,16 @@ impl CoreEngine {
                 }
 
                 self.reset_skill_and_sync_model_limits();
-                let pending_calls = data
-                    .messages
-                    .last()
-                    .and_then(|m| m.tool_calls.clone())
-                    .filter(|c| !c.is_empty());
                 self.session.messages = data.messages;
+                // Todo #18: never replay pending tool calls on reload. Close any
+                // unresolved tool calls so the conversation stays consistent (no
+                // dangling functionCall) without re-running them.
+                let closed = self.close_unresolved_tool_calls(
+                    "Skipped tool call interrupted by session reload.",
+                );
+                if closed > 0 && model_switch_err.is_none() {
+                    self.save_session_bg(Vec::new()).await;
+                }
                 if !plan_tasks.is_empty() {
                     let _ = self.tx.send(EngineEvent::PlanUpdated {
                         kind: PlanUpdateKind::Loaded,
@@ -871,11 +875,6 @@ impl CoreEngine {
                 self.emit_estimated_token_usage();
                 if let Some(err) = model_switch_err {
                     self.emit_error(err).await;
-                }
-
-                if let Some(calls) = pending_calls {
-                    self.inflight.tools.pending_tools = VecDeque::from(calls);
-                    self.process_pending_tools().await;
                 }
             }
             Err(e) => {
@@ -1113,7 +1112,8 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
     use crate::config::Config;
-    use crate::tools::{AsyncTool, SessionToolState, ToolContext, knowledge};
+    use crate::tools::{AsyncTool, SessionToolState, ToolContext, ToolCall, ToolFunction, knowledge};
+    use serde_json::json;
     use tokio::sync::mpsc;
 
     #[tokio::test]
@@ -1460,5 +1460,43 @@ mod tests {
             entry.sent,
             "sent external image must retain sent=true after reload"
         );
+    }
+
+    #[tokio::test]
+    async fn load_session_does_not_replay_pending_tool_calls() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.app.history_dir = tmp.path().join("sessions").to_string_lossy().into_owned();
+        cfg.workspace = Some(tmp.path().to_string_lossy().into_owned());
+
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let mut engine = CoreEngine::new(cfg.startup_model(), cfg, ev_tx).unwrap();
+        let sid = engine.session.id.clone();
+
+        // A turn that ended with an assistant tool call but no tool result —
+        // the state you'd have if you quit mid-tool-execution.
+        engine.session.messages.push(ChatMessage::new("user", "generate"));
+        engine.session.messages.push(ChatMessage {
+            tool_calls: Some(vec![ToolCall {
+                function: ToolFunction {
+                    name: "read_file".into(),
+                    arguments: json!({ "file_path": "a.txt" }),
+                },
+                thought_signature: None,
+            }]),
+            ..ChatMessage::new("assistant", "")
+        });
+        engine.save_session_bg(Vec::new()).await;
+        engine.flush_save_task().await;
+
+        engine.handle_reset_chat().await;
+        engine.handle_load_session(sid).await;
+
+        // The pending tool call must NOT be re-queued for execution.
+        assert!(engine.inflight.tools.pending_tools.is_empty());
+        // Instead it is closed as declined so the conversation stays consistent.
+        let last = engine.session.messages.last().unwrap();
+        assert_eq!(last.role, "tool");
+        assert!(last.is_declined);
     }
 }
