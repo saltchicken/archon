@@ -1,6 +1,39 @@
-use super::{ActiveModal, MsgUiState, PendingTruncatedUi, SessionView, TuiApp};
+use super::{
+    ActiveModal, MsgUiState, PendingTruncatedUi, SessionToolHistoryEntry, SessionView, TuiApp,
+};
 use crate::engine::EngineEvent;
 use crate::session::{ChatMessage, SessionSummary, ThoughtPart};
+use crate::tools::ToolCall;
+
+fn merge_session_tool_history(
+    mut merged: Vec<String>,
+    session_tools: &[SessionToolHistoryEntry],
+    limit: usize,
+) -> Vec<String> {
+    let mut anchor_offsets: std::collections::HashMap<Option<&str>, usize> =
+        std::collections::HashMap::new();
+
+    for entry in session_tools {
+        merged.retain(|existing| existing != &entry.command);
+        let anchor_key = entry.after_prompt.as_deref();
+        let offset = anchor_offsets.entry(anchor_key).or_insert(0);
+        if let Some(anchor) = anchor_key
+            && let Some(pos) = merged.iter().position(|e| e == anchor)
+        {
+            let insert_at = (pos + 1 + *offset).min(merged.len());
+            merged.insert(insert_at, entry.command.clone());
+        } else {
+            merged.push(entry.command.clone());
+        }
+        *offset += 1;
+    }
+
+    if limit > 0 && merged.len() > limit {
+        let excess = merged.len() - limit;
+        merged.drain(..excess);
+    }
+    merged
+}
 
 impl TuiApp {
     fn clamp_state_context_idx(&mut self) {
@@ -101,6 +134,9 @@ impl TuiApp {
                 self.active_tool_status = Some(format!("⚙ {summary}{label_suffix} ..."));
                 self.auto_scroll_if_at_bottom();
             }
+            EngineEvent::ModelToolExecuted(call) => {
+                self.record_session_tool_call(&call);
+            }
             EngineEvent::ToolCompleted
             | EngineEvent::ToolExecFinished(..)
             | EngineEvent::HookCompleted { .. }
@@ -163,7 +199,11 @@ impl TuiApp {
             EngineEvent::PromptHistoryLoaded(history) => {
                 // Avoid clobbering the cursor while the user is actively stepping through history.
                 if self.prompt_history_idx.is_none() {
-                    self.prompt_history = history;
+                    self.prompt_history = merge_session_tool_history(
+                        history,
+                        &self.session_tool_history,
+                        self.config.app.prompt_history_limit,
+                    );
                 }
             }
             EngineEvent::SkillsUpdated(skills) => {
@@ -277,6 +317,7 @@ impl TuiApp {
             if is_reset_or_reload {
                 if session_changed || messages.is_empty() {
                     self.active_turn_skill = None;
+                    self.clear_session_tool_history();
                 }
                 self.msg_states.clear();
                 self.styled_messages.clear();
@@ -323,6 +364,69 @@ impl TuiApp {
         } else if is_reset_or_reload || self.messages.last().is_some_and(|m| m.role == "error") {
             // In-place content updates: only follow the tail if we're already at the bottom.
             self.auto_scroll_if_at_bottom();
+        }
+    }
+
+    fn record_session_tool_call(&mut self, call: &ToolCall) {
+        if !self.config.records_tool_in_history(&call.function.name) {
+            return;
+        }
+        let command = crate::tools::format_manual_tool_call(call);
+        if command.trim().is_empty() {
+            return;
+        }
+
+        let after_prompt = self
+            .prompt_history
+            .iter()
+            .rev()
+            .find(|entry| {
+                !self
+                    .session_tool_history
+                    .iter()
+                    .any(|s| &s.command == *entry)
+            })
+            .cloned();
+
+        self.session_tool_history
+            .retain(|entry| entry.command != command);
+        self.session_tool_history.push(SessionToolHistoryEntry {
+            command: command.clone(),
+            after_prompt,
+        });
+
+        let limit = self.config.app.prompt_history_limit;
+        if limit > 0 && self.session_tool_history.len() > limit {
+            let excess = self.session_tool_history.len() - limit;
+            self.session_tool_history.drain(..excess);
+        }
+
+        if self.prompt_history_idx.is_none() {
+            self.prompt_history.retain(|entry| entry != &command);
+            self.prompt_history.push(command);
+            if limit > 0 && self.prompt_history.len() > limit {
+                let excess = self.prompt_history.len() - limit;
+                self.prompt_history.drain(..excess);
+            }
+        }
+    }
+
+    fn clear_session_tool_history(&mut self) {
+        if self.session_tool_history.is_empty() {
+            return;
+        }
+        let to_remove: std::collections::HashSet<String> = self
+            .session_tool_history
+            .drain(..)
+            .map(|entry| entry.command)
+            .collect();
+        self.prompt_history
+            .retain(|entry| !to_remove.contains(entry));
+        if self
+            .prompt_history_idx
+            .is_some_and(|idx| idx >= self.prompt_history.len())
+        {
+            self.prompt_history_idx = None;
         }
     }
 
@@ -926,6 +1030,215 @@ mod tests {
                 }),
             "expected SaveMediaToOutput with actual video path, got: {:?}",
             menu.actions
+        );
+    }
+
+    #[test]
+    fn allowlisted_model_tool_calls_are_session_only_and_survive_history_refresh() {
+        use crate::engine::EngineCommand;
+        use crate::tools::{ToolCall, ToolFunction};
+
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let mut cfg = Config::default();
+        cfg.app.tool_history_tools = vec!["image_gen".into()];
+        let mut app = TuiApp::new("test-model".into(), cfg, cmd_tx);
+
+        // Seed initial shared DB history.
+        app.handle_engine_event(EngineEvent::PromptHistoryLoaded(vec!["draw a cat".into()]));
+
+        // Non-allowlisted tool call is ignored.
+        app.handle_engine_event(EngineEvent::ModelToolExecuted(ToolCall {
+            function: ToolFunction {
+                name: "read_file".into(),
+                arguments: serde_json::json!({ "files": [{ "file_path": "src/main.rs" }] }),
+            },
+            thought_signature: None,
+        }));
+        assert_eq!(app.prompt_history, vec!["draw a cat"]);
+
+        // Allowlisted tool call is appended in-memory without persisting to SQLite.
+        app.handle_engine_event(EngineEvent::ModelToolExecuted(ToolCall {
+            function: ToolFunction {
+                name: "image_gen".into(),
+                arguments: serde_json::json!({
+                    "action": "txt2img",
+                    "prompt": "cyberpunk cat",
+                    "steps": 20
+                }),
+            },
+            thought_signature: None,
+        }));
+        let expected_cmd = ":image_gen:txt2img prompt=\"cyberpunk cat\" steps=20";
+        assert_eq!(app.prompt_history, vec!["draw a cat", expected_cmd]);
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "model-executed tool calls must stay session-only and not emit RecordPromptHistory"
+        );
+
+        // Refreshing DB history (e.g. opening Prompt modal) preserves the
+        // session-only tool call in chronological order relative to later prompts.
+        app.handle_engine_event(EngineEvent::PromptHistoryLoaded(vec![
+            "draw a cat".into(),
+            "now draw a dog".into(),
+        ]));
+        assert_eq!(
+            app.prompt_history,
+            vec!["draw a cat", expected_cmd, "now draw a dog"]
+        );
+
+        // Switching to a different session clears session-only model tool calls.
+        app.session_id = "sess-a".into();
+        app.handle_engine_event(EngineEvent::ChatUpdated {
+            session_id: "sess-b".into(),
+            session_title: String::new(),
+            is_fork: false,
+            is_pinned: false,
+            messages: Vec::new(),
+            queued_messages: Vec::new(),
+            num_ctx: 8192,
+        });
+        assert_eq!(app.prompt_history, vec!["draw a cat", "now draw a dog"]);
+        assert!(app.session_tool_history.is_empty());
+
+        // Manually submitting a recorded tool call persists it and drops the overlay entry.
+        app.handle_engine_event(EngineEvent::ModelToolExecuted(ToolCall {
+            function: ToolFunction {
+                name: "image_gen".into(),
+                arguments: serde_json::json!({
+                    "action": "txt2img",
+                    "prompt": "cyberpunk cat",
+                    "steps": 20
+                }),
+            },
+            thought_signature: None,
+        }));
+        assert_eq!(app.session_tool_history.len(), 1);
+        app.text_area = super::super::create_text_area_with(expected_cmd);
+        app.submit_prompt();
+        assert!(app.session_tool_history.is_empty());
+        let mut saw_record = false;
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            if matches!(cmd, EngineCommand::RecordPromptHistory(ref p) if p == expected_cmd) {
+                saw_record = true;
+            }
+        }
+        assert!(saw_record, "manual re-run should persist to prompt_history");
+    }
+
+    #[test]
+    fn right_click_on_tool_message_and_embedded_tool_media_stages_tool_call_in_prompt() {
+        use crate::tools::{ToolCall, ToolFunction};
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let mut app = TuiApp::new("test-model".into(), Config::default(), cmd_tx);
+        app.modal = ActiveModal::None;
+        app.term_area = ratatui::layout::Rect::new(0, 0, 100, 30);
+        app.chat_area = ratatui::layout::Rect::new(0, 0, 100, 30);
+
+        let call = ToolCall {
+            function: ToolFunction {
+                name: "image_gen".into(),
+                arguments: serde_json::json!({
+                    "action": "txt2img",
+                    "prompt": "alpine sunrise",
+                    "steps": 24
+                }),
+            },
+            thought_signature: None,
+        };
+        let expected_cmd = ":image_gen:txt2img prompt=\"alpine sunrise\" steps=24";
+
+        app.messages = vec![
+            ChatMessage::new("user", "draw an alpine sunrise"),
+            ChatMessage {
+                tool_calls: Some(vec![call]),
+                ..ChatMessage::new("assistant", String::new())
+            },
+            ChatMessage::new_tool(
+                "image_gen",
+                "Saved image to /cache/images/sunrise.png",
+                false,
+                false,
+            ),
+        ];
+        // Map visual rows: msg 0 (user) -> 0..2, msg 2 (tool) -> 2..10.
+        app.msg_visual_ranges = vec![(0, 0, 2), (2, 2, 10)];
+
+        let inner = app.chat_inner_area();
+
+        // Right-clicking the user message must not offer StageToolCall.
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: inner.x + 2,
+            row: inner.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        let user_menu = app.context_menu.take().expect("context menu should open");
+        assert!(
+            !user_menu
+                .actions
+                .iter()
+                .any(|a| matches!(a, super::super::ContextMenuAction::StageToolCall(_))),
+            "user message should not offer StageToolCall"
+        );
+
+        // Right-clicking the tool message offers StageToolCall.
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: inner.x + 2,
+            row: inner.y + 3,
+            modifiers: KeyModifiers::NONE,
+        });
+        let tool_menu = app.context_menu.as_ref().expect("context menu should open");
+        let stage_idx = tool_menu
+            .actions
+            .iter()
+            .position(|a| {
+                matches!(
+                    a,
+                    super::super::ContextMenuAction::StageToolCall(cmd) if cmd == expected_cmd
+                )
+            })
+            .expect("tool message menu should include StageToolCall");
+
+        // Left-clicking that menu item stages the command and opens the Prompt modal.
+        let menu_rect = tool_menu.rect(app.term_area);
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: menu_rect.x + 2,
+            row: menu_rect.y + 1 + stage_idx as u16,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.modal, ActiveModal::Prompt);
+        assert_eq!(app.text_area.lines().join("\n"), expected_cmd);
+
+        // Right-clicking an embedded image inside the tool message also offers StageToolCall.
+        app.modal = ActiveModal::None;
+        app.embedded_images
+            .push(super::super::images::EmbeddedImagePlacement {
+                path: std::path::PathBuf::from("/cache/images/sunrise.png"),
+                kind: super::super::markdown::InlineMediaKind::Image,
+                visual_y: 3,
+                x_offset: 0,
+                width: 20,
+                height: 6,
+                bounds: ratatui::layout::Size::new(20, 6),
+            });
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: inner.x + 2,
+            row: inner.y + 4,
+            modifiers: KeyModifiers::NONE,
+        });
+        let media_menu = app.context_menu.as_ref().expect("media menu should open");
+        assert!(
+            media_menu.actions.iter().any(|a| matches!(
+                a,
+                super::super::ContextMenuAction::StageToolCall(cmd) if cmd == expected_cmd
+            )),
+            "embedded tool media menu should also include StageToolCall, got: {:?}",
+            media_menu.actions
         );
     }
 }

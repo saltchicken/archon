@@ -231,9 +231,16 @@ pub(super) struct Link {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SessionToolHistoryEntry {
+    pub command: String,
+    pub after_prompt: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ContextMenuAction {
     CopyToClipboard,
     ForkConversation(usize),
+    StageToolCall(String),
     CopyImageToClipboard(std::path::PathBuf),
     SaveMediaToOutput {
         path: std::path::PathBuf,
@@ -246,6 +253,7 @@ impl ContextMenuAction {
         match self {
             Self::CopyToClipboard => "Copy to clipboard",
             Self::ForkConversation(_) => "Fork conversation from here",
+            Self::StageToolCall(_) => "Stage tool call in prompt",
             Self::CopyImageToClipboard(_) => "Copy image to clipboard",
             Self::SaveMediaToOutput { kind, .. } => match kind {
                 crate::external_files::MediaFileKind::Image => "Save image to output",
@@ -353,6 +361,7 @@ pub struct TuiApp {
     prompt_completion: PromptCompletionState,
     pub(super) prompt_history: Vec<String>,
     pub(super) prompt_history_idx: Option<usize>,
+    pub(super) session_tool_history: Vec<SessionToolHistoryEntry>,
 
     pub(super) chat_scroll: usize,
     pub(super) follow_tail: bool,
@@ -528,6 +537,7 @@ impl TuiApp {
             prompt_completion: PromptCompletionState::default(),
             prompt_history: Vec::new(),
             prompt_history_idx: None,
+            session_tool_history: Vec::new(),
             chat_scroll: 0,
             follow_tail: true,
             tool_scroll: 0,

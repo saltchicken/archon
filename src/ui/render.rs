@@ -71,7 +71,10 @@ pub(super) fn format_assistant_display(m: &ChatMessage) -> String {
     text
 }
 
-fn find_associated_tool_call(messages: &[ChatMessage], tool_msg_idx: usize) -> Option<&ToolCall> {
+pub(super) fn find_associated_tool_call(
+    messages: &[ChatMessage],
+    tool_msg_idx: usize,
+) -> Option<&ToolCall> {
     let mut offset = 0usize;
     for m in messages[..tool_msg_idx].iter().rev() {
         match m.role.as_str() {

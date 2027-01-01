@@ -59,7 +59,7 @@ pub use executor::groups::{
 };
 use executor::load_tools;
 pub use executor::utils::path::{canonicalize_workspace_dir, workspace_root_from_config};
-pub use manual::{ToolArgSpec, parse_manual_tool_call, tool_arg_specs};
+pub use manual::{ToolArgSpec, format_manual_tool_call, parse_manual_tool_call, tool_arg_specs};
 
 pub const LOAD_TOOLS_NAME: &str = executor::load_tools::Tool::NAME;
 pub const ASK_USER_NAME: &str = ask_user::Tool::NAME;

@@ -336,6 +336,10 @@ pub enum EngineEvent {
         summary: String,
         label: Option<String>,
     },
+    /// Emitted when a model-initiated tool call is actually dispatched for
+    /// execution (after approval, if any). Used by the UI to append allowlisted
+    /// calls to the session's in-memory prompt history.
+    ModelToolExecuted(ToolCall),
     ToolCompleted,
     ToolExecFinished(ToolExecSource, ToolExecutionOutput),
     HookCompleted {

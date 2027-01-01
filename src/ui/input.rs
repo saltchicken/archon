@@ -203,6 +203,20 @@ impl TuiApp {
             .then_some(target_idx)
     }
 
+    fn context_target_tool_call(&self, x: u16, y: u16) -> Option<String> {
+        let pos = Position::new(x, y);
+        if self.modal != ActiveModal::None || !self.chat_area.contains(pos) {
+            return None;
+        }
+        let target_idx = self.chat_msg_idx_at(pos)?;
+        let msg = self.messages.get(target_idx)?;
+        if msg.role != "tool" {
+            return None;
+        }
+        let call = super::render::find_associated_tool_call(&self.messages, target_idx)?;
+        Some(crate::tools::format_manual_tool_call(call))
+    }
+
     pub(super) fn header_msg_at(&self, pos: Position) -> Option<usize> {
         if self.modal != ActiveModal::None || self.context_menu.is_some() {
             return None;
@@ -246,6 +260,13 @@ impl TuiApp {
             }
             ContextMenuAction::ForkConversation(msg_idx) => {
                 self.fork_from_message(msg_idx);
+            }
+            ContextMenuAction::StageToolCall(cmd) => {
+                self.text_area = super::create_text_area_with(&cmd);
+                self.prompt_history_idx = None;
+                self.prompt_completion.dismissed = true;
+                self.refresh_prompt_completion();
+                self.modal = ActiveModal::Prompt;
             }
             ContextMenuAction::CopyImageToClipboard(path) => {
                 if let Err(e) = copy_image_to_clipboard(&path) {
@@ -295,6 +316,9 @@ impl TuiApp {
                     path: media_path,
                     kind: save_kind,
                 });
+                if let Some(cmd) = self.context_target_tool_call(x, y) {
+                    actions.push(ContextMenuAction::StageToolCall(cmd));
+                }
                 self.context_menu = Some(ContextMenu {
                     x,
                     y,
@@ -308,6 +332,9 @@ impl TuiApp {
             let mut actions = vec![ContextMenuAction::CopyToClipboard];
             if let Some(fork_idx) = self.context_target_fork_idx(x, y) {
                 actions.push(ContextMenuAction::ForkConversation(fork_idx));
+            }
+            if let Some(cmd) = self.context_target_tool_call(x, y) {
+                actions.push(ContextMenuAction::StageToolCall(cmd));
             }
             self.context_menu = Some(ContextMenu {
                 x,

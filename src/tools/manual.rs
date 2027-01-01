@@ -367,6 +367,142 @@ pub fn parse_manual_tool_call(raw_after_slash: &str) -> Result<(ToolCall, String
     Ok((call, summary))
 }
 
+fn is_safe_unquoted_manual_value(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '_' | '-' | '.' | '/' | ':' | '@' | '+' | ',' | '#')
+        })
+}
+
+fn format_manual_string_value(s: &str) -> String {
+    if is_safe_unquoted_manual_value(s) {
+        s.to_string()
+    } else {
+        let mut out = String::with_capacity(s.len() + 2);
+        out.push('"');
+        for ch in s.chars() {
+            match ch {
+                '\\' => out.push_str("\\\\"),
+                '"' => out.push_str("\\\""),
+                _ => out.push(ch),
+            }
+        }
+        out.push('"');
+        out
+    }
+}
+
+fn is_flat_action_suffix(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+}
+
+fn try_format_flat_manual_call(tool_name: &str, map: &Map<String, Value>) -> Option<String> {
+    if map.is_empty() {
+        return Some(format!(":{tool_name}"));
+    }
+
+    let folded_action = map
+        .get("action")
+        .and_then(Value::as_str)
+        .filter(|s| is_flat_action_suffix(s));
+
+    let specs = tool_arg_specs(tool_name);
+    let required_pos = |key: &str| -> Option<usize> {
+        specs
+            .iter()
+            .position(|spec| spec.required && spec.name == key)
+    };
+
+    let mut keys: Vec<&String> = map
+        .keys()
+        .filter(|k| !(folded_action.is_some() && k.as_str() == "action"))
+        .collect();
+    keys.sort_by(|a, b| {
+        let rank = |k: &str| -> (u8, usize) {
+            if k == "prompt" {
+                (0, 0)
+            } else if let Some(pos) = required_pos(k) {
+                (1, pos)
+            } else {
+                (2, 0)
+            }
+        };
+        rank(a.as_str())
+            .cmp(&rank(b.as_str()))
+            .then_with(|| a.as_str().cmp(b.as_str()))
+    });
+
+    let mut tokens = Vec::with_capacity(keys.len());
+    for key in keys {
+        if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return None;
+        }
+        let val = map.get(key)?;
+        let formatted_val = match val {
+            Value::Bool(b) => {
+                if *b {
+                    "true".to_string()
+                } else {
+                    "false".to_string()
+                }
+            }
+            Value::Null => "null".to_string(),
+            Value::Number(n) => {
+                let s = n.to_string();
+                if parse_manual_arg_value(&s) != *val {
+                    return None;
+                }
+                s
+            }
+            Value::String(s) => {
+                if s.chars().any(|c| matches!(c, '\n' | '\r' | '\0')) {
+                    return None;
+                }
+                if parse_manual_arg_value(s) != *val {
+                    return None;
+                }
+                format_manual_string_value(s)
+            }
+            Value::Array(_) | Value::Object(_) => return None,
+        };
+        tokens.push(format!("{key}={formatted_val}"));
+    }
+
+    let head = match folded_action {
+        Some(act) => format!(":{tool_name}:{act}"),
+        None => format!(":{tool_name}"),
+    };
+    if tokens.is_empty() {
+        Some(head)
+    } else {
+        Some(format!("{head} {}", tokens.join(" ")))
+    }
+}
+
+/// Formats a [`ToolCall`] into a repeatable manual `:tool ...` prompt command.
+///
+/// Uses human-editable `:tool:action key=value ...` syntax when all arguments
+/// are flat single-line scalars that round-trip losslessly through
+/// [`parse_manual_tool_call`], and falls back to compact single-line JSON
+/// (`:tool {...}`) for nested objects/arrays, multiline strings, or strings
+/// whose unquoted text would be re-parsed as a non-string scalar.
+#[must_use]
+pub fn format_manual_tool_call(call: &ToolCall) -> String {
+    let tool_name = canonical_tool_name(&call.function.name).unwrap_or(call.function.name.as_str());
+
+    if let Some(map) = call.function.arguments.as_object()
+        && let Some(flat) = try_format_flat_manual_call(tool_name, map)
+    {
+        return flat;
+    }
+
+    let json = serde_json::to_string(&call.function.arguments).unwrap_or_else(|_| "{}".into());
+    format!(":{tool_name} {json}")
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -558,5 +694,115 @@ mod tests {
                 ]
             })
         );
+    }
+
+    fn make_call(name: &str, arguments: Value) -> ToolCall {
+        ToolCall {
+            function: ToolFunction {
+                name: name.to_string(),
+                arguments,
+            },
+            thought_signature: None,
+        }
+    }
+
+    fn assert_manual_roundtrip(call: &ToolCall) -> String {
+        let formatted = format_manual_tool_call(call);
+        assert!(
+            !formatted.contains('\n'),
+            "formatted command must be single-line: {formatted}"
+        );
+        let body = formatted
+            .strip_prefix(':')
+            .expect("formatted command must start with ':'");
+        let (parsed, _) = parse_manual_tool_call(body)
+            .unwrap_or_else(|e| panic!("failed to re-parse `{formatted}`: {e}"));
+        assert_eq!(parsed.function.name, call.function.name);
+        assert_eq!(
+            parsed.function.arguments, call.function.arguments,
+            "round-trip mismatch for `{formatted}`"
+        );
+        formatted
+    }
+
+    #[test]
+    fn format_manual_tool_call_uses_readable_flat_syntax_for_scalar_args() {
+        let call = make_call(
+            "image_gen",
+            serde_json::json!({
+                "action": "txt2img",
+                "prompt": "cyberpunk cat in neon rain",
+                "preset": "krea2",
+                "aspect_ratio": "16:9",
+                "steps": 20,
+                "cfg": 3.5,
+                "width": 1024
+            }),
+        );
+        let formatted = assert_manual_roundtrip(&call);
+        assert_eq!(
+            formatted,
+            ":image_gen:txt2img prompt=\"cyberpunk cat in neon rain\" aspect_ratio=16:9 cfg=3.5 preset=krea2 steps=20 width=1024"
+        );
+    }
+
+    #[test]
+    fn format_manual_tool_call_quotes_special_chars_and_roundtrips() {
+        let call = make_call(
+            "image_gen",
+            serde_json::json!({
+                "action": "edit",
+                "image": "i#1",
+                "prompt": "say \"hello\" with \\slash, 'single', $var and `tick`",
+                "negative_prompt": ""
+            }),
+        );
+        let formatted = assert_manual_roundtrip(&call);
+        assert!(formatted.starts_with(":image_gen:edit prompt="));
+        assert!(formatted.contains("image=i#1"));
+        assert!(formatted.contains("negative_prompt=\"\""));
+    }
+
+    #[test]
+    fn format_manual_tool_call_falls_back_to_json_for_nested_multiline_or_ambiguous_strings() {
+        // Nested array/object (e.g. read_file files array)
+        let nested = make_call(
+            "read_file",
+            serde_json::json!({
+                "files": [{ "file_path": "src/main.rs", "start_line": 1, "end_line": 20 }]
+            }),
+        );
+        let nested_fmt = assert_manual_roundtrip(&nested);
+        assert!(nested_fmt.starts_with(":read_file {"));
+
+        // Multiline string
+        let multiline = make_call(
+            "image_gen",
+            serde_json::json!({
+                "action": "txt2img",
+                "prompt": "line one\nline two"
+            }),
+        );
+        let multi_fmt = assert_manual_roundtrip(&multiline);
+        assert!(multi_fmt.starts_with(":image_gen {"));
+
+        // String whose text looks like a number / bool / JSON
+        let ambiguous = make_call(
+            "search",
+            serde_json::json!({
+                "pattern": "12345"
+            }),
+        );
+        let ambig_fmt = assert_manual_roundtrip(&ambiguous);
+        assert!(ambig_fmt.starts_with(":search {"));
+    }
+
+    #[test]
+    fn format_manual_tool_call_handles_empty_args_and_action_only() {
+        let action_only = make_call("plan", serde_json::json!({ "action": "list" }));
+        assert_eq!(assert_manual_roundtrip(&action_only), ":plan:list");
+
+        let empty = make_call("memory", serde_json::json!({}));
+        assert_eq!(format_manual_tool_call(&empty), ":memory");
     }
 }

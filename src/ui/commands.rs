@@ -33,6 +33,10 @@ impl TuiApp {
     fn record_prompt_and_clear(&mut self, raw_prompt: &str) {
         self.prompt_history_idx = None;
         if !raw_prompt.trim().is_empty() {
+            // Once manually submitted, this entry lives in the persisted
+            // prompt history rather than the session-only model tool overlay.
+            self.session_tool_history
+                .retain(|entry| entry.command != raw_prompt);
             self.prompt_history.retain(|entry| entry != raw_prompt);
             self.prompt_history.push(raw_prompt.to_string());
             let limit = self.config.app.prompt_history_limit;

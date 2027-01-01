@@ -1717,6 +1717,14 @@ pub struct AppSettings {
     /// history table in `archon.db`. Set to `0` to disable persistence.
     /// Default is `1000`.
     pub prompt_history_limit: usize,
+    /// Model-initiated tools whose executed calls are appended to the active
+    /// session's in-memory prompt history as repeatable `:tool ...` commands
+    /// (so `Up` + `Enter` in the prompt box can re-run or tweak them).
+    /// Supports concrete tool names, `@group` references, `"*"`, and
+    /// left-to-right `!` negations (e.g. `["image_gen", "video_gen"]` or
+    /// `["@media"]`). Entries are kept session-only and are not persisted to
+    /// `archon.db` unless you manually submit them. Default is empty.
+    pub tool_history_tools: Vec<String>,
     pub skills_dir: String,
     /// Optional default compaction-guide skill name used by `/compact` when no
     /// explicit `@name` is given (e.g. `compact_skill = "compact"`).
@@ -2063,6 +2071,7 @@ impl Default for AppSettings {
             max_msg_lines: 25,
             history_dir: "~/.local/share/archon/sessions".into(),
             prompt_history_limit: 1000,
+            tool_history_tools: Vec::new(),
             skills_dir: "~/.config/archon/skills".into(),
             compact_skill: None,
             completion_popover: true,
@@ -2497,14 +2506,18 @@ impl Config {
         Ok(())
     }
 
-    /// Returns `@group` entries in `enabled_tools` or `core_tools` (including
-    /// negated `!@group` entries) that do not resolve against the current
-    /// `[tool_groups]` definitions.
+    /// Returns `@group` entries in `enabled_tools`, `core_tools`, or
+    /// `tool_history_tools` (including negated `!@group` entries) that do not
+    /// resolve against the current `[tool_groups]` definitions.
     ///
     /// An empty result means all group references are valid (or no groups are used).
     pub fn unresolved_group_refs(&self) -> Vec<String> {
         let mut unknown = Vec::new();
-        for list in [&self.app.enabled_tools, &self.app.core_tools] {
+        for list in [
+            &self.app.enabled_tools,
+            &self.app.core_tools,
+            &self.app.tool_history_tools,
+        ] {
             if let Err(entries) = validate_tool_spec_list_with_negations(list, &self.tool_groups) {
                 for e in entries {
                     if e.starts_with('@') && !unknown.iter().any(|u| u == &e) {
@@ -2516,12 +2529,16 @@ impl Config {
         unknown
     }
 
-    /// Returns unrecognized non-`@group` tool entries in `enabled_tools` or
-    /// `core_tools` (e.g. typos like `!browsre` or a bare `!`).
+    /// Returns unrecognized non-`@group` tool entries in `enabled_tools`,
+    /// `core_tools`, or `tool_history_tools` (e.g. typos like `!browsre` or a bare `!`).
     #[must_use]
     pub fn unresolved_tool_names(&self) -> Vec<String> {
         let mut unknown = Vec::new();
-        for list in [&self.app.enabled_tools, &self.app.core_tools] {
+        for list in [
+            &self.app.enabled_tools,
+            &self.app.core_tools,
+            &self.app.tool_history_tools,
+        ] {
             if let Err(entries) = validate_tool_spec_list_with_negations(list, &self.tool_groups) {
                 for e in entries {
                     if !e.starts_with('@') && !unknown.iter().any(|u| u == &e) {
@@ -2531,6 +2548,17 @@ impl Config {
             }
         }
         unknown
+    }
+
+    /// Returns `true` when executed model calls to `tool_name` should be added
+    /// to the active session's in-memory prompt history as repeatable `:tool`
+    /// commands (configured via `app.tool_history_tools`).
+    #[must_use]
+    pub fn records_tool_in_history(&self, tool_name: &str) -> bool {
+        if self.app.tool_history_tools.is_empty() {
+            return false;
+        }
+        tool_list_contains(&self.app.tool_history_tools, tool_name, &self.tool_groups)
     }
 
     /// Returns tool keys under `[knowledge.tools.*]` that do not match any
@@ -4048,5 +4076,30 @@ default_timeout_secs = 30
 
         let unknown = toml::from_str::<VoiceSettings>(r#"unknown_field = 123"#);
         assert!(unknown.is_err());
+    }
+
+    #[test]
+    fn tool_history_tools_supports_groups_wildcards_negations_and_validation() {
+        let mut cfg = Config::default();
+        assert!(cfg.app.tool_history_tools.is_empty());
+        assert!(!cfg.records_tool_in_history("image_gen"));
+
+        cfg.tool_groups.insert(
+            "media".into(),
+            vec!["image_gen".into(), "video_gen".into(), "audio_gen".into()],
+        );
+        cfg.app.tool_history_tools = vec!["@media".into(), "!audio_gen".into(), "tts".into()];
+
+        assert!(cfg.records_tool_in_history("image_gen"));
+        assert!(cfg.records_tool_in_history("video_gen"));
+        assert!(!cfg.records_tool_in_history("audio_gen"));
+        assert!(cfg.records_tool_in_history("tts"));
+        assert!(!cfg.records_tool_in_history("read_file"));
+        assert!(cfg.unresolved_group_refs().is_empty());
+        assert!(cfg.unresolved_tool_names().is_empty());
+
+        cfg.app.tool_history_tools = vec!["@missing_group".into(), "bogus_tool".into()];
+        assert_eq!(cfg.unresolved_group_refs(), vec!["@missing_group"]);
+        assert_eq!(cfg.unresolved_tool_names(), vec!["bogus_tool"]);
     }
 }

@@ -827,6 +827,7 @@ impl CoreEngine {
             summary: sig.clone(),
             label,
         });
+        let _ = self.tx.send(EngineEvent::ModelToolExecuted(call.clone()));
 
         let needs_injected_knowledge = call.function.name == tools::LOAD_TOOLS_NAME
             || call.function.name == <tools::knowledge::Tool as tools::ToolMeta>::NAME;
