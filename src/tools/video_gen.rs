@@ -521,8 +521,8 @@ fn resolve_user_loras(args: &VideoGenArgs) -> Vec<ResolvedLora> {
 }
 
 fn resolve_video_params(args: &VideoGenArgs) -> Result<ResolvedVideo> {
-    if args.prompt.trim().is_empty() {
-        bail!("A non-empty `prompt` is required for video_gen (txt2vid or img2vid).");
+    if args.prompt.trim().is_empty() && args.prompts.as_ref().is_none_or(|p| p.is_empty()) {
+        bail!("A non-empty `prompt` is required for video_gen (motion_chain may use `prompts` instead).");
     }
 
     let fps = args.fps.unwrap_or(DEFAULT_FPS);
@@ -3868,6 +3868,17 @@ mod tests {
         .unwrap();
         let ok2 = resolve_motion_chain_params(&args).unwrap();
         assert_eq!(ok2.prompts, vec!["a".to_string(), "b".to_string()]);
+
+        // motion_chain allows an empty prompt when prompts is provided
+        let args: VideoGenArgs = serde_json::from_value(json!({
+            "action": "motion_chain",
+            "prompt": "",
+            "segments": 2,
+            "prompts": ["a", "b"]
+        }))
+        .unwrap();
+        let ok3 = resolve_motion_chain_params(&args).unwrap();
+        assert_eq!(ok3.prompts, vec!["a".to_string(), "b".to_string()]);
 
         // default: single prompt broadcasts to every segment
         let args: VideoGenArgs = serde_json::from_value(json!({
