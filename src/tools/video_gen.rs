@@ -162,7 +162,7 @@ pub struct VideoGenArgs {
     /// Random seed. Omit to use a fresh random seed on every run.
     #[serde(default)]
     seed: Option<u64>,
-    /// Sampling steps (default `20`, or `8` when `turbo=true`).
+    /// Sampling steps (default `8`, or `20` when `turbo=false`).
     #[serde(default)]
     steps: Option<u32>,
     /// Sampler name (default `"res_multistep"`).
@@ -176,7 +176,7 @@ pub struct VideoGenArgs {
     denoise: Option<f64>,
     /// Enable the MiniMax H3 turbo/lightning LoRA (`8` steps by default instead
     /// of `20`). Auto-loads the default turbo LoRA at strength 1.0 — no filename
-    /// needed. Default is `false`.
+    /// needed. Default is `true`; pass `turbo=false` for full quality.
     #[serde(default)]
     turbo: Option<bool>,
     /// Custom turbo LoRA filename when `turbo=true` (default
@@ -487,7 +487,7 @@ fn resolve_video_params(args: &VideoGenArgs) -> Result<ResolvedVideo> {
         resolve_video_dimensions(args.width, args.height, &args.aspect_ratio)?;
     let (length, effective_duration) = resolve_frame_length(args.length, args.duration, fps)?;
 
-    let turbo = args.turbo.unwrap_or(false);
+    let turbo = args.turbo.unwrap_or(true);
     let turbo_lora_name = str_or_default(&args.turbo_lora_name, DEFAULT_TURBO_LORA);
     let turbo_strength = args.turbo_strength.unwrap_or(DEFAULT_TURBO_STRENGTH);
     let default_steps = if turbo {
@@ -1875,7 +1875,7 @@ pub struct Tool;
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "video_gen";
-    const DESCRIPTION: &'static str = "Generate videos with native stereo audio via a local or remote ComfyUI server using MiniMax H3 (configured under `[comfyui]` in config). For all local `ffmpeg`/`ffprobe` operations (`info`, `retime` to 24fps, `trim`, `resize`, `crop`, `extract_frame`, `stitch`, etc.), use `video_ops`. Output resolution and aspect ratio are always predetermined (shorter side fixed at 768px, multiple of 32: default 1376x768 for ~16:9 landscape, or pass `aspect_ratio=\"3:4\"` / `width=768, height=1024` for 3:4 portrait) — external input images never dictate output dimensions. Actions: `txt2vid` (text-to-video with audio, t2va; default 1376x768, 5s @ 24fps), `img2vid` (first-frame and/or last-frame image-to-video with audio, fl2va; pass `first_frame=` and/or `last_frame=` — accepts local paths, ComfyUI filenames, or session selectors `i#N`, `attachment`, `attachment:1`, `last_generated`; omitting both uses the latest TUI attachment or last generated image; keyframes are scaled to the predetermined canvas via Lanczos-3 + center-crop without skewing, or bypassed on exact dimension match), `ref2vid` (Full-Reference mode, ref2va via `MiniMaxH3ReferenceToVideo`; accepts up to 9 `ref_images` [`<Picture 1..9>`, passed uncropped with `ref_image_size=\"match\"` or `\"max\"`], up to 3 `ref_videos` [`<Video 1..3>`, 2–15s @ 24fps — use `video_ops retime`/`trim` first if needed; `include_video_audio=true` by default pairs each soundtrack as `<Audio j>`; defaults `duration` to the first local reference video's duration when `duration`/`length` are omitted], and up to 3 standalone `ref_audios` [`<Audio j>` after video soundtracks]; auto-discovers a `*ref2va*` UNET from ComfyUI or uses `[comfyui] ref_unet_name` / `unet_name=`; use the 6-section Full-Reference prompt format from the `video_gen` knowledge collection's Full-Reference Mode Prompt Guide), `list_models` (list installed video models and LoRAs from ComfyUI, strictly scoped to `[comfyui.model_prefixes].video` and grouped by model family prefix; optionally filter with `folder=` and `query=`). Set `turbo=true` to enable the 8-step turbo LoRA (default `false`, 20 steps), and stack additional LoRAs via `lora_name` or `loras=[...]`. In interactive sessions, generation submits immediately and polls/downloads asynchronously in the background (pass `wait=true` to block until completion). Use `/jobs` to inspect or cancel Archon background tasks, or `comfyui` (`queue`, `history`, `interrupt`) to inspect/control ComfyUI directly.";
+    const DESCRIPTION: &'static str = "Generate videos with native stereo audio via a local or remote ComfyUI server using MiniMax H3 (configured under `[comfyui]` in config). For all local `ffmpeg`/`ffprobe` operations (`info`, `retime` to 24fps, `trim`, `resize`, `crop`, `extract_frame`, `stitch`, etc.), use `video_ops`. Output resolution and aspect ratio are always predetermined (shorter side fixed at 768px, multiple of 32: default 1376x768 for ~16:9 landscape, or pass `aspect_ratio=\"3:4\"` / `width=768, height=1024` for 3:4 portrait) — external input images never dictate output dimensions. Actions: `txt2vid` (text-to-video with audio, t2va; default 1376x768, 5s @ 24fps), `img2vid` (first-frame and/or last-frame image-to-video with audio, fl2va; pass `first_frame=` and/or `last_frame=` — accepts local paths, ComfyUI filenames, or session selectors `i#N`, `attachment`, `attachment:1`, `last_generated`; omitting both uses the latest TUI attachment or last generated image; keyframes are scaled to the predetermined canvas via Lanczos-3 + center-crop without skewing, or bypassed on exact dimension match), `ref2vid` (Full-Reference mode, ref2va via `MiniMaxH3ReferenceToVideo`; accepts up to 9 `ref_images` [`<Picture 1..9>`, passed uncropped with `ref_image_size=\"match\"` or `\"max\"`], up to 3 `ref_videos` [`<Video 1..3>`, 2–15s @ 24fps — use `video_ops retime`/`trim` first if needed; `include_video_audio=true` by default pairs each soundtrack as `<Audio j>`; defaults `duration` to the first local reference video's duration when `duration`/`length` are omitted], and up to 3 standalone `ref_audios` [`<Audio j>` after video soundtracks]; auto-discovers a `*ref2va*` UNET from ComfyUI or uses `[comfyui] ref_unet_name` / `unet_name=`; use the 6-section Full-Reference prompt format from the `video_gen` knowledge collection's Full-Reference Mode Prompt Guide), `list_models` (list installed video models and LoRAs from ComfyUI, strictly scoped to `[comfyui.model_prefixes].video` and grouped by model family prefix; optionally filter with `folder=` and `query=`). The 8-step turbo LoRA is enabled by default (pass `turbo=false` for full quality at 20 steps), and stack additional LoRAs via `lora_name` or `loras=[...]`. In interactive sessions, generation submits immediately and polls/downloads asynchronously in the background (pass `wait=true` to block until completion). Use `/jobs` to inspect or cancel Archon background tasks, or `comfyui` (`queue`, `history`, `interrupt`) to inspect/control ComfyUI directly.";
     const SUBACTIONS: &'static [&'static str] = &["txt2vid", "img2vid", "ref2vid", "list_models"];
     const DEFAULT_ACTION: Option<&'static str> = None;
     const PARAM_HINT: &'static str = "<txt2vid|img2vid|ref2vid|list_models> [prompt=...] [first_frame=...] [last_frame=...] [ref_images=[...]] [ref_videos=[...]] [ref_audios=[...]] [include_video_audio=true] [ref_image_size=match|max] [duration=5.0] [width=..] [height=..] [aspect_ratio=16:9]";
@@ -2209,8 +2209,9 @@ mod tests {
         assert_eq!(p.clip_type, "minimax");
         assert_eq!(p.video_vae_name, DEFAULT_VIDEO_VAE);
         assert_eq!(p.audio_vae_name, DEFAULT_AUDIO_VAE);
-        assert!(!p.turbo);
-        assert_eq!(p.steps, 20);
+        assert!(p.turbo);
+        assert_eq!(p.steps, 8);
+        assert_eq!(p.turbo_lora_name, DEFAULT_TURBO_LORA);
         assert_eq!(p.length, 124);
         assert_eq!(p.fps, 24.0);
         assert_eq!(p.width, 1376);
@@ -2224,6 +2225,17 @@ mod tests {
             "unexpected default video prefix: {}",
             p.filename_prefix
         );
+
+        // `turbo: false` restores the full-quality 20-step path with no turbo LoRA.
+        let full_args: VideoGenArgs = serde_json::from_value(json!({
+            "action": "txt2vid",
+            "prompt": "A slow dolly shot.",
+            "turbo": false
+        }))
+        .unwrap();
+        let pf = resolve_video_params(&full_args).unwrap();
+        assert!(!pf.turbo);
+        assert_eq!(pf.steps, 20);
 
         // `turbo: true` switches default steps to 8 and enables the turbo LoRA.
         let turbo_args: VideoGenArgs = serde_json::from_value(json!({
@@ -2251,7 +2263,8 @@ mod tests {
             "action": "txt2vid",
             "prompt": "Ocean waves crashing at dusk with gentle surf audio.",
             "seed": 12345,
-            "duration": 3.0
+            "duration": 3.0,
+            "turbo": false
         }))
         .unwrap();
         let p = resolve_video_params(&args).unwrap();
