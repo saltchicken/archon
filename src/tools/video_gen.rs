@@ -16,17 +16,18 @@ use super::{
     comfyui::{
         AspectMismatchMode, ComfyTimeouts, InputImageSource, LastGeneratedVideo, LoraSpec,
         ModelScope, ModelsListRequest, ResolvedLora, SavedMedia, SubmitSpec, api_url,
-        append_lora_triggers, build_client, chain_loras, compute_resize_plan,
-        find_node_id_by_class, format_list_models_label, format_prompt_label,
-        format_prompt_label_str, format_saved_media, insert_lanczos_center_scale,
-        last_generated_video_entry_for_path, list_models_for_scope, parse_aspect_ratio,
-        probe_input_image_dims, random_seed, resolve_filename_prefix,
-        resolve_input_audio_or_server, resolve_input_image, resolve_input_video_or_server,
-        resolve_lora_specs, resolve_video_output_dir, snap_dim, str_or_default,
-        submit_and_collect_full, submit_with_bg_support, upload_source,
+        append_lora_triggers, build_client, build_default_filename_prefix, cancel_comfy_prompt,
+        chain_loras, compute_resize_plan, emit_progress, find_node_id_by_class,
+        format_list_models_label, format_prompt_label, format_prompt_label_str, format_saved_media,
+        insert_lanczos_center_scale, last_generated_video_entry_for_path, list_models_for_scope,
+        parse_aspect_ratio, poll_history_and_download, probe_input_image_dims, random_seed,
+        resolve_filename_prefix, resolve_input_audio_or_server, resolve_input_image,
+        resolve_input_video_or_server, resolve_lora_specs, resolve_video_output_dir, snap_dim,
+        str_or_default, submit_prompt, submit_with_bg_support, upload_source,
     },
     video_media::{VideoProbeInfo, probe_video},
 };
+use crate::engine::{BackgroundTaskSpec, cancel_hook};
 use anyhow::{Context, Result, bail};
 use reqwest::Url;
 use schemars::JsonSchema;
@@ -34,6 +35,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 // ── MiniMax H3 defaults ──────────────────────────────────────────────────────
@@ -117,6 +119,14 @@ pub struct VideoGenArgs {
     /// every clip.
     #[serde(default)]
     prompts: Option<Vec<String>>,
+    /// For `motion_chain`: per-segment LoRA stacks (outer length must equal
+    /// `segments`). Each entry is a list of `{ name, strength?, trigger? }`
+    /// objects stacked after the turbo LoRA and any global `lora_name` /
+    /// `loras` for that clip (use `[]` for segments with no extra LoRAs). Each
+    /// entry's optional `trigger` phrase is appended to that segment's prompt
+    /// only.
+    #[serde(default)]
+    segment_loras: Option<Vec<Vec<LoraSpec>>>,
     /// First-frame keyframe image for `img2vid` (also accepted via alias `image`):
     /// a local image path, a filename already in ComfyUI's input folder, or a
     /// session selector (`"i#N"`, `"attachment"`, `"attachment:N"`,
@@ -303,7 +313,9 @@ pub struct VideoGenArgs {
     #[serde(default)]
     start_noise: Option<f64>,
     /// For `motion_chain`: chain folder under ComfyUI's output folder where
-    /// per-clip latents are saved/loaded (default `"h3_context"`).
+    /// per-clip latents are saved/loaded. Must be a safe relative path without
+    /// leading `/`, backslashes, or `..` segments. Defaults to a unique
+    /// timestamped subfolder under `h3_context/`.
     #[serde(default)]
     chain_folder: String,
     /// For `motion_chain`: frames after the join that also get full attention
@@ -521,8 +533,12 @@ fn resolve_user_loras(args: &VideoGenArgs) -> Vec<ResolvedLora> {
 }
 
 fn resolve_video_params(args: &VideoGenArgs) -> Result<ResolvedVideo> {
-    if args.prompt.trim().is_empty() && args.prompts.as_ref().is_none_or(|p| p.is_empty()) {
-        bail!("A non-empty `prompt` is required for video_gen (motion_chain may use `prompts` instead).");
+    let has_motion_chain_prompts = matches!(args.action, VideoGenAction::MotionChain)
+        && args.prompts.as_ref().is_some_and(|p| !p.is_empty());
+    if args.prompt.trim().is_empty() && !has_motion_chain_prompts {
+        bail!(
+            "A non-empty `prompt` is required for video_gen (motion_chain may pass non-empty `prompts` instead)."
+        );
     }
 
     let fps = args.fps.unwrap_or(DEFAULT_FPS);
@@ -582,7 +598,17 @@ fn resolve_video_params(args: &VideoGenArgs) -> Result<ResolvedVideo> {
         filename_prefix: resolve_filename_prefix(
             &args.filename_prefix,
             Some(DEFAULT_FILENAME_SUBDIR),
-            &args.prompt,
+            if !args.prompt.trim().is_empty() {
+                &args.prompt
+            } else if matches!(args.action, VideoGenAction::MotionChain) {
+                args.prompts
+                    .as_ref()
+                    .and_then(|p| p.first())
+                    .map(String::as_str)
+                    .unwrap_or("")
+            } else {
+                ""
+            },
             DEFAULT_FILENAME_FALLBACK,
         ),
     })
@@ -1806,6 +1832,9 @@ struct ResolvedMotionChain {
     base: ResolvedVideo,
     /// One prompt per segment (index = clip_index).
     prompts: Vec<String>,
+    /// Extra LoRA stacks per segment (index = clip_index), stacked after
+    /// `base.loras`.
+    segment_loras: Vec<Vec<ResolvedLora>>,
     /// Server-side filenames for `LoadImage` (`<Picture 1..=N>`).
     ref_images: Vec<String>,
     ref_image_size: String,
@@ -1818,6 +1847,58 @@ struct ResolvedMotionChain {
     start_noise: f64,
     chain_folder: String,
     dense_after: u32,
+}
+
+fn resolve_chain_folder(raw: &str, primary_prompt: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(build_default_filename_prefix(
+            Some("h3_context"),
+            primary_prompt,
+            DEFAULT_FILENAME_FALLBACK,
+        ));
+    }
+    if trimmed.starts_with('/') || trimmed.contains('\\') || trimmed.contains('\0') {
+        bail!(
+            "Invalid `chain_folder`: '{trimmed}'. Expected a relative path under ComfyUI's output folder without leading `/`, backslashes, or `..` segments."
+        );
+    }
+    let without_trailing = trimmed.trim_end_matches('/');
+    if without_trailing.is_empty() {
+        bail!("Invalid `chain_folder`: '{trimmed}'. Expected a non-empty relative path.");
+    }
+    let mut parts = Vec::new();
+    for part in without_trailing.split('/') {
+        if part.is_empty() || part == "." || part == ".." {
+            bail!(
+                "Invalid `chain_folder`: '{trimmed}'. Path must not contain empty, `.`, or `..` segments."
+            );
+        }
+        if part.chars().any(char::is_control) {
+            bail!("Invalid `chain_folder`: '{trimmed}'. Path must not contain control characters.");
+        }
+        parts.push(part);
+    }
+    Ok(parts.join("/"))
+}
+
+fn resolve_segment_loras(args: &VideoGenArgs, segments: u32) -> Result<Vec<Vec<ResolvedLora>>> {
+    match args.segment_loras.as_ref() {
+        Some(lists) => {
+            if lists.len() != segments as usize {
+                bail!(
+                    "`segment_loras` must have exactly one entry per segment (got {}, expected {}).",
+                    lists.len(),
+                    segments
+                );
+            }
+            Ok(lists
+                .iter()
+                .map(|list| resolve_lora_specs(list, DEFAULT_LORA_STRENGTH))
+                .collect())
+        }
+        None => Ok(vec![Vec::new(); segments as usize]),
+    }
 }
 
 fn resolve_motion_chain_params(args: &VideoGenArgs) -> Result<ResolvedMotionChain> {
@@ -1862,14 +1943,25 @@ fn resolve_motion_chain_params(args: &VideoGenArgs) -> Result<ResolvedMotionChai
                     segments
                 );
             }
-            list.clone()
+            let trimmed: Vec<String> = list.iter().map(|s| s.trim().to_string()).collect();
+            if let Some((i, _)) = trimmed.iter().enumerate().find(|(_, s)| s.is_empty()) {
+                bail!("`prompts[{i}]` must be non-empty.");
+            }
+            trimmed
         }
         None => vec![base.prompt.clone(); segments as usize],
     };
+    let segment_loras = resolve_segment_loras(args, segments)?;
+    let primary_prompt = prompts
+        .first()
+        .map(String::as_str)
+        .unwrap_or(base.prompt.as_str());
+    let chain_folder = resolve_chain_folder(&args.chain_folder, primary_prompt)?;
 
     Ok(ResolvedMotionChain {
         base,
         prompts,
+        segment_loras,
         ref_images: Vec::new(),
         ref_image_size: resolve_ref_image_size(&args.ref_image_size)?,
         segments,
@@ -1879,7 +1971,7 @@ fn resolve_motion_chain_params(args: &VideoGenArgs) -> Result<ResolvedMotionChai
         geiru_drop: args.geiru_drop.unwrap_or(false),
         refine_steps,
         start_noise,
-        chain_folder: str_or_default(&args.chain_folder, "h3_context"),
+        chain_folder,
         dense_after,
     })
 }
@@ -1925,12 +2017,17 @@ fn build_motion_chain_graph(p: &ResolvedMotionChain, clip_index: u32) -> Value {
         json!({ "class_type": "VAELoader", "inputs": { "vae_name": p.base.audio_vae_name } }),
     );
 
-    // Optional turbo LoRA + user LoRA chain.
+    // Optional turbo LoRA + global user LoRA chain + per-segment LoRA chain.
+    let seg_loras = p
+        .segment_loras
+        .get(clip_index as usize)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
     let mut lora_pairs: Vec<(String, f64)> = Vec::new();
     if p.base.turbo {
         lora_pairs.push((p.base.turbo_lora_name.clone(), p.base.turbo_strength));
     }
-    for lora in &p.base.loras {
+    for lora in p.base.loras.iter().chain(seg_loras.iter()) {
         lora_pairs.push((lora.name.clone(), lora.strength));
     }
     let model_out = chain_loras(&mut graph, &mut new_id, json!([unet_id, 0]), &lora_pairs);
@@ -1973,7 +2070,8 @@ fn build_motion_chain_graph(p: &ResolvedMotionChain, clip_index: u32) -> Value {
     );
 
     // ref2va conditioning + latent.
-    let prompt_text = append_lora_triggers(&p.prompts[clip_index as usize], &p.base.loras);
+    let prompt_with_base = append_lora_triggers(&p.prompts[clip_index as usize], &p.base.loras);
+    let prompt_text = append_lora_triggers(&prompt_with_base, seg_loras);
     let mut h3_inputs = serde_json::Map::new();
     h3_inputs.insert("clip".to_string(), json!([clip_id, 0]));
     h3_inputs.insert("vae".to_string(), json!([video_vae_id, 0]));
@@ -2233,12 +2331,282 @@ fn build_motion_chain_graph(p: &ResolvedMotionChain, clip_index: u32) -> Value {
     Value::Object(graph)
 }
 
+struct MotionChainClipOutcome {
+    clip_index: u32,
+    seed: u64,
+    save_node_id: Option<String>,
+    media: Vec<SavedMedia>,
+}
+
+fn motion_chain_seed_for_clip(base_seed: Option<u64>, clip_index: u32) -> u64 {
+    match base_seed {
+        Some(s) => s.wrapping_add(u64::from(clip_index)),
+        None => random_seed(),
+    }
+}
+
+fn format_motion_chain_result(
+    base: &Url,
+    p: &ResolvedMotionChain,
+    outcomes: &[MotionChainClipOutcome],
+) -> String {
+    let saved_clips = outcomes
+        .iter()
+        .filter(|o| o.media.iter().any(|m| m.local_path.is_some()))
+        .count();
+    let has_download_errors = outcomes
+        .iter()
+        .any(|o| o.media.is_empty() || o.media.iter().any(|m| m.local_path.is_none()));
+    let noun = if p.segments == 1 { "" } else { "s" };
+    let mut out = if !has_download_errors && outcomes.len() == p.segments as usize {
+        format!(
+            "Generated {} motion-chain clip{noun} ({}x{}, {} frames @ {}fps, chain folder `{}`).\n",
+            p.segments, p.base.width, p.base.height, p.base.length, p.base.fps, p.chain_folder
+        )
+    } else {
+        format!(
+            "Completed {} motion-chain clip{noun} with download errors ({saved_clips}/{} saved locally; {}x{}, {} frames @ {}fps, chain folder `{}`).\n",
+            p.segments,
+            p.segments,
+            p.base.width,
+            p.base.height,
+            p.base.length,
+            p.base.fps,
+            p.chain_folder
+        )
+    };
+    for outcome in outcomes {
+        let seg_loras = p
+            .segment_loras
+            .get(outcome.clip_index as usize)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if seg_loras.is_empty() {
+            let _ = writeln!(
+                out,
+                "  clip {} (seed={}):",
+                outcome.clip_index + 1,
+                outcome.seed
+            );
+        } else {
+            let lora_summary = seg_loras
+                .iter()
+                .map(|l| format!("{}@{}", l.name, l.strength))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = writeln!(
+                out,
+                "  clip {} (seed={}, segment_loras=[{lora_summary}]):",
+                outcome.clip_index + 1,
+                outcome.seed
+            );
+        }
+        if outcome.media.is_empty() {
+            let _ = writeln!(out, "    (no video outputs returned)");
+        } else {
+            format_saved_media(&mut out, base, &outcome.media, "video", true);
+        }
+    }
+    out.trim_end().to_string()
+}
+
+fn format_motion_chain_partial_error(
+    err: anyhow::Error,
+    p: &ResolvedMotionChain,
+    failed_clip_index: u32,
+    completed: &[MotionChainClipOutcome],
+) -> anyhow::Error {
+    let mut msg = format!(
+        "Motion chain failed on clip {}/{} (chain folder `{}`): {err:#}",
+        failed_clip_index + 1,
+        p.segments,
+        p.chain_folder
+    );
+    if !completed.is_empty() {
+        msg.push_str("\nAlready completed clip(s) before failure:");
+        for outcome in completed {
+            let local_paths: Vec<String> = outcome
+                .media
+                .iter()
+                .filter_map(|m| m.local_path.as_ref().map(|lp| lp.display().to_string()))
+                .collect();
+            if !local_paths.is_empty() {
+                let _ = write!(
+                    msg,
+                    "\n  clip {}: {}",
+                    outcome.clip_index + 1,
+                    local_paths.join(", ")
+                );
+            } else if let Some(first) = outcome.media.first() {
+                let reason = first.download_error.as_deref().unwrap_or("not downloaded");
+                let _ = write!(
+                    msg,
+                    "\n  clip {}: {} (download failed: {reason})",
+                    outcome.clip_index + 1,
+                    first.filename
+                );
+            } else {
+                let _ = write!(
+                    msg,
+                    "\n  clip {}: (no video outputs returned)",
+                    outcome.clip_index + 1
+                );
+            }
+        }
+    }
+    anyhow::anyhow!(msg)
+}
+
+fn record_last_saved_motion_clip(
+    session_id: Option<&str>,
+    params: &ResolvedVideo,
+    outcomes: &[MotionChainClipOutcome],
+) {
+    if let Some(last) = outcomes
+        .iter()
+        .rev()
+        .find(|o| o.media.iter().any(|m| m.local_path.is_some()))
+    {
+        record_video_outputs(
+            session_id,
+            params,
+            None,
+            last.save_node_id.as_deref(),
+            &[],
+            &last.media,
+        );
+    }
+}
+
+fn format_motion_chain_queued(p: &ResolvedMotionChain) -> String {
+    let mut out = format!(
+        "  segments: {}  size: {}x{}  duration/clip: {:.2}s ({} frames @ {}fps)\n  chain_folder: {}\n  context_length: {}  audio_context_length: {}  geiru_drop: {}  refine_steps: {}  start_noise: {}",
+        p.segments,
+        p.base.width,
+        p.base.height,
+        p.base.effective_duration,
+        p.base.length,
+        p.base.fps,
+        p.chain_folder,
+        p.context_length,
+        p.audio_context_length,
+        p.geiru_drop,
+        p.refine_steps,
+        p.start_noise
+    );
+    let seg_lora_clips = p.segment_loras.iter().filter(|l| !l.is_empty()).count();
+    if seg_lora_clips > 0 {
+        let _ = write!(
+            out,
+            "\n  segment_loras: configured on {seg_lora_clips}/{} clip(s)",
+            p.segments
+        );
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_motion_chain_loop<F>(
+    client: reqwest::Client,
+    base: Url,
+    mut resolved: ResolvedMotionChain,
+    base_seed: Option<u64>,
+    timeouts: ComfyTimeouts,
+    output_dir: PathBuf,
+    session_id: Option<String>,
+    first_clip: Option<(String, Option<String>, u64)>,
+    active_prompt_id: Option<Arc<Mutex<Option<String>>>>,
+    mut on_progress: F,
+) -> Result<String>
+where
+    F: FnMut(String),
+{
+    let segments = resolved.segments;
+    let mut outcomes: Vec<MotionChainClipOutcome> = Vec::with_capacity(segments as usize);
+    let mut pending_first = first_clip;
+
+    for clip_index in 0..segments {
+        let (prompt_id, save_video_node_id, clip_seed) = match pending_first.take() {
+            Some(first) => first,
+            None => {
+                let seed = motion_chain_seed_for_clip(base_seed, clip_index);
+                resolved.base.seed = seed;
+                let graph = build_motion_chain_graph(&resolved, clip_index);
+                let save_id = find_node_id_by_class(&graph, "SaveVideo");
+                let pid = match submit_prompt(&client, &base, graph, timeouts.request_secs).await {
+                    Ok(pid) => pid,
+                    Err(e) => {
+                        record_last_saved_motion_clip(
+                            session_id.as_deref(),
+                            &resolved.base,
+                            &outcomes,
+                        );
+                        return Err(format_motion_chain_partial_error(
+                            e, &resolved, clip_index, &outcomes,
+                        ));
+                    }
+                };
+                (pid, save_id, seed)
+            }
+        };
+
+        if let Some(active) = active_prompt_id.as_ref()
+            && let Ok(mut guard) = active.lock()
+        {
+            *guard = Some(prompt_id.clone());
+        }
+        on_progress(format!(
+            "clip {}/{segments} submitted (prompt_id={prompt_id})",
+            clip_index + 1
+        ));
+
+        let poll = match poll_history_and_download(
+            &client,
+            &base,
+            &prompt_id,
+            timeouts,
+            &output_dir,
+            VIDEO_OUTPUT_KEYS,
+            save_video_node_id.as_deref(),
+            "video",
+            |status| on_progress(format!("clip {}/{segments}: {status}", clip_index + 1)),
+        )
+        .await
+        {
+            Ok(p) => p,
+            Err(e) => {
+                record_last_saved_motion_clip(session_id.as_deref(), &resolved.base, &outcomes);
+                return Err(format_motion_chain_partial_error(
+                    e, &resolved, clip_index, &outcomes,
+                ));
+            }
+        };
+
+        outcomes.push(MotionChainClipOutcome {
+            clip_index,
+            seed: clip_seed,
+            save_node_id: save_video_node_id,
+            media: poll.media,
+        });
+    }
+
+    if let Some(active) = active_prompt_id.as_ref()
+        && let Ok(mut guard) = active.lock()
+    {
+        *guard = None;
+    }
+    record_last_saved_motion_clip(session_id.as_deref(), &resolved.base, &outcomes);
+    Ok(format_motion_chain_result(&base, &resolved, &outcomes))
+}
+
 /// Generate a multi-clip video by chaining MiniMax H3 ref2va clips with motion
 /// context. Each clip is a separate ComfyUI run: clip N+1 loads clip N's saved
 /// latent, so motion and sound carry across the join.
 async fn run_motion_chain(args: &VideoGenArgs, ctx: &ToolContext) -> Result<String> {
     if args.ref_images.is_empty() {
-        bail!("`motion_chain` requires at least one reference image in `ref_images` (ref2va base).");
+        bail!(
+            "`motion_chain` requires at least one reference image in `ref_images` (ref2va base)."
+        );
     }
     if args.ref_images.len() > MAX_REF_IMAGES {
         bail!(
@@ -2266,53 +2634,88 @@ async fn run_motion_chain(args: &VideoGenArgs, ctx: &ToolContext) -> Result<Stri
 
     let output_dir = resolve_video_output_dir(&ctx.config.comfyui, &ctx.root);
     let session_id = ctx.session_id.clone();
-    let segments = resolved.segments;
+    let base_seed = args.seed;
+    let run_in_background = !args.wait.unwrap_or(false);
 
-    let mut clip_paths: Vec<String> = Vec::new();
-    let mut last_saved: Vec<SavedMedia> = Vec::new();
+    if run_in_background
+        && let Some(spawner) = ctx.bg_tasks.as_ref()
+        && let Some(bg_session_id) = session_id.clone()
+    {
+        let first_seed = motion_chain_seed_for_clip(base_seed, 0);
+        resolved.base.seed = first_seed;
+        let first_graph = build_motion_chain_graph(&resolved, 0);
+        let first_save_node_id = find_node_id_by_class(&first_graph, "SaveVideo");
+        let first_prompt_id =
+            submit_prompt(&client, &base, first_graph, timeouts.request_secs).await?;
 
-    for clip_index in 0..segments {
-        resolved.base.seed = match args.seed {
-            Some(s) => s.wrapping_add(u64::from(clip_index)),
-            None => random_seed(),
-        };
-        let graph = build_motion_chain_graph(&resolved, clip_index);
-        let save_video_node_id = find_node_id_by_class(&graph, "SaveVideo");
-        let poll = submit_and_collect_full(
-            &client,
-            &base,
-            graph,
-            timeouts,
-            &output_dir,
-            VIDEO_OUTPUT_KEYS,
-            save_video_node_id.as_deref(),
-            "video",
-        )
-        .await?;
-        for m in &poll.media {
-            if let Some(path) = &m.local_path {
-                clip_paths.push(path.display().to_string());
-            }
-        }
-        last_saved = poll.media;
+        let active_prompt_id = Arc::new(Mutex::new(Some(first_prompt_id.clone())));
+        let cancel_prompt_holder = Arc::clone(&active_prompt_id);
+        let cancel_client = client.clone();
+        let cancel_base = base.clone();
+
+        let label_prompt = resolved
+            .prompts
+            .first()
+            .map(String::as_str)
+            .unwrap_or(resolved.base.prompt.as_str());
+        let label = format_prompt_label_str("motion_chain", label_prompt);
+        let queued_summary = format_motion_chain_queued(&resolved);
+        let segments = resolved.segments;
+        let first_prompt_id_bg = first_prompt_id.clone();
+
+        let job_id = spawner.spawn_with_cancel(
+            BackgroundTaskSpec {
+                session_id: bg_session_id,
+                tool_name: "video_gen:motion_chain".to_string(),
+                label,
+                include_in_context: true,
+                external_key: None,
+                quiet_on_success: false,
+            },
+            Some(cancel_hook(move || {
+                let pid = cancel_prompt_holder.lock().ok().and_then(|mut g| g.take());
+                async move {
+                    if let Some(prompt_id) = pid {
+                        cancel_comfy_prompt(cancel_client, cancel_base, prompt_id).await;
+                    }
+                }
+            })),
+            move |progress| async move {
+                execute_motion_chain_loop(
+                    client,
+                    base,
+                    resolved,
+                    base_seed,
+                    timeouts,
+                    output_dir,
+                    session_id,
+                    Some((first_prompt_id_bg, first_save_node_id, first_seed)),
+                    Some(active_prompt_id),
+                    |status| progress.report(status),
+                )
+                .await
+            },
+        );
+
+        return Ok(format!(
+            "Queued MiniMax H3 motion chain ({segments} clip{}) in background (job={job_id}, first prompt_id={first_prompt_id}).\n{queued_summary}\n\nClip paths will appear in chat automatically once the chain finishes (use `/jobs` to monitor or cancel the active clip).",
+            if segments == 1 { "" } else { "s" }
+        ));
     }
 
-    record_video_outputs(session_id.as_deref(), &resolved.base, None, None, &[], &last_saved);
-
-    let mut out = format!(
-        "Generated {} motion-chain clip{} ({}x{}, {} frames @ {}fps, chain folder `{}`).\n",
-        segments,
-        if segments == 1 { "" } else { "s" },
-        resolved.base.width,
-        resolved.base.height,
-        resolved.base.length,
-        resolved.base.fps,
-        resolved.chain_folder
-    );
-    for (i, path) in clip_paths.iter().enumerate() {
-        let _ = writeln!(out, "  clip {}: {}", i + 1, path);
-    }
-    Ok(out)
+    execute_motion_chain_loop(
+        client,
+        base,
+        resolved,
+        base_seed,
+        timeouts,
+        output_dir,
+        session_id,
+        None,
+        None,
+        emit_progress,
+    )
+    .await
 }
 
 /// List installed video-generation models on ComfyUI, strictly scoped to
@@ -2439,10 +2842,16 @@ pub struct Tool;
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "video_gen";
-    const DESCRIPTION: &'static str = "Generate videos with native stereo audio via a local or remote ComfyUI server using MiniMax H3 (configured under `[comfyui]` in config). For all local `ffmpeg`/`ffprobe` operations (`info`, `retime` to 24fps, `trim`, `resize`, `crop`, `extract_frame`, `stitch`, etc.), use `video_ops`. Output resolution and aspect ratio are always predetermined (shorter side fixed at 768px, multiple of 32: default 1376x768 for ~16:9 landscape, or pass `aspect_ratio=\"3:4\"` / `width=768, height=1024` for 3:4 portrait) — external input images never dictate output dimensions. Actions: `txt2vid` (text-to-video with audio, t2va; default 1376x768, 5s @ 24fps), `img2vid` (first-frame and/or last-frame image-to-video with audio, fl2va; pass `first_frame=` and/or `last_frame=` — accepts local paths, ComfyUI filenames, or session selectors `i#N`, `attachment`, `attachment:1`, `last_generated`; omitting both uses the latest TUI attachment or last generated image; keyframes are scaled to the predetermined canvas via Lanczos-3 + center-crop without skewing, or bypassed on exact dimension match), `ref2vid` (Full-Reference mode, ref2va via `MiniMaxH3ReferenceToVideo`; accepts up to 9 `ref_images` [`<Picture 1..9>`, passed uncropped with `ref_image_size=\"match\"` or `\"max\"`], up to 3 `ref_videos` [`<Video 1..3>`, 2–15s @ 24fps — use `video_ops retime`/`trim` first if needed; `include_video_audio=true` by default pairs each soundtrack as `<Audio j>`; defaults `duration` to the first local reference video's duration when `duration`/`length` are omitted], and up to 3 standalone `ref_audios` [`<Audio j>` after video soundtracks]; auto-discovers a `*ref2va*` UNET from ComfyUI or uses `[comfyui] ref_unet_name` / `unet_name=`; use the 6-section Full-Reference prompt format from the `video_gen` knowledge collection's Full-Reference Mode Prompt Guide), `motion_chain` (multi-clip chaining via `MiniMaxH3MotionContext`: generates `segments` ref2va clips where each clip continues from the previous clip's saved motion-context latent so motion and sound carry across the join; pass `ref_images` (ref2va base), `segments` (default 5), `context_length` (default 22), `geiru_drop`, `refine_steps`, `chain_folder`; each clip is a separate ComfyUI run and all clip paths are returned), `list_models` (list installed video models and LoRAs from ComfyUI, strictly scoped to `[comfyui.model_prefixes].video` and grouped by model family prefix; optionally filter with `folder=` and `query=`). The 8-step turbo LoRA is enabled by default (pass `turbo=false` for full quality at 20 steps), and stack additional LoRAs via `lora_name` or `loras=[...]`. In interactive sessions, generation submits immediately and polls/downloads asynchronously in the background (pass `wait=true` to block until completion). Use `/jobs` to inspect or cancel Archon background tasks, or `comfyui` (`queue`, `history`, `interrupt`) to inspect/control ComfyUI directly.";
-    const SUBACTIONS: &'static [&'static str] = &["txt2vid", "img2vid", "ref2vid", "motion_chain", "list_models"];
+    const DESCRIPTION: &'static str = "Generate videos with native stereo audio via a local or remote ComfyUI server using MiniMax H3 (configured under `[comfyui]` in config). For all local `ffmpeg`/`ffprobe` operations (`info`, `retime` to 24fps, `trim`, `resize`, `crop`, `extract_frame`, `stitch`, etc.), use `video_ops`. Output resolution and aspect ratio are always predetermined (shorter side fixed at 768px, multiple of 32: default 1376x768 for ~16:9 landscape, or pass `aspect_ratio=\"3:4\"` / `width=768, height=1024` for 3:4 portrait) — external input images never dictate output dimensions. Actions: `txt2vid` (text-to-video with audio, t2va; default 1376x768, 5s @ 24fps), `img2vid` (first-frame and/or last-frame image-to-video with audio, fl2va; pass `first_frame=` and/or `last_frame=` — accepts local paths, ComfyUI filenames, or session selectors `i#N`, `attachment`, `attachment:1`, `last_generated`; omitting both uses the latest TUI attachment or last generated image; keyframes are scaled to the predetermined canvas via Lanczos-3 + center-crop without skewing, or bypassed on exact dimension match), `ref2vid` (Full-Reference mode, ref2va via `MiniMaxH3ReferenceToVideo`; accepts up to 9 `ref_images` [`<Picture 1..9>`, passed uncropped with `ref_image_size=\"match\"` or `\"max\"`], up to 3 `ref_videos` [`<Video 1..3>`, 2–15s @ 24fps — use `video_ops retime`/`trim` first if needed; `include_video_audio=true` by default pairs each soundtrack as `<Audio j>`; defaults `duration` to the first local reference video's duration when `duration`/`length` are omitted], and up to 3 standalone `ref_audios` [`<Audio j>` after video soundtracks]; auto-discovers a `*ref2va*` UNET from ComfyUI or uses `[comfyui] ref_unet_name` / `unet_name=`; use the 6-section Full-Reference prompt format from the `video_gen` knowledge collection's Full-Reference Mode Prompt Guide), `motion_chain` (multi-clip chaining via `MiniMaxH3MotionContext`: generates `segments` ref2va clips where each clip continues from the previous clip's saved motion-context latent so motion and sound carry across the join; pass `ref_images` (ref2va base), `prompts` (optional per-segment prompts), `segment_loras` (optional per-segment LoRA stacks stacked after turbo + global `lora_name`/`loras`), `segments` (default 5), `context_length` (default 22), `geiru_drop`, `refine_steps`, `chain_folder` (defaults to a unique subfolder under `h3_context/`); each clip is a separate ComfyUI run and all clip paths are returned; supports background execution and `/jobs` cancellation of the active clip unless `wait=true`), `list_models` (list installed video models and LoRAs from ComfyUI, strictly scoped to `[comfyui.model_prefixes].video` and grouped by model family prefix; optionally filter with `folder=` and `query=`). The 8-step turbo LoRA is enabled by default (pass `turbo=false` for full quality at 20 steps), and stack additional LoRAs via `lora_name` or `loras=[...]`. In interactive sessions, generation submits immediately and polls/downloads asynchronously in the background (pass `wait=true` to block until completion). Use `/jobs` to inspect or cancel Archon background tasks, or `comfyui` (`queue`, `history`, `interrupt`) to inspect/control ComfyUI directly.";
+    const SUBACTIONS: &'static [&'static str] = &[
+        "txt2vid",
+        "img2vid",
+        "ref2vid",
+        "motion_chain",
+        "list_models",
+    ];
     const DEFAULT_ACTION: Option<&'static str> = None;
-    const PARAM_HINT: &'static str = "<txt2vid|img2vid|ref2vid|motion_chain|list_models> [prompt=...] [prompts=[...]] [first_frame=...] [last_frame=...] [ref_images=[...]] [ref_videos=[...]] [ref_audios=[...]] [include_video_audio=true] [ref_image_size=match|max] [duration=5.0] [width=..] [height=..] [aspect_ratio=16:9] [segments=5] [context_length=22] [geiru_drop=false]";
+    const PARAM_HINT: &'static str = "<txt2vid|img2vid|ref2vid|motion_chain|list_models> [prompt=...] [prompts=[...]] [segment_loras=[...]] [first_frame=...] [last_frame=...] [ref_images=[...]] [ref_videos=[...]] [ref_audios=[...]] [include_video_audio=true] [ref_image_size=match|max] [duration=5.0] [width=..] [height=..] [aspect_ratio=16:9] [segments=5] [context_length=22] [geiru_drop=false] [chain_folder=...]";
     const SHORT_SUMMARY: &'static str =
         "Generate videos with native audio via ComfyUI MiniMax H3 (txt2vid, img2vid, ref2vid).";
     type Args = VideoGenArgs;
@@ -3727,6 +4136,7 @@ mod tests {
             "action": "motion_chain",
             "prompt": "a neon cyberpunk street",
             "prompts": ["action A", "action B", "action C"],
+            "chain_folder": "h3_context",
             "seed": 42,
             "segments": 3,
             "duration": 3.0,
@@ -3753,7 +4163,10 @@ mod tests {
 
         let save_id = id_of(obj, "MiniMaxH3MotionContextSaveLatent");
         assert_eq!(obj[&save_id]["inputs"]["clip_index"], 1);
-        assert_eq!(obj[&save_id]["inputs"]["filename_prefix"], "h3_context/clip");
+        assert_eq!(
+            obj[&save_id]["inputs"]["filename_prefix"],
+            "h3_context/clip"
+        );
 
         let mc_id = id_of(obj, "MiniMaxH3MotionContext");
         let mc_in = obj[&mc_id]["inputs"].as_object().unwrap();
@@ -3804,7 +4217,10 @@ mod tests {
             .iter()
             .find(|k| obj[*k]["inputs"]["av_latent"] == json!([main_id, 0]))
             .unwrap();
-        let sep_refined = sep_ids.iter().find(|k| k.as_str() != sep_main.as_str()).unwrap();
+        let sep_refined = sep_ids
+            .iter()
+            .find(|k| k.as_str() != sep_main.as_str())
+            .unwrap();
         assert_eq!(concat_in["video_latent"], json!([sep_refined.clone(), 0]));
         assert_eq!(concat_in["audio_latent"], json!([sep_main.clone(), 1]));
 
@@ -3814,7 +4230,9 @@ mod tests {
 
         // SaveVideo filename carries the clip ordinal.
         let save_video_id = id_of(obj, "SaveVideo");
-        let prefix = obj[&save_video_id]["inputs"]["filename_prefix"].as_str().unwrap();
+        let prefix = obj[&save_video_id]["inputs"]["filename_prefix"]
+            .as_str()
+            .unwrap();
         assert!(prefix.ends_with("_c01"), "{prefix}");
 
         // Last clip (clip_index 2 of 3): last_clip is true, saves clip 3.
@@ -3894,10 +4312,281 @@ mod tests {
         assert_eq!(ok.refine_steps, 4);
         assert_eq!(ok.start_noise, 63.0);
         assert_eq!(ok.dense_after, 12);
-        assert_eq!(ok.chain_folder, "h3_context");
+        assert!(
+            ok.chain_folder.starts_with("h3_context/"),
+            "{}",
+            ok.chain_folder
+        );
         assert!(!ok.geiru_drop);
         assert_eq!(ok.prompts.len(), 5);
         assert!(ok.prompts.iter().all(|p| p == "x"));
+        assert_eq!(ok.segment_loras.len(), 5);
+        assert!(ok.segment_loras.iter().all(Vec::is_empty));
+    }
+
+    #[test]
+    fn motion_chain_validates_prompts_chain_folder_and_segment_loras() {
+        // Non-motion_chain actions must still reject empty prompt even if prompts is passed.
+        for action in ["txt2vid", "img2vid", "ref2vid"] {
+            let args: VideoGenArgs = serde_json::from_value(json!({
+                "action": action,
+                "prompt": "",
+                "prompts": ["ignored"]
+            }))
+            .unwrap();
+            assert!(
+                resolve_video_params(&args).is_err(),
+                "{action} should reject empty prompt even when prompts is present"
+            );
+        }
+
+        // Blank entries in prompts are rejected and valid entries are trimmed.
+        let blank_prompt: VideoGenArgs = serde_json::from_value(json!({
+            "action": "motion_chain",
+            "prompt": "",
+            "segments": 2,
+            "prompts": ["first clip", "   "]
+        }))
+        .unwrap();
+        assert!(resolve_motion_chain_params(&blank_prompt).is_err());
+
+        let trimmed_prompt: VideoGenArgs = serde_json::from_value(json!({
+            "action": "motion_chain",
+            "prompt": "",
+            "segments": 2,
+            "prompts": ["  cyberpunk alley  ", "  rooftop jump "]
+        }))
+        .unwrap();
+        let resolved_trimmed = resolve_motion_chain_params(&trimmed_prompt).unwrap();
+        assert_eq!(
+            resolved_trimmed.prompts,
+            vec!["cyberpunk alley".to_string(), "rooftop jump".to_string()]
+        );
+        assert!(
+            resolved_trimmed
+                .base
+                .filename_prefix
+                .contains("cyberpunk_alley"),
+            "expected filename_prefix to derive from prompts[0]: {}",
+            resolved_trimmed.base.filename_prefix
+        );
+
+        // chain_folder validation.
+        for bad in [
+            "/abs/path",
+            "../escape",
+            "ok/../escape",
+            "a//b",
+            "./rel",
+            "foo\\bar",
+            "///",
+            "bad\0name",
+        ] {
+            assert!(
+                resolve_chain_folder(bad, "test").is_err(),
+                "expected chain_folder `{bad}` to be rejected"
+            );
+        }
+        assert_eq!(
+            resolve_chain_folder("my_chain/", "test").unwrap(),
+            "my_chain"
+        );
+        assert_eq!(
+            resolve_chain_folder("team/run_1", "test").unwrap(),
+            "team/run_1"
+        );
+
+        // segment_loras length mismatch is rejected.
+        let bad_seg_loras: VideoGenArgs = serde_json::from_value(json!({
+            "action": "motion_chain",
+            "prompt": "scene",
+            "segments": 3,
+            "segment_loras": [[], [{"name": "a.safetensors"}]]
+        }))
+        .unwrap();
+        assert!(resolve_motion_chain_params(&bad_seg_loras).is_err());
+    }
+
+    #[test]
+    fn build_motion_chain_graph_wires_per_segment_loras_and_triggers() {
+        let args: VideoGenArgs = serde_json::from_value(json!({
+            "action": "motion_chain",
+            "prompt": "base scene",
+            "prompts": ["clip one", "clip two", "clip three"],
+            "segments": 3,
+            "turbo": true,
+            "loras": [{"name": "global_char.safetensors", "strength": 0.8, "trigger": "CHAR_TRIG"}],
+            "segment_loras": [
+                [{"name": "seg0_walk.safetensors", "strength": 0.6, "trigger": "WALK_TRIG"}],
+                [],
+                [
+                    {"name": "seg2_fx.safetensors", "strength": 0.7, "trigger": "FX_TRIG"},
+                    {"name": "seg2_cam.safetensors"}
+                ]
+            ]
+        }))
+        .unwrap();
+        let resolved = resolve_motion_chain_params(&args).unwrap();
+
+        let extract_loras = |clip_index: u32| -> (Vec<(String, f64)>, String) {
+            let g = build_motion_chain_graph(&resolved, clip_index);
+            let obj = g.as_object().unwrap();
+            let h3_id = obj
+                .keys()
+                .find(|k| obj[*k]["class_type"] == "MiniMaxH3ReferenceToVideo")
+                .unwrap();
+            let prompt = obj[h3_id]["inputs"]["prompt"].as_str().unwrap().to_string();
+
+            // Walk LoraLoaderModelOnly chain from MiniMaxChunkFeedForward back to UNETLoader.
+            let chunk_id = obj
+                .keys()
+                .find(|k| obj[*k]["class_type"] == "MiniMaxChunkFeedForward")
+                .unwrap();
+            let mut cur = obj[chunk_id]["inputs"]["model"][0].as_str().unwrap();
+            let mut chain = Vec::new();
+            while obj[cur]["class_type"] == "LoraLoaderModelOnly" {
+                let inputs = &obj[cur]["inputs"];
+                chain.push((
+                    inputs["lora_name"].as_str().unwrap().to_string(),
+                    inputs["strength_model"].as_f64().unwrap(),
+                ));
+                cur = inputs["model"][0].as_str().unwrap();
+            }
+            assert_eq!(obj[cur]["class_type"], "UNETLoader");
+            chain.reverse();
+            (chain, prompt)
+        };
+
+        let (loras0, prompt0) = extract_loras(0);
+        assert_eq!(
+            loras0,
+            vec![
+                (DEFAULT_TURBO_LORA.to_string(), DEFAULT_TURBO_STRENGTH),
+                ("global_char.safetensors".to_string(), 0.8),
+                ("seg0_walk.safetensors".to_string(), 0.6),
+            ]
+        );
+        assert_eq!(prompt0, "clip one, CHAR_TRIG, WALK_TRIG");
+
+        let (loras1, prompt1) = extract_loras(1);
+        assert_eq!(
+            loras1,
+            vec![
+                (DEFAULT_TURBO_LORA.to_string(), DEFAULT_TURBO_STRENGTH),
+                ("global_char.safetensors".to_string(), 0.8),
+            ]
+        );
+        assert_eq!(prompt1, "clip two, CHAR_TRIG");
+
+        let (loras2, prompt2) = extract_loras(2);
+        assert_eq!(
+            loras2,
+            vec![
+                (DEFAULT_TURBO_LORA.to_string(), DEFAULT_TURBO_STRENGTH),
+                ("global_char.safetensors".to_string(), 0.8),
+                ("seg2_fx.safetensors".to_string(), 0.7),
+                ("seg2_cam.safetensors".to_string(), DEFAULT_LORA_STRENGTH),
+            ]
+        );
+        assert_eq!(prompt2, "clip three, CHAR_TRIG, FX_TRIG");
+    }
+
+    #[test]
+    fn motion_chain_formats_download_errors_and_partial_failures_without_misnumbering() {
+        let args: VideoGenArgs = serde_json::from_value(json!({
+            "action": "motion_chain",
+            "prompt": "scene",
+            "segments": 3,
+            "chain_folder": "test_chain",
+            "segment_loras": [[], [{"name": "mid.safetensors", "strength": 0.5}], []]
+        }))
+        .unwrap();
+        let resolved = resolve_motion_chain_params(&args).unwrap();
+        let base = Url::parse("http://127.0.0.1:8188/").unwrap();
+
+        let outcomes = vec![
+            MotionChainClipOutcome {
+                clip_index: 0,
+                seed: 10,
+                save_node_id: Some("10".into()),
+                media: vec![SavedMedia {
+                    node_id: "10".into(),
+                    filename: "c01.mp4".into(),
+                    subfolder: "".into(),
+                    typ: "output".into(),
+                    local_path: Some(PathBuf::from("/tmp/c01.mp4")),
+                    download_error: None,
+                    metadata: None,
+                    registry_id: None,
+                }],
+            },
+            MotionChainClipOutcome {
+                clip_index: 1,
+                seed: 11,
+                save_node_id: Some("10".into()),
+                media: vec![SavedMedia {
+                    node_id: "10".into(),
+                    filename: "c02.mp4".into(),
+                    subfolder: "".into(),
+                    typ: "output".into(),
+                    local_path: None,
+                    download_error: Some("connection reset".into()),
+                    metadata: None,
+                    registry_id: None,
+                }],
+            },
+            MotionChainClipOutcome {
+                clip_index: 2,
+                seed: 12,
+                save_node_id: Some("10".into()),
+                media: vec![SavedMedia {
+                    node_id: "10".into(),
+                    filename: "c03.mp4".into(),
+                    subfolder: "".into(),
+                    typ: "output".into(),
+                    local_path: Some(PathBuf::from("/tmp/c03.mp4")),
+                    download_error: None,
+                    metadata: None,
+                    registry_id: None,
+                }],
+            },
+        ];
+
+        let rendered = format_motion_chain_result(&base, &resolved, &outcomes);
+        assert!(
+            rendered.contains("with download errors (2/3 saved locally"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("clip 1 (seed=10):"), "{rendered}");
+        assert!(rendered.contains("/tmp/c01.mp4"), "{rendered}");
+        assert!(
+            rendered.contains("clip 2 (seed=11, segment_loras=[mid.safetensors@0.5]):"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("reason: connection reset"), "{rendered}");
+        assert!(
+            rendered.contains("view: http://127.0.0.1:8188/api/view?"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("clip 3 (seed=12):"), "{rendered}");
+        assert!(rendered.contains("/tmp/c03.mp4"), "{rendered}");
+
+        let partial = format_motion_chain_partial_error(
+            anyhow::anyhow!("timeout"),
+            &resolved,
+            2,
+            &outcomes[..2],
+        )
+        .to_string();
+        assert!(
+            partial.contains("clip 3/3 (chain folder `test_chain`): timeout"),
+            "{partial}"
+        );
+        assert!(partial.contains("clip 1: /tmp/c01.mp4"), "{partial}");
+        assert!(
+            partial.contains("clip 2: c02.mp4 (download failed: connection reset)"),
+            "{partial}"
+        );
     }
 
     #[tokio::test]
