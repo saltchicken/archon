@@ -1112,7 +1112,9 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
     use crate::config::Config;
-    use crate::tools::{AsyncTool, SessionToolState, ToolContext, ToolCall, ToolFunction, knowledge};
+    use crate::tools::{
+        AsyncTool, SessionToolState, ToolCall, ToolContext, ToolFunction, knowledge,
+    };
     use serde_json::json;
     use tokio::sync::mpsc;
 
@@ -1475,7 +1477,10 @@ mod tests {
 
         // A turn that ended with an assistant tool call but no tool result —
         // the state you'd have if you quit mid-tool-execution.
-        engine.session.messages.push(ChatMessage::new("user", "generate"));
+        engine
+            .session
+            .messages
+            .push(ChatMessage::new("user", "generate"));
         engine.session.messages.push(ChatMessage {
             tool_calls: Some(vec![ToolCall {
                 function: ToolFunction {

@@ -608,7 +608,7 @@ fn prepare_staged_bytes(raw_bytes: &[u8]) -> Result<PreparedStagedImage> {
 
 impl SessionImageRegistry {
     pub fn new() -> Result<Self> {
-        let tmp_dir = tempfile::Builder::new().prefix("archon-").tempdir()?;
+        let tmp_dir = crate::tools::create_media_temp_dir("archon-")?;
         let img_dir = tmp_dir.path().join("images");
         fs::create_dir_all(&img_dir)?;
         Ok(Self {

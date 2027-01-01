@@ -2149,6 +2149,8 @@ mod tests {
             duration: Some(dur),
             video_codec: None,
             pix_fmt: None,
+            has_alpha: false,
+            alpha_mode: false,
             bit_rate: Some(192_000),
             format_name: Some("wav".to_string()),
             file_size: Some(1024),

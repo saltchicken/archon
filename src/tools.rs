@@ -7,6 +7,7 @@ mod cargo;
 mod clipboard;
 mod coerce;
 mod comfyui;
+pub(crate) use comfyui::create_media_temp_dir;
 mod create_file;
 mod curl;
 pub mod display;

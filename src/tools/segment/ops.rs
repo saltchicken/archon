@@ -222,6 +222,11 @@ pub fn apply_cutout(
                 px[3] = bg[3].max(fg_a);
             }
             None => {
+                if fg_a == 0 {
+                    px[0] = 0;
+                    px[1] = 0;
+                    px[2] = 0;
+                }
                 px[3] = fg_a;
             }
         }
@@ -490,5 +495,27 @@ fn draw_filled_circle(img: &mut RgbaImage, cx: i32, cy: i32, radius: i32, color:
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+
+    #[test]
+    fn apply_cutout_zeroes_rgb_where_alpha_is_zero() {
+        let img = DynamicImage::ImageRgba8(RgbaImage::from_fn(2, 1, |x, _| {
+            if x == 0 {
+                Rgba([100, 150, 200, 255])
+            } else {
+                Rgba([210, 120, 60, 255])
+            }
+        }));
+        let mask = GrayImage::from_raw(2, 1, vec![255, 0]).unwrap();
+        let (out, crop) = apply_cutout(&img, &mask, None, false, 0).unwrap();
+        assert!(crop.is_none());
+        assert_eq!(out.get_pixel(0, 0), &Rgba([100, 150, 200, 255]));
+        assert_eq!(out.get_pixel(1, 0), &Rgba([0, 0, 0, 0]));
     }
 }

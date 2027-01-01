@@ -78,6 +78,38 @@ pub(crate) fn resolve_audio_output_dir(
     resolve_media_output_dir(&settings.audio_output_dir, "audio", workspace_root)
 }
 
+/// Resolve the temporary working directory for Archon media intermediates.
+///
+/// Uses `$XDG_CACHE_HOME/archon/tmp` (via `dirs::cache_dir()`), falling back
+/// to `~/.cache/archon/tmp` or `std::env::temp_dir()/archon/tmp`.
+pub(crate) fn resolve_media_temp_dir() -> PathBuf {
+    let base = dirs::cache_dir()
+        .or_else(|| dirs::home_dir().map(|h| h.join(".cache")))
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("archon").join("tmp")
+}
+
+/// Create a unique, auto-cleaned temporary directory inside
+/// [`resolve_media_temp_dir`] (i.e. `~/.cache/archon/tmp/<prefix>...`).
+pub(crate) fn create_media_temp_dir(prefix: &str) -> Result<tempfile::TempDir> {
+    let root = resolve_media_temp_dir();
+    std::fs::create_dir_all(&root).with_context(|| {
+        format!(
+            "Cannot create media temp root directory '{}'",
+            root.display()
+        )
+    })?;
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir_in(&root)
+        .with_context(|| {
+            format!(
+                "Cannot create temporary directory inside '{}'",
+                root.display()
+            )
+        })
+}
+
 // ── Shared LoRA types ────────────────────────────────────────────────────────
 
 /// A single LoRA to stack in a ComfyUI workflow (multi-LoRA support).
@@ -1783,6 +1815,10 @@ pub(in crate::tools) fn canonical_if_under_image_dirs(
     if let Some(canon) = canonical_if_under_root(path, output_dir) {
         return Some(canon);
     }
+    let media_tmp = resolve_media_temp_dir();
+    if let Some(canon) = canonical_if_under_root(path, &media_tmp) {
+        return Some(canon);
+    }
     // Backward compat: also accept images in the system temp dir.
     canonical_if_under_root(path, &std::env::temp_dir())
 }
@@ -1840,7 +1876,14 @@ pub(in crate::tools) async fn resolve_input_image(
         {
             return Ok(InputImageSource::LocalUpload(canon));
         }
-        // Backward compat: check system temp dir (images from before output_dir config).
+        // Check Archon cache temp dir, then system temp dir (backward compat).
+        let cache_tmp_dir = resolve_media_temp_dir();
+        let cache_tmp_candidate = cache_tmp_dir.join(trimmed);
+        if let Some(canon) = canonical_if_under_root(&cache_tmp_candidate, &cache_tmp_dir)
+            && has_image_extension(&canon)
+        {
+            return Ok(InputImageSource::LocalUpload(canon));
+        }
         let tmp_candidate = std::env::temp_dir().join(trimmed);
         if let Some(canon) = canonical_if_under_root(&tmp_candidate, &std::env::temp_dir())
             && has_image_extension(&canon)
@@ -2260,6 +2303,14 @@ fn resolve_local_or_server_media(
             }
             return Ok(InputImageSource::LocalUpload(canon));
         }
+        let cache_tmp_dir = resolve_media_temp_dir();
+        let cache_tmp_candidate = cache_tmp_dir.join(trimmed);
+        if let Some(canon) = canonical_if_under_root(&cache_tmp_candidate, &cache_tmp_dir) {
+            if !has_ext(&canon) {
+                bail!("Not a supported {noun} file: {}", canon.display());
+            }
+            return Ok(InputImageSource::LocalUpload(canon));
+        }
         let tmp_candidate = std::env::temp_dir().join(trimmed);
         if let Some(canon) = canonical_if_under_root(&tmp_candidate, &std::env::temp_dir()) {
             if !has_ext(&canon) {
@@ -2294,8 +2345,10 @@ fn resolve_local_or_server_media(
     let is_explicit = is_explicit_local_path(trimmed) || candidate.is_absolute();
 
     let allowed_media_dir_path = if candidate.is_absolute() {
+        let cache_tmp_dir = resolve_media_temp_dir();
         canonical_if_under_root(candidate, &audio_output_dir)
             .or_else(|| canonical_if_under_root(candidate, &video_output_dir))
+            .or_else(|| canonical_if_under_root(candidate, &cache_tmp_dir))
             .or_else(|| canonical_if_under_root(candidate, &std::env::temp_dir()))
     } else {
         let joined = ctx.root.join(candidate);

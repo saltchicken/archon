@@ -654,7 +654,13 @@ impl AsyncTool for Tool {
                     .filter(|s| !s.is_empty())
                 {
                     Some(rel) => ctx.resolve_new_path(rel)?,
-                    None => std::env::temp_dir().join(derive_filename(&parsed)),
+                    None => {
+                        let tmp_dir = crate::tools::comfyui::resolve_media_temp_dir();
+                        std::fs::create_dir_all(&tmp_dir).with_context(|| {
+                            format!("Cannot create media temp directory '{}'", tmp_dir.display())
+                        })?;
+                        tmp_dir.join(derive_filename(&parsed))
+                    }
                 };
 
                 let (final_url, content_type, bytes) = download_url_to_file(
@@ -707,7 +713,11 @@ impl AsyncTool for Tool {
                 }
 
                 // Headless / subagent fallback with no active session registry.
-                let out_path = std::env::temp_dir().join(format!(
+                let tmp_dir = crate::tools::comfyui::resolve_media_temp_dir();
+                std::fs::create_dir_all(&tmp_dir).with_context(|| {
+                    format!("Cannot create media temp directory '{}'", tmp_dir.display())
+                })?;
+                let out_path = tmp_dir.join(format!(
                     "archon-screenshot-{}.png",
                     chrono::Local::now().format("%Y%m%d_%H%M%S_%3f")
                 ));

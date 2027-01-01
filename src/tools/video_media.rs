@@ -29,6 +29,14 @@ pub(crate) struct VideoProbeInfo {
     pub duration: Option<f64>,
     pub video_codec: Option<String>,
     pub pix_fmt: Option<String>,
+    /// True when the video stream carries an alpha channel — either via an
+    /// alpha pixel format (`yuva*`, `rgba*`, etc.) or Matroska/WebM
+    /// `tags.alpha_mode = "1"` (VP8/VP9 side-data alpha).
+    pub has_alpha: bool,
+    /// True when Matroska/WebM stream tags set `alpha_mode = "1"` (VP8/VP9
+    /// side-data alpha that FFmpeg's default native decoder ignores unless
+    /// `-c:v libvpx-vp9` / `libvpx` is forced before `-i`).
+    pub alpha_mode: bool,
     pub bit_rate: Option<u64>,
     pub format_name: Option<String>,
     pub file_size: Option<u64>,
@@ -39,6 +47,20 @@ pub(crate) struct VideoProbeInfo {
 }
 
 impl VideoProbeInfo {
+    /// Returns the explicit FFmpeg input decoder needed to preserve alpha when
+    /// decoding this stream (e.g. `libvpx-vp9` for VP9 streams with Matroska
+    /// `alpha_mode=1`, whose alpha side-data FFmpeg's native `vp9` decoder drops).
+    pub fn input_video_decoder(&self) -> Option<&'static str> {
+        if !self.alpha_mode {
+            return None;
+        }
+        match self.video_codec.as_deref() {
+            Some("vp9") => Some("libvpx-vp9"),
+            Some("vp8") => Some("libvpx"),
+            _ => None,
+        }
+    }
+
     /// Returns `true` when both `avg_frame_rate` and `r_frame_rate` are known
     /// and diverge meaningfully, indicating variable frame rate (VFR) media.
     pub fn is_vfr(&self) -> bool {
@@ -71,6 +93,21 @@ impl VideoProbeInfo {
             bit_rate: self.bit_rate,
         }
     }
+}
+
+/// Returns `true` if an FFmpeg `pix_fmt` name carries an alpha channel.
+pub(crate) fn pix_fmt_has_alpha(pix_fmt: &str) -> bool {
+    let p = pix_fmt.trim().to_ascii_lowercase();
+    p.starts_with("yuva")
+        || p.starts_with("rgba")
+        || p.starts_with("bgra")
+        || p.starts_with("argb")
+        || p.starts_with("abgr")
+        || p.starts_with("gbrap")
+        || p.starts_with("ya8")
+        || p.starts_with("ya16")
+        || p.starts_with("ayuv")
+        || p == "pal8"
 }
 
 pub(in crate::tools) fn parse_ffprobe_rate(raw: &str) -> Option<f64> {
@@ -157,6 +194,16 @@ pub(in crate::tools) fn parse_ffprobe_json(raw: &str) -> Result<VideoProbeInfo> 
         .and_then(|s| s.get("pix_fmt"))
         .and_then(Value::as_str)
         .map(str::to_string);
+    let alpha_mode = video_stream
+        .and_then(|s| s.get("tags"))
+        .and_then(Value::as_object)
+        .is_some_and(|tags| {
+            tags.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("alpha_mode")
+                    && v.as_str().is_some_and(|val| val.trim() == "1")
+            })
+        });
+    let has_alpha = alpha_mode || pix_fmt.as_deref().is_some_and(pix_fmt_has_alpha);
     let bit_rate = format_obj
         .and_then(|f| f.get("bit_rate"))
         .and_then(Value::as_str)
@@ -208,6 +255,8 @@ pub(in crate::tools) fn parse_ffprobe_json(raw: &str) -> Result<VideoProbeInfo> 
         duration: stream_dur.or(format_dur),
         video_codec,
         pix_fmt,
+        has_alpha,
+        alpha_mode,
         bit_rate,
         format_name,
         file_size,
@@ -459,5 +508,42 @@ mod tests {
         });
         let info3 = parse_ffprobe_json(&vfr.to_string()).unwrap();
         assert!(info3.is_vfr());
+        assert!(!info3.has_alpha);
+        assert!(!info3.alpha_mode);
+        assert_eq!(info3.input_video_decoder(), None);
+
+        // VP9 WebM with Matroska `alpha_mode=1` tag reports `yuv420p` under default ffprobe
+        // but carries side-data alpha requiring `-c:v libvpx-vp9` on decode.
+        let vp9_alpha = json!({
+            "streams": [{
+                "codec_type": "video",
+                "codec_name": "vp9",
+                "pix_fmt": "yuv420p",
+                "width": 640,
+                "height": 480,
+                "tags": { "alpha_mode": "1" }
+            }],
+            "format": { "duration": "2.0" }
+        });
+        let info4 = parse_ffprobe_json(&vp9_alpha.to_string()).unwrap();
+        assert!(info4.has_alpha);
+        assert!(info4.alpha_mode);
+        assert_eq!(info4.input_video_decoder(), Some("libvpx-vp9"));
+
+        // Native alpha pix_fmt (e.g. FFV1 yuva420p or ProRes yuva444p10le) needs no override.
+        let ffv1_alpha = json!({
+            "streams": [{
+                "codec_type": "video",
+                "codec_name": "ffv1",
+                "pix_fmt": "yuva420p",
+                "width": 640,
+                "height": 480
+            }],
+            "format": { "duration": "2.0" }
+        });
+        let info5 = parse_ffprobe_json(&ffv1_alpha.to_string()).unwrap();
+        assert!(info5.has_alpha);
+        assert!(!info5.alpha_mode);
+        assert_eq!(info5.input_video_decoder(), None);
     }
 }

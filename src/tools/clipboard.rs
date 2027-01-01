@@ -29,7 +29,7 @@ use crate::attachments::{
     read_text_from_clipboard,
 };
 use crate::config::Config;
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
@@ -159,7 +159,10 @@ fn do_read_image(ctx: &ToolContext) -> Result<String> {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_micros();
-    let path = std::env::temp_dir().join(format!("archon_clipboard_{ts}.png"));
+    let tmp_dir = crate::tools::comfyui::resolve_media_temp_dir();
+    std::fs::create_dir_all(&tmp_dir)
+        .with_context(|| format!("Cannot create media temp directory '{}'", tmp_dir.display()))?;
+    let path = tmp_dir.join(format!("archon_clipboard_{ts}.png"));
     img.save_with_format(&path, image::ImageFormat::Png)?;
     let mut out = String::new();
     let _ = write!(out, "image: {}", path.display());

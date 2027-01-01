@@ -13,18 +13,19 @@
 //! - `transcode`: single-pass container/codec conversion (`mp4`/`webm`/`mkv`/`mov`/`gif`) with optional trim/fps/resize/crf/mute
 //! - `extract_frame`: extract any frame (`last`, `first`, `-N`, 0-based index, or `timestamp`) as a lossless PNG
 //! - `stitch`: join 2+ clips with duplicate seam-frame trimming and sync-locked stereo audio crossfade
-//! - `encode_frames`: encode an image sequence (directory or glob pattern) into a video at a target fps — alpha-preserving (`webm`/`mov`/`mkv`, and `gif` by default) or background-flattened (`mp4`, or `gif` with explicit `background`), with optional audio mux
+//! - `encode_frames`: encode an image sequence (directory or glob pattern) into a video at a target fps — alpha-preserving (`mkv` default [FFV1], plus `webm`/`mov`, and `gif` by default) or background-flattened (`mp4`, or `gif` with explicit `background`), with optional audio mux
 
 use super::{
     AsyncTool, ToolContext, ToolMeta,
     comfyui::{
-        canonical_if_under_root, record_generated_image_path, resolve_image_output_dir,
-        resolve_input_audio_local, resolve_input_video, resolve_video_output_dir,
-        session_generated_video_files, unique_derived_output_path, unique_tagged_output_path,
+        canonical_if_under_root, create_media_temp_dir, record_generated_image_path,
+        resolve_image_output_dir, resolve_input_audio_local, resolve_input_video,
+        resolve_media_temp_dir, resolve_video_output_dir, session_generated_video_files,
+        unique_derived_output_path, unique_tagged_output_path,
     },
     video_media::{
-        DEFAULT_FFMPEG_TIMEOUT_SECS, VideoProbeInfo, count_video_frames, probe_video,
-        resolve_local_audio_output_path, resolve_local_output_path, run_media_process,
+        DEFAULT_FFMPEG_TIMEOUT_SECS, VideoProbeInfo, count_video_frames, pix_fmt_has_alpha,
+        probe_video, resolve_local_audio_output_path, resolve_local_output_path, run_media_process,
         unique_timestamp_micros,
     },
 };
@@ -90,9 +91,9 @@ enum VideoOpsAction {
     /// trimming and sync-locked stereo audio crossfade.
     Stitch,
     /// Encode an image sequence (directory or glob pattern) into a video at a
-    /// target fps. `webm`/`mov`/`mkv` (and `gif` by default) preserve alpha;
-    /// `mp4` (and `gif` when `background` is set) flatten onto `background`.
-    /// Optional `audio_input` mux.
+    /// target fps. `mkv` (default, FFV1 `yuva420p`), `webm`, `mov` (and `gif` by
+    /// default) preserve alpha; `mp4` (and `gif` when `background` is set) flatten
+    /// onto `background`. Optional `audio_input` mux.
     EncodeFrames,
 }
 
@@ -267,6 +268,27 @@ pub struct VideoOpsArgs {
     /// alpha-preserving `webm`/`mov`/`mkv`.
     #[serde(default)]
     background: String,
+    /// For `encode_frames`: zero out RGB channels wherever `alpha <= alpha_threshold`
+    /// so no trace of the original background remains even in alpha-ignoring viewers.
+    /// Defaults to `true` (applies to alpha-preserving `webm`/`mkv`/`mov`/`gif`).
+    #[serde(default)]
+    zero_transparent_rgb: Option<bool>,
+    /// For `encode_frames`: automatically crop the video canvas to the union
+    /// bounding box of non-transparent content (`alpha > alpha_threshold`)
+    /// across all frames. Defaults to `true` (no-op for opaque frames or when
+    /// content already fills the frame).
+    #[serde(default)]
+    crop_to_content: Option<bool>,
+    /// For `encode_frames` with `crop_to_content=true`: extra margin in pixels
+    /// around the union content bounding box (default `0`, clamped to source
+    /// bounds).
+    #[serde(default)]
+    crop_padding: Option<u32>,
+    /// For `encode_frames`: alpha cutoff in `0..=254` (default `0`). Pixels with
+    /// `alpha <= alpha_threshold` are treated as transparent for
+    /// `zero_transparent_rgb` and `crop_to_content`.
+    #[serde(default)]
+    alpha_threshold: Option<u8>,
 
     // ── timeout ─────────────────────────────────────────────────────────────
     /// Timeout in seconds for `ffmpeg`/`ffprobe` execution (default `180`).
@@ -638,6 +660,15 @@ fn build_atempo_chain(factor: f64) -> String {
     parts.join(",")
 }
 
+/// Prepend an explicit input video decoder (e.g. `-c:v libvpx-vp9`) before
+/// `-i` when probing detected Matroska/WebM side-data alpha (`alpha_mode=1`)
+/// that FFmpeg's default native VP8/VP9 decoder silently discards.
+fn push_input_decoder_args(args: &mut Vec<String>, probe: &VideoProbeInfo) {
+    if let Some(decoder) = probe.input_video_decoder() {
+        args.extend(["-c:v".to_string(), decoder.to_string()]);
+    }
+}
+
 /// Append container-appropriate video & audio encoding flags.
 #[allow(clippy::too_many_arguments)]
 fn append_encoding_args(
@@ -662,9 +693,15 @@ fn append_encoding_args(
         } else {
             format!("{},", base_chain.join(","))
         };
-        let filter_complex = format!(
-            "[0:v]{prefix}split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=5[vout]"
-        );
+        let filter_complex = if probe.has_alpha {
+            format!(
+                "[0:v]{prefix}split[s0][s1];[s0]palettegen=stats_mode=diff:reserve_transparent=1[p];[s1][p]paletteuse=dither=bayer:bayer_scale=5:alpha_threshold=128[vout]"
+            )
+        } else {
+            format!(
+                "[0:v]{prefix}split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=5[vout]"
+            )
+        };
         args.extend([
             "-filter_complex".to_string(),
             filter_complex,
@@ -683,7 +720,47 @@ fn append_encoding_args(
     }
 
     match container {
-        VideoContainer::Mp4 | VideoContainer::Mov | VideoContainer::Mkv => {
+        VideoContainer::Mp4 => {
+            let q = crf.unwrap_or(DEFAULT_CRF_H264);
+            if q > 51 {
+                bail!("Invalid `crf` {q} for H.264. Expected 0..=51.");
+            }
+            args.extend([
+                "-c:v".to_string(),
+                "libx264".to_string(),
+                "-preset".to_string(),
+                preset.to_string(),
+                "-crf".to_string(),
+                q.to_string(),
+                "-pix_fmt".to_string(),
+                "yuv420p".to_string(),
+            ]);
+        }
+        VideoContainer::Mov if probe.has_alpha => {
+            args.extend([
+                "-c:v".to_string(),
+                "prores_ks".to_string(),
+                "-profile:v".to_string(),
+                "4444".to_string(),
+                "-pix_fmt".to_string(),
+                "yuva444p10le".to_string(),
+            ]);
+        }
+        VideoContainer::Mkv if probe.has_alpha => {
+            args.extend([
+                "-c:v".to_string(),
+                "ffv1".to_string(),
+                "-level".to_string(),
+                "3".to_string(),
+                "-g".to_string(),
+                "1".to_string(),
+                "-slicecrc".to_string(),
+                "1".to_string(),
+                "-pix_fmt".to_string(),
+                "yuva420p".to_string(),
+            ]);
+        }
+        VideoContainer::Mov | VideoContainer::Mkv => {
             let q = crf.unwrap_or(DEFAULT_CRF_H264);
             if q > 51 {
                 bail!("Invalid `crf` {q} for H.264. Expected 0..=51.");
@@ -711,9 +788,19 @@ fn append_encoding_args(
                 q.to_string(),
                 "-b:v".to_string(),
                 "0".to_string(),
-                "-pix_fmt".to_string(),
-                "yuv420p".to_string(),
             ]);
+            if probe.has_alpha {
+                args.extend([
+                    "-auto-alt-ref".to_string(),
+                    "0".to_string(),
+                    "-pix_fmt".to_string(),
+                    "yuva420p".to_string(),
+                    "-metadata:s:v:0".to_string(),
+                    "alpha_mode=1".to_string(),
+                ]);
+            } else {
+                args.extend(["-pix_fmt".to_string(), "yuv420p".to_string()]);
+            }
         }
         VideoContainer::Gif => unreachable!(),
     }
@@ -923,7 +1010,11 @@ fn format_probe_summary_line(p: &VideoProbeInfo) -> String {
         (None, None) => {}
     }
     if let Some(codec) = &p.video_codec {
-        parts.push(codec.clone());
+        if p.has_alpha {
+            parts.push(format!("{codec} (alpha)"));
+        } else {
+            parts.push(codec.clone());
+        }
     }
     if p.has_audio {
         if let Some(ac) = &p.audio_codec {
@@ -959,6 +1050,17 @@ async fn finish_video_output(
     let out_probe = probe_video(out_path, timeout_secs.min(30), "video_ops", action_label)
         .await
         .ok();
+    finish_video_output_with_probe(header, details, out_path, parent_path, out_probe, ctx)
+}
+
+fn finish_video_output_with_probe(
+    header: &str,
+    details: &[String],
+    out_path: &Path,
+    parent_path: Option<&Path>,
+    out_probe: Option<VideoProbeInfo>,
+    ctx: &ToolContext,
+) -> String {
     let reg_meta = out_probe
         .as_ref()
         .map(VideoProbeInfo::to_registry_metadata)
@@ -1088,6 +1190,7 @@ fn build_extract_frame_args(
 
     match selector {
         FrameSelector::First => {
+            push_input_decoder_args(&mut args, probe);
             args.extend([
                 "-i".to_string(),
                 video_s,
@@ -1102,6 +1205,7 @@ fn build_extract_frame_args(
             if probe.duration.is_some_and(|d| d > 3.0) {
                 args.extend(["-sseof".to_string(), "-2".to_string()]);
             }
+            push_input_decoder_args(&mut args, probe);
             args.extend([
                 "-i".to_string(),
                 video_s,
@@ -1122,6 +1226,7 @@ fn build_extract_frame_args(
                     total.saturating_sub(1)
                 );
             }
+            push_input_decoder_args(&mut args, probe);
             args.extend([
                 "-i".to_string(),
                 video_s,
@@ -1148,6 +1253,7 @@ fn build_extract_frame_args(
                 );
             }
             let target_idx = total - offset;
+            push_input_decoder_args(&mut args, probe);
             args.extend([
                 "-i".to_string(),
                 video_s,
@@ -1172,9 +1278,9 @@ fn build_extract_frame_args(
                         video.display()
                     );
                 }
+                args.extend(["-ss".to_string(), format!("{ts:.6}")]);
+                push_input_decoder_args(&mut args, probe);
                 args.extend([
-                    "-ss".to_string(),
-                    format!("{ts:.6}"),
                     "-i".to_string(),
                     video_s,
                     "-frames:v".to_string(),
@@ -1189,6 +1295,7 @@ fn build_extract_frame_args(
                 } else {
                     args.extend(["-sseof".to_string(), format!("{ts:.6}")]);
                 }
+                push_input_decoder_args(&mut args, probe);
                 args.extend([
                     "-i".to_string(),
                     video_s,
@@ -1430,6 +1537,7 @@ fn build_retime_args(
     if let Some(s) = start {
         cmd.extend(["-ss".to_string(), format!("{s:.6}")]);
     }
+    push_input_decoder_args(&mut cmd, probe);
     cmd.extend(["-i".to_string(), input.to_string_lossy().into_owned()]);
     if let Some(d) = seg_dur {
         cmd.extend(["-t".to_string(), format!("{d:.6}")]);
@@ -1476,6 +1584,9 @@ fn build_trim_args(
     let mut cmd = vec!["-y".to_string(), "-v".to_string(), "error".to_string()];
     if let Some(s) = start {
         cmd.extend(["-ss".to_string(), format!("{s:.6}")]);
+    }
+    if !fast_mode {
+        push_input_decoder_args(&mut cmd, probe);
     }
     cmd.extend(["-i".to_string(), input.to_string_lossy().into_owned()]);
     if let Some(d) = seg_dur {
@@ -1534,13 +1645,9 @@ fn build_resize_args(
     let (vf, tw, th) = build_resize_filters(src_w, src_h, args.width, args.height, fit)?;
     let preset = validate_preset(&args.preset)?;
 
-    let mut cmd = vec![
-        "-y".to_string(),
-        "-v".to_string(),
-        "error".to_string(),
-        "-i".to_string(),
-        input.to_string_lossy().into_owned(),
-    ];
+    let mut cmd = vec!["-y".to_string(), "-v".to_string(), "error".to_string()];
+    push_input_decoder_args(&mut cmd, probe);
+    cmd.extend(["-i".to_string(), input.to_string_lossy().into_owned()]);
     append_encoding_args(
         &mut cmd,
         container,
@@ -1590,13 +1697,9 @@ fn build_crop_args(
 
     let preset = validate_preset(&args.preset)?;
     let vf = vec![format!("crop={w}:{h}:{x}:{y}"), "setsar=1".to_string()];
-    let mut cmd = vec![
-        "-y".to_string(),
-        "-v".to_string(),
-        "error".to_string(),
-        "-i".to_string(),
-        input.to_string_lossy().into_owned(),
-    ];
+    let mut cmd = vec!["-y".to_string(), "-v".to_string(), "error".to_string()];
+    push_input_decoder_args(&mut cmd, probe);
+    cmd.extend(["-i".to_string(), input.to_string_lossy().into_owned()]);
     append_encoding_args(
         &mut cmd,
         container,
@@ -1660,13 +1763,9 @@ fn build_transform_args(
     }
 
     let preset = validate_preset(&args.preset)?;
-    let mut cmd = vec![
-        "-y".to_string(),
-        "-v".to_string(),
-        "error".to_string(),
-        "-i".to_string(),
-        input.to_string_lossy().into_owned(),
-    ];
+    let mut cmd = vec!["-y".to_string(), "-v".to_string(), "error".to_string()];
+    push_input_decoder_args(&mut cmd, probe);
+    cmd.extend(["-i".to_string(), input.to_string_lossy().into_owned()]);
     append_encoding_args(
         &mut cmd,
         container,
@@ -1713,13 +1812,9 @@ fn build_speed_args(
         Vec::new()
     };
 
-    let mut cmd = vec![
-        "-y".to_string(),
-        "-v".to_string(),
-        "error".to_string(),
-        "-i".to_string(),
-        input.to_string_lossy().into_owned(),
-    ];
+    let mut cmd = vec!["-y".to_string(), "-v".to_string(), "error".to_string()];
+    push_input_decoder_args(&mut cmd, probe);
+    cmd.extend(["-i".to_string(), input.to_string_lossy().into_owned()]);
     append_encoding_args(
         &mut cmd, container, probe, args.crf, preset, args.mute, true, target_fps, &vf, &af,
     )?;
@@ -1770,6 +1865,7 @@ fn build_transcode_args(
     if let Some(s) = start {
         cmd.extend(["-ss".to_string(), format!("{s:.6}")]);
     }
+    push_input_decoder_args(&mut cmd, probe);
     cmd.extend(["-i".to_string(), input.to_string_lossy().into_owned()]);
     if let Some(d) = seg_dur {
         cmd.extend(["-t".to_string(), format!("{d:.6}")]);
@@ -1958,6 +2054,7 @@ fn resolve_frames_dir(raw_base: &str, ctx: &ToolContext) -> Result<PathBuf> {
     let media_roots = [
         resolve_video_output_dir(&ctx.config.comfyui, &ctx.root),
         resolve_image_output_dir(&ctx.config.comfyui, &ctx.root),
+        resolve_media_temp_dir(),
     ];
     for root in &media_roots {
         let joined = if candidate.is_absolute() {
@@ -2002,9 +2099,9 @@ fn collect_frame_files(dir: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
     let mut dirs_to_visit = vec![canon_dir.clone()];
 
     while let Some(current_dir) = dirs_to_visit.pop() {
-        for entry in fs::read_dir(&current_dir).with_context(|| {
-            format!("Cannot read frames directory '{}'", current_dir.display())
-        })? {
+        for entry in fs::read_dir(&current_dir)
+            .with_context(|| format!("Cannot read frames directory '{}'", current_dir.display()))?
+        {
             let entry = entry?;
             let path = entry.path();
             // `entry.file_type()` does not follow symlinks, avoiding loops and
@@ -2030,9 +2127,8 @@ fn collect_frame_files(dir: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
                 set.is_match(entry.file_name().as_os_str())
             };
             if matched {
-                let canon_file = dunce::canonicalize(&path).with_context(|| {
-                    format!("Cannot resolve frame path '{}'", path.display())
-                })?;
+                let canon_file = dunce::canonicalize(&path)
+                    .with_context(|| format!("Cannot resolve frame path '{}'", path.display()))?;
                 if !canon_file.starts_with(&canon_dir) {
                     bail!(
                         "Refusing frame '{}' because it resolves outside '{}'.",
@@ -2069,11 +2165,9 @@ fn parse_optional_background_color(raw: &str) -> Result<Option<String>> {
         return Ok(None);
     }
     match t.as_str() {
-        "black" | "white" | "gray" | "grey" => Ok(Some(if t == "grey" {
-            "gray".to_string()
-        } else {
-            t
-        })),
+        "black" | "white" | "gray" | "grey" => {
+            Ok(Some(if t == "grey" { "gray".to_string() } else { t }))
+        }
         _ => {
             let hex = t
                 .strip_prefix('#')
@@ -2152,11 +2246,12 @@ fn format_ffconcat_manifest(frames: &[PathBuf]) -> Result<String> {
     Ok(out)
 }
 
-/// Write a temporary `ffconcat` manifest file for ffmpeg's `concat` demuxer.
+/// Write a temporary `ffconcat` manifest file for ffmpeg's `concat` demuxer
+/// under Archon's cache temp directory (`~/.cache/archon/tmp`).
 fn write_ffconcat_manifest(frames: &[PathBuf]) -> Result<(tempfile::TempDir, PathBuf)> {
     let manifest_text = format_ffconcat_manifest(frames)?;
-    let dir =
-        tempfile::TempDir::new().context("Cannot create temp dir for frame concat manifest")?;
+    let dir = create_media_temp_dir("encode_frames_")
+        .context("Cannot create cache temp dir for frame concat manifest")?;
     let manifest_path = dir.path().join("frames.ffconcat");
     fs::write(&manifest_path, manifest_text).with_context(|| {
         format!(
@@ -2167,7 +2262,9 @@ fn write_ffconcat_manifest(frames: &[PathBuf]) -> Result<(tempfile::TempDir, Pat
     Ok((dir, manifest_path))
 }
 
-/// Resolve the target container for `encode_frames` (default: webm, alpha-preserving).
+/// Resolve the target container for `encode_frames` (default: mkv — FFV1
+/// `yuva420p`, alpha preserved and natively decoded by the standard ffmpeg
+/// path, unlike WebM VP9 alpha which requires a `libvpx-vp9` override).
 fn resolve_encode_container(args: &VideoOpsArgs) -> Result<VideoContainer> {
     if !args.format.trim().is_empty() {
         return VideoContainer::parse(&args.format);
@@ -2177,7 +2274,137 @@ fn resolve_encode_container(args: &VideoOpsArgs) -> Result<VideoContainer> {
     {
         return Ok(c);
     }
-    Ok(VideoContainer::Webm)
+    Ok(VideoContainer::Mkv)
+}
+
+/// Crop rectangle in pixel coordinates `(x, y, width, height)` for
+/// `encode_frames` `crop_to_content`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CropRect {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+
+/// Compute the union bounding box of pixels with `alpha > alpha_threshold`
+/// across all `frames` (all sharing `width`x`height`), expanded by `padding`,
+/// clamped to source bounds, and optionally snapped to even dimensions (for
+/// YUV 4:2:0 containers) while staying inside the source canvas.
+///
+/// Returns `Ok(None)` when the content already fills the full canvas (no-op) or
+/// when every frame is completely transparent.
+fn compute_union_content_bbox(
+    frames: &[PathBuf],
+    width: u32,
+    height: u32,
+    padding: u32,
+    alpha_threshold: u8,
+    needs_even: bool,
+) -> Result<Option<CropRect>> {
+    if width == 0 || height == 0 {
+        return Ok(None);
+    }
+
+    let mut min_x = width;
+    let mut min_y = height;
+    let mut max_x: u32 = 0;
+    let mut max_y: u32 = 0;
+    let mut found_any = false;
+
+    for frame_path in frames {
+        let img = image::open(frame_path)
+            .with_context(|| format!("Cannot decode frame '{}'", frame_path.display()))?;
+        if (img.width(), img.height()) != (width, height) {
+            bail!(
+                "Frame '{}' is {}x{}, but the first frame is {width}x{height}. All frames must share the same dimensions.",
+                frame_path.display(),
+                img.width(),
+                img.height()
+            );
+        }
+        // Fast path: images without an alpha channel are fully opaque (alpha=255).
+        if !img.color().has_alpha() {
+            return Ok(None);
+        }
+        let rgba = img.to_rgba8();
+        for (x, y, px) in rgba.enumerate_pixels() {
+            if px[3] > alpha_threshold {
+                found_any = true;
+                if x < min_x {
+                    min_x = x;
+                }
+                if y < min_y {
+                    min_y = y;
+                }
+                if x > max_x {
+                    max_x = x;
+                }
+                if y > max_y {
+                    max_y = y;
+                }
+            }
+        }
+        // Early exit once the union bbox already touches all four edges.
+        if found_any && min_x == 0 && min_y == 0 && max_x + 1 >= width && max_y + 1 >= height {
+            return Ok(None);
+        }
+    }
+
+    if !found_any {
+        return Ok(None);
+    }
+
+    let mut x1 = min_x.saturating_sub(padding);
+    let mut y1 = min_y.saturating_sub(padding);
+    let mut x2 = (max_x + 1).saturating_add(padding).min(width);
+    let mut y2 = (max_y + 1).saturating_add(padding).min(height);
+
+    if needs_even {
+        if !(x2 - x1).is_multiple_of(2) {
+            if x2 < width {
+                x2 += 1;
+            } else {
+                x1 = x1.saturating_sub(1);
+            }
+        }
+        if !(y2 - y1).is_multiple_of(2) {
+            if y2 < height {
+                y2 += 1;
+            } else {
+                y1 = y1.saturating_sub(1);
+            }
+        }
+    }
+
+    let cw = x2 - x1;
+    let ch = y2 - y1;
+    if x1 == 0 && y1 == 0 && cw == width && ch == height {
+        return Ok(None);
+    }
+
+    Ok(Some(CropRect {
+        x: x1,
+        y: y1,
+        width: cw,
+        height: ch,
+    }))
+}
+
+/// Build the ffmpeg filtergraph stage that zeroes RGB (and alpha when
+/// `alpha_threshold > 0`) for every pixel with `alpha <= alpha_threshold`,
+/// leaving straight-alpha RGB on semi-transparent and opaque pixels untouched.
+///
+/// Consumes `[0:v]` (after `prefix_filters`) and emits `[clean]` in `gbrap`.
+fn build_zero_transparent_rgb_graph(prefix_filters: &str, alpha_threshold: u8) -> String {
+    let thresh_stage = if alpha_threshold > 0 {
+        format!(",lut=c3='if(gt(val,{alpha_threshold}),val,0)'")
+    } else {
+        String::new()
+    };
+    format!(
+        "[0:v]{prefix_filters},format=gbrap{thresh_stage},split=3[src][blk][m];[blk]lut=c0=0:c1=0:c2=0[zero];[m]alphaextract,format=gbrap,lut=c0='if(gt(val,0),0,255)':c1='if(gt(val,0),0,255)':c2='if(gt(val,0),0,255)'[mask];[src][zero][mask]maskedmerge=planes=7[clean]"
+    )
 }
 
 /// Build the ffmpeg CLI args for encoding a frame sequence from an `ffconcat`
@@ -2195,8 +2422,23 @@ fn build_encode_frames_args(
     background: Option<&str>,
     audio_input: Option<&Path>,
     shortest: bool,
+    crop_rect: Option<CropRect>,
+    zero_transparent_rgb: bool,
+    alpha_threshold: u8,
 ) -> Result<Vec<String>> {
     let fps_s = format_fps_arg(fps);
+    let (eff_w, eff_h) = match crop_rect {
+        Some(r) => (r.width, r.height),
+        None => (width, height),
+    };
+    let prefix = match crop_rect {
+        Some(r) => format!(
+            "crop={}:{}:{}:{},setpts=N/({fps_s}*TB)",
+            r.width, r.height, r.x, r.y
+        ),
+        None => format!("setpts=N/({fps_s}*TB)"),
+    };
+
     let mut cmd = vec![
         "-y".to_string(),
         "-v".to_string(),
@@ -2215,12 +2457,22 @@ fn build_encode_frames_args(
     match container {
         VideoContainer::Gif => {
             let filter = if let Some(bg) = background {
+                let thresh_stage = if alpha_threshold > 0 {
+                    format!(",format=gbrap,lut=c3='if(gt(val,{alpha_threshold}),val,0)'")
+                } else {
+                    String::new()
+                };
                 format!(
-                    "[0:v]setpts=N/({fps_s}*TB),format=rgba,split[fg][ref];[ref]format=rgb24,drawbox=t=fill:color={bg}[bg];[bg][fg]overlay=0:0,split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=5[vout]"
+                    "[0:v]{prefix}{thresh_stage},format=rgba,split[fg][ref];[ref]format=rgb24,drawbox=t=fill:color={bg}[bg];[bg][fg]overlay=0:0,split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=5[vout]"
+                )
+            } else if zero_transparent_rgb {
+                let clean = build_zero_transparent_rgb_graph(&prefix, alpha_threshold);
+                format!(
+                    "{clean};[clean]format=rgba,split[s0][s1];[s0]palettegen=stats_mode=diff:reserve_transparent=1[p];[s1][p]paletteuse=dither=bayer:bayer_scale=5:alpha_threshold=128[vout]"
                 )
             } else {
                 format!(
-                    "[0:v]setpts=N/({fps_s}*TB),split[s0][s1];[s0]palettegen=stats_mode=diff:reserve_transparent=1[p];[s1][p]paletteuse=dither=bayer:bayer_scale=5:alpha_threshold=128[vout]"
+                    "[0:v]{prefix},split[s0][s1];[s0]palettegen=stats_mode=diff:reserve_transparent=1[p];[s1][p]paletteuse=dither=bayer:bayer_scale=5:alpha_threshold=128[vout]"
                 )
             };
             cmd.extend([
@@ -2238,12 +2490,17 @@ fn build_encode_frames_args(
             // libx264 + yuv420p requires even dimensions; derive the solid
             // background from the input stream itself so frame counts match 1:1
             // with zero `shortest=1` EOF races, and snap to even pixels via pad.
-            let out_w = snap_even(width);
-            let out_h = snap_even(height);
+            let out_w = snap_even(eff_w);
+            let out_h = snap_even(eff_h);
+            let thresh_stage = if alpha_threshold > 0 {
+                format!(",format=gbrap,lut=c3='if(gt(val,{alpha_threshold}),val,0)'")
+            } else {
+                String::new()
+            };
             cmd.extend([
                 "-filter_complex".to_string(),
                 format!(
-                    "[0:v]setpts=N/({fps_s}*TB),format=rgba,split[fg][ref];[ref]format=rgb24,pad={out_w}:{out_h}:0:0:color={bg},drawbox=t=fill:color={bg}[bg];[bg][fg]overlay=0:0[vout]"
+                    "[0:v]{prefix}{thresh_stage},format=rgba,split[fg][ref];[ref]format=rgb24,pad={out_w}:{out_h}:0:0:color={bg},drawbox=t=fill:color={bg}[bg];[bg][fg]overlay=0:0[vout]"
                 ),
                 "-map".to_string(),
                 "[vout]".to_string(),
@@ -2281,25 +2538,47 @@ fn build_encode_frames_args(
             }
             cmd.extend(["-movflags".to_string(), "+faststart".to_string()]);
         }
-        VideoContainer::Webm | VideoContainer::Mkv => {
+        VideoContainer::Webm => {
             let q = crf.unwrap_or(DEFAULT_CRF_VP9);
             if q > 63 {
                 bail!("Invalid `crf` {q} for VP9. Expected 0..=63.");
             }
-            let vf = if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
-                format!(
-                    "setpts=N/({fps_s}*TB),format=rgba,pad={}:{}:0:0:color=black@0",
-                    snap_even(width),
-                    snap_even(height)
-                )
+            let needs_pad = !eff_w.is_multiple_of(2) || !eff_h.is_multiple_of(2);
+            if zero_transparent_rgb {
+                let clean = build_zero_transparent_rgb_graph(&prefix, alpha_threshold);
+                let fc = if needs_pad {
+                    format!(
+                        "{clean};[clean]format=rgba,pad={}:{}:0:0:color=black@0[vout]",
+                        snap_even(eff_w),
+                        snap_even(eff_h)
+                    )
+                } else {
+                    format!("{clean};[clean]format=rgba[vout]")
+                };
+                cmd.extend([
+                    "-filter_complex".to_string(),
+                    fc,
+                    "-map".to_string(),
+                    "[vout]".to_string(),
+                ]);
             } else {
-                format!("setpts=N/({fps_s}*TB)")
-            };
+                let vf = if needs_pad {
+                    format!(
+                        "{prefix},format=rgba,pad={}:{}:0:0:color=black@0",
+                        snap_even(eff_w),
+                        snap_even(eff_h)
+                    )
+                } else {
+                    prefix
+                };
+                cmd.extend([
+                    "-map".to_string(),
+                    "0:v:0".to_string(),
+                    "-vf".to_string(),
+                    vf,
+                ]);
+            }
             cmd.extend([
-                "-map".to_string(),
-                "0:v:0".to_string(),
-                "-vf".to_string(),
-                vf,
                 "-r".to_string(),
                 fps_s,
                 "-c:v".to_string(),
@@ -2310,6 +2589,77 @@ fn build_encode_frames_args(
                 "0".to_string(),
                 "-auto-alt-ref".to_string(),
                 "0".to_string(),
+                "-pix_fmt".to_string(),
+                "yuva420p".to_string(),
+                "-metadata:s:v:0".to_string(),
+                "alpha_mode=1".to_string(),
+            ]);
+            if audio_input.is_some() {
+                cmd.extend([
+                    "-map".to_string(),
+                    "1:a:0".to_string(),
+                    "-c:a".to_string(),
+                    "libopus".to_string(),
+                    "-b:a".to_string(),
+                    "160k".to_string(),
+                ]);
+                if shortest {
+                    cmd.push("-shortest".to_string());
+                }
+            } else {
+                cmd.push("-an".to_string());
+            }
+        }
+        VideoContainer::Mkv => {
+            // Use FFV1 (lossless Matroska codec with native `yuva420p` alpha)
+            // so `ffprobe`, `ffmpeg`, and media players decode transparency
+            // natively without needing `-c:v libvpx-vp9`.
+            let needs_pad = !eff_w.is_multiple_of(2) || !eff_h.is_multiple_of(2);
+            if zero_transparent_rgb {
+                let clean = build_zero_transparent_rgb_graph(&prefix, alpha_threshold);
+                let fc = if needs_pad {
+                    format!(
+                        "{clean};[clean]format=rgba,pad={}:{}:0:0:color=black@0[vout]",
+                        snap_even(eff_w),
+                        snap_even(eff_h)
+                    )
+                } else {
+                    format!("{clean};[clean]format=rgba[vout]")
+                };
+                cmd.extend([
+                    "-filter_complex".to_string(),
+                    fc,
+                    "-map".to_string(),
+                    "[vout]".to_string(),
+                ]);
+            } else {
+                let vf = if needs_pad {
+                    format!(
+                        "{prefix},format=rgba,pad={}:{}:0:0:color=black@0",
+                        snap_even(eff_w),
+                        snap_even(eff_h)
+                    )
+                } else {
+                    prefix
+                };
+                cmd.extend([
+                    "-map".to_string(),
+                    "0:v:0".to_string(),
+                    "-vf".to_string(),
+                    vf,
+                ]);
+            }
+            cmd.extend([
+                "-r".to_string(),
+                fps_s,
+                "-c:v".to_string(),
+                "ffv1".to_string(),
+                "-level".to_string(),
+                "3".to_string(),
+                "-g".to_string(),
+                "1".to_string(),
+                "-slicecrc".to_string(),
+                "1".to_string(),
                 "-pix_fmt".to_string(),
                 "yuva420p".to_string(),
             ]);
@@ -2330,11 +2680,23 @@ fn build_encode_frames_args(
             }
         }
         VideoContainer::Mov => {
+            if zero_transparent_rgb {
+                let clean = build_zero_transparent_rgb_graph(&prefix, alpha_threshold);
+                cmd.extend([
+                    "-filter_complex".to_string(),
+                    format!("{clean};[clean]format=rgba[vout]"),
+                    "-map".to_string(),
+                    "[vout]".to_string(),
+                ]);
+            } else {
+                cmd.extend([
+                    "-map".to_string(),
+                    "0:v:0".to_string(),
+                    "-vf".to_string(),
+                    prefix,
+                ]);
+            }
             cmd.extend([
-                "-map".to_string(),
-                "0:v:0".to_string(),
-                "-vf".to_string(),
-                format!("setpts=N/({fps_s}*TB)"),
                 "-r".to_string(),
                 fps_s,
                 "-c:v".to_string(),
@@ -2433,7 +2795,13 @@ async fn run_info(args: &VideoOpsArgs, ctx: &ToolContext) -> Result<String> {
     }
     if let Some(codec) = &probe.video_codec {
         let pix = probe.pix_fmt.as_deref().unwrap_or("unknown");
-        let _ = writeln!(out, "  video_stream: {codec} ({pix})");
+        if probe.alpha_mode && !pix_fmt_has_alpha(pix) {
+            let _ = writeln!(out, "  video_stream: {codec} ({pix}, alpha_mode=1)");
+        } else if probe.has_alpha {
+            let _ = writeln!(out, "  video_stream: {codec} ({pix}, alpha)");
+        } else {
+            let _ = writeln!(out, "  video_stream: {codec} ({pix})");
+        }
     }
     if probe.has_audio {
         let ac = probe.audio_codec.as_deref().unwrap_or("unknown");
@@ -3038,11 +3406,19 @@ struct PreparedFrames {
     count: usize,
     width: u32,
     height: u32,
+    crop_rect: Option<CropRect>,
     _manifest_dir: tempfile::TempDir,
     manifest_path: PathBuf,
 }
 
-fn prepare_frame_sequence(dir: &Path, pattern: &str) -> Result<PreparedFrames> {
+fn prepare_frame_sequence(
+    dir: &Path,
+    pattern: &str,
+    crop_to_content: bool,
+    crop_padding: u32,
+    alpha_threshold: u8,
+    needs_even: bool,
+) -> Result<PreparedFrames> {
     let frames = collect_frame_files(dir, pattern)?;
     let (width, height) = image::image_dimensions(&frames[0]).with_context(|| {
         format!(
@@ -3060,11 +3436,24 @@ fn prepare_frame_sequence(dir: &Path, pattern: &str) -> Result<PreparedFrames> {
             );
         }
     }
+    let crop_rect = if crop_to_content {
+        compute_union_content_bbox(
+            &frames,
+            width,
+            height,
+            crop_padding,
+            alpha_threshold,
+            needs_even,
+        )?
+    } else {
+        None
+    };
     let (_manifest_dir, manifest_path) = write_ffconcat_manifest(&frames)?;
     Ok(PreparedFrames {
         count: frames.len(),
         width,
         height,
+        crop_rect,
         _manifest_dir,
         manifest_path,
     })
@@ -3088,15 +3477,27 @@ async fn run_encode_frames(args: &VideoOpsArgs, ctx: &ToolContext) -> Result<Str
     let background = parse_optional_background_color(&args.background)?;
     let preset = validate_preset(&args.preset)?;
     let shortest = args.shortest.unwrap_or(true);
+    let zero_transparent_rgb = args.zero_transparent_rgb.unwrap_or(true);
+    let crop_to_content = args.crop_to_content.unwrap_or(true);
+    let crop_padding = args.crop_padding.unwrap_or(0);
+    let alpha_threshold = args.alpha_threshold.unwrap_or(0);
+    if alpha_threshold == 255 {
+        bail!("Invalid `alpha_threshold` 255. Expected 0..=254.");
+    }
 
     let has_audio_arg = !args.audio_input.trim().is_empty();
     let audio_path = if args.mute || container == VideoContainer::Gif || !has_audio_arg {
         None
     } else {
         let resolved = resolve_input_audio_local(&args.audio_input, ctx)?;
-        let audio_probe = probe_video(&resolved, timeout_secs.min(30), "video_ops", "encode_frames")
-            .await
-            .ok();
+        let audio_probe = probe_video(
+            &resolved,
+            timeout_secs.min(30),
+            "video_ops",
+            "encode_frames",
+        )
+        .await
+        .ok();
         if audio_probe.as_ref().is_some_and(|p| !p.has_audio) {
             bail!("Audio source '{}' has no audio stream.", resolved.display());
         }
@@ -3109,10 +3510,23 @@ async fn run_encode_frames(args: &VideoOpsArgs, ctx: &ToolContext) -> Result<Str
         ctx,
     )?;
 
+    let needs_even = matches!(
+        container,
+        VideoContainer::Webm | VideoContainer::Mkv | VideoContainer::Mp4
+    );
     let dir_for_task = dir.clone();
-    let prepared = tokio::task::spawn_blocking(move || prepare_frame_sequence(&dir_for_task, &pattern))
-        .await
-        .context("Frame sequence preparation task panicked")??;
+    let prepared = tokio::task::spawn_blocking(move || {
+        prepare_frame_sequence(
+            &dir_for_task,
+            &pattern,
+            crop_to_content,
+            crop_padding,
+            alpha_threshold,
+            needs_even,
+        )
+    })
+    .await
+    .context("Frame sequence preparation task panicked")??;
 
     let cmd = build_encode_frames_args(
         &prepared.manifest_path,
@@ -3126,6 +3540,9 @@ async fn run_encode_frames(args: &VideoOpsArgs, ctx: &ToolContext) -> Result<Str
         background.as_deref(),
         audio_path.as_deref(),
         shortest,
+        prepared.crop_rect,
+        zero_transparent_rgb,
+        alpha_threshold,
     )?;
     run_media_process("ffmpeg", &cmd, timeout_secs, "video_ops", "encode_frames").await?;
     drop(prepared._manifest_dir);
@@ -3133,12 +3550,42 @@ async fn run_encode_frames(args: &VideoOpsArgs, ctx: &ToolContext) -> Result<Str
     let meta = fs::metadata(&out_path)
         .with_context(|| format!("ffmpeg did not produce output '{}'", out_path.display()))?;
     if meta.len() == 0 {
-        bail!("ffmpeg produced an empty output file '{}'.", out_path.display());
+        bail!(
+            "ffmpeg produced an empty output file '{}'.",
+            out_path.display()
+        );
     }
 
+    let out_probe = probe_video(
+        &out_path,
+        timeout_secs.min(30),
+        "video_ops",
+        "encode_frames",
+    )
+    .await
+    .ok();
+    let alpha_verified = out_probe.as_ref().is_some_and(|p| p.has_alpha);
     let alpha_note = match container {
-        VideoContainer::Webm | VideoContainer::Mkv | VideoContainer::Mov => {
-            "alpha: preserved".to_string()
+        VideoContainer::Webm => {
+            if alpha_verified {
+                "alpha: preserved (VP9 alpha_mode=1; decode with libvpx-vp9)".to_string()
+            } else {
+                "alpha: WARNING — output WebM stream did not report alpha_mode=1".to_string()
+            }
+        }
+        VideoContainer::Mkv => {
+            if alpha_verified {
+                "alpha: preserved (FFV1 yuva420p, natively decoded)".to_string()
+            } else {
+                "alpha: WARNING — output MKV stream did not report an alpha pix_fmt".to_string()
+            }
+        }
+        VideoContainer::Mov => {
+            if alpha_verified {
+                "alpha: preserved (ProRes 4444 yuva444p10le)".to_string()
+            } else {
+                "alpha: WARNING — output MOV stream did not report an alpha pix_fmt".to_string()
+            }
         }
         VideoContainer::Gif => match background.as_deref() {
             Some(bg) => format!("alpha: flattened onto {bg}"),
@@ -3158,14 +3605,35 @@ async fn run_encode_frames(args: &VideoOpsArgs, ctx: &ToolContext) -> Result<Str
     } else {
         "audio: none".to_string()
     };
-    let details = vec![
-        format!("frames: {} image(s) from '{}'", prepared.count, dir.display()),
+    let mut details = vec![
+        format!(
+            "frames: {} image(s) from '{}'",
+            prepared.count,
+            dir.display()
+        ),
         format!("fps: {fps:.3} CFR"),
         format!("format: {}", container.ext()),
         alpha_note,
-        audio_note,
     ];
-    Ok(finish_video_output(
+    if zero_transparent_rgb
+        && matches!(
+            container,
+            VideoContainer::Webm | VideoContainer::Mkv | VideoContainer::Mov
+        )
+        || (zero_transparent_rgb && container == VideoContainer::Gif && background.is_none())
+    {
+        details.push(format!(
+            "transparent_rgb: zeroed (alpha <= {alpha_threshold})"
+        ));
+    }
+    if let Some(r) = prepared.crop_rect {
+        details.push(format!(
+            "cropped: {}x{} -> {}x{} at ({}, {})",
+            prepared.width, prepared.height, r.width, r.height, r.x, r.y
+        ));
+    }
+    details.push(audio_note);
+    Ok(finish_video_output_with_probe(
         &format!(
             "Encoded {} frames into {}.",
             prepared.count,
@@ -3174,18 +3642,16 @@ async fn run_encode_frames(args: &VideoOpsArgs, ctx: &ToolContext) -> Result<Str
         &details,
         &out_path,
         None,
-        timeout_secs,
-        "encode_frames",
+        out_probe,
         ctx,
-    )
-    .await)
+    ))
 }
 
 // ── Tool trait impls ─────────────────────────────────────────────────────────
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "video_ops";
-    const DESCRIPTION: &'static str = "Deterministic local video manipulation via `ffmpeg`/`ffprobe` (offline, no GPU server). Actions: `info` (inspect resolution, fps + VFR detection, frames, duration, codecs, audio, and `ref2vid` compatibility), `retime` (convert frame rate to CFR — defaults to 24fps, `fps_mode=\"drop\"|\"interpolate\"`, plus optional single-pass `start`/`end`/`duration`, `width`/`height`, `mute`), `trim` (cut segment with `start`/`end`/`duration`; `mode=\"accurate\"` frame-exact re-encode or `mode=\"fast\"` lossless stream copy), `resize` (scale with even-pixel snapping; `fit=\"contain\"|\"cover\"|\"pad\"|\"stretch\"`), `crop` (exact `x`/`y`/`width`/`height` region), `transform` (`degrees=90|180|270` and/or `flip=\"horizontal\"|\"vertical\"`), `speed` (playback multiplier `factor` in `0.1..=10.0` with synced `atempo` audio), `audio` (`audio_mode=\"extract\"|\"strip\"|\"replace\"` — extract soundtrack to `.wav`/`.mp3`/`.flac`/`.aac`/`.ogg`, strip audio losslessly, or mux `audio_input`), `transcode` (single-pass format/codec conversion to `mp4`/`webm`/`mkv`/`mov`/`gif` with optional trim/fps/resize/crf/mute), `extract_frame` (extract `frame=\"last\"|\"first\"|\"-N\"|\"<index>\"` or `timestamp=<secs>` as a lossless PNG), `stitch` (concatenate 2+ clips with duplicate seam-frame trimming and sync-locked stereo audio crossfade), and `encode_frames` (encode an image sequence — directory or glob pattern — into a video at `fps`; preserves alpha for `webm`/`mov`/`mkv` and by default for `gif`, or flattens onto `background` for `mp4`/`gif`; optional `audio_input` mux). Outputs default to a new file in `video_output_dir` (or `audio_output_dir` for extracted audio) and are tracked via `last_edited_video` / `last_audio` / `i#N` / `v#N`.";
+    const DESCRIPTION: &'static str = "Deterministic local video manipulation via `ffmpeg`/`ffprobe` (offline, no GPU server). Actions: `info` (inspect resolution, fps + VFR detection, frames, duration, codecs, audio, and `ref2vid` compatibility), `retime` (convert frame rate to CFR — defaults to 24fps, `fps_mode=\"drop\"|\"interpolate\"`, plus optional single-pass `start`/`end`/`duration`, `width`/`height`, `mute`), `trim` (cut segment with `start`/`end`/`duration`; `mode=\"accurate\"` frame-exact re-encode or `mode=\"fast\"` lossless stream copy), `resize` (scale with even-pixel snapping; `fit=\"contain\"|\"cover\"|\"pad\"|\"stretch\"`), `crop` (exact `x`/`y`/`width`/`height` region), `transform` (`degrees=90|180|270` and/or `flip=\"horizontal\"|\"vertical\"`), `speed` (playback multiplier `factor` in `0.1..=10.0` with synced `atempo` audio), `audio` (`audio_mode=\"extract\"|\"strip\"|\"replace\"` — extract soundtrack to `.wav`/`.mp3`/`.flac`/`.aac`/`.ogg`, strip audio losslessly, or mux `audio_input`), `transcode` (single-pass format/codec conversion to `mp4`/`webm`/`mkv`/`mov`/`gif` with optional trim/fps/resize/crf/mute), `extract_frame` (extract `frame=\"last\"|\"first\"|\"-N\"|\"<index>\"` or `timestamp=<secs>` as a lossless PNG), `stitch` (concatenate 2+ clips with duplicate seam-frame trimming and sync-locked stereo audio crossfade), and `encode_frames` (encode an image sequence — directory or glob pattern — into a video at `fps`; default container `mkv` [FFV1 `yuva420p`, alpha natively decoded]; also preserves alpha for `webm` [VP9 `alpha_mode=1`, needs `libvpx-vp9` to decode] and `mov` [ProRes 4444], and by default `gif`, or flattens onto `background` for `mp4`/`gif`; defaults `zero_transparent_rgb=true` to wipe background RGB under transparent pixels and `crop_to_content=true` to trim empty transparent margins to the union content bounding box; optional `crop_padding`, `alpha_threshold`, and `audio_input` mux). Outputs default to a new file in `video_output_dir` (or `audio_output_dir` for extracted audio) and are tracked via `last_edited_video` / `last_audio` / `i#N` / `v#N`.";
     const SUBACTIONS: &'static [&'static str] = &[
         "info",
         "retime",
@@ -3323,6 +3789,8 @@ mod tests {
             duration: Some(5.166667),
             video_codec: Some("h264".into()),
             pix_fmt: Some("yuv420p".into()),
+            has_alpha: false,
+            alpha_mode: false,
             bit_rate: Some(2_000_000),
             format_name: Some("mp4".into()),
             file_size: Some(1_000_000),
@@ -3410,6 +3878,27 @@ mod tests {
             build_extract_frame_args(vid, out, FrameSelector::FromEnd(3), &probe, Some(124))
                 .unwrap();
         assert!(end3_args.iter().any(|a| a == "select=eq(n\\,121)"));
+
+        // VP9 with Matroska alpha_mode=1 must prepend `-c:v libvpx-vp9` before `-i`.
+        let vp9_alpha_probe = VideoProbeInfo {
+            video_codec: Some("vp9".into()),
+            pix_fmt: Some("yuv420p".into()),
+            has_alpha: true,
+            alpha_mode: true,
+            ..sample_probe()
+        };
+        let vp9_args =
+            build_extract_frame_args(vid, out, FrameSelector::First, &vp9_alpha_probe, Some(124))
+                .unwrap();
+        let dec_pos = vp9_args
+            .windows(2)
+            .position(|w| w == ["-c:v", "libvpx-vp9"])
+            .expect("expected -c:v libvpx-vp9 for VP9 alpha_mode=1");
+        let in_pos = vp9_args.iter().position(|a| a == "-i").unwrap();
+        assert!(
+            dec_pos < in_pos,
+            "decoder override must precede -i: {vp9_args:?}"
+        );
 
         assert!(
             build_extract_frame_args(vid, out, FrameSelector::Index(124), &probe, Some(124))
@@ -3683,11 +4172,15 @@ mod tests {
             Some("gray")
         );
         assert_eq!(
-            parse_optional_background_color("#FF8800").unwrap().as_deref(),
+            parse_optional_background_color("#FF8800")
+                .unwrap()
+                .as_deref(),
             Some("0xff8800")
         );
         assert_eq!(
-            parse_optional_background_color("0xff8800").unwrap().as_deref(),
+            parse_optional_background_color("0xff8800")
+                .unwrap()
+                .as_deref(),
             Some("0xff8800")
         );
         assert!(parse_optional_background_color("#GGGGGG").is_err());
@@ -3702,12 +4195,24 @@ mod tests {
         assert!(manifest.contains(r"file '/tmp/it'\''s frame 1.jpg'"));
         assert_eq!(manifest.matches("frame 2.jpeg").count(), 1);
         assert!(
-            format_ffconcat_manifest(&[
-                PathBuf::from("/tmp/a.png"),
-                PathBuf::from("/tmp/b.jpg"),
-            ])
-            .is_err()
+            format_ffconcat_manifest(&[PathBuf::from("/tmp/a.png"), PathBuf::from("/tmp/b.jpg"),])
+                .is_err()
         );
+
+        // write_ffconcat_manifest stores intermediates under Archon's cache temp dir (~/.cache/archon/tmp).
+        let (manifest_dir, written_manifest) = write_ffconcat_manifest(&[
+            PathBuf::from("/tmp/frame_1.png"),
+            PathBuf::from("/tmp/frame_2.png"),
+        ])
+        .unwrap();
+        assert!(
+            manifest_dir.path().starts_with(resolve_media_temp_dir()),
+            "manifest temp dir should live under {}: got {}",
+            resolve_media_temp_dir().display(),
+            manifest_dir.path().display()
+        );
+        assert!(written_manifest.is_file());
+        drop(manifest_dir);
 
         // build_encode_frames_args across all containers
         let manifest_path = Path::new("/tmp/frames.ffconcat");
@@ -3724,14 +4229,54 @@ mod tests {
             None,
             None,
             true,
+            None,
+            true,
+            0,
         )
         .unwrap();
         assert!(webm.windows(2).any(|w| w == ["-f", "concat"]));
         assert!(webm.windows(2).any(|w| w == ["-c:v", "libvpx-vp9"]));
         assert!(webm.windows(2).any(|w| w == ["-pix_fmt", "yuva420p"]));
         assert!(webm.windows(2).any(|w| w == ["-auto-alt-ref", "0"]));
-        assert!(webm.iter().any(|a| a.contains("pad=64:66:0:0:color=black@0")));
+        assert!(
+            webm.windows(2)
+                .any(|w| w == ["-metadata:s:v:0", "alpha_mode=1"])
+        );
+        assert!(webm.iter().any(|a| a.contains("maskedmerge=planes=7")));
+        assert!(
+            webm.iter()
+                .any(|a| a.contains("pad=64:66:0:0:color=black@0"))
+        );
         assert!(webm.iter().any(|a| a == "-an"));
+
+        // MKV uses natively decoded FFV1 yuva420p (not VP9 alpha_mode side-data).
+        let mkv = build_encode_frames_args(
+            manifest_path,
+            Path::new("/tmp/out.mkv"),
+            VideoContainer::Mkv,
+            24.0,
+            63,
+            65,
+            None,
+            "medium",
+            None,
+            None,
+            true,
+            Some(CropRect {
+                x: 4,
+                y: 6,
+                width: 40,
+                height: 30,
+            }),
+            true,
+            0,
+        )
+        .unwrap();
+        assert!(mkv.windows(2).any(|w| w == ["-c:v", "ffv1"]));
+        assert!(mkv.windows(2).any(|w| w == ["-level", "3"]));
+        assert!(mkv.windows(2).any(|w| w == ["-pix_fmt", "yuva420p"]));
+        assert!(mkv.iter().any(|a| a.contains("crop=40:30:4:6")));
+        assert!(mkv.iter().any(|a| a.contains("maskedmerge=planes=7")));
 
         let mp4 = build_encode_frames_args(
             manifest_path,
@@ -3745,6 +4290,9 @@ mod tests {
             Some("white"),
             None,
             true,
+            None,
+            true,
+            0,
         )
         .unwrap();
         assert!(mp4.windows(2).any(|w| w == ["-pix_fmt", "yuv420p"]));
@@ -3764,6 +4312,9 @@ mod tests {
             None,
             None,
             true,
+            None,
+            true,
+            0,
         )
         .unwrap();
         assert!(
@@ -3785,9 +4336,16 @@ mod tests {
             Some("black"),
             None,
             true,
+            None,
+            true,
+            0,
         )
         .unwrap();
-        assert!(gif_flat.iter().any(|a| a.contains("drawbox=t=fill:color=black")));
+        assert!(
+            gif_flat
+                .iter()
+                .any(|a| a.contains("drawbox=t=fill:color=black"))
+        );
         assert!(gif_flat.iter().any(|a| a.contains("overlay=0:0")));
 
         let mov = build_encode_frames_args(
@@ -3802,6 +4360,9 @@ mod tests {
             None,
             None,
             true,
+            None,
+            false,
+            0,
         )
         .unwrap();
         assert!(mov.windows(2).any(|w| w == ["-c:v", "prores_ks"]));
@@ -3821,6 +4382,9 @@ mod tests {
             None,
             Some(Path::new("/tmp/a.wav")),
             false,
+            None,
+            true,
+            0,
         )
         .unwrap();
         assert!(with_audio.windows(2).any(|w| w == ["-map", "1:a:0"]));
@@ -3841,6 +4405,9 @@ mod tests {
                 None,
                 None,
                 true,
+                None,
+                true,
+                0,
             )
             .is_err()
         );
@@ -3857,6 +4424,9 @@ mod tests {
                 None,
                 None,
                 true,
+                None,
+                true,
+                0,
             )
             .is_err()
         );
@@ -3957,14 +4527,20 @@ mod tests {
 
         let ctx = test_ctx(Some("sess-encode"), out_dir.path());
 
-        // 1. Default format (webm): preserves alpha; verify round-trip alpha using libvpx-vp9 decoder.
+        // 1. WebM (VP9 alpha_mode=1): preserves alpha; verify via `video_ops extract_frame`.
         let webm_args: VideoOpsArgs = serde_json::from_value(json!({
             "action": "encode_frames",
             "frames": frames_dir.to_string_lossy(),
-            "fps": 24
+            "fps": 24,
+            "format": "webm",
+            "crop_to_content": false
         }))
         .unwrap();
         let webm_out = Tool::execute(webm_args, &ctx).await.unwrap();
+        assert!(
+            webm_out.contains("alpha: preserved (VP9 alpha_mode=1"),
+            "{webm_out}"
+        );
         let webm_path = webm_out
             .lines()
             .find_map(|l| l.trim().strip_prefix("video: "))
@@ -3974,28 +4550,30 @@ mod tests {
             .await
             .unwrap();
         assert!(
+            webm_probe.has_alpha,
+            "webm probe should detect alpha_mode=1"
+        );
+        assert!(
+            webm_probe.alpha_mode,
+            "webm probe should set alpha_mode=true"
+        );
+        assert!(
             (webm_probe.duration.unwrap() - 0.125).abs() < 0.05,
             "{:?}",
             webm_probe.duration
         );
-        let decoded_vp9_png = out_dir.path().join("vp9_frame0.png");
-        let vp9_dec = std::process::Command::new("ffmpeg")
-            .args([
-                "-y",
-                "-v",
-                "error",
-                "-c:v",
-                "libvpx-vp9",
-                "-i",
-                webm_path,
-                "-vframes",
-                "1",
-                decoded_vp9_png.to_str().unwrap(),
-            ])
-            .status()
+        let ex_webm: VideoOpsArgs = serde_json::from_value(json!({
+            "action": "extract_frame",
+            "video": webm_path,
+            "frame": "0"
+        }))
+        .unwrap();
+        let ex_webm_out = Tool::execute(ex_webm, &ctx).await.unwrap();
+        let webm_png = ex_webm_out
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("image: "))
             .unwrap();
-        assert!(vp9_dec.success());
-        let vp9_f0 = image::open(&decoded_vp9_png).unwrap().to_rgba8();
+        let vp9_f0 = image::open(webm_png).unwrap().to_rgba8();
         assert_eq!(vp9_f0.get_pixel(32, 8)[3], 0, "webm alpha top should be 0");
         assert_eq!(
             vp9_f0.get_pixel(32, 48)[3],
@@ -4003,12 +4581,62 @@ mod tests {
             "webm alpha bottom should be 255"
         );
 
+        // 1b. MKV (FFV1 yuva420p): natively decoded alpha without libvpx-vp9 override.
+        let mkv_args: VideoOpsArgs = serde_json::from_value(json!({
+            "action": "encode_frames",
+            "frames": frames_dir.to_string_lossy(),
+            "fps": 24,
+            "format": "mkv",
+            "crop_to_content": false
+        }))
+        .unwrap();
+        let mkv_out = Tool::execute(mkv_args, &ctx).await.unwrap();
+        assert!(
+            mkv_out.contains("alpha: preserved (FFV1 yuva420p"),
+            "{mkv_out}"
+        );
+        let mkv_path = mkv_out
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("video: "))
+            .unwrap();
+        assert!(mkv_path.ends_with(".mkv"), "{mkv_path}");
+        let mkv_probe = probe_video(Path::new(mkv_path), 30, "test", "encode")
+            .await
+            .unwrap();
+        assert_eq!(mkv_probe.video_codec.as_deref(), Some("ffv1"));
+        assert_eq!(mkv_probe.pix_fmt.as_deref(), Some("yuva420p"));
+        assert!(mkv_probe.has_alpha);
+        assert!(!mkv_probe.alpha_mode);
+        let ex_mkv: VideoOpsArgs = serde_json::from_value(json!({
+            "action": "extract_frame",
+            "video": mkv_path,
+            "frame": "0"
+        }))
+        .unwrap();
+        let ex_mkv_out = Tool::execute(ex_mkv, &ctx).await.unwrap();
+        let mkv_png = ex_mkv_out
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("image: "))
+            .unwrap();
+        let mkv_f0 = image::open(mkv_png).unwrap().to_rgba8();
+        assert_eq!(
+            mkv_f0.get_pixel(32, 8)[3],
+            0,
+            "mkv ffv1 alpha top should be 0"
+        );
+        assert_eq!(
+            mkv_f0.get_pixel(32, 48)[3],
+            255,
+            "mkv ffv1 alpha bottom should be 255"
+        );
+
         // 2. ProRes 4444 MOV: yuva444p10le + exact frame count + preserved alpha.
         let mov_args: VideoOpsArgs = serde_json::from_value(json!({
             "action": "encode_frames",
             "frames": frames_dir.to_string_lossy(),
             "fps": 24,
-            "format": "mov"
+            "format": "mov",
+            "crop_to_content": false
         }))
         .unwrap();
         let mov_out = Tool::execute(mov_args, &ctx).await.unwrap();
@@ -4040,7 +4668,11 @@ mod tests {
             .find_map(|l| l.trim().strip_prefix("image: "))
             .unwrap();
         let mov_f0 = image::open(mov_png).unwrap().to_rgba8();
-        assert_eq!(mov_f0.get_pixel(32, 8)[3], 0, "prores alpha top should be 0");
+        assert_eq!(
+            mov_f0.get_pixel(32, 8)[3],
+            0,
+            "prores alpha top should be 0"
+        );
         assert_eq!(
             mov_f0.get_pixel(32, 48)[3],
             255,
@@ -4052,7 +4684,8 @@ mod tests {
             "action": "encode_frames",
             "frames": frames_dir.to_string_lossy(),
             "fps": 12,
-            "format": "gif"
+            "format": "gif",
+            "crop_to_content": false
         }))
         .unwrap();
         let gif_alpha_out = Tool::execute(gif_alpha_args, &ctx).await.unwrap();
@@ -4061,15 +4694,24 @@ mod tests {
             .find_map(|l| l.trim().strip_prefix("video: "))
             .unwrap();
         let gif_f0 = image::open(gif_alpha_path).unwrap().to_rgba8();
-        assert_eq!(gif_f0.get_pixel(32, 8)[3], 0, "gif default top should be transparent");
-        assert_eq!(gif_f0.get_pixel(32, 48)[3], 255, "gif default bottom should be opaque");
+        assert_eq!(
+            gif_f0.get_pixel(32, 8)[3],
+            0,
+            "gif default top should be transparent"
+        );
+        assert_eq!(
+            gif_f0.get_pixel(32, 48)[3],
+            255,
+            "gif default bottom should be opaque"
+        );
 
         let gif_flat_args: VideoOpsArgs = serde_json::from_value(json!({
             "action": "encode_frames",
             "frames": frames_dir.to_string_lossy(),
             "fps": 12,
             "format": "gif",
-            "background": "#00ff00"
+            "background": "#00ff00",
+            "crop_to_content": false
         }))
         .unwrap();
         let gif_flat_out = Tool::execute(gif_flat_args, &ctx).await.unwrap();
@@ -4080,7 +4722,10 @@ mod tests {
         let gif_flat_f0 = image::open(gif_flat_path).unwrap().to_rgba8();
         let p = gif_flat_f0.get_pixel(32, 8);
         assert_eq!(p[3], 255, "flattened gif should be opaque");
-        assert!(p[1] > 200 && p[0] < 40 && p[2] < 40, "expected green bg, got {p:?}");
+        assert!(
+            p[1] > 200 && p[0] < 40 && p[2] < 40,
+            "expected green bg, got {p:?}"
+        );
 
         // 4. MP4 flattens onto requested background with yuv420p and exact frame count.
         let mp4_args: VideoOpsArgs = serde_json::from_value(json!({
@@ -4088,7 +4733,8 @@ mod tests {
             "frames": frames_dir.to_string_lossy(),
             "fps": 24,
             "format": "mp4",
-            "background": "white"
+            "background": "white",
+            "crop_to_content": false
         }))
         .unwrap();
         let mp4_out = Tool::execute(mp4_args, &ctx).await.unwrap();
@@ -4114,7 +4760,10 @@ mod tests {
             .unwrap();
         let mp4_f0 = image::open(mp4_png).unwrap().to_rgba8();
         let wp = mp4_f0.get_pixel(32, 8);
-        assert!(wp[0] > 240 && wp[1] > 240 && wp[2] > 240, "expected white bg, got {wp:?}");
+        assert!(
+            wp[0] > 240 && wp[1] > 240 && wp[2] > 240,
+            "expected white bg, got {wp:?}"
+        );
 
         // 5. Non-PNG inputs (.jpg) encode cleanly.
         let jpg_dir = out_dir.path().join("jpg_frames");
@@ -4150,6 +4799,7 @@ mod tests {
         for (fmt, exp_w, exp_h) in [
             ("mp4", 64u32, 66u32),
             ("webm", 64, 66),
+            ("mkv", 64, 66),
             ("mov", 63, 65),
             ("gif", 63, 65),
         ] {
@@ -4236,9 +4886,129 @@ mod tests {
         .unwrap();
         let mismatch_err = Tool::execute(mismatch_args, &ctx).await.unwrap_err();
         assert!(
-            mismatch_err.to_string().contains("All frames must share the same dimensions"),
+            mismatch_err
+                .to_string()
+                .contains("All frames must share the same dimensions"),
             "{mismatch_err}"
         );
+    }
+
+    #[tokio::test]
+    async fn encode_frames_zero_rgb_and_auto_crop_end_to_end() {
+        let has_ffmpeg = std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !has_ffmpeg {
+            return;
+        }
+
+        let out_dir = tempfile::tempdir().unwrap();
+        let frames_dir = out_dir.path().join("cutout_frames");
+        fs::create_dir_all(&frames_dir).unwrap();
+
+        // 96x80 frames where every transparent pixel carries a bright non-black
+        // "room background" RGB [210, 120, 60, 0], and an opaque subject moves
+        // across frames with union bbox x=20..50 (w=30), y=16..46 (h=30).
+        let rects = [
+            (20u32, 16u32, 40u32, 36u32),
+            (28, 20, 50, 46),
+            (24, 18, 44, 42),
+        ];
+        for (i, (x1, y1, x2, y2)) in rects.into_iter().enumerate() {
+            let mut img = image::RgbaImage::from_pixel(96, 80, image::Rgba([210, 120, 60, 0]));
+            for y in y1..y2 {
+                for x in x1..x2 {
+                    img.put_pixel(x, y, image::Rgba([30, 220, 80, 255]));
+                }
+            }
+            img.save(frames_dir.join(format!("frame_{i}.png"))).unwrap();
+        }
+
+        let ctx = test_ctx(Some("sess-crop-zero"), out_dir.path());
+
+        // Defaults: zero_transparent_rgb=true and crop_to_content=true.
+        for fmt in ["webm", "mkv", "mov"] {
+            let args: VideoOpsArgs = serde_json::from_value(json!({
+                "action": "encode_frames",
+                "frames": frames_dir.to_string_lossy(),
+                "fps": 24,
+                "format": fmt
+            }))
+            .unwrap();
+            let out = Tool::execute(args, &ctx).await.unwrap();
+            assert!(
+                out.contains("cropped: 96x80 -> 30x30 at (20, 16)"),
+                "fmt={fmt}: {out}"
+            );
+            assert!(out.contains("transparent_rgb: zeroed"), "fmt={fmt}: {out}");
+
+            let vid_path = out
+                .lines()
+                .find_map(|l| l.trim().strip_prefix("video: "))
+                .unwrap();
+            let probe = probe_video(Path::new(vid_path), 30, "test", "crop_zero")
+                .await
+                .unwrap();
+            assert_eq!(probe.width, Some(30), "fmt={fmt}");
+            assert_eq!(probe.height, Some(30), "fmt={fmt}");
+            assert!(probe.has_alpha, "fmt={fmt}");
+
+            let ex_args: VideoOpsArgs = serde_json::from_value(json!({
+                "action": "extract_frame",
+                "video": vid_path,
+                "frame": "0"
+            }))
+            .unwrap();
+            let ex_out = Tool::execute(ex_args, &ctx).await.unwrap();
+            let png_path = ex_out
+                .lines()
+                .find_map(|l| l.trim().strip_prefix("image: "))
+                .unwrap();
+            let f0 = image::open(png_path).unwrap().to_rgba8();
+            assert_eq!(f0.dimensions(), (30, 30), "fmt={fmt}");
+
+            // In frame 0, subject is at local (0..20, 0..20); bottom-right corner
+            // (26, 26) is inside the union bbox but transparent in frame 0.
+            let subj = f0.get_pixel(10, 10);
+            assert_eq!(subj[3], 255, "fmt={fmt} subject should be opaque");
+            assert!(subj[1] > 180, "fmt={fmt} subject green channel: {subj:?}");
+
+            let bg = f0.get_pixel(26, 26);
+            assert_eq!(bg[3], 0, "fmt={fmt} corner should be transparent: {bg:?}");
+            assert!(
+                bg[0] < 20 && bg[1] < 20 && bg[2] < 20,
+                "fmt={fmt} transparent RGB must be zeroed (no [210,120,60] room leak): {bg:?}"
+            );
+
+            // Extra check for WebM: decode WITHOUT libvpx-vp9 (alpha-ignoring viewer)
+            // and confirm the transparent corner RGB is still black, not the room color.
+            if fmt == "webm" {
+                let no_alpha_png = out_dir.path().join("webm_no_alpha.png");
+                let status = std::process::Command::new("ffmpeg")
+                    .args([
+                        "-y",
+                        "-v",
+                        "error",
+                        "-i",
+                        vid_path,
+                        "-frames:v",
+                        "1",
+                        no_alpha_png.to_str().unwrap(),
+                    ])
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+                let flat = image::open(&no_alpha_png).unwrap().to_rgb8();
+                let flat_bg = flat.get_pixel(26, 26);
+                assert!(
+                    flat_bg[0] < 20 && flat_bg[1] < 20 && flat_bg[2] < 20,
+                    "alpha-ignoring webm decode leaked original background RGB: {flat_bg:?}"
+                );
+            }
+        }
     }
 
     #[test]

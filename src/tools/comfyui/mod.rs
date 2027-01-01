@@ -10,7 +10,8 @@ mod inspect;
 pub use client::LoraSpec;
 pub(super) use client::*;
 pub(crate) use client::{
-    resolve_audio_output_dir, resolve_image_output_dir, resolve_video_output_dir,
+    create_media_temp_dir, resolve_audio_output_dir, resolve_image_output_dir,
+    resolve_media_temp_dir, resolve_video_output_dir,
 };
 pub(super) use inspect::{
     ModelScope, ModelsListRequest, format_list_models_label, list_models_for_scope,

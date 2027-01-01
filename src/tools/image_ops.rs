@@ -1018,7 +1018,11 @@ fn apply_alpha_matte(
             for x in 0..w {
                 let bp = base.get_pixel(x, y);
                 let mp = mask.get_pixel(x, y);
-                out.put_pixel(x, y, image::Rgba([bp[0], bp[1], bp[2], mp[0]]));
+                if mp[0] == 0 {
+                    out.put_pixel(x, y, image::Rgba([0, 0, 0, 0]));
+                } else {
+                    out.put_pixel(x, y, image::Rgba([bp[0], bp[1], bp[2], mp[0]]));
+                }
             }
         }
     } else {
@@ -1450,9 +1454,9 @@ mod tests {
         });
         let mask = image::GrayImage::from_raw(2, 1, vec![255, 0]).unwrap();
         let out = apply_alpha_matte(&base, &mask, Rgba([0, 0, 0, 0]));
-        // Kept pixel: RGB preserved, alpha = 255. Removed pixel: alpha = 0.
+        // Kept pixel: RGB preserved, alpha = 255. Removed pixel: RGB zeroed and alpha = 0.
         assert_eq!(out.get_pixel(0, 0), &Rgba([255, 20, 30, 255]));
-        assert_eq!(out.get_pixel(1, 0)[3], 0);
+        assert_eq!(out.get_pixel(1, 0), &Rgba([0, 0, 0, 0]));
     }
 
     #[test]
