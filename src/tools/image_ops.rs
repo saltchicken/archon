@@ -97,11 +97,13 @@ pub struct ImageArgs {
     /// `overlay`'s base? No — this is always the base/canvas image.
     #[serde(default)]
     image: String,
-    /// Output file path — set ONLY when the user explicitly requests a specific
-    /// file path or directory (relative paths resolve against the workspace
-    /// root; absolute paths and `..` traversal are rejected). When omitted
-    /// (preferred), writes a new non-destructive file into the configured image
-    /// output directory (`~/.cache/archon/images` by default). Ignored for `info`.
+    /// Output file path — omit for normal outputs so files go to the
+    /// configured image output directory (`~/.cache/archon/images` by default).
+    /// For multi-file scratch batches (e.g. per-frame edits before
+    /// `encode_frames`), pass an **absolute** path under `/tmp/<subdir>/`
+    /// (allowed via `app.write_roots`). Relative paths resolve against the
+    /// workspace root — never use them for temp/scratch files; `..` traversal
+    /// and paths outside workspace/`write_roots` are rejected. Ignored for `info`.
     #[serde(default)]
     output: String,
     /// Overwrite the input file in place instead of writing a new one.
