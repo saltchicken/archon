@@ -54,6 +54,11 @@ const DEFAULT_HEIGHT: u32 = 1600;
 const IMAGE_OUTPUT_KEYS: &[&str] = &["images"];
 
 // ── Qwen Image 2.1 edit defaults ─────────────────────────────────────────────
+const EDIT_TURBO_UNET: &str = "qwen_image/qwen_image_2.1_turbo_int8_convrot.safetensors";
+const EDIT_TURBO_STEPS: u32 = 8;
+/// Official 8-step sigma schedule from Comfy-Org's Qwen-Image-2.1 Turbo workflow.
+const EDIT_TURBO_SIGMAS: &str =
+    "1.0, 0.978453, 0.95418, 0.926626, 0.89508, 0.845148, 0.704534, 0.414568, 0";
 const EDIT_DEFAULT_UNET: &str = "qwen_image/qwen_image_2.1_int8_convrot.safetensors";
 const EDIT_DEFAULT_CLIP: &str = "qwen_image/qwen3vl_8b_int8_convrot.safetensors";
 const EDIT_DEFAULT_VAE: &str = "qwen_image/qwen_image_2.1_vae_bf16.safetensors";
@@ -465,6 +470,17 @@ pub struct ImageGenArgs {
     /// `1536` for high-resolution conditioning).
     #[serde(default)]
     encode_resolution: Option<u32>,
+    /// Use the Qwen Image 2.1 Turbo variant for `edit` (default `true`):
+    /// `qwen_image/qwen_image_2.1_turbo_int8_convrot.safetensors` with the
+    /// official 8-step `ManualSigmas` schedule via `SamplerCustomAdvanced` +
+    /// `CFGGuider` (`euler`, `cfg=1.0`). Pass `false` to use the original
+    /// non-Turbo Qwen Image 2.1 model (`EDIT_DEFAULT_UNET`, 25-step `KSampler`,
+    /// `euler`/`simple`). Automatically falls back to `KSampler` when
+    /// `denoise < 1.0` (including `latent_image` refinement), a custom
+    /// `scheduler` is passed, or `steps` is explicitly set to something other
+    /// than `8`. Ignored by non-`edit` actions.
+    #[serde(default)]
+    turbo: Option<bool>,
     /// UNET model filename for `edit` or `txt2img` / `img2img` (defaults from the active `preset` or `edit` workflow).
     #[serde(default)]
     unet_name: String,
@@ -688,6 +704,8 @@ fn resolve_dimensions_for_latent(
 /// Fully-resolved parameters for the Qwen Image 2.1 edit action.
 #[derive(Debug)]
 struct ResolvedEdit {
+    /// Whether the Qwen Image 2.1 Turbo variant is active (default `true`).
+    turbo: bool,
     unet_name: String,
     clip_name: String,
     vae_name: String,
@@ -716,15 +734,21 @@ struct ResolvedEdit {
     cfg: f64,
     sampler_name: String,
     scheduler: String,
+    /// When `Some`, samples with `RandomNoise` + `CFGGuider` +
+    /// `KSamplerSelect` + `ManualSigmas` + `SamplerCustomAdvanced` instead of
+    /// `KSampler` (used for the Qwen Image 2.1 Turbo 8-step schedule).
+    manual_sigmas: Option<String>,
     denoise: f64,
     filename_prefix: String,
 }
 
-/// Resolve edit parameters from args, applying Qwen Image 2.1 defaults.
+/// Resolve edit parameters from args, applying Qwen Image 2.1 Turbo defaults
+/// (or original non-Turbo defaults when `turbo: false`).
 fn resolve_edit_params(args: &ImageGenArgs) -> Result<ResolvedEdit> {
     if args.prompt.trim().is_empty() {
         bail!("A non-empty `prompt` (edit instruction) is required for image_gen edit.");
     }
+    let turbo = args.turbo.unwrap_or(true);
     let has_latent = !args.latent_image.trim().is_empty();
     let (width, height) = resolve_dimensions(args.width, args.height, &args.aspect_ratio)?;
     let default_denoise = if has_latent {
@@ -732,8 +756,32 @@ fn resolve_edit_params(args: &ImageGenArgs) -> Result<ResolvedEdit> {
     } else {
         EDIT_DEFAULT_DENOISE
     };
+    let denoise = args.denoise.unwrap_or(default_denoise);
+    let default_unet = if turbo {
+        EDIT_TURBO_UNET
+    } else {
+        EDIT_DEFAULT_UNET
+    };
+    let default_steps = if turbo {
+        EDIT_TURBO_STEPS
+    } else {
+        EDIT_DEFAULT_STEPS
+    };
+    // `ManualSigmas` always runs from sigma 1.0 → 0 (full redraw), so fall back
+    // to `KSampler` when the caller wants partial denoising, a custom scheduler,
+    // or a step count other than Turbo's fixed 8-step schedule.
+    let manual_sigmas = if turbo
+        && denoise >= 1.0
+        && args.scheduler.trim().is_empty()
+        && args.steps.is_none_or(|s| s == EDIT_TURBO_STEPS)
+    {
+        Some(EDIT_TURBO_SIGMAS.to_string())
+    } else {
+        None
+    };
     Ok(ResolvedEdit {
-        unet_name: str_or_default(&args.unet_name, EDIT_DEFAULT_UNET),
+        turbo,
+        unet_name: str_or_default(&args.unet_name, default_unet),
         clip_name: str_or_default(&args.clip_name, EDIT_DEFAULT_CLIP),
         vae_name: str_or_default(&args.vae_name, EDIT_DEFAULT_VAE),
         loras: resolve_loras_for(args, None, "Action 'edit'")?,
@@ -752,11 +800,12 @@ fn resolve_edit_params(args: &ImageGenArgs) -> Result<ResolvedEdit> {
         height,
         crop_note: None,
         seed: args.seed.unwrap_or_else(random_seed),
-        steps: args.steps.unwrap_or(EDIT_DEFAULT_STEPS),
+        steps: args.steps.unwrap_or(default_steps),
         cfg: args.cfg.unwrap_or(EDIT_DEFAULT_CFG),
         sampler_name: str_or_default(&args.sampler_name, EDIT_DEFAULT_SAMPLER),
         scheduler: str_or_default(&args.scheduler, EDIT_DEFAULT_SCHEDULER),
-        denoise: args.denoise.unwrap_or(default_denoise),
+        manual_sigmas,
+        denoise,
         filename_prefix: resolve_filename_prefix(
             &args.filename_prefix,
             None,
@@ -1015,9 +1064,12 @@ fn resolve_inpaint_params(args: &ImageGenArgs) -> Result<ResolvedTxt2Img> {
 ///   all pre-uploaded to ComfyUI
 /// - `TextEncodeQwenImage21` encodes prompt + all input images → [0]=positive, [1]=negative, [2]=latent
 /// - `QwenImage21Cache` wraps the (optionally LoRA-patched) UNET model for efficient sampling
-/// - `KSampler` samples using the encoded conditioning and an `EmptyLatentImage`
-///   sized to the predetermined `width`×`height` (input `<image1>` is passed
-///   uncropped to `TextEncodeQwenImage21` so Qwen reframes without skewing)
+/// - When `manual_sigmas` is set (Turbo 8-step default): `RandomNoise` + `CFGGuider` +
+///   `KSamplerSelect` + `ManualSigmas` → `SamplerCustomAdvanced`
+/// - Otherwise (`turbo: false`, partial denoise, custom scheduler/steps): `KSampler`
+///   samples using the encoded conditioning and either `VAEEncode(latent_image)` or
+///   an `EmptyLatentImage` sized to the predetermined `width`×`height` (input `<image1>`
+///   is passed uncropped to `TextEncodeQwenImage21` so Qwen reframes without skewing)
 /// - `VAEDecode` decodes samples
 /// - `SaveImage` writes the PNG result
 ///
@@ -1126,7 +1178,7 @@ fn build_edit_graph(p: &ResolvedEdit) -> Result<Value> {
             "inputs": { "device": "auto", "dtype": "default", "model": model_out }
         }),
     );
-    let sampler_id = new_id();
+    let reserved_ks_id = p.manual_sigmas.is_none().then(&mut new_id);
     let latent_ref = if let Some(latent_file) = &p.latent_image {
         let load_latent_id = new_id();
         graph.insert(
@@ -1156,24 +1208,81 @@ fn build_edit_graph(p: &ResolvedEdit) -> Result<Value> {
         );
         json!([latent_id, 0])
     };
-    graph.insert(
-        sampler_id.clone(),
-        json!({
-            "class_type": "KSampler",
-            "inputs": {
-                "seed": p.seed,
-                "steps": p.steps,
-                "cfg": p.cfg,
-                "sampler_name": p.sampler_name,
-                "scheduler": p.scheduler,
-                "denoise": p.denoise,
-                "model": [cache_id, 0],
-                "positive": [te_id, 0],
-                "negative": [te_id, 1],
-                "latent_image": latent_ref
-            }
-        }),
-    );
+    let sampler_id = if let Some(sigmas) = &p.manual_sigmas {
+        let noise_id = new_id();
+        graph.insert(
+            noise_id.clone(),
+            json!({
+                "class_type": "RandomNoise",
+                "inputs": { "noise_seed": p.seed }
+            }),
+        );
+        let guider_id = new_id();
+        graph.insert(
+            guider_id.clone(),
+            json!({
+                "class_type": "CFGGuider",
+                "inputs": {
+                    "model": [cache_id, 0],
+                    "positive": [te_id, 0],
+                    "negative": [te_id, 1],
+                    "cfg": p.cfg
+                }
+            }),
+        );
+        let sampler_select_id = new_id();
+        graph.insert(
+            sampler_select_id.clone(),
+            json!({
+                "class_type": "KSamplerSelect",
+                "inputs": { "sampler_name": p.sampler_name }
+            }),
+        );
+        let sigmas_id = new_id();
+        graph.insert(
+            sigmas_id.clone(),
+            json!({
+                "class_type": "ManualSigmas",
+                "inputs": { "sigmas": sigmas }
+            }),
+        );
+        let sca_id = new_id();
+        graph.insert(
+            sca_id.clone(),
+            json!({
+                "class_type": "SamplerCustomAdvanced",
+                "inputs": {
+                    "noise": [noise_id, 0],
+                    "guider": [guider_id, 0],
+                    "sampler": [sampler_select_id, 0],
+                    "sigmas": [sigmas_id, 0],
+                    "latent_image": latent_ref
+                }
+            }),
+        );
+        sca_id
+    } else {
+        let ks_id = reserved_ks_id.unwrap_or_else(&mut new_id);
+        graph.insert(
+            ks_id.clone(),
+            json!({
+                "class_type": "KSampler",
+                "inputs": {
+                    "seed": p.seed,
+                    "steps": p.steps,
+                    "cfg": p.cfg,
+                    "sampler_name": p.sampler_name,
+                    "scheduler": p.scheduler,
+                    "denoise": p.denoise,
+                    "model": [cache_id, 0],
+                    "positive": [te_id, 0],
+                    "negative": [te_id, 1],
+                    "latent_image": latent_ref
+                }
+            }),
+        );
+        ks_id
+    };
     let decode_id = new_id();
     graph.insert(
         decode_id.clone(),
@@ -1507,6 +1616,11 @@ async fn run_edit(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
     let label = format_prompt_label_str("edit", &params.prompt);
     let queued_summary = format_edit_queued(&params);
     let output_dir = resolve_image_output_dir(&ctx.config.comfyui, &ctx.root);
+    let queued_header = if params.turbo {
+        "Qwen Image 2.1 Turbo edit"
+    } else {
+        "Qwen Image 2.1 edit"
+    };
     submit_with_bg_support(
         client,
         base,
@@ -1517,7 +1631,7 @@ async fn run_edit(args: &ImageGenArgs, ctx: &ToolContext) -> Result<String> {
         SubmitSpec {
             tool_name: "image_gen:edit",
             label,
-            queued_header: "Qwen Image 2.1 edit",
+            queued_header,
             queued_summary,
             completion_notice: "The generated image will appear in chat automatically once rendering finishes.",
             output_dir,
@@ -2309,6 +2423,20 @@ fn format_edit_size(p: &ResolvedEdit) -> String {
     }
 }
 
+fn format_edit_sampling(p: &ResolvedEdit) -> String {
+    if p.manual_sigmas.is_some() {
+        format!(
+            "steps={} (manual sigmas) cfg={} sampler={} denoise={}",
+            p.steps, p.cfg, p.sampler_name, p.denoise
+        )
+    } else {
+        format!(
+            "steps={} cfg={} sampler={} scheduler={} denoise={}",
+            p.steps, p.cfg, p.sampler_name, p.scheduler, p.denoise
+        )
+    }
+}
+
 fn format_edit_queued(p: &ResolvedEdit) -> String {
     let mut out = String::new();
     format_edit_inputs(&mut out, &p.images);
@@ -2323,11 +2451,7 @@ fn format_edit_queued(p: &ResolvedEdit) -> String {
     if p.encode_resolution > 0 {
         let _ = writeln!(out, "  encode_resolution: {}", p.encode_resolution);
     }
-    let _ = writeln!(
-        out,
-        "  sampling: steps={} cfg={} sampler={} scheduler={} denoise={}",
-        p.steps, p.cfg, p.sampler_name, p.scheduler, p.denoise
-    );
+    let _ = writeln!(out, "  sampling: {}", format_edit_sampling(p));
     let _ = writeln!(out, "  prompt: {}", p.prompt);
     out.trim_end().to_string()
 }
@@ -2413,9 +2537,10 @@ fn format_txt2img_result(base: &Url, p: &ResolvedTxt2Img, images: &[SavedMedia])
 /// Format the result of an edit operation for display.
 fn format_edit_result(base: &Url, p: &ResolvedEdit, images: &[SavedMedia]) -> String {
     let mut out = String::new();
+    let variant = if p.turbo { " Turbo" } else { "" };
     let _ = writeln!(
         out,
-        "Edited image via Qwen Image 2.1 ({} output(s)).",
+        "Edited image via Qwen Image 2.1{variant} ({} output(s)).",
         images.len()
     );
     format_edit_inputs(&mut out, &p.images);
@@ -2433,11 +2558,7 @@ fn format_edit_result(base: &Url, p: &ResolvedEdit, images: &[SavedMedia]) -> St
     if p.encode_resolution > 0 {
         let _ = writeln!(out, "  encode_resolution: {}", p.encode_resolution);
     }
-    let _ = writeln!(
-        out,
-        "  sampling: steps={} cfg={} sampler={} scheduler={} denoise={}",
-        p.steps, p.cfg, p.sampler_name, p.scheduler, p.denoise
-    );
+    let _ = writeln!(out, "  sampling: {}", format_edit_sampling(p));
     let _ = writeln!(out, "  prompt: {}", p.prompt);
     if !p.negative_prompt.is_empty() {
         let _ = writeln!(out, "  negative: {}", p.negative_prompt);
@@ -4118,7 +4239,7 @@ pub struct Tool;
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "image_gen";
-    const DESCRIPTION: &'static str = "Generate, edit, inpaint, outpaint, or upscale images via a local or remote ComfyUI server (configured under `[comfyui]` in config). For `txt2img`, `img2img`, and `edit`, output resolution and aspect ratio are predetermined (default 1200x1600 portrait 3:4; pass `aspect_ratio=\"4:3\"` or `width=1600, height=1200` for landscape); for `inpaint`, the original image's exact dimensions and unmasked pixels are preserved bit-identically; for `outpaint`, the original image is expanded outward onto a larger canvas while keeping original interior pixels bit-identical; for `upscale`, dimensions default to 2× the input snapped to a multiple of 16. Actions: `edit` (apply an edit instruction using Qwen Image 2.1; pass `image=` as the canvas `<image1>` and optional `reference_images=[...]` for reference images `<image2>`, `<image3>`, ... — accepts local paths, ComfyUI filenames, or session selectors `attachment`, `attachment:1`, `last_generated`; in multi-image prompts refer to images as `<image1>`, `<image2>`, ...; `<image1>` is passed uncropped while sampling onto the predetermined target canvas; optionally pass `latent_image=` + `denoise < 1.0` to `VAEEncode` a starting latent for reference-guided refinement, and `encode_resolution=` for `TextEncodeQwenImage21`'s `resolution` input; supports stacking LoRAs via `loras` or `lora_name`/`lora_strength`/`lora_trigger`), `txt2img` (generate an image from a text prompt using equal first-class `preset` profiles — `\"krea2\"` for Krea2 Turbo (8 steps, cfg 1.0, `euler`/`simple`, `zero_out` negative, standard latent) or `\"moss_image\"` for MOSS-Image SFT (25 steps, cfg 2.5, `er_sde`/`simple`, encoded negative prompt with recommended default, FLUX.2 latent with 16px alignment, optional `slg=true` for Skip Layer Guidance); omit `preset` to use `[comfyui] image_preset` or `\"krea2\"`; supports stacking LoRAs via `loras` and per-call overrides for `unet_name`, `clip_name`, `clip_type`, `vae_name`, `latent_type`, `negative_mode`, `negative_prompt`, and sampler settings), `img2img` (re-render an input image with a text prompt onto the predetermined target canvas using Lanczos-3 + center-crop scaling without skewing when input dimensions differ; uses the same `preset` profiles, LoRA stacking, `slg`, and overrides as `txt2img`; pass `image=` or attach in the TUI, and set `denoise` < 1.0 to preserve structure), `inpaint` (mask-guided inpainting using the same `preset` profiles, LoRA stacking, `slg`, and overrides; pass `image=` + `mask=` — e.g. an `i#N` mask from `segment mask` — plus optional `mask_dilate` (default 8px), `mask_feather` (default 6px), `invert_mask`, `inpaint_mode=\"auto\"|\"crop\"|\"full\"`, `context_padding` (default 2.0), and `denoise` (default 0.85); automatically crops and upscales localized masks for high latent detail, wires `LoadImageMask(red) → SetLatentNoiseMask` + `DifferentialDiffusion`, and stitches masked pixels back onto the untouched original image so unmasked pixels remain bit-identical), `outpaint` (extend an image outward using Qwen Image 2.1 + the AusBoss outpaint v2 LoRA `qwen_image/qwen-image-2.1-outpaint-v2.safetensors` by default, pass `lora=false` to disable or `lora_name=`/`loras=` to override; pass `image=` plus expansion via `pad_left`/`pad_right`/`pad_top`/`pad_bottom` (pixels), target `aspect_ratio` (expands outward without cropping), or target `width`/`height` larger than the input; optional `prompt` acts as a scene hint appended to Qwen3-VL `TextGenerate` auto-captioning (`auto_caption=true` by default, `false` to send `prompt` directly after the outpaint trigger); pads with `#808080` gray, samples with `TextEncodeQwenImage21`'s canvas-matched latent with no noise mask, and stitches newly painted margins onto the untouched original with inward `mask_feather` (default 12px) and border `color_match` (default 1.0)), `upscale` (AI super-resolution via ComfyUI native SeedVR2 3B — pass `image=` plus optional `scale` (default `2.0`), explicit `width`/`height` (snapped to multiple of 16), `color_correction` (default `\"lab\"`), `tile_size` (default `512`), `overlap` (default `128`), `seed`, `unet_name`, and `vae_name`), `list_models` (list installed image models and LoRAs from ComfyUI, strictly scoped to `[comfyui.model_prefixes].image` and grouped by model family prefix; optionally filter with `folder=` and `query=`). In interactive sessions, generation/editing/inpainting/outpainting/upscaling actions submit immediately and poll/download asynchronously in the background so the image appears in chat automatically when finished (pass `wait=true` to block until completion). Use `/jobs` to inspect or cancel Archon background tasks, or `comfyui` (`queue`, `history`, `interrupt`) to inspect/control ComfyUI directly.";
+    const DESCRIPTION: &'static str = "Generate, edit, inpaint, outpaint, or upscale images via a local or remote ComfyUI server (configured under `[comfyui]` in config). For `txt2img`, `img2img`, and `edit`, output resolution and aspect ratio are predetermined (default 1200x1600 portrait 3:4; pass `aspect_ratio=\"4:3\"` or `width=1600, height=1200` for landscape); for `inpaint`, the original image's exact dimensions and unmasked pixels are preserved bit-identically; for `outpaint`, the original image is expanded outward onto a larger canvas while keeping original interior pixels bit-identical; for `upscale`, dimensions default to 2× the input snapped to a multiple of 16. Actions: `edit` (apply an edit instruction using Qwen Image 2.1 Turbo by default — `qwen_image/qwen_image_2.1_turbo_int8_convrot.safetensors`, 8-step `ManualSigmas` via `SamplerCustomAdvanced` + `CFGGuider`, `euler`, `cfg=1.0`; pass `turbo=false` to use the original non-Turbo Qwen Image 2.1 model with 25-step `KSampler`; pass `image=` as the canvas `<image1>` and optional `reference_images=[...]` for reference images `<image2>`, `<image3>`, ... — accepts local paths, ComfyUI filenames, or session selectors `attachment`, `attachment:1`, `last_generated`; in multi-image prompts refer to images as `<image1>`, `<image2>`, ...; `<image1>` is passed uncropped while sampling onto the predetermined target canvas; optionally pass `latent_image=` + `denoise < 1.0` to `VAEEncode` a starting latent for reference-guided refinement — automatically uses `KSampler` when `denoise < 1.0`, and `encode_resolution=` for `TextEncodeQwenImage21`'s `resolution` input; supports stacking LoRAs via `loras` or `lora_name`/`lora_strength`/`lora_trigger`), `txt2img` (generate an image from a text prompt using equal first-class `preset` profiles — `\"krea2\"` for Krea2 Turbo (8 steps, cfg 1.0, `euler`/`simple`, `zero_out` negative, standard latent) or `\"moss_image\"` for MOSS-Image SFT (25 steps, cfg 2.5, `er_sde`/`simple`, encoded negative prompt with recommended default, FLUX.2 latent with 16px alignment, optional `slg=true` for Skip Layer Guidance); omit `preset` to use `[comfyui] image_preset` or `\"krea2\"`; supports stacking LoRAs via `loras` and per-call overrides for `unet_name`, `clip_name`, `clip_type`, `vae_name`, `latent_type`, `negative_mode`, `negative_prompt`, and sampler settings), `img2img` (re-render an input image with a text prompt onto the predetermined target canvas using Lanczos-3 + center-crop scaling without skewing when input dimensions differ; uses the same `preset` profiles, LoRA stacking, `slg`, and overrides as `txt2img`; pass `image=` or attach in the TUI, and set `denoise` < 1.0 to preserve structure), `inpaint` (mask-guided inpainting using the same `preset` profiles, LoRA stacking, `slg`, and overrides; pass `image=` + `mask=` — e.g. an `i#N` mask from `segment mask` — plus optional `mask_dilate` (default 8px), `mask_feather` (default 6px), `invert_mask`, `inpaint_mode=\"auto\"|\"crop\"|\"full\"`, `context_padding` (default 2.0), and `denoise` (default 0.85); automatically crops and upscales localized masks for high latent detail, wires `LoadImageMask(red) → SetLatentNoiseMask` + `DifferentialDiffusion`, and stitches masked pixels back onto the untouched original image so unmasked pixels remain bit-identical), `outpaint` (extend an image outward using Qwen Image 2.1 + the AusBoss outpaint v2 LoRA `qwen_image/qwen-image-2.1-outpaint-v2.safetensors` by default, pass `lora=false` to disable or `lora_name=`/`loras=` to override; pass `image=` plus expansion via `pad_left`/`pad_right`/`pad_top`/`pad_bottom` (pixels), target `aspect_ratio` (expands outward without cropping), or target `width`/`height` larger than the input; optional `prompt` acts as a scene hint appended to Qwen3-VL `TextGenerate` auto-captioning (`auto_caption=true` by default, `false` to send `prompt` directly after the outpaint trigger); pads with `#808080` gray, samples with `TextEncodeQwenImage21`'s canvas-matched latent with no noise mask, and stitches newly painted margins onto the untouched original with inward `mask_feather` (default 12px) and border `color_match` (default 1.0)), `upscale` (AI super-resolution via ComfyUI native SeedVR2 3B — pass `image=` plus optional `scale` (default `2.0`), explicit `width`/`height` (snapped to multiple of 16), `color_correction` (default `\"lab\"`), `tile_size` (default `512`), `overlap` (default `128`), `seed`, `unet_name`, and `vae_name`), `list_models` (list installed image models and LoRAs from ComfyUI, strictly scoped to `[comfyui.model_prefixes].image` and grouped by model family prefix; optionally filter with `folder=` and `query=`). In interactive sessions, generation/editing/inpainting/outpainting/upscaling actions submit immediately and poll/download asynchronously in the background so the image appears in chat automatically when finished (pass `wait=true` to block until completion). Use `/jobs` to inspect or cancel Archon background tasks, or `comfyui` (`queue`, `history`, `interrupt`) to inspect/control ComfyUI directly.";
     const SUBACTIONS: &'static [&'static str] = &[
         "edit",
         "txt2img",
@@ -4129,7 +4250,7 @@ impl ToolMeta for Tool {
         "list_models",
     ];
     const DEFAULT_ACTION: Option<&'static str> = None;
-    const PARAM_HINT: &'static str = "<edit|txt2img|img2img|inpaint|outpaint|upscale|list_models> [preset=krea2|moss_image] [prompt=...] [image=...] [mask=i#N] [pad_left=.. pad_right=.. pad_top=.. pad_bottom=..] [auto_caption=true|false] [color_match=1.0] [scale=2] [inpaint_mode=auto|crop|full] [mask_dilate=8] [mask_feather=6] [invert_mask=false] [reference_images=[...]] [folder=loras] [query=...] [width=..] [height=..] [aspect_ratio=16:9] [seed=..] [steps=..] [cfg=..] [denoise=..] [slg=true|false] [negative_prompt=..] [lora=.. | loras=[{name,strength,trigger},...]]";
+    const PARAM_HINT: &'static str = "<edit|txt2img|img2img|inpaint|outpaint|upscale|list_models> [preset=krea2|moss_image] [turbo=true|false] [prompt=...] [image=...] [mask=i#N] [pad_left=.. pad_right=.. pad_top=.. pad_bottom=..] [auto_caption=true|false] [color_match=1.0] [scale=2] [inpaint_mode=auto|crop|full] [mask_dilate=8] [mask_feather=6] [invert_mask=false] [reference_images=[...]] [folder=loras] [query=...] [width=..] [height=..] [aspect_ratio=16:9] [seed=..] [steps=..] [cfg=..] [denoise=..] [slg=true|false] [negative_prompt=..] [lora=.. | loras=[{name,strength,trigger},...]]";
     const SHORT_SUMMARY: &'static str = "Generate, edit, inpaint, outpaint, or upscale images via ComfyUI (edit, txt2img, img2img, inpaint, outpaint, upscale, list_models; presets: krea2, moss_image).";
     type Args = ImageGenArgs;
 
@@ -4736,6 +4857,7 @@ mod tests {
 
     fn resolved_edit(input_image: &str, prompt: &str) -> ResolvedEdit {
         ResolvedEdit {
+            turbo: false,
             unet_name: EDIT_DEFAULT_UNET.to_string(),
             clip_name: EDIT_DEFAULT_CLIP.to_string(),
             vae_name: EDIT_DEFAULT_VAE.to_string(),
@@ -4754,6 +4876,7 @@ mod tests {
             cfg: 1.0,
             sampler_name: "euler".into(),
             scheduler: "simple".into(),
+            manual_sigmas: None,
             denoise: 1.0,
             filename_prefix: "image_edit".into(),
         }
@@ -5198,15 +5321,17 @@ mod tests {
         }))
         .unwrap();
         let p = resolve_edit_params(&args).unwrap();
-        assert_eq!(p.unet_name, EDIT_DEFAULT_UNET);
+        assert!(p.turbo);
+        assert_eq!(p.unet_name, EDIT_TURBO_UNET);
         assert_eq!(p.clip_name, EDIT_DEFAULT_CLIP);
         assert_eq!(p.vae_name, EDIT_DEFAULT_VAE);
         assert_eq!(p.prompt, "change shirt to blue");
         assert_eq!(p.negative_prompt, "");
-        assert_eq!(p.steps, 25);
+        assert_eq!(p.steps, EDIT_TURBO_STEPS);
         assert_eq!(p.cfg, 1.0);
         assert_eq!(p.sampler_name, "euler");
         assert_eq!(p.scheduler, "simple");
+        assert_eq!(p.manual_sigmas.as_deref(), Some(EDIT_TURBO_SIGMAS));
         assert_eq!(p.denoise, 1.0);
         assert_eq!(p.width, DEFAULT_WIDTH);
         assert_eq!(p.height, DEFAULT_HEIGHT);
@@ -5215,6 +5340,152 @@ mod tests {
             "unexpected default prefix: {}",
             p.filename_prefix
         );
+    }
+
+    #[test]
+    fn resolve_edit_params_turbo_false_uses_original_defaults() {
+        let args: ImageGenArgs = serde_json::from_value(json!({
+            "action": "edit",
+            "prompt": "change shirt to blue",
+            "turbo": false
+        }))
+        .unwrap();
+        let p = resolve_edit_params(&args).unwrap();
+        assert!(!p.turbo);
+        assert_eq!(p.unet_name, EDIT_DEFAULT_UNET);
+        assert_eq!(p.clip_name, EDIT_DEFAULT_CLIP);
+        assert_eq!(p.vae_name, EDIT_DEFAULT_VAE);
+        assert_eq!(p.steps, EDIT_DEFAULT_STEPS);
+        assert_eq!(p.cfg, 1.0);
+        assert_eq!(p.sampler_name, "euler");
+        assert_eq!(p.scheduler, "simple");
+        assert!(p.manual_sigmas.is_none());
+        assert_eq!(p.denoise, 1.0);
+    }
+
+    #[test]
+    fn resolve_edit_params_turbo_falls_back_to_ksampler_when_incompatible() {
+        // Explicit denoise < 1.0 disables ManualSigmas so denoise applies.
+        let low_denoise: ImageGenArgs = serde_json::from_value(json!({
+            "action": "edit",
+            "prompt": "refine",
+            "denoise": 0.4
+        }))
+        .unwrap();
+        let p = resolve_edit_params(&low_denoise).unwrap();
+        assert!(p.turbo);
+        assert_eq!(p.unet_name, EDIT_TURBO_UNET);
+        assert!(p.manual_sigmas.is_none());
+        assert_eq!(p.denoise, 0.4);
+
+        // Explicit non-8 steps disables ManualSigmas.
+        let custom_steps: ImageGenArgs = serde_json::from_value(json!({
+            "action": "edit",
+            "prompt": "refine",
+            "steps": 20
+        }))
+        .unwrap();
+        let p_steps = resolve_edit_params(&custom_steps).unwrap();
+        assert!(p_steps.turbo);
+        assert!(p_steps.manual_sigmas.is_none());
+        assert_eq!(p_steps.steps, 20);
+
+        // Explicit steps: 8 keeps Turbo's ManualSigmas.
+        let eight_steps: ImageGenArgs = serde_json::from_value(json!({
+            "action": "edit",
+            "prompt": "refine",
+            "steps": 8
+        }))
+        .unwrap();
+        let p_eight = resolve_edit_params(&eight_steps).unwrap();
+        assert!(p_eight.turbo);
+        assert_eq!(p_eight.manual_sigmas.as_deref(), Some(EDIT_TURBO_SIGMAS));
+
+        // Explicit scheduler disables ManualSigmas.
+        let custom_sched: ImageGenArgs = serde_json::from_value(json!({
+            "action": "edit",
+            "prompt": "refine",
+            "scheduler": "karras"
+        }))
+        .unwrap();
+        let p_sched = resolve_edit_params(&custom_sched).unwrap();
+        assert!(p_sched.turbo);
+        assert!(p_sched.manual_sigmas.is_none());
+        assert_eq!(p_sched.scheduler, "karras");
+    }
+
+    #[test]
+    fn build_edit_graph_turbo_wires_manual_sigmas_and_sampler_custom_advanced() {
+        let args: ImageGenArgs = serde_json::from_value(json!({
+            "action": "edit",
+            "prompt": "relight as moonlit night",
+            "seed": 424242
+        }))
+        .unwrap();
+        let mut p = resolve_edit_params(&args).unwrap();
+        p.images = vec!["input.png".to_string()];
+
+        let g = build_edit_graph(&p).unwrap();
+        let obj = g.as_object().unwrap();
+        // 7 base (UNET, CLIP, VAE, LoadImage, TextEncode, Cache, EmptyLatent)
+        // + 5 Turbo sampling (RandomNoise, CFGGuider, KSamplerSelect, ManualSigmas, SamplerCustomAdvanced)
+        // + 2 tail (VAEDecode, SaveImage) = 14 nodes.
+        assert_eq!(obj.len(), 14);
+        assert!(!obj.values().any(|n| n["class_type"] == "KSampler"));
+
+        let unet_id = find_node_id_by_class(&g, "UNETLoader").unwrap();
+        assert_eq!(obj[&unet_id]["inputs"]["unet_name"], EDIT_TURBO_UNET);
+
+        let te_id = find_node_id_by_class(&g, "TextEncodeQwenImage21").unwrap();
+        let cache_id = find_node_id_by_class(&g, "QwenImage21Cache").unwrap();
+        let latent_id = find_node_id_by_class(&g, "EmptyLatentImage").unwrap();
+
+        let noise_id = find_node_id_by_class(&g, "RandomNoise").unwrap();
+        assert_eq!(obj[&noise_id]["inputs"]["noise_seed"], 424242);
+
+        let guider_id = find_node_id_by_class(&g, "CFGGuider").unwrap();
+        assert_eq!(obj[&guider_id]["inputs"]["model"], json!([cache_id, 0]));
+        assert_eq!(obj[&guider_id]["inputs"]["positive"], json!([te_id, 0]));
+        assert_eq!(obj[&guider_id]["inputs"]["negative"], json!([te_id, 1]));
+        assert_eq!(obj[&guider_id]["inputs"]["cfg"], 1.0);
+
+        let sel_id = find_node_id_by_class(&g, "KSamplerSelect").unwrap();
+        assert_eq!(obj[&sel_id]["inputs"]["sampler_name"], "euler");
+
+        let sigmas_id = find_node_id_by_class(&g, "ManualSigmas").unwrap();
+        assert_eq!(obj[&sigmas_id]["inputs"]["sigmas"], EDIT_TURBO_SIGMAS);
+
+        let sca_id = find_node_id_by_class(&g, "SamplerCustomAdvanced").unwrap();
+        assert_eq!(obj[&sca_id]["inputs"]["noise"], json!([noise_id, 0]));
+        assert_eq!(obj[&sca_id]["inputs"]["guider"], json!([guider_id, 0]));
+        assert_eq!(obj[&sca_id]["inputs"]["sampler"], json!([sel_id, 0]));
+        assert_eq!(obj[&sca_id]["inputs"]["sigmas"], json!([sigmas_id, 0]));
+        assert_eq!(
+            obj[&sca_id]["inputs"]["latent_image"],
+            json!([latent_id, 0])
+        );
+
+        let decode_id = find_node_id_by_class(&g, "VAEDecode").unwrap();
+        assert_eq!(obj[&decode_id]["inputs"]["samples"], json!([sca_id, 0]));
+
+        let queued = format_edit_queued(&p);
+        assert!(queued.contains("steps=8 (manual sigmas)"), "{queued}");
+        assert!(queued.contains("sampler=euler"), "{queued}");
+
+        let base = Url::parse("http://localhost:8188").unwrap();
+        let img = SavedMedia {
+            node_id: String::new(),
+            filename: "out.png".to_string(),
+            subfolder: String::new(),
+            typ: "output".to_string(),
+            local_path: Some(PathBuf::from("/tmp/out.png")),
+            download_error: None,
+            metadata: None,
+            registry_id: None,
+        };
+        let result = format_edit_result(&base, &p, &[img]);
+        assert!(result.contains("Qwen Image 2.1 Turbo"), "{result}");
+        assert!(result.contains("steps=8 (manual sigmas)"), "{result}");
     }
 
     #[test]
@@ -8385,9 +8656,10 @@ mod tests {
                 .any(|v| v["class_type"] == "ImageScale"),
             "edit Option A must pass canvas uncropped"
         );
-        assert_eq!(g2["8"]["class_type"], "EmptyLatentImage");
-        assert_eq!(g2["8"]["inputs"]["width"], 1200);
-        assert_eq!(g2["8"]["inputs"]["height"], 1600);
+        let latent_id = find_node_id_by_class(&g2, "EmptyLatentImage")
+            .expect("edit graph should contain EmptyLatentImage");
+        assert_eq!(g2[&latent_id]["inputs"]["width"], 1200);
+        assert_eq!(g2[&latent_id]["inputs"]["height"], 1600);
 
         handle.abort();
     }
