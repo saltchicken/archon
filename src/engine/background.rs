@@ -214,6 +214,18 @@ impl BackgroundProgress {
             status,
         });
     }
+
+    /// Update the task's external correlation key (e.g. when a multi-step
+    /// background task advances to a new ComfyUI `prompt_id`).
+    pub fn set_external_key(&self, external_key: Option<String>) {
+        let mut map = self
+            .tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(task) = map.get_mut(&self.id) {
+            task.external_key = external_key;
+        }
+    }
 }
 
 /// Cheaply cloneable spawner for engine-managed background tasks.
@@ -1868,6 +1880,37 @@ mod tests {
         let remaining: Vec<String> = spawner.snapshot().into_iter().map(|t| t.id).collect();
         assert_eq!(remaining, vec![id2, id3]);
         spawner.abort_all();
+    }
+
+    #[tokio::test]
+    async fn set_external_key_updates_cancellation_matching() {
+        let (spawner, _rx) = BackgroundTaskSpawner::new();
+        let (updated_tx, updated_rx) = tokio::sync::oneshot::channel();
+
+        let mut spec = sample_spec("s1");
+        spec.external_key = Some("comfyui:http://host:8188/ p-1".into());
+        let id = spawner.spawn(spec, move |progress| async move {
+            progress.set_external_key(Some("comfyui:http://host:8188/ p-2".into()));
+            let _ = updated_tx.send(());
+            std::future::pending::<anyhow::Result<String>>().await
+        });
+
+        updated_rx.await.unwrap();
+
+        // Stale key no longer matches.
+        assert!(
+            spawner
+                .cancel_by_external_key_without_hook(|k| k == "comfyui:http://host:8188/ p-1")
+                .is_empty()
+        );
+        assert_eq!(spawner.active_count(), 1);
+
+        // Updated key cancels the running task.
+        assert_eq!(
+            spawner.cancel_by_external_key_without_hook(|k| k == "comfyui:http://host:8188/ p-2"),
+            vec![id]
+        );
+        assert_eq!(spawner.active_count(), 0);
     }
 
     #[tokio::test]

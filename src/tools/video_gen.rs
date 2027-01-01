@@ -17,7 +17,7 @@ use super::{
         AspectMismatchMode, ComfyTimeouts, InputImageSource, LastGeneratedVideo, LoraSpec,
         ModelScope, ModelsListRequest, ResolvedLora, SavedMedia, SubmitSpec, api_url,
         append_lora_triggers, build_client, build_default_filename_prefix, cancel_comfy_prompt,
-        chain_loras, compute_resize_plan, emit_progress, find_node_id_by_class,
+        chain_loras, comfy_task_key, compute_resize_plan, emit_progress, find_node_id_by_class,
         format_list_models_label, format_prompt_label, format_prompt_label_str, format_saved_media,
         insert_lanczos_center_scale, last_generated_video_entry_for_path, list_models_for_scope,
         parse_aspect_ratio, poll_history_and_download, probe_input_image_dims, random_seed,
@@ -27,7 +27,7 @@ use super::{
     },
     video_media::{VideoProbeInfo, probe_video},
 };
-use crate::engine::{BackgroundTaskSpec, cancel_hook};
+use crate::engine::{BackgroundProgress, BackgroundTaskSpec, cancel_hook};
 use anyhow::{Context, Result, bail};
 use reqwest::Url;
 use schemars::JsonSchema;
@@ -2334,7 +2334,6 @@ fn build_motion_chain_graph(p: &ResolvedMotionChain, clip_index: u32) -> Value {
 struct MotionChainClipOutcome {
     clip_index: u32,
     seed: u64,
-    save_node_id: Option<String>,
     media: Vec<SavedMedia>,
 }
 
@@ -2457,24 +2456,19 @@ fn format_motion_chain_partial_error(
     anyhow::anyhow!(msg)
 }
 
-fn record_last_saved_motion_clip(
-    session_id: Option<&str>,
-    params: &ResolvedVideo,
-    outcomes: &[MotionChainClipOutcome],
-) {
-    if let Some(last) = outcomes
-        .iter()
-        .rev()
-        .find(|o| o.media.iter().any(|m| m.local_path.is_some()))
-    {
-        record_video_outputs(
-            session_id,
-            params,
-            None,
-            last.save_node_id.as_deref(),
-            &[],
-            &last.media,
-        );
+struct MotionChainBgHandle {
+    progress: BackgroundProgress,
+    active_prompt_id: Arc<Mutex<Option<String>>>,
+}
+
+impl MotionChainBgHandle {
+    fn set_active_prompt(&self, base: &Url, prompt_id: Option<&str>) {
+        *self
+            .active_prompt_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = prompt_id.map(str::to_string);
+        self.progress
+            .set_external_key(prompt_id.map(|pid| comfy_task_key(base, pid)));
     }
 }
 
@@ -2506,7 +2500,7 @@ fn format_motion_chain_queued(p: &ResolvedMotionChain) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn execute_motion_chain_loop<F>(
+async fn execute_motion_chain_loop(
     client: reqwest::Client,
     base: Url,
     mut resolved: ResolvedMotionChain,
@@ -2515,15 +2509,19 @@ async fn execute_motion_chain_loop<F>(
     output_dir: PathBuf,
     session_id: Option<String>,
     first_clip: Option<(String, Option<String>, u64)>,
-    active_prompt_id: Option<Arc<Mutex<Option<String>>>>,
-    mut on_progress: F,
-) -> Result<String>
-where
-    F: FnMut(String),
-{
+    bg: Option<MotionChainBgHandle>,
+) -> Result<String> {
     let segments = resolved.segments;
     let mut outcomes: Vec<MotionChainClipOutcome> = Vec::with_capacity(segments as usize);
     let mut pending_first = first_clip;
+    let mut last_saved_path: Option<PathBuf> = None;
+    let report = |status: String| {
+        if let Some(bg) = bg.as_ref() {
+            bg.progress.report(status);
+        } else {
+            emit_progress(status);
+        }
+    };
 
     for clip_index in 0..segments {
         let (prompt_id, save_video_node_id, clip_seed) = match pending_first.take() {
@@ -2536,11 +2534,6 @@ where
                 let pid = match submit_prompt(&client, &base, graph, timeouts.request_secs).await {
                     Ok(pid) => pid,
                     Err(e) => {
-                        record_last_saved_motion_clip(
-                            session_id.as_deref(),
-                            &resolved.base,
-                            &outcomes,
-                        );
                         return Err(format_motion_chain_partial_error(
                             e, &resolved, clip_index, &outcomes,
                         ));
@@ -2550,17 +2543,15 @@ where
             }
         };
 
-        if let Some(active) = active_prompt_id.as_ref()
-            && let Ok(mut guard) = active.lock()
-        {
-            *guard = Some(prompt_id.clone());
+        if let Some(bg) = bg.as_ref() {
+            bg.set_active_prompt(&base, Some(&prompt_id));
         }
-        on_progress(format!(
+        report(format!(
             "clip {}/{segments} submitted (prompt_id={prompt_id})",
             clip_index + 1
         ));
 
-        let poll = match poll_history_and_download(
+        let poll_res = poll_history_and_download(
             &client,
             &base,
             &prompt_id,
@@ -2569,33 +2560,44 @@ where
             VIDEO_OUTPUT_KEYS,
             save_video_node_id.as_deref(),
             "video",
-            |status| on_progress(format!("clip {}/{segments}: {status}", clip_index + 1)),
+            |status| report(format!("clip {}/{segments}: {status}", clip_index + 1)),
         )
-        .await
-        {
+        .await;
+
+        if let Some(bg) = bg.as_ref() {
+            bg.set_active_prompt(&base, None);
+        }
+
+        let poll = match poll_res {
             Ok(p) => p,
             Err(e) => {
-                record_last_saved_motion_clip(session_id.as_deref(), &resolved.base, &outcomes);
                 return Err(format_motion_chain_partial_error(
                     e, &resolved, clip_index, &outcomes,
                 ));
             }
         };
 
+        record_video_outputs(
+            session_id.as_deref(),
+            &resolved.base,
+            last_saved_path.as_deref(),
+            save_video_node_id.as_deref(),
+            &[],
+            &poll.media,
+        );
+        if let Some(primary) = select_primary_video(&poll.media, save_video_node_id.as_deref(), &[])
+            && let Some(path) = primary.local_path.as_ref()
+        {
+            last_saved_path = Some(path.clone());
+        }
+
         outcomes.push(MotionChainClipOutcome {
             clip_index,
             seed: clip_seed,
-            save_node_id: save_video_node_id,
             media: poll.media,
         });
     }
 
-    if let Some(active) = active_prompt_id.as_ref()
-        && let Ok(mut guard) = active.lock()
-    {
-        *guard = None;
-    }
-    record_last_saved_motion_clip(session_id.as_deref(), &resolved.base, &outcomes);
     Ok(format_motion_chain_result(&base, &resolved, &outcomes))
 }
 
@@ -2669,11 +2671,14 @@ async fn run_motion_chain(args: &VideoGenArgs, ctx: &ToolContext) -> Result<Stri
                 tool_name: "video_gen:motion_chain".to_string(),
                 label,
                 include_in_context: true,
-                external_key: None,
+                external_key: Some(comfy_task_key(&base, &first_prompt_id)),
                 quiet_on_success: false,
             },
             Some(cancel_hook(move || {
-                let pid = cancel_prompt_holder.lock().ok().and_then(|mut g| g.take());
+                let pid = cancel_prompt_holder
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
                 async move {
                     if let Some(prompt_id) = pid {
                         cancel_comfy_prompt(cancel_client, cancel_base, prompt_id).await;
@@ -2690,8 +2695,10 @@ async fn run_motion_chain(args: &VideoGenArgs, ctx: &ToolContext) -> Result<Stri
                     output_dir,
                     session_id,
                     Some((first_prompt_id_bg, first_save_node_id, first_seed)),
-                    Some(active_prompt_id),
-                    |status| progress.report(status),
+                    Some(MotionChainBgHandle {
+                        progress,
+                        active_prompt_id,
+                    }),
                 )
                 .await
             },
@@ -2704,16 +2711,7 @@ async fn run_motion_chain(args: &VideoGenArgs, ctx: &ToolContext) -> Result<Stri
     }
 
     execute_motion_chain_loop(
-        client,
-        base,
-        resolved,
-        base_seed,
-        timeouts,
-        output_dir,
-        session_id,
-        None,
-        None,
-        emit_progress,
+        client, base, resolved, base_seed, timeouts, output_dir, session_id, None, None,
     )
     .await
 }
@@ -2908,6 +2906,7 @@ mod tests {
     use crate::tools::comfyui::{
         MediaMetadata, extract_outputs, last_generated_video_file, probe_local_image_dims,
         probe_server_image_dims, read_image_dims_with_orientation, record_generated_video,
+        session_generated_video_files,
     };
     use std::path::{Path, PathBuf};
     use std::time::Duration;
@@ -4508,7 +4507,6 @@ mod tests {
             MotionChainClipOutcome {
                 clip_index: 0,
                 seed: 10,
-                save_node_id: Some("10".into()),
                 media: vec![SavedMedia {
                     node_id: "10".into(),
                     filename: "c01.mp4".into(),
@@ -4523,7 +4521,6 @@ mod tests {
             MotionChainClipOutcome {
                 clip_index: 1,
                 seed: 11,
-                save_node_id: Some("10".into()),
                 media: vec![SavedMedia {
                     node_id: "10".into(),
                     filename: "c02.mp4".into(),
@@ -4538,7 +4535,6 @@ mod tests {
             MotionChainClipOutcome {
                 clip_index: 2,
                 seed: 12,
-                save_node_id: Some("10".into()),
                 media: vec![SavedMedia {
                     node_id: "10".into(),
                     filename: "c03.mp4".into(),
@@ -4587,6 +4583,527 @@ mod tests {
             partial.contains("clip 2: c02.mp4 (download failed: connection reset)"),
             "{partial}"
         );
+    }
+
+    #[tokio::test]
+    async fn run_motion_chain_foreground_chains_clips_and_registers_all_in_video_registry() {
+        use axum::{
+            Router,
+            extract::Path as AxumPath,
+            routing::{get, post},
+        };
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let submitted_graphs: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let prompt_seq = Arc::new(AtomicUsize::new(0));
+        let graphs_srv = Arc::clone(&submitted_graphs);
+        let seq_srv = Arc::clone(&prompt_seq);
+        let graphs_hist = Arc::clone(&submitted_graphs);
+
+        let app = Router::new()
+            .route(
+                "/api/upload/image",
+                post(|_body: axum::body::Bytes| async {
+                    axum::Json(json!({
+                        "name": "uploaded_ref.png",
+                        "subfolder": "",
+                        "type": "input"
+                    }))
+                }),
+            )
+            .route(
+                "/api/prompt",
+                post(move |body: String| {
+                    let graphs = Arc::clone(&graphs_srv);
+                    let seq = Arc::clone(&seq_srv);
+                    async move {
+                        let parsed: Value = serde_json::from_str(&body).unwrap();
+                        graphs.lock().unwrap().push(parsed["prompt"].clone());
+                        let n = seq.fetch_add(1, Ordering::SeqCst) + 1;
+                        axum::Json(json!({ "prompt_id": format!("mc-fg-{n}") }))
+                    }
+                }),
+            )
+            .route(
+                "/api/history/{pid}",
+                get(move |AxumPath(pid): AxumPath<String>| {
+                    let graphs = Arc::clone(&graphs_hist);
+                    async move {
+                        let idx: usize = pid.trim_start_matches("mc-fg-").parse().unwrap();
+                        let save_node_id = {
+                            let gs = graphs.lock().unwrap();
+                            find_node_id_by_class(&gs[idx - 1], "SaveVideo").unwrap()
+                        };
+                        axum::Json(json!({
+                            pid: {
+                                "outputs": {
+                                    save_node_id: {
+                                        "animated": [true],
+                                        "images": [{
+                                            "filename": format!("chain_c{idx:02}.mp4"),
+                                            "subfolder": "video",
+                                            "type": "output"
+                                        }]
+                                    }
+                                }
+                            }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/api/view",
+                get(|| async { b"\x00\x00\x00\x18ftypmp42".to_vec() }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let src_dir = tempfile::tempdir().unwrap();
+        std::fs::write(src_dir.path().join("ref.png"), b"\x89PNG\r\n\x1a\nfake").unwrap();
+
+        let out_dir = tempfile::tempdir().unwrap();
+        let sid = "sess-mc-fg-all-clips";
+        let mut ctx = test_video_ctx(Some(sid), None, out_dir.path());
+        ctx.root = dunce::canonicalize(src_dir.path()).unwrap();
+
+        let args: VideoGenArgs = serde_json::from_value(json!({
+            "action": "motion_chain",
+            "prompt": "",
+            "prompts": ["step one", "step two", "step three"],
+            "segments": 3,
+            "seed": 100,
+            "chain_folder": "test_fg_chain",
+            "ref_images": ["ref.png"],
+            "unet_name": "minimax_h3_ref2va.safetensors",
+            "segment_loras": [
+                [{"name": "seg0.safetensors", "strength": 0.6, "trigger": "TRIG0"}],
+                [],
+                [{"name": "seg2.safetensors", "strength": 0.8, "trigger": "TRIG2"}]
+            ],
+            "wait": true,
+            "server_url": format!("http://{addr}")
+        }))
+        .unwrap();
+
+        let rendered = run_motion_chain(&args, &ctx).await.unwrap();
+        assert!(
+            rendered.contains("Generated 3 motion-chain clips"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("chain_c01.mp4"), "{rendered}");
+        assert!(rendered.contains("chain_c02.mp4"), "{rendered}");
+        assert!(rendered.contains("chain_c03.mp4"), "{rendered}");
+
+        // Verify submitted graphs progressed clip_index, seeds, prompts, and last_clip.
+        let graphs = submitted_graphs.lock().unwrap().clone();
+        assert_eq!(graphs.len(), 3);
+        let expected_prompts = ["step one, TRIG0", "step two", "step three, TRIG2"];
+        for (i, g) in graphs.iter().enumerate() {
+            let obj = g.as_object().unwrap();
+            let load = obj
+                .values()
+                .find(|v| v["class_type"] == "MiniMaxH3MotionContextLoadLatent")
+                .unwrap();
+            assert_eq!(load["inputs"]["clip_index"], i);
+            let save = obj
+                .values()
+                .find(|v| v["class_type"] == "MiniMaxH3MotionContextSaveLatent")
+                .unwrap();
+            assert_eq!(save["inputs"]["clip_index"], i + 1);
+            let trim = obj
+                .values()
+                .find(|v| v["class_type"] == "MiniMaxH3MotionContextTrim")
+                .unwrap();
+            assert_eq!(trim["inputs"]["last_clip"], i == 2);
+            let noise = obj
+                .values()
+                .find(|v| v["class_type"] == "RandomNoise")
+                .unwrap();
+            assert_eq!(noise["inputs"]["noise_seed"], 100 + i as u64);
+            let h3 = obj
+                .values()
+                .find(|v| v["class_type"] == "MiniMaxH3ReferenceToVideo")
+                .unwrap();
+            assert_eq!(h3["inputs"]["prompt"], expected_prompts[i]);
+        }
+
+        // All 3 clips must be registered in chronological order for auto-stitch and v#N handles.
+        let registered = session_generated_video_files(sid);
+        let expected_paths: Vec<PathBuf> = (1..=3)
+            .map(|i| {
+                dunce::canonicalize(out_dir.path().join(format!("chain_c{i:02}.mp4"))).unwrap()
+            })
+            .collect();
+        assert_eq!(registered, expected_paths);
+        assert_eq!(
+            last_generated_video_file(sid).as_deref(),
+            Some(expected_paths[2].as_path())
+        );
+        let entries = crate::video_registry::list_session_videos(sid);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].parent_id, None);
+        assert_eq!(entries[1].parent_id, Some(entries[0].id));
+        assert_eq!(entries[2].parent_id, Some(entries[1].id));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn run_motion_chain_reports_partial_clips_and_preserves_registry_on_mid_chain_error() {
+        use axum::{
+            Router,
+            extract::Path as AxumPath,
+            routing::{get, post},
+        };
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let submitted_graphs: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let prompt_seq = Arc::new(AtomicUsize::new(0));
+        let graphs_srv = Arc::clone(&submitted_graphs);
+        let seq_srv = Arc::clone(&prompt_seq);
+        let graphs_hist = Arc::clone(&submitted_graphs);
+
+        let app = Router::new()
+            .route(
+                "/api/upload/image",
+                post(|_body: axum::body::Bytes| async {
+                    axum::Json(json!({
+                        "name": "uploaded_ref.png",
+                        "subfolder": "",
+                        "type": "input"
+                    }))
+                }),
+            )
+            .route(
+                "/api/prompt",
+                post(move |body: String| {
+                    let graphs = Arc::clone(&graphs_srv);
+                    let seq = Arc::clone(&seq_srv);
+                    async move {
+                        let parsed: Value = serde_json::from_str(&body).unwrap();
+                        graphs.lock().unwrap().push(parsed["prompt"].clone());
+                        let n = seq.fetch_add(1, Ordering::SeqCst) + 1;
+                        axum::Json(json!({ "prompt_id": format!("mc-err-{n}") }))
+                    }
+                }),
+            )
+            .route(
+                "/api/history/{pid}",
+                get(move |AxumPath(pid): AxumPath<String>| {
+                    let graphs = Arc::clone(&graphs_hist);
+                    async move {
+                        if pid == "mc-err-1" {
+                            let save_node_id = {
+                                let gs = graphs.lock().unwrap();
+                                find_node_id_by_class(&gs[0], "SaveVideo").unwrap()
+                            };
+                            axum::Json(json!({
+                                pid: {
+                                    "outputs": {
+                                        save_node_id: {
+                                            "animated": [true],
+                                            "images": [{
+                                                "filename": "partial_c01.mp4",
+                                                "subfolder": "video",
+                                                "type": "output"
+                                            }]
+                                        }
+                                    }
+                                }
+                            }))
+                        } else {
+                            axum::Json(json!({
+                                pid: {
+                                    "status": {
+                                        "status_str": "error",
+                                        "completed": false,
+                                        "messages": [[
+                                            "execution_error",
+                                            { "node_type": "SamplerCustomAdvanced", "exception_message": "OOM on clip 2" }
+                                        ]]
+                                    }
+                                }
+                            }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/view",
+                get(|| async { b"\x00\x00\x00\x18ftypmp42".to_vec() }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let src_dir = tempfile::tempdir().unwrap();
+        std::fs::write(src_dir.path().join("ref.png"), b"\x89PNG\r\n\x1a\nfake").unwrap();
+
+        let out_dir = tempfile::tempdir().unwrap();
+        let sid = "sess-mc-partial-err";
+        let mut ctx = test_video_ctx(Some(sid), None, out_dir.path());
+        ctx.root = dunce::canonicalize(src_dir.path()).unwrap();
+
+        let args: VideoGenArgs = serde_json::from_value(json!({
+            "action": "motion_chain",
+            "prompt": "city night",
+            "segments": 3,
+            "chain_folder": "test_partial",
+            "ref_images": ["ref.png"],
+            "unet_name": "minimax_h3_ref2va.safetensors",
+            "wait": true,
+            "server_url": format!("http://{addr}")
+        }))
+        .unwrap();
+
+        let err = run_motion_chain(&args, &ctx).await.unwrap_err().to_string();
+        assert!(
+            err.contains("Motion chain failed on clip 2/3 (chain folder `test_partial`)"),
+            "{err}"
+        );
+        assert!(err.contains("OOM on clip 2"), "{err}");
+        assert!(err.contains("clip 1:"), "{err}");
+        assert!(err.contains("partial_c01.mp4"), "{err}");
+
+        let expected_c1 = dunce::canonicalize(out_dir.path().join("partial_c01.mp4")).unwrap();
+        assert_eq!(session_generated_video_files(sid), vec![expected_c1]);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn run_motion_chain_background_updates_external_key_and_cancels_active_clip() {
+        use crate::engine::BackgroundTaskSpawner;
+        use axum::{
+            Router,
+            extract::Path as AxumPath,
+            routing::{get, post},
+        };
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        async fn spawn_chain_server(
+            prefix: &'static str,
+            clip2_polling: Arc<tokio::sync::Notify>,
+            interrupted_ids: Arc<Mutex<Vec<String>>>,
+        ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+            let submitted_graphs: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+            let prompt_seq = Arc::new(AtomicUsize::new(0));
+            let graphs_srv = Arc::clone(&submitted_graphs);
+            let seq_srv = Arc::clone(&prompt_seq);
+            let graphs_hist = Arc::clone(&submitted_graphs);
+            let clip2_pid = format!("{prefix}-2");
+            let clip2_pid_queue = clip2_pid.clone();
+
+            let app = Router::new()
+                .route(
+                    "/api/upload/image",
+                    post(|_body: axum::body::Bytes| async {
+                        axum::Json(json!({
+                            "name": "uploaded_ref.png",
+                            "subfolder": "",
+                            "type": "input"
+                        }))
+                    }),
+                )
+                .route(
+                    "/api/prompt",
+                    post(move |body: String| {
+                        let graphs = Arc::clone(&graphs_srv);
+                        let seq = Arc::clone(&seq_srv);
+                        async move {
+                            let parsed: Value = serde_json::from_str(&body).unwrap();
+                            graphs.lock().unwrap().push(parsed["prompt"].clone());
+                            let n = seq.fetch_add(1, Ordering::SeqCst) + 1;
+                            axum::Json(json!({ "prompt_id": format!("{prefix}-{n}") }))
+                        }
+                    }),
+                )
+                .route(
+                    "/api/history/{pid}",
+                    get(move |AxumPath(pid): AxumPath<String>| {
+                        let graphs = Arc::clone(&graphs_hist);
+                        let notify = Arc::clone(&clip2_polling);
+                        let clip2_pid = clip2_pid.clone();
+                        async move {
+                            if pid == clip2_pid {
+                                notify.notify_one();
+                                std::future::pending::<axum::Json<Value>>().await
+                            } else {
+                                let save_node_id = {
+                                    let gs = graphs.lock().unwrap();
+                                    find_node_id_by_class(&gs[0], "SaveVideo").unwrap()
+                                };
+                                axum::Json(json!({
+                                    pid: {
+                                        "outputs": {
+                                            save_node_id: {
+                                                "animated": [true],
+                                                "images": [{
+                                                    "filename": format!("{prefix}_c01.mp4"),
+                                                    "subfolder": "video",
+                                                    "type": "output"
+                                                }]
+                                            }
+                                        }
+                                    }
+                                }))
+                            }
+                        }
+                    }),
+                )
+                .route(
+                    "/api/view",
+                    get(|| async { b"\x00\x00\x00\x18ftypmp42".to_vec() }),
+                )
+                .route(
+                    "/api/queue",
+                    post(|_body: axum::body::Bytes| async { axum::http::StatusCode::OK }).get(
+                        move || {
+                            let pid = clip2_pid_queue.clone();
+                            async move {
+                                axum::Json(json!({
+                                    "queue_running": [[0, pid, {}, {}, []]],
+                                    "queue_pending": []
+                                }))
+                            }
+                        },
+                    ),
+                )
+                .route(
+                    "/api/interrupt",
+                    post(move |body: String| {
+                        let ids = Arc::clone(&interrupted_ids);
+                        async move {
+                            if let Ok(parsed) = serde_json::from_str::<Value>(&body)
+                                && let Some(pid) = parsed["prompt_id"].as_str()
+                            {
+                                ids.lock().unwrap().push(pid.to_string());
+                            }
+                            axum::http::StatusCode::OK
+                        }
+                    }),
+                );
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            (addr, handle)
+        }
+
+        let src_dir = tempfile::tempdir().unwrap();
+        std::fs::write(src_dir.path().join("ref.png"), b"\x89PNG\r\n\x1a\nfake").unwrap();
+
+        // 1) `/jobs` cancel while clip 2 is active interrupts clip 2 and preserves clip 1 in registry.
+        let clip2_notify = Arc::new(tokio::sync::Notify::new());
+        let interrupted = Arc::new(Mutex::new(Vec::new()));
+        let (addr1, server1) =
+            spawn_chain_server("mc-bg", Arc::clone(&clip2_notify), Arc::clone(&interrupted)).await;
+
+        let out_dir1 = tempfile::tempdir().unwrap();
+        let (spawner1, _rx1) = BackgroundTaskSpawner::new();
+        let sid1 = "sess-mc-bg-cancel";
+        let mut ctx1 = test_video_ctx(Some(sid1), Some(spawner1.clone()), out_dir1.path());
+        ctx1.root = dunce::canonicalize(src_dir.path()).unwrap();
+
+        let args1: VideoGenArgs = serde_json::from_value(json!({
+            "action": "motion_chain",
+            "prompt": "ocean waves",
+            "segments": 3,
+            "ref_images": ["ref.png"],
+            "unet_name": "minimax_h3_ref2va.safetensors",
+            "server_url": format!("http://{addr1}")
+        }))
+        .unwrap();
+
+        let ack1 = run_motion_chain(&args1, &ctx1).await.unwrap();
+        assert!(ack1.contains("first prompt_id=mc-bg-1"), "{ack1}");
+
+        tokio::time::timeout(Duration::from_secs(5), clip2_notify.notified())
+            .await
+            .expect("clip 2 should start polling");
+
+        assert!(spawner1.cancel("bg-1"));
+        assert_eq!(spawner1.active_count(), 0);
+
+        for _ in 0..50 {
+            if !interrupted.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(*interrupted.lock().unwrap(), vec!["mc-bg-2".to_string()]);
+        let expected_c1 = dunce::canonicalize(out_dir1.path().join("mc-bg_c01.mp4")).unwrap();
+        assert_eq!(session_generated_video_files(sid1), vec![expected_c1]);
+        server1.abort();
+
+        // 2) `comfyui interrupt` (`cancel_by_external_key_without_hook`) matches updated clip 2 key.
+        let clip2_notify2 = Arc::new(tokio::sync::Notify::new());
+        let interrupted2 = Arc::new(Mutex::new(Vec::new()));
+        let (addr2, server2) = spawn_chain_server(
+            "mc-ext",
+            Arc::clone(&clip2_notify2),
+            Arc::clone(&interrupted2),
+        )
+        .await;
+
+        let out_dir2 = tempfile::tempdir().unwrap();
+        let (spawner2, _rx2) = BackgroundTaskSpawner::new();
+        let sid2 = "sess-mc-bg-ext-key";
+        let mut ctx2 = test_video_ctx(Some(sid2), Some(spawner2.clone()), out_dir2.path());
+        ctx2.root = dunce::canonicalize(src_dir.path()).unwrap();
+
+        let args2: VideoGenArgs = serde_json::from_value(json!({
+            "action": "motion_chain",
+            "prompt": "forest rain",
+            "segments": 3,
+            "ref_images": ["ref.png"],
+            "unet_name": "minimax_h3_ref2va.safetensors",
+            "server_url": format!("http://{addr2}")
+        }))
+        .unwrap();
+
+        let _ack2 = run_motion_chain(&args2, &ctx2).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), clip2_notify2.notified())
+            .await
+            .expect("clip 2 should start polling");
+
+        let base2 = Url::parse(&format!("http://{addr2}/")).unwrap();
+        let stale_key = comfy_task_key(&base2, "mc-ext-1");
+        let active_key = comfy_task_key(&base2, "mc-ext-2");
+        assert!(
+            spawner2
+                .cancel_by_external_key_without_hook(|k| k == stale_key)
+                .is_empty()
+        );
+        assert_eq!(
+            spawner2.cancel_by_external_key_without_hook(|k| k == active_key),
+            vec!["bg-1".to_string()]
+        );
+        assert_eq!(spawner2.active_count(), 0);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(interrupted2.lock().unwrap().is_empty());
+        let expected_ext_c1 = dunce::canonicalize(out_dir2.path().join("mc-ext_c01.mp4")).unwrap();
+        assert_eq!(session_generated_video_files(sid2), vec![expected_ext_c1]);
+
+        server2.abort();
     }
 
     #[tokio::test]

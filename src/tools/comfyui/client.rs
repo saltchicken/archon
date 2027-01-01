@@ -1249,7 +1249,7 @@ pub(super) fn comfy_queue_prompt_ids(queue_json: &Value, array_key: &str) -> Vec
 /// Uses a space separator because `Url::origin()` and `Url::path()` cannot
 /// contain unencoded spaces and `validate_path_segment` rejects whitespace in
 /// `prompt_id`.
-pub(super) fn comfy_task_key(base: &Url, prompt_id: &str) -> String {
+pub(in crate::tools) fn comfy_task_key(base: &Url, prompt_id: &str) -> String {
     format!(
         "comfyui:{}{} {}",
         base.origin().ascii_serialization(),

@@ -11,8 +11,8 @@ mod workflow;
 mod workspace;
 
 pub use background::{
-    BackgroundTaskEvent, BackgroundTaskSnapshot, BackgroundTaskSpawner, BackgroundTaskSpec,
-    cancel_hook,
+    BackgroundProgress, BackgroundTaskEvent, BackgroundTaskSnapshot, BackgroundTaskSpawner,
+    BackgroundTaskSpec, cancel_hook,
 };
 pub use protocol::{
     EngineCommand, EngineEvent, PlanSource, PlanTaskItem, PlanUpdateKind, SaveMediaTarget,
