@@ -111,6 +111,12 @@ pub struct VideoGenArgs {
     /// and `img2vid`.
     #[serde(default)]
     prompt: String,
+    /// For `motion_chain`: one prompt per segment (changes the action each clip
+    /// while the latent handoff keeps the scene continuous). Must have exactly
+    /// one entry per `segments`. When omitted, the single `prompt` is reused for
+    /// every clip.
+    #[serde(default)]
+    prompts: Option<Vec<String>>,
     /// First-frame keyframe image for `img2vid` (also accepted via alias `image`):
     /// a local image path, a filename already in ComfyUI's input folder, or a
     /// session selector (`"i#N"`, `"attachment"`, `"attachment:N"`,
@@ -1798,6 +1804,8 @@ async fn run_ref2vid(args: &VideoGenArgs, ctx: &ToolContext) -> Result<String> {
 /// motion-context chaining settings.
 struct ResolvedMotionChain {
     base: ResolvedVideo,
+    /// One prompt per segment (index = clip_index).
+    prompts: Vec<String>,
     /// Server-side filenames for `LoadImage` (`<Picture 1..=N>`).
     ref_images: Vec<String>,
     ref_image_size: String,
@@ -1845,9 +1853,23 @@ fn resolve_motion_chain_params(args: &VideoGenArgs) -> Result<ResolvedMotionChai
     if dense_after > 120 {
         bail!("Invalid `dense_after`: {dense_after}. Expected at most 120.");
     }
+    let prompts: Vec<String> = match args.prompts.as_ref() {
+        Some(list) => {
+            if list.len() != segments as usize {
+                bail!(
+                    "`prompts` must have exactly one entry per segment (got {}, expected {}).",
+                    list.len(),
+                    segments
+                );
+            }
+            list.clone()
+        }
+        None => vec![base.prompt.clone(); segments as usize],
+    };
 
     Ok(ResolvedMotionChain {
         base,
+        prompts,
         ref_images: Vec::new(),
         ref_image_size: resolve_ref_image_size(&args.ref_image_size)?,
         segments,
@@ -1951,7 +1973,7 @@ fn build_motion_chain_graph(p: &ResolvedMotionChain, clip_index: u32) -> Value {
     );
 
     // ref2va conditioning + latent.
-    let prompt_text = append_lora_triggers(&p.base.prompt, &p.base.loras);
+    let prompt_text = append_lora_triggers(&p.prompts[clip_index as usize], &p.base.loras);
     let mut h3_inputs = serde_json::Map::new();
     h3_inputs.insert("clip".to_string(), json!([clip_id, 0]));
     h3_inputs.insert("vae".to_string(), json!([video_vae_id, 0]));
@@ -2420,7 +2442,7 @@ impl ToolMeta for Tool {
     const DESCRIPTION: &'static str = "Generate videos with native stereo audio via a local or remote ComfyUI server using MiniMax H3 (configured under `[comfyui]` in config). For all local `ffmpeg`/`ffprobe` operations (`info`, `retime` to 24fps, `trim`, `resize`, `crop`, `extract_frame`, `stitch`, etc.), use `video_ops`. Output resolution and aspect ratio are always predetermined (shorter side fixed at 768px, multiple of 32: default 1376x768 for ~16:9 landscape, or pass `aspect_ratio=\"3:4\"` / `width=768, height=1024` for 3:4 portrait) — external input images never dictate output dimensions. Actions: `txt2vid` (text-to-video with audio, t2va; default 1376x768, 5s @ 24fps), `img2vid` (first-frame and/or last-frame image-to-video with audio, fl2va; pass `first_frame=` and/or `last_frame=` — accepts local paths, ComfyUI filenames, or session selectors `i#N`, `attachment`, `attachment:1`, `last_generated`; omitting both uses the latest TUI attachment or last generated image; keyframes are scaled to the predetermined canvas via Lanczos-3 + center-crop without skewing, or bypassed on exact dimension match), `ref2vid` (Full-Reference mode, ref2va via `MiniMaxH3ReferenceToVideo`; accepts up to 9 `ref_images` [`<Picture 1..9>`, passed uncropped with `ref_image_size=\"match\"` or `\"max\"`], up to 3 `ref_videos` [`<Video 1..3>`, 2–15s @ 24fps — use `video_ops retime`/`trim` first if needed; `include_video_audio=true` by default pairs each soundtrack as `<Audio j>`; defaults `duration` to the first local reference video's duration when `duration`/`length` are omitted], and up to 3 standalone `ref_audios` [`<Audio j>` after video soundtracks]; auto-discovers a `*ref2va*` UNET from ComfyUI or uses `[comfyui] ref_unet_name` / `unet_name=`; use the 6-section Full-Reference prompt format from the `video_gen` knowledge collection's Full-Reference Mode Prompt Guide), `motion_chain` (multi-clip chaining via `MiniMaxH3MotionContext`: generates `segments` ref2va clips where each clip continues from the previous clip's saved motion-context latent so motion and sound carry across the join; pass `ref_images` (ref2va base), `segments` (default 5), `context_length` (default 22), `geiru_drop`, `refine_steps`, `chain_folder`; each clip is a separate ComfyUI run and all clip paths are returned), `list_models` (list installed video models and LoRAs from ComfyUI, strictly scoped to `[comfyui.model_prefixes].video` and grouped by model family prefix; optionally filter with `folder=` and `query=`). The 8-step turbo LoRA is enabled by default (pass `turbo=false` for full quality at 20 steps), and stack additional LoRAs via `lora_name` or `loras=[...]`. In interactive sessions, generation submits immediately and polls/downloads asynchronously in the background (pass `wait=true` to block until completion). Use `/jobs` to inspect or cancel Archon background tasks, or `comfyui` (`queue`, `history`, `interrupt`) to inspect/control ComfyUI directly.";
     const SUBACTIONS: &'static [&'static str] = &["txt2vid", "img2vid", "ref2vid", "motion_chain", "list_models"];
     const DEFAULT_ACTION: Option<&'static str> = None;
-    const PARAM_HINT: &'static str = "<txt2vid|img2vid|ref2vid|motion_chain|list_models> [prompt=...] [first_frame=...] [last_frame=...] [ref_images=[...]] [ref_videos=[...]] [ref_audios=[...]] [include_video_audio=true] [ref_image_size=match|max] [duration=5.0] [width=..] [height=..] [aspect_ratio=16:9] [segments=5] [context_length=22] [geiru_drop=false]";
+    const PARAM_HINT: &'static str = "<txt2vid|img2vid|ref2vid|motion_chain|list_models> [prompt=...] [prompts=[...]] [first_frame=...] [last_frame=...] [ref_images=[...]] [ref_videos=[...]] [ref_audios=[...]] [include_video_audio=true] [ref_image_size=match|max] [duration=5.0] [width=..] [height=..] [aspect_ratio=16:9] [segments=5] [context_length=22] [geiru_drop=false]";
     const SHORT_SUMMARY: &'static str =
         "Generate videos with native audio via ComfyUI MiniMax H3 (txt2vid, img2vid, ref2vid).";
     type Args = VideoGenArgs;
@@ -3704,6 +3726,7 @@ mod tests {
         let args: VideoGenArgs = serde_json::from_value(json!({
             "action": "motion_chain",
             "prompt": "a neon cyberpunk street",
+            "prompts": ["action A", "action B", "action C"],
             "seed": 42,
             "segments": 3,
             "duration": 3.0,
@@ -3737,6 +3760,10 @@ mod tests {
         assert_eq!(mc_in["context_latent"], json!([load_id, 0]));
         assert_eq!(mc_in["context_length"], json!("22"));
         assert_eq!(mc_in["geiru_drop"], false);
+
+        // Per-clip prompt: clip 0 uses prompts[0].
+        let h3_id = id_of(obj, "MiniMaxH3ReferenceToVideo");
+        assert_eq!(obj[&h3_id]["inputs"]["prompt"], json!("action A"));
 
         // Sparse hold carries Motion Context's trim_frames as hold_frames.
         let hold_id = id_of(obj, "MiniMaxH3SparseHold");
@@ -3797,6 +3824,10 @@ mod tests {
         assert_eq!(obj_last[&trim_last]["inputs"]["last_clip"], true);
         let save_last = id_of(obj_last, "MiniMaxH3MotionContextSaveLatent");
         assert_eq!(obj_last[&save_last]["inputs"]["clip_index"], 3);
+
+        // Per-clip prompt: last clip uses prompts[2].
+        let h3_last = id_of(obj_last, "MiniMaxH3ReferenceToVideo");
+        assert_eq!(obj_last[&h3_last]["inputs"]["prompt"], json!("action C"));
     }
 
     #[test]
@@ -3817,6 +3848,28 @@ mod tests {
         .unwrap();
         assert!(resolve_motion_chain_params(&args).is_err());
 
+        // prompts length must match segments
+        let args: VideoGenArgs = serde_json::from_value(json!({
+            "action": "motion_chain",
+            "prompt": "x",
+            "segments": 3,
+            "prompts": ["a", "b"]
+        }))
+        .unwrap();
+        assert!(resolve_motion_chain_params(&args).is_err());
+
+        // explicit prompts matching segments are used verbatim
+        let args: VideoGenArgs = serde_json::from_value(json!({
+            "action": "motion_chain",
+            "prompt": "x",
+            "segments": 2,
+            "prompts": ["a", "b"]
+        }))
+        .unwrap();
+        let ok2 = resolve_motion_chain_params(&args).unwrap();
+        assert_eq!(ok2.prompts, vec!["a".to_string(), "b".to_string()]);
+
+        // default: single prompt broadcasts to every segment
         let args: VideoGenArgs = serde_json::from_value(json!({
             "action": "motion_chain",
             "prompt": "x"
@@ -3832,6 +3885,8 @@ mod tests {
         assert_eq!(ok.dense_after, 12);
         assert_eq!(ok.chain_folder, "h3_context");
         assert!(!ok.geiru_drop);
+        assert_eq!(ok.prompts.len(), 5);
+        assert!(ok.prompts.iter().all(|p| p == "x"));
     }
 
     #[tokio::test]
