@@ -147,6 +147,9 @@ pub struct VideoGenArgs {
     /// is designed for up to ~15s). Converted to a valid frame `length` on the
     /// model's `17k + 5` grid at `fps` (e.g. 5.0s @ 24fps → 124 frames).
     /// Ignored when `length` is explicitly set.
+    /// For `ref2vid` with a local reference video, the default is instead the
+    /// first reference video's own duration (snapped up to the `17k + 5` grid)
+    /// unless `duration` or `length` is explicitly specified.
     #[serde(default)]
     duration: Option<f64>,
     /// Explicit frame count (snapped up to MiniMax H3's `17k + 5` grid, min 5,
@@ -308,6 +311,28 @@ fn resolve_frame_length(
     let raw_frames = (dur * fps).round().max(MIN_FRAME_LENGTH as f64) as u32;
     let snapped = snap_frame_length(raw_frames);
     Ok((snapped, snapped as f64 / fps))
+}
+
+/// Derive the target frame length from a reference video's probed duration for
+/// `ref2vid` when the caller specified neither `length` nor `duration`, at the
+/// final output fps.
+///
+/// Returns `None` (fall back to the default duration) when the duration or
+/// output fps is invalid, the duration exceeds `MAX_DURATION_SECS`, or the
+/// resulting frame count falls outside `MIN_FRAME_LENGTH..=MAX_FRAME_LENGTH`.
+fn derive_ref_video_length(duration: f64, output_fps: f64) -> Option<(u32, f64)> {
+    if !output_fps.is_finite() || output_fps <= 0.0 || output_fps > 120.0 {
+        return None;
+    }
+    if !duration.is_finite() || duration <= 0.0 || duration > MAX_DURATION_SECS {
+        return None;
+    }
+    let raw_frames = (duration * output_fps).round() as u64;
+    if raw_frames < MIN_FRAME_LENGTH as u64 || raw_frames > MAX_FRAME_LENGTH as u64 {
+        return None;
+    }
+    let snapped = snap_frame_length(raw_frames as u32);
+    Some((snapped, snapped as f64 / output_fps))
 }
 
 /// Resolve video dimensions snapped to a multiple of 32.
@@ -1629,6 +1654,21 @@ async fn run_ref2vid(args: &VideoGenArgs, ctx: &ToolContext) -> Result<String> {
         };
         inherit_last_video_settings(args, &mut base_params, &prev)?;
     }
+
+    // When the caller specified neither `length` nor `duration`, derive the
+    // target length from the first local reference video's own duration
+    // (instead of the 5.0s default). Applied after fps inheritance so the
+    // frame count matches the final fps.
+    if args.length.is_none()
+        && args.duration.is_none()
+        && let Some(probe) = video_probes.first().and_then(Option::as_ref)
+        && let Some(duration) = probe.duration
+        && let Some((length, effective_duration)) =
+            derive_ref_video_length(duration, base_params.fps)
+    {
+        base_params.length = length;
+        base_params.effective_duration = effective_duration;
+    }
     // `MiniMaxH3ReferenceToVideo` always uses explicit integer dimensions.
     base_params.use_custom_size = true;
 
@@ -1835,7 +1875,7 @@ pub struct Tool;
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "video_gen";
-    const DESCRIPTION: &'static str = "Generate videos with native stereo audio via a local or remote ComfyUI server using MiniMax H3 (configured under `[comfyui]` in config). For all local `ffmpeg`/`ffprobe` operations (`info`, `retime` to 24fps, `trim`, `resize`, `crop`, `extract_frame`, `stitch`, etc.), use `video_ops`. Output resolution and aspect ratio are always predetermined (shorter side fixed at 768px, multiple of 32: default 1376x768 for ~16:9 landscape, or pass `aspect_ratio=\"3:4\"` / `width=768, height=1024` for 3:4 portrait) — external input images never dictate output dimensions. Actions: `txt2vid` (text-to-video with audio, t2va; default 1376x768, 5s @ 24fps), `img2vid` (first-frame and/or last-frame image-to-video with audio, fl2va; pass `first_frame=` and/or `last_frame=` — accepts local paths, ComfyUI filenames, or session selectors `i#N`, `attachment`, `attachment:1`, `last_generated`; omitting both uses the latest TUI attachment or last generated image; keyframes are scaled to the predetermined canvas via Lanczos-3 + center-crop without skewing, or bypassed on exact dimension match), `ref2vid` (Full-Reference mode, ref2va via `MiniMaxH3ReferenceToVideo`; accepts up to 9 `ref_images` [`<Picture 1..9>`, passed uncropped with `ref_image_size=\"match\"` or `\"max\"`], up to 3 `ref_videos` [`<Video 1..3>`, 2–15s @ 24fps — use `video_ops retime`/`trim` first if needed; `include_video_audio=true` by default pairs each soundtrack as `<Audio j>`], and up to 3 standalone `ref_audios` [`<Audio j>` after video soundtracks]; auto-discovers a `*ref2va*` UNET from ComfyUI or uses `[comfyui] ref_unet_name` / `unet_name=`; use the 6-section Full-Reference prompt format from the `video_gen` knowledge collection's Full-Reference Mode Prompt Guide), `list_models` (list installed video models and LoRAs from ComfyUI, strictly scoped to `[comfyui.model_prefixes].video` and grouped by model family prefix; optionally filter with `folder=` and `query=`). Set `turbo=true` to enable the 8-step turbo LoRA (default `false`, 20 steps), and stack additional LoRAs via `lora_name` or `loras=[...]`. In interactive sessions, generation submits immediately and polls/downloads asynchronously in the background (pass `wait=true` to block until completion). Use `/jobs` to inspect or cancel Archon background tasks, or `comfyui` (`queue`, `history`, `interrupt`) to inspect/control ComfyUI directly.";
+    const DESCRIPTION: &'static str = "Generate videos with native stereo audio via a local or remote ComfyUI server using MiniMax H3 (configured under `[comfyui]` in config). For all local `ffmpeg`/`ffprobe` operations (`info`, `retime` to 24fps, `trim`, `resize`, `crop`, `extract_frame`, `stitch`, etc.), use `video_ops`. Output resolution and aspect ratio are always predetermined (shorter side fixed at 768px, multiple of 32: default 1376x768 for ~16:9 landscape, or pass `aspect_ratio=\"3:4\"` / `width=768, height=1024` for 3:4 portrait) — external input images never dictate output dimensions. Actions: `txt2vid` (text-to-video with audio, t2va; default 1376x768, 5s @ 24fps), `img2vid` (first-frame and/or last-frame image-to-video with audio, fl2va; pass `first_frame=` and/or `last_frame=` — accepts local paths, ComfyUI filenames, or session selectors `i#N`, `attachment`, `attachment:1`, `last_generated`; omitting both uses the latest TUI attachment or last generated image; keyframes are scaled to the predetermined canvas via Lanczos-3 + center-crop without skewing, or bypassed on exact dimension match), `ref2vid` (Full-Reference mode, ref2va via `MiniMaxH3ReferenceToVideo`; accepts up to 9 `ref_images` [`<Picture 1..9>`, passed uncropped with `ref_image_size=\"match\"` or `\"max\"`], up to 3 `ref_videos` [`<Video 1..3>`, 2–15s @ 24fps — use `video_ops retime`/`trim` first if needed; `include_video_audio=true` by default pairs each soundtrack as `<Audio j>`; defaults `duration` to the first local reference video's duration when `duration`/`length` are omitted], and up to 3 standalone `ref_audios` [`<Audio j>` after video soundtracks]; auto-discovers a `*ref2va*` UNET from ComfyUI or uses `[comfyui] ref_unet_name` / `unet_name=`; use the 6-section Full-Reference prompt format from the `video_gen` knowledge collection's Full-Reference Mode Prompt Guide), `list_models` (list installed video models and LoRAs from ComfyUI, strictly scoped to `[comfyui.model_prefixes].video` and grouped by model family prefix; optionally filter with `folder=` and `query=`). Set `turbo=true` to enable the 8-step turbo LoRA (default `false`, 20 steps), and stack additional LoRAs via `lora_name` or `loras=[...]`. In interactive sessions, generation submits immediately and polls/downloads asynchronously in the background (pass `wait=true` to block until completion). Use `/jobs` to inspect or cancel Archon background tasks, or `comfyui` (`queue`, `history`, `interrupt`) to inspect/control ComfyUI directly.";
     const SUBACTIONS: &'static [&'static str] = &["txt2vid", "img2vid", "ref2vid", "list_models"];
     const DEFAULT_ACTION: Option<&'static str> = None;
     const PARAM_HINT: &'static str = "<txt2vid|img2vid|ref2vid|list_models> [prompt=...] [first_frame=...] [last_frame=...] [ref_images=[...]] [ref_videos=[...]] [ref_audios=[...]] [include_video_audio=true] [ref_image_size=match|max] [duration=5.0] [width=..] [height=..] [aspect_ratio=16:9]";
@@ -1929,6 +1969,28 @@ mod tests {
         assert!(resolve_frame_length(None, Some(f64::NAN), 24.0).is_err());
         assert!(resolve_frame_length(Some(4), None, 24.0).is_err());
         assert!(resolve_frame_length(Some(1001), None, 24.0).is_err());
+    }
+
+    #[test]
+    fn derive_ref_video_length_matches_source_motion() {
+        // 2.67s @ 24fps = 64 frames → snapped up to 73 on the 17k+5 grid.
+        let (len, dur) = derive_ref_video_length(2.67, 24.0).unwrap();
+        assert_eq!(len, 73);
+        assert!((dur - 73.0 / 24.0).abs() < 1e-9);
+
+        // Exact grid length stays put.
+        let (len, _) = derive_ref_video_length(124.0 / 24.0, 24.0).unwrap();
+        assert_eq!(len, 124);
+
+        // Invalid inputs fall back to None (caller keeps the default duration).
+        assert!(derive_ref_video_length(f64::NAN, 24.0).is_none());
+        assert!(derive_ref_video_length(0.0, 24.0).is_none());
+        assert!(derive_ref_video_length(31.0, 24.0).is_none());
+        assert!(derive_ref_video_length(2.67, 0.0).is_none());
+        // 0.1s @ 24fps = 2 frames < MIN_FRAME_LENGTH.
+        assert!(derive_ref_video_length(0.1, 24.0).is_none());
+        // 20.0s @ 60fps = 1200 frames > MAX_FRAME_LENGTH.
+        assert!(derive_ref_video_length(20.0, 60.0).is_none());
     }
 
     #[test]
@@ -3242,6 +3304,25 @@ mod tests {
                 }),
             )
             .route(
+                "/api/history/h3-ref-4",
+                get(|| async {
+                    axum::Json(json!({
+                        "h3-ref-4": {
+                            "outputs": {
+                                "17": {
+                                    "animated": [true],
+                                    "images": [{
+                                        "filename": "MiniMax_H3_ref_00004_.mp4",
+                                        "subfolder": "video",
+                                        "type": "output"
+                                    }]
+                                }
+                            }
+                        }
+                    }))
+                }),
+            )
+            .route(
                 "/api/view",
                 get(|| async { b"\x00\x00\x00\x18ftypmp42".to_vec() }),
             );
@@ -3419,6 +3500,29 @@ mod tests {
                 .unwrap();
             assert_eq!(h3["inputs"]["width"], 1376);
             assert_eq!(h3["inputs"]["height"], 768);
+            // Derived from the 0.2s @ 24fps reference clip (5 frames on the 17k+5 grid).
+            assert_eq!(h3["inputs"]["length"], 5);
+        }
+
+        // Run 4: explicit `duration` overrides the reference video's derived length.
+        let args4: VideoGenArgs = serde_json::from_value(json!({
+            "action": "ref2vid",
+            "prompt": "Extend beyond the short reference clip.",
+            "ref_videos": [ext_clip.to_string_lossy()],
+            "duration": 5.0,
+            "wait": true,
+            "server_url": format!("http://{addr}")
+        }))
+        .unwrap();
+        let _out4 = run_ref2vid(&args4, &ctx).await.unwrap();
+        {
+            let graphs = submitted_graphs.lock().unwrap();
+            let g4 = graphs[3].as_object().unwrap();
+            let h3 = g4
+                .values()
+                .find(|v| v["class_type"] == "MiniMaxH3ReferenceToVideo")
+                .unwrap();
+            assert_eq!(h3["inputs"]["length"], 124);
         }
 
         server.abort();
