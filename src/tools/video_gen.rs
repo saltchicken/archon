@@ -75,6 +75,7 @@ const MAX_REF_IMAGES: usize = 9;
 const MAX_REF_VIDEOS: usize = 3;
 const MAX_REF_AUDIOS: usize = 3;
 const DEFAULT_REF_IMAGE_SIZE: &str = "match";
+const DEFAULT_LOOP_FRAMES: u32 = 5;
 
 // ── Actions ──────────────────────────────────────────────────────────────────
 
@@ -322,6 +323,35 @@ pub struct VideoGenArgs {
     /// under sparse attention (default `12`, max `120`).
     #[serde(default)]
     dense_after: Option<u32>,
+    /// For `motion_chain`: close the chain into a seamless loop by anchoring
+    /// clip 1's opening frames (and opening audio when `loop_frames >= 5`)
+    /// onto the end of the final clip via `MiniMaxH3AddGuide`, then trimming
+    /// that trailing overlap off the final clip's delivered output so
+    /// stitching clips 1..N wraps cleanly from the last frame back to frame 0
+    /// (default `false`; requires `segments >= 2`). Also accepted via alias
+    /// `loop`.
+    #[serde(default, alias = "loop")]
+    loop_close: Option<bool>,
+    /// For `motion_chain` with `loop_close=true`: how many opening frames of
+    /// clip 1 to anchor at the end of the final clip and trim off its
+    /// delivered tail (default `5`; accepts `1` for a single closing frame, or
+    /// `5`, `22`, `39`, `56` on MiniMax H3's `17k + 5` clip grid to carry
+    /// motion trajectory and audio smoothly into clip 1).
+    #[serde(default)]
+    loop_frames: Option<u32>,
+    /// For `motion_chain` with `loop_close=true`: run the final closing clip
+    /// on the `fl2va` UNET (`MiniMaxH3ImageToVideo` + `MiniMaxH3MotionContext`)
+    /// instead of `ref2va` (`MiniMaxH3ReferenceToVideo`) for stricter
+    /// end-frame convergence while still loading the previous clip's
+    /// motion-context latent (default `false`). Note: when `true`, the closing
+    /// clip does not bind `ref_images` (`<Picture i>` tags).
+    #[serde(default)]
+    loop_use_fl2va: Option<bool>,
+    /// Optional custom `fl2va` UNET filename for the closing clip when
+    /// `loop_use_fl2va=true` (defaults to
+    /// `minimax_h3/minimax_h3_fl2va_pruned_int8_convrot.safetensors`).
+    #[serde(default)]
+    loop_unet_name: String,
     /// For `list_models`: restrict listing to a single ComfyUI model folder
     /// (e.g. `"loras"`, `"diffusion_models"`, `"vae"`, `"text_encoders"`).
     #[serde(default)]
@@ -1826,6 +1856,16 @@ async fn run_ref2vid(args: &VideoGenArgs, ctx: &ToolContext) -> Result<String> {
 
 // ── Motion chain (multi-clip ref2va with motion context) ─────────────────────
 
+/// Server-side reference to clip 1's video uploaded for anchoring the closing
+/// segment of a `loop_close=true` motion chain.
+struct LoopCloseTarget {
+    /// Server-side filename in ComfyUI's input folder (`LoadVideo`).
+    server_filename: String,
+    /// Whether clip 1's video has an audio stream to anchor alongside video
+    /// frames when `loop_frames >= 5`.
+    has_audio: bool,
+}
+
 /// Resolved parameters for a `motion_chain` run: a ref2va base plus the
 /// motion-context chaining settings.
 struct ResolvedMotionChain {
@@ -1847,6 +1887,13 @@ struct ResolvedMotionChain {
     start_noise: f64,
     chain_folder: String,
     dense_after: u32,
+    loop_close: bool,
+    loop_frames: u32,
+    loop_use_fl2va: bool,
+    loop_fl2va_unet_name: String,
+    /// Populated once clip 1 finishes and is uploaded to ComfyUI's input
+    /// folder; consumed when building the final clip (`clip_index + 1 == segments`).
+    loop_target: Option<LoopCloseTarget>,
 }
 
 fn resolve_chain_folder(raw: &str, primary_prompt: &str) -> Result<String> {
@@ -1934,6 +1981,37 @@ fn resolve_motion_chain_params(args: &VideoGenArgs) -> Result<ResolvedMotionChai
     if dense_after > 120 {
         bail!("Invalid `dense_after`: {dense_after}. Expected at most 120.");
     }
+    let geiru_drop = args.geiru_drop.unwrap_or(false);
+    let loop_close = args.loop_close.unwrap_or(false);
+    let loop_frames = args.loop_frames.unwrap_or(DEFAULT_LOOP_FRAMES);
+    if (loop_close || args.loop_frames.is_some()) && !matches!(loop_frames, 1 | 5 | 22 | 39 | 56) {
+        bail!(
+            "Invalid `loop_frames`: {loop_frames}. Expected 1 (single frame) or 5, 22, 39, 56 (MiniMax H3 `17k + 5` clip length)."
+        );
+    }
+    if loop_close {
+        if segments < 2 {
+            bail!("`loop_close=true` requires at least 2 `segments` (got {segments}).");
+        }
+        let geiru_extra = if geiru_drop { 17 } else { 0 };
+        let clip1_delivered = base.length.saturating_sub(geiru_extra);
+        if clip1_delivered < loop_frames {
+            bail!(
+                "Clip 1 delivers only {clip1_delivered} frames (length={}, geiru_drop={geiru_drop}), which is shorter than `loop_frames` ({loop_frames}). Increase `length`/`duration` or reduce `loop_frames`.",
+                base.length
+            );
+        }
+        let min_needed = context_length + geiru_extra + loop_frames;
+        if base.length <= min_needed {
+            bail!(
+                "Clip `length` ({}) must be greater than `context_length` ({context_length}) + `loop_frames` ({loop_frames}){} so the closing clip has room between the held head and anchored tail.",
+                base.length,
+                if geiru_drop { " + 17 (geiru_drop)" } else { "" }
+            );
+        }
+    }
+    let loop_use_fl2va = args.loop_use_fl2va.unwrap_or(false);
+    let loop_fl2va_unet_name = str_or_default(&args.loop_unet_name, DEFAULT_UNET);
     let prompts: Vec<String> = match args.prompts.as_ref() {
         Some(list) => {
             if list.len() != segments as usize {
@@ -1968,18 +2046,28 @@ fn resolve_motion_chain_params(args: &VideoGenArgs) -> Result<ResolvedMotionChai
         context_length,
         audio_context_length,
         sound_release,
-        geiru_drop: args.geiru_drop.unwrap_or(false),
+        geiru_drop,
         refine_steps,
         start_noise,
         chain_folder,
         dense_after,
+        loop_close,
+        loop_frames,
+        loop_use_fl2va,
+        loop_fl2va_unet_name,
+        loop_target: None,
     })
 }
 
 /// Build a single motion-chain clip graph (API format). `clip_index` is the
 /// 0-based position of the clip being made: `LoadLatent` continues from
 /// `clip_index` (0 on the first clip loads nothing), `SaveLatent` writes
-/// `clip_index + 1`.
+/// `clip_index + 1`. When `p.loop_close` is enabled and `clip_index` is the
+/// final clip (with `p.loop_target` populated from clip 1's uploaded video),
+/// clip 1's opening `p.loop_frames` frames (and audio when `loop_frames >= 5`)
+/// are anchored onto the tail via `MiniMaxH3AddGuide` (or `last_frame` when
+/// `loop_use_fl2va && loop_frames == 1`), and that trailing overlap is trimmed
+/// off before `CreateVideo` so stitching clips 1..=N forms a seamless loop.
 fn build_motion_chain_graph(p: &ResolvedMotionChain, clip_index: u32) -> Value {
     let mut graph = serde_json::Map::new();
     let mut next_id = 1usize;
@@ -1989,13 +2077,25 @@ fn build_motion_chain_graph(p: &ResolvedMotionChain, clip_index: u32) -> Value {
         id
     };
 
+    let active_loop_target = if p.loop_close && clip_index + 1 == p.segments {
+        p.loop_target.as_ref()
+    } else {
+        None
+    };
+    let use_fl2va_closing = active_loop_target.is_some() && p.loop_use_fl2va;
+
     // Base model loaders.
+    let unet_name = if use_fl2va_closing {
+        p.loop_fl2va_unet_name.as_str()
+    } else {
+        p.base.unet_name.as_str()
+    };
     let unet_id = new_id();
     graph.insert(
         unet_id.clone(),
         json!({
             "class_type": "UNETLoader",
-            "inputs": { "unet_name": p.base.unet_name, "weight_dtype": "default" }
+            "inputs": { "unet_name": unet_name, "weight_dtype": "default" }
         }),
     );
     let clip_id = new_id();
@@ -2069,31 +2169,111 @@ fn build_motion_chain_graph(p: &ResolvedMotionChain, clip_index: u32) -> Value {
         }),
     );
 
-    // ref2va conditioning + latent.
+    // Load clip 1's opening frames (and soundtrack) when closing a loop.
+    let loop_guide_nodes = active_loop_target.map(|target| {
+        let load_loop_vid_id = new_id();
+        graph.insert(
+            load_loop_vid_id.clone(),
+            json!({
+                "class_type": "LoadVideo",
+                "inputs": { "file": target.server_filename }
+            }),
+        );
+        let loop_comp_id = new_id();
+        graph.insert(
+            loop_comp_id.clone(),
+            json!({
+                "class_type": "GetVideoComponents",
+                "inputs": { "video": [load_loop_vid_id, 0] }
+            }),
+        );
+        let loop_frames_id = new_id();
+        graph.insert(
+            loop_frames_id.clone(),
+            json!({
+                "class_type": "ImageFromBatch",
+                "inputs": {
+                    "image": [loop_comp_id, 0],
+                    "batch_index": 0,
+                    "length": p.loop_frames
+                }
+            }),
+        );
+        (loop_comp_id, loop_frames_id, target.has_audio)
+    });
+
+    // Conditioning + empty AV latent (`ref2va`, or `fl2va` on an opt-in
+    // loop-closing final clip).
     let prompt_with_base = append_lora_triggers(&p.prompts[clip_index as usize], &p.base.loras);
     let prompt_text = append_lora_triggers(&prompt_with_base, seg_loras);
-    let mut h3_inputs = serde_json::Map::new();
-    h3_inputs.insert("clip".to_string(), json!([clip_id, 0]));
-    h3_inputs.insert("vae".to_string(), json!([video_vae_id, 0]));
-    h3_inputs.insert("audio_vae".to_string(), json!([audio_vae_id, 0]));
-    h3_inputs.insert("prompt".to_string(), json!(prompt_text));
-    h3_inputs.insert("width".to_string(), json!(p.base.width));
-    h3_inputs.insert("height".to_string(), json!(p.base.height));
-    h3_inputs.insert("length".to_string(), json!(p.base.length));
-    h3_inputs.insert("ref_image_size".to_string(), json!(p.ref_image_size));
-    for (i, fname) in p.ref_images.iter().enumerate() {
-        let load_id = new_id();
-        graph.insert(
-            load_id.clone(),
-            json!({ "class_type": "LoadImage", "inputs": { "image": fname } }),
-        );
-        h3_inputs.insert(format!("ref_images.ref_image_{i}"), json!([load_id, 0]));
-    }
     let h3_id = new_id();
-    graph.insert(
-        h3_id.clone(),
-        json!({ "class_type": "MiniMaxH3ReferenceToVideo", "inputs": h3_inputs }),
-    );
+    if use_fl2va_closing {
+        let mut h3_inputs = serde_json::Map::new();
+        h3_inputs.insert("clip".to_string(), json!([clip_id, 0]));
+        h3_inputs.insert("vae".to_string(), json!([video_vae_id, 0]));
+        h3_inputs.insert("prompt".to_string(), json!(prompt_text));
+        h3_inputs.insert("width".to_string(), json!(p.base.width));
+        h3_inputs.insert("height".to_string(), json!(p.base.height));
+        h3_inputs.insert("length".to_string(), json!(p.base.length));
+        if p.loop_frames == 1
+            && let Some((_, ref loop_frames_id, _)) = loop_guide_nodes
+        {
+            h3_inputs.insert("last_frame".to_string(), json!([loop_frames_id, 0]));
+        }
+        graph.insert(
+            h3_id.clone(),
+            json!({ "class_type": "MiniMaxH3ImageToVideo", "inputs": h3_inputs }),
+        );
+    } else {
+        let mut h3_inputs = serde_json::Map::new();
+        h3_inputs.insert("clip".to_string(), json!([clip_id, 0]));
+        h3_inputs.insert("vae".to_string(), json!([video_vae_id, 0]));
+        h3_inputs.insert("audio_vae".to_string(), json!([audio_vae_id, 0]));
+        h3_inputs.insert("prompt".to_string(), json!(prompt_text));
+        h3_inputs.insert("width".to_string(), json!(p.base.width));
+        h3_inputs.insert("height".to_string(), json!(p.base.height));
+        h3_inputs.insert("length".to_string(), json!(p.base.length));
+        h3_inputs.insert("ref_image_size".to_string(), json!(p.ref_image_size));
+        for (i, fname) in p.ref_images.iter().enumerate() {
+            let load_id = new_id();
+            graph.insert(
+                load_id.clone(),
+                json!({ "class_type": "LoadImage", "inputs": { "image": fname } }),
+            );
+            h3_inputs.insert(format!("ref_images.ref_image_{i}"), json!([load_id, 0]));
+        }
+        graph.insert(
+            h3_id.clone(),
+            json!({ "class_type": "MiniMaxH3ReferenceToVideo", "inputs": h3_inputs }),
+        );
+    }
+
+    // Anchor clip 1's opening frames (+ audio when multi-frame) at the end of
+    // the closing clip via `MiniMaxH3AddGuide` (skipped when `fl2va` already
+    // wired `last_frame` for a 1-frame anchor).
+    let cond_before_mc_id = if let Some((ref loop_comp_id, ref loop_frames_id, has_audio)) =
+        loop_guide_nodes
+        && !(use_fl2va_closing && p.loop_frames == 1)
+    {
+        let mut guide_inputs = serde_json::Map::new();
+        guide_inputs.insert("positive".to_string(), json!([h3_id, 0]));
+        guide_inputs.insert("vae".to_string(), json!([video_vae_id, 0]));
+        guide_inputs.insert("latent".to_string(), json!([h3_id, 1]));
+        guide_inputs.insert("image".to_string(), json!([loop_frames_id, 0]));
+        guide_inputs.insert("frame_idx".to_string(), json!(-(i64::from(p.loop_frames))));
+        if p.loop_frames >= 5 && has_audio {
+            guide_inputs.insert("audio_vae".to_string(), json!([audio_vae_id, 0]));
+            guide_inputs.insert("audio".to_string(), json!([loop_comp_id, 1]));
+        }
+        let guide_id = new_id();
+        graph.insert(
+            guide_id.clone(),
+            json!({ "class_type": "MiniMaxH3AddGuide", "inputs": guide_inputs }),
+        );
+        guide_id
+    } else {
+        h3_id.clone()
+    };
 
     // Motion context: load the previous clip's latent, carry it into this clip.
     let load_id = new_id();
@@ -2115,7 +2295,7 @@ fn build_motion_chain_graph(p: &ResolvedMotionChain, clip_index: u32) -> Value {
         json!({
             "class_type": "MiniMaxH3MotionContext",
             "inputs": {
-                "conditioning": [h3_id, 0],
+                "conditioning": [cond_before_mc_id, 0],
                 "latent": [h3_id, 1],
                 "context_latent": [load_id, 0],
                 "context_length": p.context_length.to_string(),
@@ -2257,7 +2437,7 @@ fn build_motion_chain_graph(p: &ResolvedMotionChain, clip_index: u32) -> Value {
                 "pin_frames": [mc_id, 1],
                 "prompt": prompt_text,
                 "geiru_drop": [mc_id, 3],
-                "conditioning": [h3_id, 0],
+                "conditioning": [cond_before_mc_id, 0],
                 "filename_prefix": format!("{}/clip", p.chain_folder),
                 "clip_index": clip_index + 1
             }
@@ -2297,14 +2477,51 @@ fn build_motion_chain_graph(p: &ResolvedMotionChain, clip_index: u32) -> Value {
             }
         }),
     );
+    // When closing a loop, trim the trailing `loop_frames` anchored overlap
+    // (picture and sound together) so clip 1's opening frames don't play twice
+    // when clips 1..=N are stitched and looped.
+    let (final_images_ref, final_audio_ref) = if active_loop_target.is_some() {
+        let keep_frames = p.base.length - p.context_length - p.loop_frames;
+        let keep_duration_secs = f64::from(keep_frames) / p.base.fps;
+        let loop_trim_video_id = new_id();
+        graph.insert(
+            loop_trim_video_id.clone(),
+            json!({
+                "class_type": "ImageFromBatch",
+                "inputs": {
+                    "image": [trim_id, 0],
+                    "batch_index": 0,
+                    "length": keep_frames
+                }
+            }),
+        );
+        let loop_trim_audio_id = new_id();
+        graph.insert(
+            loop_trim_audio_id.clone(),
+            json!({
+                "class_type": "TrimAudioDuration",
+                "inputs": {
+                    "audio": [trim_id, 1],
+                    "start_index": 0.0,
+                    "duration": keep_duration_secs
+                }
+            }),
+        );
+        (
+            json!([loop_trim_video_id, 0]),
+            json!([loop_trim_audio_id, 0]),
+        )
+    } else {
+        (json!([trim_id, 0]), json!([trim_id, 1]))
+    };
     let create_video_id = new_id();
     graph.insert(
         create_video_id.clone(),
         json!({
             "class_type": "CreateVideo",
             "inputs": {
-                "images": [trim_id, 0],
-                "audio": [trim_id, 1],
+                "images": final_images_ref,
+                "audio": final_audio_ref,
                 "fps": p.base.fps,
                 "bit_depth": 8,
                 "chroma_subsampling": "auto",
@@ -2406,6 +2623,19 @@ fn format_motion_chain_result(
             format_saved_media(&mut out, base, &outcome.media, "video", true);
         }
     }
+    if p.loop_close {
+        let mode = if p.loop_use_fl2va { "fl2va" } else { "ref2va" };
+        let frame_noun = if p.loop_frames == 1 {
+            "frame"
+        } else {
+            "frames"
+        };
+        let _ = writeln!(
+            out,
+            "Loop closed: clip {} anchored to clip 1's opening {} {frame_noun} ({mode}) with trailing overlap trimmed — stitch clips 1..={} directly for a seamless loop.",
+            p.segments, p.loop_frames, p.segments
+        );
+    }
     out.trim_end().to_string()
 }
 
@@ -2496,6 +2726,14 @@ fn format_motion_chain_queued(p: &ResolvedMotionChain) -> String {
             p.segments
         );
     }
+    if p.loop_close {
+        let mode = if p.loop_use_fl2va { "fl2va" } else { "ref2va" };
+        let _ = write!(
+            out,
+            "\n  loop_close: true (anchor={} opening frame(s) of clip 1 onto clip {} tail via {mode}; trailing overlap trimmed)",
+            p.loop_frames, p.segments
+        );
+    }
     out
 }
 
@@ -2515,6 +2753,7 @@ async fn execute_motion_chain_loop(
     let mut outcomes: Vec<MotionChainClipOutcome> = Vec::with_capacity(segments as usize);
     let mut pending_first = first_clip;
     let mut last_saved_path: Option<PathBuf> = None;
+    let mut first_clip_path: Option<PathBuf> = None;
     let report = |status: String| {
         if let Some(bg) = bg.as_ref() {
             bg.progress.report(status);
@@ -2527,6 +2766,49 @@ async fn execute_motion_chain_loop(
         let (prompt_id, save_video_node_id, clip_seed) = match pending_first.take() {
             Some(first) => first,
             None => {
+                if resolved.loop_close && clip_index + 1 == segments {
+                    let Some(clip1_path) = first_clip_path.as_ref() else {
+                        return Err(format_motion_chain_partial_error(
+                            anyhow::anyhow!(
+                                "`loop_close=true` requires clip 1 to be downloaded locally so its opening frames can anchor the closing clip, but clip 1 had no saved local file."
+                            ),
+                            &resolved,
+                            clip_index,
+                            &outcomes,
+                        ));
+                    };
+                    let has_audio = probe_video(clip1_path, 15, "video_gen", "motion_chain")
+                        .await
+                        .ok()
+                        .is_none_or(|p| p.has_audio);
+                    report(format!(
+                        "uploading clip 1 for loop-closing anchor on clip {}/{segments}",
+                        clip_index + 1
+                    ));
+                    let server_filename = match upload_source(
+                        &client,
+                        &base,
+                        InputImageSource::LocalUpload(clip1_path.clone()),
+                        timeouts.download_secs,
+                    )
+                    .await
+                    {
+                        Ok(fname) => fname,
+                        Err(e) => {
+                            return Err(format_motion_chain_partial_error(
+                                e.context("Failed to upload clip 1 video for loop-closing anchor"),
+                                &resolved,
+                                clip_index,
+                                &outcomes,
+                            ));
+                        }
+                    };
+                    resolved.loop_target = Some(LoopCloseTarget {
+                        server_filename,
+                        has_audio,
+                    });
+                }
+
                 let seed = motion_chain_seed_for_clip(base_seed, clip_index);
                 resolved.base.seed = seed;
                 let graph = build_motion_chain_graph(&resolved, clip_index);
@@ -2589,6 +2871,9 @@ async fn execute_motion_chain_loop(
             && let Some(path) = primary.local_path.as_ref()
         {
             last_saved_path = Some(path.clone());
+            if clip_index == 0 {
+                first_clip_path = Some(path.clone());
+            }
         }
 
         outcomes.push(MotionChainClipOutcome {
@@ -2596,6 +2881,17 @@ async fn execute_motion_chain_loop(
             seed: clip_seed,
             media: poll.media,
         });
+
+        if clip_index == 0 && resolved.loop_close && first_clip_path.is_none() {
+            return Err(format_motion_chain_partial_error(
+                anyhow::anyhow!(
+                    "`loop_close=true` requires clip 1 to be downloaded locally so its opening frames can anchor the closing clip, but clip 1 had no saved local file."
+                ),
+                &resolved,
+                clip_index,
+                &outcomes,
+            ));
+        }
     }
 
     Ok(format_motion_chain_result(&base, &resolved, &outcomes))
@@ -2840,7 +3136,7 @@ pub struct Tool;
 
 impl ToolMeta for Tool {
     const NAME: &'static str = "video_gen";
-    const DESCRIPTION: &'static str = "Generate videos with native stereo audio via a local or remote ComfyUI server using MiniMax H3 (configured under `[comfyui]` in config). For all local `ffmpeg`/`ffprobe` operations (`info`, `retime` to 24fps, `trim`, `resize`, `crop`, `extract_frame`, `stitch`, etc.), use `video_ops`. Output resolution and aspect ratio are always predetermined (shorter side fixed at 768px, multiple of 32: default 1376x768 for ~16:9 landscape, or pass `aspect_ratio=\"3:4\"` / `width=768, height=1024` for 3:4 portrait) — external input images never dictate output dimensions. Actions: `txt2vid` (text-to-video with audio, t2va; default 1376x768, 5s @ 24fps), `img2vid` (first-frame and/or last-frame image-to-video with audio, fl2va; pass `first_frame=` and/or `last_frame=` — accepts local paths, ComfyUI filenames, or session selectors `i#N`, `attachment`, `attachment:1`, `last_generated`; omitting both uses the latest TUI attachment or last generated image; keyframes are scaled to the predetermined canvas via Lanczos-3 + center-crop without skewing, or bypassed on exact dimension match), `ref2vid` (Full-Reference mode, ref2va via `MiniMaxH3ReferenceToVideo`; accepts up to 9 `ref_images` [`<Picture 1..9>`, passed uncropped with `ref_image_size=\"match\"` or `\"max\"`], up to 3 `ref_videos` [`<Video 1..3>`, 2–15s @ 24fps — use `video_ops retime`/`trim` first if needed; `include_video_audio=true` by default pairs each soundtrack as `<Audio j>`; defaults `duration` to the first local reference video's duration when `duration`/`length` are omitted], and up to 3 standalone `ref_audios` [`<Audio j>` after video soundtracks]; auto-discovers a `*ref2va*` UNET from ComfyUI or uses `[comfyui] ref_unet_name` / `unet_name=`; use the 6-section Full-Reference prompt format from the `video_gen` knowledge collection's Full-Reference Mode Prompt Guide), `motion_chain` (multi-clip chaining via `MiniMaxH3MotionContext`: generates `segments` ref2va clips where each clip continues from the previous clip's saved motion-context latent so motion and sound carry across the join; pass `ref_images` (ref2va base), `prompts` (optional per-segment prompts), `segment_loras` (optional per-segment LoRA stacks stacked after turbo + global `lora_name`/`loras`), `segments` (default 5), `context_length` (default 22), `geiru_drop`, `refine_steps`, `chain_folder` (defaults to a unique subfolder under `h3_context/`); each clip is a separate ComfyUI run and all clip paths are returned; supports background execution and `/jobs` cancellation of the active clip unless `wait=true`), `list_models` (list installed video models and LoRAs from ComfyUI, strictly scoped to `[comfyui.model_prefixes].video` and grouped by model family prefix; optionally filter with `folder=` and `query=`). The 8-step turbo LoRA is enabled by default (pass `turbo=false` for full quality at 20 steps), and stack additional LoRAs via `lora_name` or `loras=[...]`. In interactive sessions, generation submits immediately and polls/downloads asynchronously in the background (pass `wait=true` to block until completion). Use `/jobs` to inspect or cancel Archon background tasks, or `comfyui` (`queue`, `history`, `interrupt`) to inspect/control ComfyUI directly.";
+    const DESCRIPTION: &'static str = "Generate videos with native stereo audio via a local or remote ComfyUI server using MiniMax H3 (configured under `[comfyui]` in config). For all local `ffmpeg`/`ffprobe` operations (`info`, `retime` to 24fps, `trim`, `resize`, `crop`, `extract_frame`, `stitch`, etc.), use `video_ops`. Output resolution and aspect ratio are always predetermined (shorter side fixed at 768px, multiple of 32: default 1376x768 for ~16:9 landscape, or pass `aspect_ratio=\"3:4\"` / `width=768, height=1024` for 3:4 portrait) — external input images never dictate output dimensions. Actions: `txt2vid` (text-to-video with audio, t2va; default 1376x768, 5s @ 24fps), `img2vid` (first-frame and/or last-frame image-to-video with audio, fl2va; pass `first_frame=` and/or `last_frame=` — accepts local paths, ComfyUI filenames, or session selectors `i#N`, `attachment`, `attachment:1`, `last_generated`; omitting both uses the latest TUI attachment or last generated image; keyframes are scaled to the predetermined canvas via Lanczos-3 + center-crop without skewing, or bypassed on exact dimension match), `ref2vid` (Full-Reference mode, ref2va via `MiniMaxH3ReferenceToVideo`; accepts up to 9 `ref_images` [`<Picture 1..9>`, passed uncropped with `ref_image_size=\"match\"` or `\"max\"`], up to 3 `ref_videos` [`<Video 1..3>`, 2–15s @ 24fps — use `video_ops retime`/`trim` first if needed; `include_video_audio=true` by default pairs each soundtrack as `<Audio j>`; defaults `duration` to the first local reference video's duration when `duration`/`length` are omitted], and up to 3 standalone `ref_audios` [`<Audio j>` after video soundtracks]; auto-discovers a `*ref2va*` UNET from ComfyUI or uses `[comfyui] ref_unet_name` / `unet_name=`; use the 6-section Full-Reference prompt format from the `video_gen` knowledge collection's Full-Reference Mode Prompt Guide), `motion_chain` (multi-clip chaining via `MiniMaxH3MotionContext`: generates `segments` ref2va clips where each clip continues from the previous clip's saved motion-context latent so motion and sound carry across the join; pass `ref_images` (ref2va base), `prompts` (optional per-segment prompts), `segment_loras` (optional per-segment LoRA stacks stacked after turbo + global `lora_name`/`loras`), `segments` (default 5), `context_length` (default 22), `geiru_drop`, `refine_steps`, `chain_folder` (defaults to a unique subfolder under `h3_context/`); pass `loop_close=true` (alias `loop=true`, requires `segments >= 2`) to close the chain into a seamless loop by anchoring clip 1's opening `loop_frames` frames (default `5`; accepts `1`, `5`, `22`, `39`, `56`, plus audio when `>= 5`) onto the final clip's tail via `MiniMaxH3AddGuide` and trimming that trailing overlap before saving (optionally `loop_use_fl2va=true` for `fl2va` end-frame convergence on the closing clip); each clip is a separate ComfyUI run and all clip paths are returned; supports background execution and `/jobs` cancellation of the active clip unless `wait=true`), `list_models` (list installed video models and LoRAs from ComfyUI, strictly scoped to `[comfyui.model_prefixes].video` and grouped by model family prefix; optionally filter with `folder=` and `query=`). The 8-step turbo LoRA is enabled by default (pass `turbo=false` for full quality at 20 steps), and stack additional LoRAs via `lora_name` or `loras=[...]`. In interactive sessions, generation submits immediately and polls/downloads asynchronously in the background (pass `wait=true` to block until completion). Use `/jobs` to inspect or cancel Archon background tasks, or `comfyui` (`queue`, `history`, `interrupt`) to inspect/control ComfyUI directly.";
     const SUBACTIONS: &'static [&'static str] = &[
         "txt2vid",
         "img2vid",
@@ -2849,7 +3145,7 @@ impl ToolMeta for Tool {
         "list_models",
     ];
     const DEFAULT_ACTION: Option<&'static str> = None;
-    const PARAM_HINT: &'static str = "<txt2vid|img2vid|ref2vid|motion_chain|list_models> [prompt=...] [prompts=[...]] [segment_loras=[...]] [first_frame=...] [last_frame=...] [ref_images=[...]] [ref_videos=[...]] [ref_audios=[...]] [include_video_audio=true] [ref_image_size=match|max] [duration=5.0] [width=..] [height=..] [aspect_ratio=16:9] [segments=5] [context_length=22] [geiru_drop=false] [chain_folder=...]";
+    const PARAM_HINT: &'static str = "<txt2vid|img2vid|ref2vid|motion_chain|list_models> [prompt=...] [prompts=[...]] [segment_loras=[...]] [first_frame=...] [last_frame=...] [ref_images=[...]] [ref_videos=[...]] [ref_audios=[...]] [include_video_audio=true] [ref_image_size=match|max] [duration=5.0] [width=..] [height=..] [aspect_ratio=16:9] [segments=5] [context_length=22] [geiru_drop=false] [chain_folder=...] [loop_close=false] [loop_frames=5] [loop_use_fl2va=false]";
     const SHORT_SUMMARY: &'static str =
         "Generate videos with native audio via ComfyUI MiniMax H3 (txt2vid, img2vid, ref2vid).";
     type Args = VideoGenArgs;
@@ -5104,6 +5400,485 @@ mod tests {
         assert_eq!(session_generated_video_files(sid2), vec![expected_ext_c1]);
 
         server2.abort();
+    }
+
+    #[test]
+    fn motion_chain_loop_close_validates_params_and_alias() {
+        // `loop` alias deserializes into `loop_close`.
+        let args: VideoGenArgs = serde_json::from_value(json!({
+            "action": "motion_chain",
+            "prompt": "orbiting lantern",
+            "segments": 3,
+            "loop": true
+        }))
+        .unwrap();
+        let resolved = resolve_motion_chain_params(&args).unwrap();
+        assert!(resolved.loop_close);
+        assert_eq!(resolved.loop_frames, 5);
+        assert!(!resolved.loop_use_fl2va);
+        assert_eq!(resolved.loop_fl2va_unet_name, DEFAULT_UNET);
+
+        // `loop_close=true` requires segments >= 2.
+        let bad_segs: VideoGenArgs = serde_json::from_value(json!({
+            "action": "motion_chain",
+            "prompt": "x",
+            "segments": 1,
+            "loop_close": true
+        }))
+        .unwrap();
+        let err = resolve_motion_chain_params(&bad_segs)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("at least 2 `segments`"), "{err}");
+
+        // Invalid `loop_frames` rejected.
+        for bad in [0u32, 2, 10, 17, 73] {
+            let bad_lf: VideoGenArgs = serde_json::from_value(json!({
+                "action": "motion_chain",
+                "prompt": "x",
+                "segments": 3,
+                "loop_close": true,
+                "loop_frames": bad
+            }))
+            .unwrap();
+            assert!(
+                resolve_motion_chain_params(&bad_lf).is_err(),
+                "expected loop_frames={bad} to fail"
+            );
+        }
+
+        // Valid `loop_frames` values accepted (with sufficient clip length).
+        for good in [1u32, 5, 22, 39, 56] {
+            let ok_lf: VideoGenArgs = serde_json::from_value(json!({
+                "action": "motion_chain",
+                "prompt": "x",
+                "segments": 3,
+                "length": 124,
+                "context_length": 22,
+                "loop_close": true,
+                "loop_frames": good
+            }))
+            .unwrap();
+            let r = resolve_motion_chain_params(&ok_lf).unwrap();
+            assert_eq!(r.loop_frames, good);
+        }
+
+        // Clip length must exceed context_length + loop_frames (+ 17 when geiru_drop).
+        let too_short: VideoGenArgs = serde_json::from_value(json!({
+            "action": "motion_chain",
+            "prompt": "x",
+            "segments": 3,
+            "length": 39,
+            "context_length": 22,
+            "loop_close": true,
+            "loop_frames": 22
+        }))
+        .unwrap();
+        assert!(resolve_motion_chain_params(&too_short).is_err());
+
+        let too_short_geiru: VideoGenArgs = serde_json::from_value(json!({
+            "action": "motion_chain",
+            "prompt": "x",
+            "segments": 3,
+            "length": 56,
+            "context_length": 22,
+            "geiru_drop": true,
+            "loop_close": true,
+            "loop_frames": 22
+        }))
+        .unwrap();
+        assert!(resolve_motion_chain_params(&too_short_geiru).is_err());
+    }
+
+    #[test]
+    fn build_motion_chain_graph_wires_loop_close_ref2va_and_fl2va() {
+        let id_of = |obj: &serde_json::Map<String, Value>, ct: &str| -> String {
+            obj.keys()
+                .find(|k| obj[*k]["class_type"] == ct)
+                .unwrap_or_else(|| panic!("missing class_type `{ct}` in graph"))
+                .clone()
+        };
+
+        // 1. Default ref2va closing clip with 5-frame + audio guide.
+        let args: VideoGenArgs = serde_json::from_value(json!({
+            "action": "motion_chain",
+            "prompt": "spinning carousel",
+            "segments": 3,
+            "length": 124,
+            "fps": 24.0,
+            "context_length": 22,
+            "loop_close": true,
+            "loop_frames": 5
+        }))
+        .unwrap();
+        let mut resolved = resolve_motion_chain_params(&args).unwrap();
+        resolved.base.unet_name = "minimax_h3_ref2va.safetensors".into();
+        resolved.ref_images = vec!["char.png".into()];
+        resolved.loop_target = Some(LoopCloseTarget {
+            server_filename: "clip1_loop.mp4".into(),
+            has_audio: true,
+        });
+
+        // Non-final clips (0 and 1) must NOT include loop-closing guide or trim nodes.
+        for non_final in [0u32, 1] {
+            let g = build_motion_chain_graph(&resolved, non_final);
+            let obj = g.as_object().unwrap();
+            assert!(!obj.values().any(|v| v["class_type"] == "MiniMaxH3AddGuide"));
+            assert!(!obj.values().any(|v| v["class_type"] == "LoadVideo"));
+            assert!(!obj.values().any(|v| v["class_type"] == "TrimAudioDuration"));
+        }
+
+        // Final clip (2): ref2va UNET + LoadVideo -> GetVideoComponents -> ImageFromBatch(5)
+        // -> MiniMaxH3AddGuide(frame_idx=-5, with audio) -> MiniMaxH3MotionContext
+        // -> MotionContextTrim -> ImageFromBatch(97) + TrimAudioDuration(97/24) -> CreateVideo.
+        let g_last = build_motion_chain_graph(&resolved, 2);
+        let obj = g_last.as_object().unwrap();
+        let unet_id = id_of(obj, "UNETLoader");
+        assert_eq!(
+            obj[&unet_id]["inputs"]["unet_name"],
+            "minimax_h3_ref2va.safetensors"
+        );
+        let load_vid_id = id_of(obj, "LoadVideo");
+        assert_eq!(obj[&load_vid_id]["inputs"]["file"], "clip1_loop.mp4");
+        let comp_id = id_of(obj, "GetVideoComponents");
+        assert_eq!(obj[&comp_id]["inputs"]["video"], json!([load_vid_id, 0]));
+
+        let guide_id = id_of(obj, "MiniMaxH3AddGuide");
+        let h3_id = id_of(obj, "MiniMaxH3ReferenceToVideo");
+        let guide_in = obj[&guide_id]["inputs"].as_object().unwrap();
+        assert_eq!(guide_in["positive"], json!([h3_id, 0]));
+        assert_eq!(guide_in["latent"], json!([h3_id, 1]));
+        assert_eq!(guide_in["frame_idx"], json!(-5));
+        assert_eq!(guide_in["audio"], json!([comp_id, 1]));
+        assert!(guide_in.contains_key("audio_vae"));
+        let guide_img_id = guide_in["image"][0].as_str().unwrap();
+        assert_eq!(obj[guide_img_id]["class_type"], "ImageFromBatch");
+        assert_eq!(obj[guide_img_id]["inputs"]["batch_index"], 0);
+        assert_eq!(obj[guide_img_id]["inputs"]["length"], 5);
+
+        let mc_id = id_of(obj, "MiniMaxH3MotionContext");
+        assert_eq!(obj[&mc_id]["inputs"]["conditioning"], json!([guide_id, 0]));
+
+        let trim_id = id_of(obj, "MiniMaxH3MotionContextTrim");
+        assert_eq!(obj[&trim_id]["inputs"]["last_clip"], true);
+
+        let create_id = id_of(obj, "CreateVideo");
+        let trimmed_vid_id = obj[&create_id]["inputs"]["images"][0].as_str().unwrap();
+        let trimmed_aud_id = obj[&create_id]["inputs"]["audio"][0].as_str().unwrap();
+        assert_eq!(obj[trimmed_vid_id]["class_type"], "ImageFromBatch");
+        assert_eq!(obj[trimmed_vid_id]["inputs"]["image"], json!([trim_id, 0]));
+        assert_eq!(obj[trimmed_vid_id]["inputs"]["batch_index"], 0);
+        assert_eq!(obj[trimmed_vid_id]["inputs"]["length"], 97); // 124 - 22 - 5
+        assert_eq!(obj[trimmed_aud_id]["class_type"], "TrimAudioDuration");
+        assert_eq!(obj[trimmed_aud_id]["inputs"]["audio"], json!([trim_id, 1]));
+        assert_eq!(obj[trimmed_aud_id]["inputs"]["start_index"], 0.0);
+        let dur = obj[trimmed_aud_id]["inputs"]["duration"].as_f64().unwrap();
+        assert!((dur - (97.0 / 24.0)).abs() < 1e-9, "duration={dur}");
+
+        // 2. Single-frame ref2va guide (`loop_frames = 1`): frame_idx = -1, no audio on AddGuide.
+        resolved.loop_frames = 1;
+        let g_1f = build_motion_chain_graph(&resolved, 2);
+        let obj_1f = g_1f.as_object().unwrap();
+        let guide_1f = id_of(obj_1f, "MiniMaxH3AddGuide");
+        assert_eq!(obj_1f[&guide_1f]["inputs"]["frame_idx"], json!(-1));
+        assert!(obj_1f[&guide_1f]["inputs"].get("audio").is_none());
+        let create_1f = id_of(obj_1f, "CreateVideo");
+        let tv_1f = obj_1f[&create_1f]["inputs"]["images"][0].as_str().unwrap();
+        assert_eq!(obj_1f[tv_1f]["inputs"]["length"], 101); // 124 - 22 - 1
+
+        // 3. Opt-in `loop_use_fl2va = true` with `loop_frames = 1`: uses fl2va UNET +
+        //    MiniMaxH3ImageToVideo.last_frame (no duplicate AddGuide) + MotionContext.
+        resolved.loop_use_fl2va = true;
+        resolved.loop_fl2va_unet_name = "custom_fl2va.safetensors".into();
+        let g_fl1 = build_motion_chain_graph(&resolved, 2);
+        let obj_fl1 = g_fl1.as_object().unwrap();
+        let unet_fl1 = id_of(obj_fl1, "UNETLoader");
+        assert_eq!(
+            obj_fl1[&unet_fl1]["inputs"]["unet_name"],
+            "custom_fl2va.safetensors"
+        );
+        let i2v_id = id_of(obj_fl1, "MiniMaxH3ImageToVideo");
+        assert!(obj_fl1[&i2v_id]["inputs"].get("last_frame").is_some());
+        assert!(
+            !obj_fl1
+                .values()
+                .any(|v| v["class_type"] == "MiniMaxH3AddGuide")
+        );
+        assert!(
+            !obj_fl1
+                .values()
+                .any(|v| v["class_type"] == "MiniMaxH3ReferenceToVideo")
+        );
+        let mc_fl1 = id_of(obj_fl1, "MiniMaxH3MotionContext");
+        assert_eq!(
+            obj_fl1[&mc_fl1]["inputs"]["conditioning"],
+            json!([i2v_id, 0])
+        );
+
+        // 4. Opt-in `loop_use_fl2va = true` with `loop_frames = 5`: MiniMaxH3ImageToVideo
+        //    without `last_frame`, plus MiniMaxH3AddGuide(frame_idx=-5, with audio).
+        resolved.loop_frames = 5;
+        let g_fl5 = build_motion_chain_graph(&resolved, 2);
+        let obj_fl5 = g_fl5.as_object().unwrap();
+        let i2v_5 = id_of(obj_fl5, "MiniMaxH3ImageToVideo");
+        assert!(obj_fl5[&i2v_5]["inputs"].get("last_frame").is_none());
+        let guide_fl5 = id_of(obj_fl5, "MiniMaxH3AddGuide");
+        assert_eq!(obj_fl5[&guide_fl5]["inputs"]["positive"], json!([i2v_5, 0]));
+        assert_eq!(obj_fl5[&guide_fl5]["inputs"]["frame_idx"], json!(-5));
+        assert!(obj_fl5[&guide_fl5]["inputs"].get("audio").is_some());
+    }
+
+    #[tokio::test]
+    async fn run_motion_chain_loop_close_uploads_clip1_and_anchors_final_clip() {
+        use axum::{
+            Router,
+            extract::Path as AxumPath,
+            routing::{get, post},
+        };
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let submitted_graphs: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let upload_count = Arc::new(AtomicUsize::new(0));
+        let prompt_seq = Arc::new(AtomicUsize::new(0));
+        let graphs_srv = Arc::clone(&submitted_graphs);
+        let seq_srv = Arc::clone(&prompt_seq);
+        let graphs_hist = Arc::clone(&submitted_graphs);
+        let uploads_srv = Arc::clone(&upload_count);
+
+        let app = Router::new()
+            .route(
+                "/api/upload/image",
+                post(move |_body: axum::body::Bytes| {
+                    let uploads = Arc::clone(&uploads_srv);
+                    async move {
+                        let n = uploads.fetch_add(1, Ordering::SeqCst) + 1;
+                        let name = if n == 1 {
+                            "uploaded_ref.png".to_string()
+                        } else {
+                            format!("uploaded_clip1_{n}.mp4")
+                        };
+                        axum::Json(json!({
+                            "name": name,
+                            "subfolder": "",
+                            "type": "input"
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/api/prompt",
+                post(move |body: String| {
+                    let graphs = Arc::clone(&graphs_srv);
+                    let seq = Arc::clone(&seq_srv);
+                    async move {
+                        let parsed: Value = serde_json::from_str(&body).unwrap();
+                        graphs.lock().unwrap().push(parsed["prompt"].clone());
+                        let n = seq.fetch_add(1, Ordering::SeqCst) + 1;
+                        axum::Json(json!({ "prompt_id": format!("mc-loop-{n}") }))
+                    }
+                }),
+            )
+            .route(
+                "/api/history/{pid}",
+                get(move |AxumPath(pid): AxumPath<String>| {
+                    let graphs = Arc::clone(&graphs_hist);
+                    async move {
+                        let idx: usize = pid.trim_start_matches("mc-loop-").parse().unwrap();
+                        let save_node_id = {
+                            let gs = graphs.lock().unwrap();
+                            find_node_id_by_class(&gs[idx - 1], "SaveVideo").unwrap()
+                        };
+                        axum::Json(json!({
+                            pid: {
+                                "outputs": {
+                                    save_node_id: {
+                                        "animated": [true],
+                                        "images": [{
+                                            "filename": format!("loop_c{idx:02}.mp4"),
+                                            "subfolder": "video",
+                                            "type": "output"
+                                        }]
+                                    }
+                                }
+                            }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/api/view",
+                get(|| async { b"\x00\x00\x00\x18ftypmp42".to_vec() }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let src_dir = tempfile::tempdir().unwrap();
+        std::fs::write(src_dir.path().join("ref.png"), b"\x89PNG\r\n\x1a\nfake").unwrap();
+
+        let out_dir = tempfile::tempdir().unwrap();
+        let sid = "sess-mc-loop-close";
+        let mut ctx = test_video_ctx(Some(sid), None, out_dir.path());
+        ctx.root = dunce::canonicalize(src_dir.path()).unwrap();
+
+        let args: VideoGenArgs = serde_json::from_value(json!({
+            "action": "motion_chain",
+            "prompt": "seamless neon orbit",
+            "segments": 3,
+            "seed": 77,
+            "ref_images": ["ref.png"],
+            "unet_name": "minimax_h3_ref2va.safetensors",
+            "loop": true,
+            "loop_frames": 5,
+            "wait": true,
+            "server_url": format!("http://{addr}")
+        }))
+        .unwrap();
+
+        let rendered = run_motion_chain(&args, &ctx).await.unwrap();
+        assert!(
+            rendered.contains("Loop closed: clip 3 anchored to clip 1's opening 5 frames"),
+            "{rendered}"
+        );
+        // Upload #1 = ref.png, Upload #2 = clip 1 video right before clip 3.
+        assert_eq!(upload_count.load(Ordering::SeqCst), 2);
+
+        let graphs = submitted_graphs.lock().unwrap().clone();
+        assert_eq!(graphs.len(), 3);
+        // Clips 1 and 2 have no loop guide; clip 3 loads uploaded clip 1 and anchors -5 frames.
+        for g in &graphs[..2] {
+            let obj = g.as_object().unwrap();
+            assert!(!obj.values().any(|v| v["class_type"] == "MiniMaxH3AddGuide"));
+        }
+        let g3 = graphs[2].as_object().unwrap();
+        let load_vid = g3
+            .values()
+            .find(|v| v["class_type"] == "LoadVideo")
+            .unwrap();
+        assert_eq!(load_vid["inputs"]["file"], "uploaded_clip1_2.mp4");
+        let guide = g3
+            .values()
+            .find(|v| v["class_type"] == "MiniMaxH3AddGuide")
+            .unwrap();
+        assert_eq!(guide["inputs"]["frame_idx"], -5);
+        assert!(g3.values().any(|v| v["class_type"] == "TrimAudioDuration"));
+
+        assert_eq!(session_generated_video_files(sid).len(), 3);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn run_motion_chain_loop_close_fails_fast_when_clip1_download_fails() {
+        use axum::{
+            Router,
+            extract::Path as AxumPath,
+            http::StatusCode,
+            routing::{get, post},
+        };
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let submitted_graphs: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let prompt_seq = Arc::new(AtomicUsize::new(0));
+        let graphs_srv = Arc::clone(&submitted_graphs);
+        let seq_srv = Arc::clone(&prompt_seq);
+        let graphs_hist = Arc::clone(&submitted_graphs);
+
+        let app = Router::new()
+            .route(
+                "/api/upload/image",
+                post(|_body: axum::body::Bytes| async {
+                    axum::Json(
+                        json!({ "name": "uploaded_ref.png", "subfolder": "", "type": "input" }),
+                    )
+                }),
+            )
+            .route(
+                "/api/prompt",
+                post(move |body: String| {
+                    let graphs = Arc::clone(&graphs_srv);
+                    let seq = Arc::clone(&seq_srv);
+                    async move {
+                        let parsed: Value = serde_json::from_str(&body).unwrap();
+                        graphs.lock().unwrap().push(parsed["prompt"].clone());
+                        let n = seq.fetch_add(1, Ordering::SeqCst) + 1;
+                        axum::Json(json!({ "prompt_id": format!("mc-fail-{n}") }))
+                    }
+                }),
+            )
+            .route(
+                "/api/history/{pid}",
+                get(move |AxumPath(pid): AxumPath<String>| {
+                    let graphs = Arc::clone(&graphs_hist);
+                    async move {
+                        let save_node_id = {
+                            let gs = graphs.lock().unwrap();
+                            find_node_id_by_class(&gs[0], "SaveVideo").unwrap()
+                        };
+                        axum::Json(json!({
+                            pid: {
+                                "outputs": {
+                                    save_node_id: {
+                                        "animated": [true],
+                                        "images": [{
+                                            "filename": "clip1_missing.mp4",
+                                            "subfolder": "video",
+                                            "type": "output"
+                                        }]
+                                    }
+                                }
+                            }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/api/view",
+                get(|| async { (StatusCode::NOT_FOUND, "missing") }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let src_dir = tempfile::tempdir().unwrap();
+        std::fs::write(src_dir.path().join("ref.png"), b"\x89PNG\r\n\x1a\nfake").unwrap();
+
+        let out_dir = tempfile::tempdir().unwrap();
+        let mut ctx = test_video_ctx(Some("sess-mc-loop-fail"), None, out_dir.path());
+        ctx.root = dunce::canonicalize(src_dir.path()).unwrap();
+
+        let args: VideoGenArgs = serde_json::from_value(json!({
+            "action": "motion_chain",
+            "prompt": "test",
+            "segments": 3,
+            "ref_images": ["ref.png"],
+            "unet_name": "minimax_h3_ref2va.safetensors",
+            "loop_close": true,
+            "wait": true,
+            "server_url": format!("http://{addr}")
+        }))
+        .unwrap();
+
+        let err = run_motion_chain(&args, &ctx).await.unwrap_err().to_string();
+        assert!(
+            err.contains("requires clip 1 to be downloaded locally"),
+            "{err}"
+        );
+        // Stopped immediately after clip 1 without submitting clip 2 or clip 3.
+        assert_eq!(submitted_graphs.lock().unwrap().len(), 1);
+        server.abort();
     }
 
     #[tokio::test]
